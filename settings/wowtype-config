@@ -8774,7 +8774,7 @@ class SettingsApp(Adw.Application):
         settings = Gtk.Settings.get_default()
         settings.connect("notify::gtk-font-name", lambda *_: self.update_font_css())
         self.update_font_css()
-        # 微信输入法风格的配色；主题、强调色在「常规 → 设置窗口」里改（SettingsTheme、SettingsAccent）
+        # 主题和强调色可在「常规 → 设置窗口」里配置（SettingsTheme、SettingsAccent）；默认跟随系统。
         self.style_css = Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), self.style_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
