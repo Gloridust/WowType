@@ -1534,6 +1534,14 @@ void WowtypeEngine::applyConfig() {
         voice_ = wowtype_voice_new(dir);
     }
     if (voice_) {
+        if (voiceCommand_ != *config_.voiceCommand) {
+            if (voiceActive()) {
+                cancelVoice();
+            }
+            voiceKeyDown_ = false;
+            voiceCommand_ = *config_.voiceCommand;
+            wowtype_voice_set_command(voice_, voiceCommand_.c_str());
+        }
         // 点按说话的静音超时（#285）：0 不自动结束，再点一下语音键结束
         wowtype_voice_set_silence_timeout(voice_, static_cast<unsigned>(*config_.voiceSilenceTimeout));
     }
@@ -3210,6 +3218,15 @@ bool WowtypeEngine::handleVoiceKey(fcitx::InputContext *ic, WowtypeState *state,
                                    fcitx::KeyEvent &event) {
     const fcitx::Key key = event.key();
     if (isVoiceKey(key)) {
+        if (!voiceCommand_.empty() &&
+            ic->capabilityFlags().testAny(fcitx::CapabilityFlag::PasswordOrSensitive)) {
+            if (voiceActive()) {
+                cancelVoice();
+            }
+            if (!event.isRelease()) {
+                return false;
+            }
+        }
         if (event.isRelease()) {
             if (!voiceKeyDown_) {
                 return false;
@@ -3281,6 +3298,11 @@ bool WowtypeEngine::pollVoice() {
     auto *ic = voiceIc_.get();
     if (!ic) {
         // 输入框没了
+        cancelVoice();
+        return false;
+    }
+    if (!voiceCommand_.empty() &&
+        ic->capabilityFlags().testAny(fcitx::CapabilityFlag::PasswordOrSensitive)) {
         cancelVoice();
         return false;
     }

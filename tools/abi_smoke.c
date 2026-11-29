@@ -405,6 +405,11 @@ int main(int argc, char **argv) {
         wowtype_voice_set_silence_timeout(NULL, 1500);
         check(wowtype_voice_poll(voice) == WOWTYPE_VOICE_IDLE, "voice: silence timeout keeps idle");
         check(wowtype_voice_is_tap(voice) == 0, "voice: not tapping");
+        wowtype_voice_set_command(NULL, "recognizer");
+        wowtype_voice_set_command(voice, "recognizer");
+        check(wowtype_voice_model_state(voice) == WOWTYPE_VOICE_MODEL_READY, "voice: external backend");
+        wowtype_voice_set_command(voice, NULL);
+        check(wowtype_voice_model_state(voice) == WOWTYPE_VOICE_MODEL_NONE, "voice: default backend");
         wowtype_voice_free(voice);
     }
 

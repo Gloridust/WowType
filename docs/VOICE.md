@@ -101,6 +101,36 @@ Wayland 下这是唯一不需要额外权限的做法：键本来就送到输入
 | 模型线程 | 同上 | 第一次按热键时把模型读进内存，只做一次；还没读完时音频先攒着。不下载：模型不在磁盘上时不开麦克风，`poll` 返回出错，文字是「没有语音模型，请在「WowType 设置 → 语音」里下载」，`model_state` 返回 `MODEL_MISSING` |
 | 插件 | `fcitx5-addon/src/wowtype_engine.cpp` | 热键按下/松开都吃掉（免得应用把单按 Alt 当成打开菜单）；50ms 定时轮询；编辑区显示中间结果，前面是麦克风图标和跟着音量动的波形（不写说明文字，免得和识别出的字混在一起）；结果用 `commitString` 上屏 |
 
+### Fcitx5 的外部识别命令
+
+安装识别程序和模型后，在「WowType 设置 → 语音 → 外部识别命令」填写命令，例如：
+
+```text
+/usr/bin/whisper-cli -m "/home/me/语音模型/ggml-large-v3-turbo.bin" -l zh -np -nt -f {wav}
+```
+
+把程序和模型路径换成自己的。WowType 在录音结束后运行命令，传入临时的 16 kHz 单声道 WAV，取标准输出里的 UTF-8 文本上屏。也可以省略 `{wav}`，这时文件路径会加在最后。命令支持引号和反斜杠转义，不经 shell 展开。取消或等待超过 60 秒时会结束识别。
+
+SenseVoice 和 Qwen3-ASR 也可以通过 sherpa-onnx 接入。`sherpa-onnx-offline` 返回 JSON，以下脚本提取其中的 `text` 字段。把路径换成自己的，再把 `/usr/bin/bash /path/to/sensevoice.sh {wav}` 填到设置里。
+
+```bash
+#!/usr/bin/env bash
+set -o pipefail
+/path/to/sherpa-onnx-offline \
+  --sense-voice-model=/path/to/model.int8.onnx --tokens=/path/to/tokens.txt \
+  --sense-voice-language=zh --sense-voice-use-itn=true "$1" |
+  python3 -c '
+import json, sys
+for line in sys.stdin:
+    if line.strip():
+        print(json.loads(line)["text"])
+'
+```
+
+用 Qwen3-ASR 时，将脚本里的模型参数换成 [sherpa-onnx 的 Qwen3-ASR 参数](https://k2-fsa.github.io/sherpa/onnx/qwen3-asr/pretrained.html)。
+
+外部识别只在录音结束后出字。录音会交给你配置的程序，请填写可信的前台命令。密码或敏感输入框不会启动外部识别。清空命令可切回微信离线识别。
+
 ### 语音浮条（GNOME）
 
 fcitx5 的候选框只能显示文字，画不出宣传片里那条带动画的语音条，所以在 GNOME 上由 WowType 的 GNOME 扩展

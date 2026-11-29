@@ -3568,8 +3568,23 @@ void runVoiceCase(Instance &instance, std::function<void()> done) {
     if (const char *expect = std::getenv("WOWTYPE_VOICE_EXPECT")) {
         c->expect = expect;
     }
+    const char *voiceConfig = std::getenv("WOWTYPE_HARNESS_VOICE_CONFIG");
+    if (voiceConfig && *voiceConfig) {
+        const std::string configDir = std::string(std::getenv("XDG_CONFIG_HOME")) + "/fcitx5/conf";
+        std::filesystem::create_directories(configDir);
+        std::filesystem::copy_file(voiceConfig, configDir + "/wowtype.conf",
+                                   std::filesystem::copy_options::overwrite_existing);
+        instance.addonManager().addon("wowtype")->reloadConfig();
+    }
     c->ic->focusIn();
     instance.setCurrentInputMethod(c->ic.get(), "wowtype", true);
+    if (voiceConfig && *voiceConfig) {
+        const auto flags = c->ic->capabilityFlags();
+        c->ic->setCapabilityFlags(flags | CapabilityFlag::Sensitive);
+        KeyEvent sensitivePress(c->ic.get(), Key(FcitxKey_Alt_R), false);
+        check(!c->ic->keyEvent(sensitivePress), "语音：敏感输入框不启动外部识别");
+        c->ic->setCapabilityFlags(flags);
+    }
     KeyEvent press(c->ic.get(), Key(FcitxKey_Alt_R), false);
     check(c->ic->keyEvent(press), "语音：按下右 Alt 被输入法接住");
     check(c->ic->inputPanel().auxUp().toString().find("🎙") != std::string::npos,
