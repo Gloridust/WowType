@@ -3,6 +3,7 @@
 #
 #   scripts/addon-test.sh [lexicon.tsv] [english.txt]
 #   WOWTYPE_VOICE_WAV=说的话.wav WOWTYPE_VOICE_EXPECT=期望的字 scripts/addon-test.sh ...  # 加跑语音
+#   WOWTYPE_HARNESS_VOICE_COMMAND='whisper-cli -m /path/to/model.bin -l zh -np -nt -f {wav}' ...  # 用外部识别器
 #   WOWTYPE_HARNESS_DBUS=$DBUS_SESSION_BUS_ADDRESS ...   # 让插件连上会话总线（测语音浮条的信号）
 #
 # 起的是一个私有、无界面、无 D-Bus 的 fcitx5 实例（配置目录都在临时目录里），
@@ -87,10 +88,17 @@ PROFILE
 # 语音用例要真模型：给了 WOWTYPE_VOICE_WAV（代替麦克风的录音）才跑，模型默认用本机已下载的那份。
 # 没给时用一个空目录，跑「没有模型时按语音键只提示、不下载」
 VOICE_WAV=${WOWTYPE_VOICE_WAV:-}
-if [[ -n "$VOICE_WAV" ]]; then
+VOICE_MODEL_DIR="$ROOT/data/wowtype/wtlocal"
+if [[ -n "${WOWTYPE_HARNESS_VOICE_COMMAND:-}" ]]; then
+  if [[ -z "$VOICE_WAV" ]]; then
+    echo "外部识别用例需要 WOWTYPE_VOICE_WAV" >&2
+    exit 2
+  fi
+  mkdir -p "$ROOT/config/fcitx5/conf"
+  python3 -c 'import json, os; print("VoiceCommand=" + json.dumps(os.environ["WOWTYPE_HARNESS_VOICE_COMMAND"], ensure_ascii=False))' \
+    > "$ROOT/config/fcitx5/conf/wowtype.conf"
+elif [[ -n "$VOICE_WAV" ]]; then
   VOICE_MODEL_DIR=${WOWTYPE_VOICE_MODEL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/wowtype/wtlocal}
-else
-  VOICE_MODEL_DIR="$ROOT/data/wowtype/wtlocal"
 fi
 
 # 跨设备复制粘贴：三台「设备」配成一组——测试里的输入法（sync.json）、命令行起的另一台（一直听着，
@@ -140,6 +148,7 @@ env -i PATH="$PATH" HOME="$ROOT" \
   WOWTYPE_USER_DICT="$ROOT/user.tsv" \
   WOWTYPE_HARNESS_TRANSLATE_URL="$TRANSLATE_URL" WOWTYPE_TRANSLATE_KEY_FILE="$ROOT/translate.key" \
   WOWTYPE_VOICE_WAV="$VOICE_WAV" WOWTYPE_VOICE_MODEL_DIR="$VOICE_MODEL_DIR" \
+  WOWTYPE_HARNESS_EXTERNAL_ASR="${WOWTYPE_HARNESS_VOICE_COMMAND:+1}" \
   DBUS_SESSION_BUS_ADDRESS="${WOWTYPE_HARNESS_DBUS:-}" \
   WOWTYPE_HARNESS_REAL_CLIPBOARD="${WOWTYPE_HARNESS_REAL_CLIPBOARD:-}" \
   WOWTYPE_SYNC_STATE_FILE="$ROOT/sync.json" WOWTYPE_SYNC_LAN_PORT="$SYNC_PORT" \

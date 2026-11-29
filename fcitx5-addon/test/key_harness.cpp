@@ -3570,6 +3570,13 @@ void runVoiceCase(Instance &instance, std::function<void()> done) {
     }
     c->ic->focusIn();
     instance.setCurrentInputMethod(c->ic.get(), "wowtype", true);
+    if (const char *external = std::getenv("WOWTYPE_HARNESS_EXTERNAL_ASR"); external && *external) {
+        const auto flags = c->ic->capabilityFlags();
+        c->ic->setCapabilityFlags(flags | CapabilityFlag::Sensitive);
+        KeyEvent sensitivePress(c->ic.get(), Key(FcitxKey_Alt_R), false);
+        check(!c->ic->keyEvent(sensitivePress), "语音：敏感输入框不启动外部识别");
+        c->ic->setCapabilityFlags(flags);
+    }
     KeyEvent press(c->ic.get(), Key(FcitxKey_Alt_R), false);
     check(c->ic->keyEvent(press), "语音：按下右 Alt 被输入法接住");
     check(c->ic->inputPanel().auxUp().toString().find("🎙") != std::string::npos,

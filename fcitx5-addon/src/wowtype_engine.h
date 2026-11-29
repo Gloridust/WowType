@@ -288,6 +288,8 @@ FCITX_CONFIGURATION(
                                       "中文标点自动配对（输入左标点自动补全右标点并移到中间）",
                                       false};
     fcitx::Option<bool> voice{this, "Voice", "语音输入", true};
+    fcitx::Option<std::string> voiceCommand{
+        this, "VoiceCommand", "外部语音识别命令（留空用微信离线模型）", ""};
     fcitx::Option<fcitx::Key, fcitx::KeyConstrain> voiceKey{
         this, "VoiceKey", "语音输入键（按住说话，或点一下开始）", fcitx::Key(FcitxKey_Alt_R),
         fcitx::KeyConstrain({fcitx::KeyConstrainFlag::AllowModifierOnly,
@@ -765,6 +767,7 @@ private:
     bool developerMode_ = false;
 
     WowtypeVoice *voice_ = nullptr;
+    std::string voiceCommand_;
     /// 语音结果同时复制到剪贴板（默认关）。
     bool voiceCopy_ = false;
     /// 语音热键，默认右 Alt；FcitxKey_None 表示关掉语音。
