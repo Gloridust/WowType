@@ -190,8 +190,8 @@ function render() {
       </main>
     </div>
   </div>`;
-  root.dataset.theme = settings.settingsTheme.toLowerCase();
-  root.dataset.accent = settings.settingsAccent.toLowerCase();
+  document.documentElement.dataset.theme = settings.settingsTheme.toLowerCase();
+  document.documentElement.dataset.accent = settings.settingsAccent.toLowerCase();
   root.classList.toggle("mac-shell", isMac);
   bind();
 }
@@ -244,12 +244,12 @@ function bind() {
   }));
   root.querySelector<HTMLSelectElement>("#theme")!.addEventListener("change", (event) => {
     settings.settingsTheme = (event.currentTarget as HTMLSelectElement).value;
-    root.dataset.theme = settings.settingsTheme.toLowerCase();
+    document.documentElement.dataset.theme = settings.settingsTheme.toLowerCase();
     void save("SettingsTheme", settings.settingsTheme);
   });
   root.querySelector<HTMLSelectElement>("#accent")!.addEventListener("change", (event) => {
     settings.settingsAccent = (event.currentTarget as HTMLSelectElement).value;
-    root.dataset.accent = settings.settingsAccent.toLowerCase();
+    document.documentElement.dataset.accent = settings.settingsAccent.toLowerCase();
     void save("SettingsAccent", settings.settingsAccent);
   });
   root.querySelector<HTMLSelectElement>("#locale")!.addEventListener("change", (event) => {
