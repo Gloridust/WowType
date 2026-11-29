@@ -25,6 +25,22 @@ struct CandidateSettings {
     select_keys: String,
     pick_char: bool,
     association: bool,
+    input_scheme: String,
+    shuangpin_scheme: String,
+    shuangpin_show_keys: bool,
+    shuangpin_abbrev: bool,
+    wubi_auto_commit: bool,
+    wubi_hint: bool,
+    shift_toggle: String,
+    initial_mode: String,
+    window_mode: String,
+    traditional: bool,
+    punctuation_style: String,
+    fuzzy: bool,
+    fuzzy_pairs: BTreeMap<String, bool>,
+    typo_correction: bool,
+    rare_ext_chars: bool,
+    inline_space_separator: bool,
     settings_theme: String,
     settings_accent: String,
     font_size_editable: bool,
@@ -45,6 +61,28 @@ impl Default for CandidateSettings {
             select_keys: "Off".into(),
             pick_char: true,
             association: false,
+            input_scheme: "Quanpin".into(),
+            shuangpin_scheme: "Ziranma".into(),
+            shuangpin_show_keys: false,
+            shuangpin_abbrev: true,
+            wubi_auto_commit: true,
+            wubi_hint: true,
+            shift_toggle: "Both".into(),
+            initial_mode: "Chinese".into(),
+            window_mode: "Same".into(),
+            traditional: false,
+            punctuation_style: "Fullwidth".into(),
+            fuzzy: false,
+            fuzzy_pairs: [
+                ("FuzzyZh", true), ("FuzzyCh", true), ("FuzzySh", true), ("FuzzyNL", false),
+                ("FuzzyFH", false), ("FuzzyRL", false), ("FuzzyAn", true), ("FuzzyEn", true),
+                ("FuzzyIn", true), ("FuzzyIan", true), ("FuzzyUan", true), ("FuzzyUn", false),
+                ("FuzzyAnAi", false), ("FuzzyHuangWang", false), ("FuzzyUnIong", false),
+                ("FuzzyEngOng", false),
+            ].into_iter().map(|(key, value)| (key.to_owned(), value)).collect(),
+            typo_correction: true,
+            rare_ext_chars: false,
+            inline_space_separator: false,
             settings_theme: "System".into(),
             settings_accent: "Green".into(),
             font_size_editable: cfg!(any(target_os = "windows", target_os = "macos")),
@@ -166,6 +204,48 @@ fn load_candidate_settings() -> Result<CandidateSettings, String> {
             settings.settings_accent.clone_from(value);
         }
     }
+    for (key, target, allowed) in [
+        ("InputScheme", &mut settings.input_scheme, &["Quanpin", "Shuangpin", "Wubi86"][..]),
+        ("ShuangpinScheme", &mut settings.shuangpin_scheme, &["Ziranma", "Xiaohe", "Microsoft", "Sogou", "ABC", "Ziguang", "PinyinJiajia"][..]),
+        ("ShiftToggle", &mut settings.shift_toggle, &["Both", "Left", "Right", "Off"][..]),
+        ("InitialMode", &mut settings.initial_mode, &["Chinese", "English", "Last"][..]),
+        ("WindowMode", &mut settings.window_mode, &["Same", "Chinese", "English"][..]),
+        ("PunctuationStyle", &mut settings.punctuation_style, &["Fullwidth", "Halfwidth"][..]),
+    ] {
+        if let Some(value) = values.get(key) {
+            if allowed.contains(&value.as_str()) {
+                target.clone_from(value);
+            }
+        }
+    }
+    for (key, target) in [
+        ("ShuangpinShowKeys", &mut settings.shuangpin_show_keys),
+        ("ShuangpinAbbrev", &mut settings.shuangpin_abbrev),
+        ("WubiAutoCommit", &mut settings.wubi_auto_commit),
+        ("WubiHint", &mut settings.wubi_hint),
+        ("Traditional", &mut settings.traditional),
+        ("Fuzzy", &mut settings.fuzzy),
+        ("TypoCorrection", &mut settings.typo_correction),
+        ("RareExtChars", &mut settings.rare_ext_chars),
+        ("InlineSpaceSeparator", &mut settings.inline_space_separator),
+    ] {
+        if let Some(value) = values.get(key) {
+            match value.as_str() {
+                "True" => *target = true,
+                "False" => *target = false,
+                _ => {}
+            }
+        }
+    }
+    for (key, target) in &mut settings.fuzzy_pairs {
+        if let Some(value) = values.get(key) {
+            match value.as_str() {
+                "True" => *target = true,
+                "False" => *target = false,
+                _ => {}
+            }
+        }
+    }
     Ok(settings)
 }
 
@@ -178,6 +258,12 @@ fn save_candidate_setting(key: String, value: String) -> Result<(), String> {
     allowed.insert("SelectKeys", BTreeSet::from(["Off", "Semicolon", "SemicolonQuote"]));
     allowed.insert("SettingsTheme", BTreeSet::from(["System", "Light", "Dark"]));
     allowed.insert("SettingsAccent", BTreeSet::from(["Green", "Blue", "Purple", "Orange", "Pink"]));
+    allowed.insert("InputScheme", BTreeSet::from(["Quanpin", "Shuangpin", "Wubi86"]));
+    allowed.insert("ShuangpinScheme", BTreeSet::from(["Ziranma", "Xiaohe", "Microsoft", "Sogou", "ABC", "Ziguang", "PinyinJiajia"]));
+    allowed.insert("ShiftToggle", BTreeSet::from(["Both", "Left", "Right", "Off"]));
+    allowed.insert("InitialMode", BTreeSet::from(["Chinese", "English", "Last"]));
+    allowed.insert("WindowMode", BTreeSet::from(["Same", "Chinese", "English"]));
+    allowed.insert("PunctuationStyle", BTreeSet::from(["Fullwidth", "Halfwidth"]));
     let mut update = BTreeMap::new();
     if let Some(choices) = allowed.get(key.as_str()) {
         if !choices.contains(value.as_str()) {
@@ -187,6 +273,10 @@ fn save_candidate_setting(key: String, value: String) -> Result<(), String> {
     } else if matches!(
         key.as_str(),
         "PageKeysMinusEqual" | "PageKeysBracket" | "PageKeysCommaPeriod" | "PageKeysTab" | "PickChar" | "Association"
+            | "ShuangpinShowKeys" | "ShuangpinAbbrev" | "WubiAutoCommit" | "WubiHint" | "Traditional" | "Fuzzy"
+            | "FuzzyZh" | "FuzzyCh" | "FuzzySh" | "FuzzyNL" | "FuzzyFH" | "FuzzyRL" | "FuzzyAn" | "FuzzyEn"
+            | "FuzzyIn" | "FuzzyIan" | "FuzzyUan" | "FuzzyUn" | "FuzzyAnAi" | "FuzzyHuangWang" | "FuzzyUnIong"
+            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator"
     ) {
         if !matches!(value.as_str(), "True" | "False") {
             return Err("Invalid boolean setting".into());
