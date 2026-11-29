@@ -7,7 +7,7 @@
 import AppKit
 import AVFoundation
 
-enum SettingsPage: String, CaseIterable, Identifiable {
+enum SettingsPage: String, CaseIterable, Identifiable, Hashable {
     case general, input, emoji, voice, translate, words, stats
 
     var id: String { rawValue }

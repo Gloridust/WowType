@@ -542,7 +542,7 @@ private:
     void paintTabs(HWND tabs, HDC dc);
     static bool systemDark();
     void build();
-    void layout();
+    void layout(bool sizeWindow = true);
     void showPage(int page);
     void load();
     Config fromControls() const;
@@ -669,6 +669,8 @@ private:
     HBRUSH fieldBrush_ = nullptr;
     std::string lookApplied_;
     UINT dpi_ = 96;
+    int minOuterWidth_ = 0;
+    int minOuterHeight_ = 0;
     std::vector<Row> rows_;
     int page_ = 0;
     Config base_;
@@ -693,14 +695,15 @@ bool SettingsWindow::create(HINSTANCE instance) {
     wc.lpszClassName = kClassName;
     wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
     RegisterClassExW(&wc);
-    hwnd_ = CreateWindowExW(0, kClassName, L"WowType 设置", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+    hwnd_ = CreateWindowExW(0, kClassName, L"WowType 设置",
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME,
                             CW_USEDEFAULT, CW_USEDEFAULT, 10, 10, nullptr, nullptr, instance, this);
     if (!hwnd_) {
         return false;
     }
     dpi_ = GetDpiForWindow(hwnd_);
     font_ = CreateFontW(-scale(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     build();
     load();
     layout();
@@ -712,8 +715,8 @@ bool SettingsWindow::create(HINSTANCE instance) {
 }
 
 void SettingsWindow::build() {
-    tabs_ = child(WC_TABCONTROLW, L"", WS_VISIBLE | WS_CLIPSIBLINGS, kIdTabs);
-    // 标签自己画（paintTabs）：深色时标签控件本身画不了深色，选中的标签下面画一道强调色
+    tabs_ = child(WC_TABCONTROLW, L"", WS_VISIBLE | WS_CLIPSIBLINGS | TCS_VERTICAL | TCS_MULTILINE, kIdTabs);
+    // 左侧纵向导航用系统 Tab 控件承载焦点与切页，视觉交给 paintTabs 绘制。
     SetWindowSubclass(tabs_, tabsProc, 1, reinterpret_cast<DWORD_PTR>(this));
     for (std::size_t i = 0; i < pages().size(); ++i) {
         TCITEMW item{};
@@ -721,6 +724,7 @@ void SettingsWindow::build() {
         item.pszText = const_cast<wchar_t *>(pages()[i].title);
         SendMessageW(tabs_, TCM_INSERTITEMW, i, reinterpret_cast<LPARAM>(&item));
     }
+    SendMessageW(tabs_, TCM_SETITEMSIZE, 0, MAKELPARAM(scale(144), scale(38)));
     int id = kIdFirstSetting;
     for (std::size_t p = 0; p < pages().size(); ++p) {
         for (const char *key : pages()[p].keys) {
@@ -868,10 +872,17 @@ void SettingsWindow::build() {
     close_ = child(L"BUTTON", L"关闭", BS_PUSHBUTTON | WS_VISIBLE | WS_TABSTOP, kIdClose);
 }
 
-void SettingsWindow::layout() {
-    const int width = scale(560);
+void SettingsWindow::layout(bool sizeWindow) {
+    const int navWidth = scale(164);
+    int width = scale(560);
+    if (!sizeWindow) {
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        width = std::max(scale(460), client.right - navWidth);
+    }
+    const int frameWidth = width + navWidth;
     const int margin = scale(12);
-    const int rowHeight = scale(30);
+    const int rowHeight = scale(34);
     const int tabTop = margin;
     const int top = tabTop + scale(36);
     std::vector<int> y(pages().size(), top);
@@ -1023,16 +1034,28 @@ void SettingsWindow::layout() {
     MoveWindow(statsRefresh_, margin * 2, buttonRow, scale(80), scale(26), FALSE);
     MoveWindow(statsClear_, margin * 2 + scale(88), buttonRow, scale(100), scale(26), FALSE);
     const int tabHeight = bottom - tabTop + margin;
-    // 标签控件只当一排标签用：Windows 11 主题下它的页面底色是 #F9F9F9，和白底的控件对不上（CI 截图看出来一条条的），
-    // 页面直接画在白色的窗口上
-    MoveWindow(tabs_, margin, tabTop, width - margin * 2, scale(30), FALSE);
+    // 导航保留 Win32 的键盘焦点和切页行为，页面直接画在系统窗口底色上。
+    MoveWindow(tabs_, margin, tabTop, navWidth - margin * 2, bottom - tabTop + scale(36), FALSE);
     const int buttons = tabTop + tabHeight + margin;
-    MoveWindow(dataDirButton_, margin, buttons, scale(110), scale(28), FALSE);
-    MoveWindow(status_, margin + scale(118), buttons + scale(5), width - scale(118) - margin * 2 - scale(176), scale(22), FALSE);
-    MoveWindow(save_, width - margin - scale(168), buttons, scale(80), scale(28), FALSE);
-    MoveWindow(close_, width - margin - scale(80), buttons, scale(80), scale(28), FALSE);
-    RECT r{0, 0, width, buttons + scale(28) + margin};
-    AdjustWindowRectExForDpi(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0, dpi_);
+    MoveWindow(dataDirButton_, navWidth + margin, buttons, scale(110), scale(28), FALSE);
+    MoveWindow(status_, navWidth + margin + scale(118), buttons + scale(5),
+               width - scale(118) - margin * 2 - scale(176), scale(22), FALSE);
+    MoveWindow(save_, navWidth + width - margin - scale(168), buttons, scale(80), scale(28), FALSE);
+    MoveWindow(close_, navWidth + width - margin - scale(80), buttons, scale(80), scale(28), FALSE);
+    // 主内容保持现有表单坐标，整体右移给侧边导航留出空间。
+    for (HWND control = GetWindow(hwnd_, GW_CHILD); control; control = GetWindow(control, GW_HWNDNEXT)) {
+        if (control == tabs_ || control == dataDirButton_ || control == status_ || control == save_ || control == close_) {
+            continue;
+        }
+        RECT controlRect{};
+        GetWindowRect(control, &controlRect);
+        MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT *>(&controlRect), 2);
+        SetWindowPos(control, nullptr, controlRect.left + navWidth, controlRect.top, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    const DWORD windowStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
+    RECT r{0, 0, frameWidth, buttons + scale(28) + margin};
+    AdjustWindowRectExForDpi(&r, windowStyle, FALSE, 0, dpi_);
     // 放在屏幕（去掉任务栏）中间，整个窗口都在屏幕里
     MONITORINFO monitor{};
     monitor.cbSize = sizeof monitor;
@@ -1044,7 +1067,15 @@ void SettingsWindow::layout() {
         std::max(static_cast<int>(work.left), static_cast<int>(work.left + (work.right - work.left - windowWidth) / 2));
     const int windowY =
         std::max(static_cast<int>(work.top), static_cast<int>(work.top + (work.bottom - work.top - windowHeight) / 2));
-    SetWindowPos(hwnd_, nullptr, windowX, windowY, windowWidth, windowHeight, SWP_NOZORDER);
+    if (sizeWindow) {
+        minOuterHeight_ = windowHeight;
+        RECT minRect{0, 0, scale(460) + navWidth, 1};
+        AdjustWindowRectExForDpi(&minRect, windowStyle, FALSE, 0, dpi_);
+        minOuterWidth_ = minRect.right - minRect.left;
+        SetWindowPos(hwnd_, nullptr, windowX, windowY, windowWidth, windowHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        InvalidateRect(tabs_, nullptr, TRUE);
+    }
 }
 
 void SettingsWindow::showPage(int page) {
@@ -2300,15 +2331,9 @@ void SettingsWindow::paintTabs(HWND tabs, HDC dc) {
     HBRUSH background = CreateSolidBrush(colorRef(g_look.bg));
     FillRect(dc, &client, background);
     DeleteObject(background);
-    // 底下一条细线，选中的标签下面一道强调色（浅色用 strong，深色用 light：和底色的对比度够）
-    RECT line{client.left, client.bottom - scale(1), client.right, client.bottom};
-    HBRUSH lineBrush = CreateSolidBrush(colorRef(look::blend(g_look.fg, g_look.bg, 0.15)));
-    FillRect(dc, &line, lineBrush);
-    DeleteObject(lineBrush);
     HGDIOBJ oldFont = SelectObject(dc, font_);
     SetBkMode(dc, TRANSPARENT);
     const int selected = TabCtrl_GetCurSel(tabs);
-    const uint32_t accentText = look::textColor(*g_look.accent, g_look.dark);
     for (int i = 0; i < TabCtrl_GetItemCount(tabs); ++i) {
         RECT r{};
         TabCtrl_GetItemRect(tabs, i, &r);
@@ -2318,14 +2343,17 @@ void SettingsWindow::paintTabs(HWND tabs, HDC dc) {
         item.pszText = text;
         item.cchTextMax = 64;
         SendMessageW(tabs, TCM_GETITEMW, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(&item));
-        SetTextColor(dc, colorRef(i == selected ? accentText : g_look.fg));
-        DrawTextW(dc, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         if (i == selected) {
-            RECT mark{r.left + scale(6), client.bottom - scale(3), r.right - scale(6), client.bottom};
-            HBRUSH accentBrush = CreateSolidBrush(colorRef(accentText));
-            FillRect(dc, &mark, accentBrush);
+            InflateRect(&r, -scale(3), -scale(2));
+            HBRUSH accentBrush = CreateSolidBrush(colorRef(g_look.accent->strong));
+            FillRect(dc, &r, accentBrush);
             DeleteObject(accentBrush);
+            SetTextColor(dc, RGB(255, 255, 255));
+        } else {
+            SetTextColor(dc, colorRef(g_look.fg));
         }
+        r.left += scale(12);
+        DrawTextW(dc, text, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     SelectObject(dc, oldFont);
 }
@@ -2363,6 +2391,19 @@ LRESULT CALLBACK SettingsWindow::proc(HWND hwnd, UINT message, WPARAM wParam, LP
 
 LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
+    case WM_GETMINMAXINFO: {
+        auto *limits = reinterpret_cast<MINMAXINFO *>(lParam);
+        if (minOuterWidth_ > 0) {
+            limits->ptMinTrackSize.x = minOuterWidth_;
+            limits->ptMinTrackSize.y = minOuterHeight_;
+        }
+        return 0;
+    }
+    case WM_SIZE:
+        if (wParam != SIZE_MINIMIZED && IsWindowVisible(hwnd_) && !rows_.empty()) {
+            layout(false);
+        }
+        break;
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLORBTN: {
         // 页面直接画在窗口底色上：说明文字、勾选框也用窗口的底色和字色（不然是一条条灰的，深色时是黑字）
