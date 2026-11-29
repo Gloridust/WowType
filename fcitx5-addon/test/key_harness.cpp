@@ -3568,9 +3568,17 @@ void runVoiceCase(Instance &instance, std::function<void()> done) {
     if (const char *expect = std::getenv("WOWTYPE_VOICE_EXPECT")) {
         c->expect = expect;
     }
+    const char *voiceConfig = std::getenv("WOWTYPE_HARNESS_VOICE_CONFIG");
+    if (voiceConfig && *voiceConfig) {
+        const std::string configDir = std::string(std::getenv("XDG_CONFIG_HOME")) + "/fcitx5/conf";
+        std::filesystem::create_directories(configDir);
+        std::filesystem::copy_file(voiceConfig, configDir + "/wowtype.conf",
+                                   std::filesystem::copy_options::overwrite_existing);
+        instance.addonManager().addon("wowtype")->reloadConfig();
+    }
     c->ic->focusIn();
     instance.setCurrentInputMethod(c->ic.get(), "wowtype", true);
-    if (const char *external = std::getenv("WOWTYPE_HARNESS_EXTERNAL_ASR"); external && *external) {
+    if (voiceConfig && *voiceConfig) {
         const auto flags = c->ic->capabilityFlags();
         c->ic->setCapabilityFlags(flags | CapabilityFlag::Sensitive);
         KeyEvent sensitivePress(c->ic.get(), Key(FcitxKey_Alt_R), false);

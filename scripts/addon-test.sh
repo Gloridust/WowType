@@ -94,9 +94,8 @@ if [[ -n "${WOWTYPE_HARNESS_VOICE_COMMAND:-}" ]]; then
     echo "外部识别用例需要 WOWTYPE_VOICE_WAV" >&2
     exit 2
   fi
-  mkdir -p "$ROOT/config/fcitx5/conf"
   python3 -c 'import json, os; print("VoiceCommand=" + json.dumps(os.environ["WOWTYPE_HARNESS_VOICE_COMMAND"], ensure_ascii=False))' \
-    > "$ROOT/config/fcitx5/conf/wowtype.conf"
+    > "$ROOT/voice-command.conf"
 elif [[ -n "$VOICE_WAV" ]]; then
   VOICE_MODEL_DIR=${WOWTYPE_VOICE_MODEL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/wowtype/wtlocal}
 fi
@@ -148,7 +147,7 @@ env -i PATH="$PATH" HOME="$ROOT" \
   WOWTYPE_USER_DICT="$ROOT/user.tsv" \
   WOWTYPE_HARNESS_TRANSLATE_URL="$TRANSLATE_URL" WOWTYPE_TRANSLATE_KEY_FILE="$ROOT/translate.key" \
   WOWTYPE_VOICE_WAV="$VOICE_WAV" WOWTYPE_VOICE_MODEL_DIR="$VOICE_MODEL_DIR" \
-  WOWTYPE_HARNESS_EXTERNAL_ASR="${WOWTYPE_HARNESS_VOICE_COMMAND:+1}" \
+  WOWTYPE_HARNESS_VOICE_CONFIG="${WOWTYPE_HARNESS_VOICE_COMMAND:+$ROOT/voice-command.conf}" \
   DBUS_SESSION_BUS_ADDRESS="${WOWTYPE_HARNESS_DBUS:-}" \
   WOWTYPE_HARNESS_REAL_CLIPBOARD="${WOWTYPE_HARNESS_REAL_CLIPBOARD:-}" \
   WOWTYPE_SYNC_STATE_FILE="$ROOT/sync.json" WOWTYPE_SYNC_LAN_PORT="$SYNC_PORT" \
