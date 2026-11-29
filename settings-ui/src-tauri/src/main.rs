@@ -41,6 +41,12 @@ struct CandidateSettings {
     typo_correction: bool,
     rare_ext_chars: bool,
     inline_space_separator: bool,
+    emoji_suggest: bool,
+    emoji_key: String,
+    voice: bool,
+    voice_key: String,
+    voice_silence_timeout: u32,
+    voice_copy: bool,
     settings_theme: String,
     settings_accent: String,
     font_size_editable: bool,
@@ -83,6 +89,16 @@ impl Default for CandidateSettings {
             typo_correction: true,
             rare_ext_chars: false,
             inline_space_separator: false,
+            emoji_suggest: true,
+            emoji_key: if cfg!(any(target_os = "macos", target_os = "windows")) {
+                "Control+period".into()
+            } else {
+                "Super+period".into()
+            },
+            voice: true,
+            voice_key: "Alt_R".into(),
+            voice_silence_timeout: 1500,
+            voice_copy: false,
             settings_theme: "System".into(),
             settings_accent: "Green".into(),
             font_size_editable: cfg!(any(target_os = "windows", target_os = "macos")),
@@ -149,7 +165,7 @@ fn read_top_level(path: &Path) -> Result<BTreeMap<String, String>, String> {
 }
 
 #[tauri::command]
-fn load_candidate_settings() -> Result<CandidateSettings, String> {
+fn load_settings() -> Result<CandidateSettings, String> {
     let path = config_path()?;
     let values = read_top_level(&path)?;
     let mut settings = CandidateSettings::default();
@@ -204,6 +220,17 @@ fn load_candidate_settings() -> Result<CandidateSettings, String> {
             settings.settings_accent.clone_from(value);
         }
     }
+    if let Some(value) = values.get("EmojiKey") {
+        settings.emoji_key.clone_from(value);
+    }
+    if let Some(value) = values.get("VoiceKey") {
+        settings.voice_key.clone_from(value);
+    }
+    if let Some(value) = values.get("VoiceSilenceTimeout").and_then(|value| value.parse::<u32>().ok()) {
+        if value <= 60_000 {
+            settings.voice_silence_timeout = value;
+        }
+    }
     for (key, target, allowed) in [
         ("InputScheme", &mut settings.input_scheme, &["Quanpin", "Shuangpin", "Wubi86"][..]),
         ("ShuangpinScheme", &mut settings.shuangpin_scheme, &["Ziranma", "Xiaohe", "Microsoft", "Sogou", "ABC", "Ziguang", "PinyinJiajia"][..]),
@@ -228,6 +255,9 @@ fn load_candidate_settings() -> Result<CandidateSettings, String> {
         ("TypoCorrection", &mut settings.typo_correction),
         ("RareExtChars", &mut settings.rare_ext_chars),
         ("InlineSpaceSeparator", &mut settings.inline_space_separator),
+        ("EmojiSuggest", &mut settings.emoji_suggest),
+        ("Voice", &mut settings.voice),
+        ("VoiceCopy", &mut settings.voice_copy),
     ] {
         if let Some(value) = values.get(key) {
             match value.as_str() {
@@ -250,7 +280,7 @@ fn load_candidate_settings() -> Result<CandidateSettings, String> {
 }
 
 #[tauri::command]
-fn save_candidate_setting(key: String, value: String) -> Result<(), String> {
+fn save_setting(key: String, value: String) -> Result<(), String> {
     let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
     let mut allowed = BTreeMap::new();
     allowed.insert("CandidateLayout", BTreeSet::from(["Horizontal", "Vertical"]));
@@ -265,7 +295,17 @@ fn save_candidate_setting(key: String, value: String) -> Result<(), String> {
     allowed.insert("WindowMode", BTreeSet::from(["Same", "Chinese", "English"]));
     allowed.insert("PunctuationStyle", BTreeSet::from(["Fullwidth", "Halfwidth"]));
     let mut update = BTreeMap::new();
-    if let Some(choices) = allowed.get(key.as_str()) {
+    if key == "EmojiKey" {
+        if value.len() > 64 || !value.chars().all(|c| c.is_ascii_alphanumeric() || "_+.-".contains(c)) {
+            return Err("Invalid shortcut value".into());
+        }
+        update.insert(key, value);
+    } else if key == "VoiceKey" {
+        if value.len() > 64 || !value.chars().all(|c| c.is_ascii_alphanumeric() || "_+.-".contains(c)) {
+            return Err("Invalid shortcut value".into());
+        }
+        update.insert(key, value);
+    } else if let Some(choices) = allowed.get(key.as_str()) {
         if !choices.contains(value.as_str()) {
             return Err("Invalid setting value".into());
         }
@@ -276,7 +316,7 @@ fn save_candidate_setting(key: String, value: String) -> Result<(), String> {
             | "ShuangpinShowKeys" | "ShuangpinAbbrev" | "WubiAutoCommit" | "WubiHint" | "Traditional" | "Fuzzy"
             | "FuzzyZh" | "FuzzyCh" | "FuzzySh" | "FuzzyNL" | "FuzzyFH" | "FuzzyRL" | "FuzzyAn" | "FuzzyEn"
             | "FuzzyIn" | "FuzzyIan" | "FuzzyUan" | "FuzzyUn" | "FuzzyAnAi" | "FuzzyHuangWang" | "FuzzyUnIong"
-            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator"
+            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "EmojiSuggest" | "Voice" | "VoiceCopy"
     ) {
         if !matches!(value.as_str(), "True" | "False") {
             return Err("Invalid boolean setting".into());
@@ -292,6 +332,12 @@ fn save_candidate_setting(key: String, value: String) -> Result<(), String> {
         let number = value.parse::<u8>().map_err(|_| "Invalid candidate font size")?;
         if !(10..=40).contains(&number) {
             return Err("Candidate font size must be between 10 and 40".into());
+        }
+        update.insert(key, value);
+    } else if key == "VoiceSilenceTimeout" {
+        let number = value.parse::<u32>().map_err(|_| "Invalid speech timeout")?;
+        if number > 60_000 {
+            return Err("Speech timeout must not exceed 60 seconds".into());
         }
         update.insert(key, value);
     } else {
@@ -358,8 +404,8 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            load_candidate_settings,
-            save_candidate_setting,
+            load_settings,
+            save_setting,
             platform_name
         ])
         .run(tauri::generate_context!())

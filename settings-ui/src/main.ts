@@ -11,6 +11,8 @@ type Settings = {
   wubiAutoCommit: boolean; wubiHint: boolean; shiftToggle: string; initialMode: string; windowMode: string;
   traditional: boolean; punctuationStyle: string; fuzzy: boolean; fuzzyPairs: Record<string, boolean>;
   typoCorrection: boolean; rareExtChars: boolean; inlineSpaceSeparator: boolean;
+  emojiSuggest: boolean; emojiKey: string;
+  voice: boolean; voiceKey: string; voiceSilenceTimeout: number; voiceCopy: boolean;
   settingsTheme: string; settingsAccent: string; fontSizeEditable: boolean; platform: string;
 };
 
@@ -28,7 +30,7 @@ let locale = manualLanguage === "system" ? systemLocale() : manualLanguage;
 let text = messagesFor(locale);
 let settings: Settings;
 let pending = new Set<string>();
-let currentPage: "candidates" | "input" = "candidates";
+let currentPage: "candidates" | "input" | "emoji" | "voice" = "candidates";
 
 function t(key: string): string { return text[key] ?? key; }
 function icon(name: string): string { return `<span class="icon" aria-hidden="true">${name}</span>`; }
@@ -41,8 +43,8 @@ function selectRow(key: string, label: string, help: string, values: Array<[stri
   return `<label class="setting-row"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap"><span class="select-control"><select data-key="${key}" aria-label="${t(label)}">${options(values, selected)}</select>${icon("expand_more")}</span></span></label>`;
 }
 
-function switchRow(key: string, label: string, checked: boolean) {
-  return `<label class="setting-row switch-row"><span class="row-copy"><span class="row-title">${t(label)}</span></span><span class="control-wrap"><input class="switch" type="checkbox" data-key="${key}" aria-label="${t(label)}" ${checked ? "checked" : ""}><span class="switch-visual" aria-hidden="true"></span></span></label>`;
+function switchRow(key: string, label: string, checked: boolean, help = "") {
+  return `<label class="setting-row switch-row"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap"><input class="switch" type="checkbox" data-key="${key}" aria-label="${t(label)}" ${checked ? "checked" : ""}><span class="switch-visual" aria-hidden="true"></span></span></label>`;
 }
 
 function numberRow(key: string, label: string, help: string, value: number, min: number, max: number, disabled = false) {
@@ -94,9 +96,56 @@ function inputPage() {
   </section>`;
 }
 
+function emojiPage() {
+  const shortcuts: Array<[string, string]> = [
+    ["Super+period", "option.superPeriod"],
+    ["Control+period", "option.controlPeriod"],
+    ["Control+semicolon", "option.controlSemicolon"],
+    ["Control+Shift+E", "option.controlShiftE"],
+    ["", "option.noShortcut"],
+  ];
+  const values = shortcuts.some(([value]) => value === settings.emojiKey)
+    ? shortcuts
+    : [...shortcuts, [settings.emojiKey, settings.emojiKey] as [string, string]];
+  return `<section class="card"><h2>${icon("emoji_emotions")}<span>${t("group.emoji")}</span></h2>
+    ${switchRow("EmojiSuggest", "switch.emojiSuggest", settings.emojiSuggest, "help.emojiSuggest")}
+    ${selectRow("EmojiKey", "field.emojiKey", "help.emojiKey", values, settings.emojiKey)}
+  </section>`;
+}
+
+function voicePage() {
+  const voiceKeys: Array<[string, string]> = [
+    ["Alt_R", "option.altRight"], ["Control_R", "option.controlRight"], ["Menu", "option.menuKey"], ["F8", "F8"], ["F9", "F9"], ["F10", "F10"],
+  ];
+  if (settings.platform === "macos") voiceKeys.splice(2, 1);
+  if (!voiceKeys.some(([key]) => key === settings.voiceKey)) voiceKeys.push([settings.voiceKey, settings.voiceKey]);
+  const timeoutOptions: Array<[string, string]> = [
+    ["1500", "option.timeout1500"], ["3000", "option.timeout3000"], ["5000", "option.timeout5000"],
+    ["10000", "option.timeout10000"], ["30000", "option.timeout30000"], ["0", "option.timeoutNever"],
+  ];
+  if (!timeoutOptions.some(([value]) => Number(value) === settings.voiceSilenceTimeout)) {
+    const amount = new Intl.NumberFormat(locale).format(settings.voiceSilenceTimeout);
+    timeoutOptions.push([String(settings.voiceSilenceTimeout), `${amount} ${t("unit.milliseconds")}`]);
+  }
+  return `<section class="card"><h2>${icon("mic")}<span>${t("group.voice")}</span></h2>
+    ${switchRow("Voice", "switch.voice", settings.voice, "help.voice")}
+    ${selectRow("VoiceKey", "field.voiceKey", "help.voiceKey", voiceKeys, settings.voiceKey)}
+    ${switchRow("VoiceCopy", "switch.voiceCopy", settings.voiceCopy, "help.voiceCopy")}
+  </section>
+  <section class="card"><h2>${icon("timer")}<span>${t("group.voiceBehavior")}</span></h2>
+    ${selectRow("VoiceSilenceTimeout", "field.voiceSilenceTimeout", "help.voiceSilenceTimeout", timeoutOptions, String(settings.voiceSilenceTimeout))}
+  </section>`;
+}
+
 function render() {
   text = messagesFor(locale);
   const isMac = settings.platform === "macos";
+  const pageKeys = {
+    candidates: { nav: "nav.candidates", title: "page.candidates.title", description: "page.candidates.description" },
+    input: { nav: "nav.input", title: "page.input.title", description: "page.input.description" },
+    emoji: { nav: "nav.emoji", title: "page.emoji.title", description: "page.emoji.description" },
+    voice: { nav: "nav.voice", title: "page.voice.title", description: "page.voice.description" },
+  }[currentPage];
   document.documentElement.lang = canonicalTag(locale);
   root.innerHTML = `<div class="window">
     <header class="titlebar" data-tauri-drag-region>
@@ -112,9 +161,11 @@ function render() {
       <aside class="sidebar"><div class="sidebar-caption">${t("nav.settings")}</div>
         <button class="nav-item ${currentPage === "candidates" ? "active" : ""}" data-page="candidates" ${currentPage === "candidates" ? 'aria-current="page"' : ""}>${icon("tune")}<span>${t("nav.candidates")}</span></button>
         <button class="nav-item ${currentPage === "input" ? "active" : ""}" data-page="input" ${currentPage === "input" ? 'aria-current="page"' : ""}>${icon("keyboard")}<span>${t("nav.input")}</span></button>
+        <button class="nav-item ${currentPage === "emoji" ? "active" : ""}" data-page="emoji" ${currentPage === "emoji" ? 'aria-current="page"' : ""}>${icon("emoji_emotions")}<span>${t("nav.emoji")}</span></button>
+        <button class="nav-item ${currentPage === "voice" ? "active" : ""}" data-page="voice" ${currentPage === "voice" ? 'aria-current="page"' : ""}>${icon("mic")}<span>${t("nav.voice")}</span></button>
       </aside>
-      <main class="content"><div class="page-heading"><div><div class="eyebrow">${t(currentPage === "candidates" ? "nav.candidates" : "nav.input")}</div><h1>${t(currentPage === "candidates" ? "page.candidates.title" : "page.input.title")}</h1><p>${t(currentPage === "candidates" ? "page.candidates.description" : "page.input.description")}</p></div><span id="save-status" role="status" aria-live="polite"></span></div>
-        ${currentPage === "candidates" ? candidatesPage() : inputPage()}
+      <main class="content"><div class="page-heading"><div><div class="eyebrow">${t(pageKeys.nav)}</div><h1>${t(pageKeys.title)}</h1><p>${t(pageKeys.description)}</p></div><span id="save-status" role="status" aria-live="polite"></span></div>
+        ${currentPage === "candidates" ? candidatesPage() : currentPage === "input" ? inputPage() : currentPage === "emoji" ? emojiPage() : voicePage()}
       </main>
     </div>
   </div>`;
@@ -128,7 +179,7 @@ async function save(key: string, value: string) {
   pending.add(key);
   status(t("status.saving"));
   try {
-    await invoke("save_candidate_setting", { key, value });
+    await invoke("save_setting", { key, value });
     pending.delete(key);
     status(pending.size ? t("status.saving") : t("status.saved"));
   } catch {
@@ -140,19 +191,20 @@ function status(value: string) { const node = document.querySelector<HTMLElement
 
 function bind() {
   root.querySelectorAll<HTMLButtonElement>("[data-page]").forEach((button) => button.addEventListener("click", () => {
-    currentPage = button.dataset.page as "candidates" | "input";
+    currentPage = button.dataset.page as "candidates" | "input" | "emoji" | "voice";
     render();
   }));
   root.querySelectorAll<HTMLSelectElement>("select[data-key]").forEach((element) => element.addEventListener("change", () => {
     const key = element.dataset.key!;
-    const property = ({ CandidateLayout: "layout", ArrowKeys: "arrowKeys", SelectKeys: "selectKeys", InputScheme: "inputScheme", ShuangpinScheme: "shuangpinScheme", ShiftToggle: "shiftToggle", InitialMode: "initialMode", WindowMode: "windowMode", PunctuationStyle: "punctuationStyle" } as Record<string, string>)[key];
+    const property = ({ CandidateLayout: "layout", ArrowKeys: "arrowKeys", SelectKeys: "selectKeys", InputScheme: "inputScheme", ShuangpinScheme: "shuangpinScheme", ShiftToggle: "shiftToggle", InitialMode: "initialMode", WindowMode: "windowMode", PunctuationStyle: "punctuationStyle", EmojiKey: "emojiKey", VoiceKey: "voiceKey", VoiceSilenceTimeout: "voiceSilenceTimeout" } as Record<string, string>)[key];
+    if (key === "VoiceSilenceTimeout") settings.voiceSilenceTimeout = Number(element.value);
     if (property) (settings as unknown as Record<string, unknown>)[property] = element.value;
     if (key === "InputScheme") { render(); }
     void save(key, element.value);
   }));
   root.querySelectorAll<HTMLInputElement>(".switch[data-key]").forEach((element) => element.addEventListener("change", () => {
     const key = element.dataset.key!;
-    const property = ({ PageKeysMinusEqual: "pageKeysMinusEqual", PageKeysBracket: "pageKeysBracket", PageKeysCommaPeriod: "pageKeysCommaPeriod", PageKeysTab: "pageKeysTab", PickChar: "pickChar", Association: "association", ShuangpinShowKeys: "shuangpinShowKeys", ShuangpinAbbrev: "shuangpinAbbrev", WubiAutoCommit: "wubiAutoCommit", WubiHint: "wubiHint", Traditional: "traditional", Fuzzy: "fuzzy", TypoCorrection: "typoCorrection", RareExtChars: "rareExtChars", InlineSpaceSeparator: "inlineSpaceSeparator" } as Record<string, keyof Settings>)[key];
+    const property = ({ PageKeysMinusEqual: "pageKeysMinusEqual", PageKeysBracket: "pageKeysBracket", PageKeysCommaPeriod: "pageKeysCommaPeriod", PageKeysTab: "pageKeysTab", PickChar: "pickChar", Association: "association", ShuangpinShowKeys: "shuangpinShowKeys", ShuangpinAbbrev: "shuangpinAbbrev", WubiAutoCommit: "wubiAutoCommit", WubiHint: "wubiHint", Traditional: "traditional", Fuzzy: "fuzzy", TypoCorrection: "typoCorrection", RareExtChars: "rareExtChars", InlineSpaceSeparator: "inlineSpaceSeparator", EmojiSuggest: "emojiSuggest", Voice: "voice", VoiceCopy: "voiceCopy" } as Record<string, keyof Settings>)[key];
     if (key.startsWith("Fuzzy") && key !== "Fuzzy") settings.fuzzyPairs[key] = element.checked;
     else if (property) (settings[property] as boolean) = element.checked;
     if (key === "Fuzzy") render();
@@ -193,7 +245,7 @@ function bind() {
 
 async function start() {
   try {
-    settings = await invoke<Settings>("load_candidate_settings");
+    settings = await invoke<Settings>("load_settings");
     render();
   } catch {
     root.innerHTML = `<main class="startup-error"><h1>${t("status.loadFailedTitle")}</h1><p>${t("status.loadFailed")}</p></main>`;
