@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { canonicalTag, messagesFor, resolveChineseTag, systemLocale } from "./locale";
+import { canonicalTag, languageOptionNames, messagesFor, systemLocale } from "./locale";
 import "./styles.css";
 
 type Settings = {
@@ -11,15 +11,16 @@ type Settings = {
 };
 
 const root = document.querySelector<HTMLElement>("#app")!;
-const localeChoices: Array<[string, string]> = [
-  ["en", "language.en"], ["zh", "language.zh"], ["zh-Hans", "language.zhHans"], ["zh-Hant", "language.zhHant"],
-  ["zh-CN", "language.zhCN"], ["zh-TW", "language.zhTW"], ["zh-HK", "language.zhHK"], ["zh-MO", "language.zhMO"], ["zh-SG", "language.zhSG"], ["zh-MY", "language.zhMY"],
+const localeChoices: string[] = [
+  "en-US", "zh", "zh-Hans", "zh-Hant",
+  "zh-CN", "zh-TW", "zh-HK", "zh-MO", "zh-SG", "zh-MY",
   ...(["CN", "TW", "HK", "MO", "SG", "MY"] as const).flatMap((region) => [
-    [`zh-Hans-${region}`, `language.zhHans${region}`] as [string, string],
-    [`zh-Hant-${region}`, `language.zhHant${region}`] as [string, string],
+    `zh-Hans-${region}`,
+    `zh-Hant-${region}`,
   ]),
 ];
-let locale = localStorage.getItem("wowtype.locale") || systemLocale();
+let manualLanguage = localStorage.getItem("wowtype.locale") || "system";
+let locale = manualLanguage === "system" ? systemLocale() : manualLanguage;
 let text = messagesFor(locale);
 let settings: Settings;
 let pending = new Set<string>();
@@ -32,7 +33,7 @@ const options = (values: Array<[string, string]>, selected: string) => values.ma
   `<option value="${escape(value)}" ${value === selected ? "selected" : ""}>${t(label)}</option>`).join("");
 
 function selectRow(key: string, label: string, help: string, values: Array<[string, string]>, selected: string) {
-  return `<label class="setting-row"><span class="row-copy"><span class="row-title">${t(label)}</span><span class="row-help">${t(help)}</span></span><span class="control-wrap"><select data-key="${key}" aria-label="${t(label)}">${options(values, selected)}</select></span></label>`;
+  return `<label class="setting-row"><span class="row-copy"><span class="row-title">${t(label)}</span><span class="row-help">${t(help)}</span></span><span class="control-wrap"><span class="select-control"><select data-key="${key}" aria-label="${t(label)}">${options(values, selected)}</select>${icon("expand_more")}</span></span></label>`;
 }
 
 function switchRow(key: string, label: string, checked: boolean) {
@@ -53,7 +54,7 @@ function render() {
       <div class="title-actions" data-tauri-drag-region="false">
         <label class="compact-field" title="${t("field.theme")}">${icon("contrast")}<select id="theme" aria-label="${t("field.theme")}">${options([["System","option.system"],["Light","option.light"],["Dark","option.dark"]], settings.settingsTheme)}</select></label>
         <label class="compact-field" title="${t("field.accent")}">${icon("palette")}<select id="accent" aria-label="${t("field.accent")}">${options([["Green","accent.Green"],["Blue","accent.Blue"],["Purple","accent.Purple"],["Orange","accent.Orange"],["Pink","accent.Pink"]], settings.settingsAccent)}</select></label>
-        <label class="compact-field language-field" title="${t("field.language")}">${icon("language")}<select id="locale" aria-label="${t("field.language")}">${localeChoices.map(([tag, label]) => `<option value="${tag}" ${tag === locale ? "selected" : ""}>${t(label)}</option>`).join("")}</select></label>
+        <label class="compact-field language-field" title="Language">${icon("language")}<span class="compact-label">Language</span><select id="locale" aria-label="Language"><option value="system" ${manualLanguage === "system" ? "selected" : ""}>System Default</option>${localeChoices.map((tag) => `<option value="${tag}" ${tag === manualLanguage ? "selected" : ""}>${languageOptionNames()[tag] ?? tag}</option>`).join("")}</select></label>
         ${isMac ? "" : `<div class="window-buttons"><button data-window="minimize" aria-label="${t("window.minimize")}">${icon("remove")}</button><button data-window="close" aria-label="${t("window.close")}">${icon("close")}</button></div>`}
       </div>
     </header>
@@ -134,8 +135,9 @@ function bind() {
     void save("SettingsAccent", settings.settingsAccent);
   });
   root.querySelector<HTMLSelectElement>("#locale")!.addEventListener("change", (event) => {
-    locale = (event.currentTarget as HTMLSelectElement).value;
-    localStorage.setItem("wowtype.locale", locale);
+    manualLanguage = (event.currentTarget as HTMLSelectElement).value;
+    localStorage.setItem("wowtype.locale", manualLanguage);
+    locale = manualLanguage === "system" ? systemLocale() : manualLanguage;
     render();
   });
   root.querySelectorAll<HTMLButtonElement>("[data-window]").forEach((button) => button.addEventListener("click", () => {
