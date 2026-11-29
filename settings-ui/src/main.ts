@@ -13,9 +13,11 @@ type Settings = {
   typoCorrection: boolean; rareExtChars: boolean; inlineSpaceSeparator: boolean;
   emojiSuggest: boolean; emojiKey: string;
   voice: boolean; voiceKey: string; voiceSilenceTimeout: number; voiceCopy: boolean;
+  typingStats: boolean;
   settingsTheme: string; settingsAccent: string; fontSizeEditable: boolean; platform: string;
 };
 type CustomWord = { code: string; word: string };
+type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;activeMs:number}>; totalChars:number; activeMs:number };
 
 const root = document.querySelector<HTMLElement>("#app")!;
 const localeChoices: string[] = [
@@ -31,8 +33,9 @@ let locale = manualLanguage === "system" ? systemLocale() : manualLanguage;
 let text = messagesFor(locale);
 let settings: Settings;
 let pending = new Set<string>();
-let currentPage: "candidates" | "input" | "emoji" | "voice" | "words" = "candidates";
+let currentPage: "candidates" | "input" | "emoji" | "voice" | "words" | "stats" = "candidates";
 let customWords: CustomWord[] = [];
+let statsReport: StatsReport = { enabled: false, days: [], totalChars: 0, activeMs: 0 };
 
 function t(key: string): string { return text[key] ?? key; }
 function icon(name: string): string { return `<span class="icon" aria-hidden="true">${name}</span>`; }
@@ -156,6 +159,25 @@ function wordsPage() {
     </section>`;
 }
 
+function statsPage() {
+  const number = (value: number) => new Intl.NumberFormat(locale).format(value);
+  const activeMinutes = Math.floor(statsReport.activeMs / 60_000);
+  const maxChars = Math.max(1, ...statsReport.days.map((day) => day.chars));
+  const rows = statsReport.days.map(({date, chars, activeMs}) => {
+    const day = new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(new Date(date + "T12:00:00"));
+    const minutes = Math.floor(activeMs / 60_000);
+    const width = Math.round(chars / maxChars * 100);
+    return `<div class="stats-day"><span>${escape(day)}</span><div class="stats-bar"><i style="width:${width}%"></i></div><strong>${number(chars)}</strong><span class="row-help">${t("label.activeMinutes").replace("{minutes}", number(minutes))}</span></div>`;
+  }).join("");
+  return `<section class="card"><h2>${icon("bar_chart")}<span>${t("group.typingStats")}</span></h2>
+    ${switchRow("TypingStats", "switch.typingStats", statsReport.enabled, "help.typingStats")}
+    <div class="stats-summary"><div><span>${t("field.totalCharacters")}</span><strong>${number(statsReport.totalChars)}</strong></div><div><span>${t("field.activeTime")}</span><strong>${t("format.minutes").replace("{minutes}", number(activeMinutes))}</strong></div></div>
+    <p class="card-intro">${t("help.statsPrivacy")}</p>
+    <button type="button" id="clear-stats" class="text-button" ${statsReport.days.length ? "" : "disabled"}>${icon("delete")}<span>${t("action.clearStats")}</span></button>
+  </section><section class="card"><h2>${icon("calendar_month")}<span>${t("group.dailyStats")}</span></h2>
+    <div class="stats-days">${rows || `<p class="empty-state">${t("status.noStats")}</p>`}</div></section>`;
+}
+
 function render() {
   text = messagesFor(locale);
   const isMac = settings.platform === "macos";
@@ -165,6 +187,7 @@ function render() {
     emoji: { nav: "nav.emoji", title: "page.emoji.title", description: "page.emoji.description" },
     voice: { nav: "nav.voice", title: "page.voice.title", description: "page.voice.description" },
     words: { nav: "nav.words", title: "page.words.title", description: "page.words.description" },
+    stats: { nav: "nav.stats", title: "page.stats.title", description: "page.stats.description" },
   }[currentPage];
   document.documentElement.lang = canonicalTag(locale);
   root.innerHTML = `<div class="window">
@@ -184,9 +207,10 @@ function render() {
         <button class="nav-item ${currentPage === "emoji" ? "active" : ""}" data-page="emoji" ${currentPage === "emoji" ? 'aria-current="page"' : ""}>${icon("emoji_emotions")}<span>${t("nav.emoji")}</span></button>
         <button class="nav-item ${currentPage === "voice" ? "active" : ""}" data-page="voice" ${currentPage === "voice" ? 'aria-current="page"' : ""}>${icon("mic")}<span>${t("nav.voice")}</span></button>
         <button class="nav-item ${currentPage === "words" ? "active" : ""}" data-page="words" ${currentPage === "words" ? 'aria-current="page"' : ""}>${icon("menu_book")}<span>${t("nav.words")}</span></button>
+        <button class="nav-item ${currentPage === "stats" ? "active" : ""}" data-page="stats" ${currentPage === "stats" ? 'aria-current="page"' : ""}>${icon("bar_chart")}<span>${t("nav.stats")}</span></button>
       </aside>
       <main class="content"><div class="page-heading"><div><div class="eyebrow">${t(pageKeys.nav)}</div><h1>${t(pageKeys.title)}</h1><p>${t(pageKeys.description)}</p></div><span id="save-status" role="status" aria-live="polite"></span></div>
-        ${currentPage === "candidates" ? candidatesPage() : currentPage === "input" ? inputPage() : currentPage === "emoji" ? emojiPage() : currentPage === "voice" ? voicePage() : wordsPage()}
+        ${currentPage === "candidates" ? candidatesPage() : currentPage === "input" ? inputPage() : currentPage === "emoji" ? emojiPage() : currentPage === "voice" ? voicePage() : currentPage === "words" ? wordsPage() : statsPage()}
       </main>
     </div>
   </div>`;
@@ -212,7 +236,7 @@ function status(value: string) { const node = document.querySelector<HTMLElement
 
 function bind() {
   root.querySelectorAll<HTMLButtonElement>("[data-page]").forEach((button) => button.addEventListener("click", () => {
-    currentPage = button.dataset.page as "candidates" | "input" | "emoji" | "voice" | "words";
+    currentPage = button.dataset.page as "candidates" | "input" | "emoji" | "voice" | "words" | "stats";
     render();
   }));
   root.querySelectorAll<HTMLSelectElement>("select[data-key]").forEach((element) => element.addEventListener("change", () => {
@@ -225,10 +249,11 @@ function bind() {
   }));
   root.querySelectorAll<HTMLInputElement>(".switch[data-key]").forEach((element) => element.addEventListener("change", () => {
     const key = element.dataset.key!;
-    const property = ({ PageKeysMinusEqual: "pageKeysMinusEqual", PageKeysBracket: "pageKeysBracket", PageKeysCommaPeriod: "pageKeysCommaPeriod", PageKeysTab: "pageKeysTab", PickChar: "pickChar", Association: "association", ShuangpinShowKeys: "shuangpinShowKeys", ShuangpinAbbrev: "shuangpinAbbrev", WubiAutoCommit: "wubiAutoCommit", WubiHint: "wubiHint", Traditional: "traditional", Fuzzy: "fuzzy", TypoCorrection: "typoCorrection", RareExtChars: "rareExtChars", InlineSpaceSeparator: "inlineSpaceSeparator", EmojiSuggest: "emojiSuggest", Voice: "voice", VoiceCopy: "voiceCopy" } as Record<string, keyof Settings>)[key];
+    const property = ({ PageKeysMinusEqual: "pageKeysMinusEqual", PageKeysBracket: "pageKeysBracket", PageKeysCommaPeriod: "pageKeysCommaPeriod", PageKeysTab: "pageKeysTab", PickChar: "pickChar", Association: "association", ShuangpinShowKeys: "shuangpinShowKeys", ShuangpinAbbrev: "shuangpinAbbrev", WubiAutoCommit: "wubiAutoCommit", WubiHint: "wubiHint", Traditional: "traditional", Fuzzy: "fuzzy", TypoCorrection: "typoCorrection", RareExtChars: "rareExtChars", InlineSpaceSeparator: "inlineSpaceSeparator", EmojiSuggest: "emojiSuggest", Voice: "voice", VoiceCopy: "voiceCopy", TypingStats: "typingStats" } as Record<string, keyof Settings>)[key];
     if (key.startsWith("Fuzzy") && key !== "Fuzzy") settings.fuzzyPairs[key] = element.checked;
     else if (property) (settings[property] as boolean) = element.checked;
     if (key === "Fuzzy") render();
+    if (key === "TypingStats") { statsReport.enabled = element.checked; render(); }
     void save(key, element.checked ? "True" : "False");
   }));
   root.querySelectorAll<HTMLButtonElement>("[data-step]").forEach((element) => element.addEventListener("click", () => {
@@ -287,6 +312,17 @@ function bind() {
     customWords = customWords.filter((entry) => entry.word !== button.dataset.removeWord);
     void persistCustomWords();
   }));
+  root.querySelector<HTMLButtonElement>("#clear-stats")?.addEventListener("click", async () => {
+    if (!window.confirm(t("confirm.clearStats"))) return;
+    try {
+      await invoke("clear_stats");
+      statsReport = await invoke<StatsReport>("load_stats");
+      status(t("status.statsCleared"));
+      render();
+    } catch {
+      status(t("status.statsClearFailed"));
+    }
+  });
   root.querySelector<HTMLButtonElement>("#import-words")?.addEventListener("click", () => {
     root.querySelector<HTMLInputElement>("#word-file")?.click();
   });
@@ -339,9 +375,10 @@ async function persistCustomWords() {
 
 async function start() {
   try {
-    [settings, customWords] = await Promise.all([
+    [settings, customWords, statsReport] = await Promise.all([
       invoke<Settings>("load_settings"),
       invoke<CustomWord[]>("load_custom_words"),
+      invoke<StatsReport>("load_stats"),
     ]);
     render();
   } catch {

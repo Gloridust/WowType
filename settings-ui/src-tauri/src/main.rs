@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
+use serde_json::Value;
 use tauri::Manager;
 
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -47,6 +48,7 @@ struct CandidateSettings {
     voice_key: String,
     voice_silence_timeout: u32,
     voice_copy: bool,
+    typing_stats: bool,
     settings_theme: String,
     settings_accent: String,
     font_size_editable: bool,
@@ -99,6 +101,7 @@ impl Default for CandidateSettings {
             voice_key: "Alt_R".into(),
             voice_silence_timeout: 1500,
             voice_copy: false,
+            typing_stats: false,
             settings_theme: "System".into(),
             settings_accent: "Green".into(),
             font_size_editable: cfg!(any(target_os = "windows", target_os = "macos")),
@@ -162,6 +165,88 @@ fn custom_words_path() -> Result<PathBuf, String> {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DailyStats {
+    date: String,
+    chars: u64,
+    active_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatsReport {
+    enabled: bool,
+    days: Vec<DailyStats>,
+    total_chars: u64,
+    active_ms: u64,
+}
+
+fn stats_paths() -> Result<(PathBuf, PathBuf), String> {
+    let data = custom_words_path()?;
+    let parent = data.parent().ok_or("Data directory is unavailable")?;
+    Ok((parent.join("stats.json"), parent.join("stats.clear")))
+}
+
+fn read_clear_count(path: &Path) -> u64 {
+    fs::read_to_string(path).ok().and_then(|value| value.trim().parse().ok()).unwrap_or(0)
+}
+
+#[tauri::command]
+fn load_stats() -> Result<StatsReport, String> {
+    let values = read_top_level(&config_path()?)?;
+    let enabled = values.get("TypingStats").is_some_and(|value| value == "True");
+    let (stats_file, clear_file) = stats_paths()?;
+    let clear_count = read_clear_count(&clear_file);
+    let raw = match fs::read(&stats_file) {
+        Ok(bytes) if bytes.len() <= 16 * 1024 * 1024 => bytes,
+        Ok(_) => Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => Vec::new(),
+    };
+    let document: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let active = document.get("cleared").and_then(Value::as_u64).unwrap_or(0) == clear_count;
+    let entries = document.get("days").and_then(Value::as_object);
+    let mut days = Vec::new();
+    let mut total_chars = 0_u64;
+    let mut active_ms = 0_u64;
+    if active {
+        if let Some(entries) = entries {
+            for (date, data) in entries {
+                if date.len() != 10 { continue; }
+                let chars = data.get("chars").and_then(Value::as_u64).unwrap_or(0);
+                let time = data.get("activeMs").and_then(Value::as_u64).unwrap_or(0);
+                total_chars = total_chars.saturating_add(chars);
+                active_ms = active_ms.saturating_add(time);
+                days.push(DailyStats { date: date.clone(), chars, active_ms: time });
+            }
+        }
+    }
+    days.sort_by(|a, b| b.date.cmp(&a.date));
+    days.truncate(30);
+    Ok(StatsReport { enabled, days, total_chars, active_ms })
+}
+
+#[tauri::command]
+fn clear_stats() -> Result<(), String> {
+    let (stats_file, clear_file) = stats_paths()?;
+    let next = read_clear_count(&clear_file).wrapping_add(1).max(1);
+    let parent = clear_file.parent().ok_or("Data directory is unavailable")?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    writeln!(staged, "{next}").map_err(|error| error.to_string())?;
+    staged.as_file().sync_all().map_err(|error| error.to_string())?;
+    staged.persist(&clear_file).map_err(|error| error.error.to_string())?;
+    for path in [&stats_file, &stats_file.with_extension("json.bad")] {
+        match fs::remove_file(path) {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CustomWord {
     code: String,
@@ -216,6 +301,7 @@ fn save_custom_words(words: Vec<CustomWord>) -> Result<(), String> {
     staged.write_all(output.as_bytes()).map_err(|error| error.to_string())?;
     staged.as_file().sync_all().map_err(|error| error.to_string())?;
     staged.persist(path).map_err(|error| error.error.to_string())?;
+    reload_input_method_config();
     Ok(())
 }
 
@@ -337,6 +423,7 @@ fn load_settings() -> Result<CandidateSettings, String> {
         ("EmojiSuggest", &mut settings.emoji_suggest),
         ("Voice", &mut settings.voice),
         ("VoiceCopy", &mut settings.voice_copy),
+        ("TypingStats", &mut settings.typing_stats),
     ] {
         if let Some(value) = values.get(key) {
             match value.as_str() {
@@ -395,7 +482,7 @@ fn save_setting(key: String, value: String) -> Result<(), String> {
             | "ShuangpinShowKeys" | "ShuangpinAbbrev" | "WubiAutoCommit" | "WubiHint" | "Traditional" | "Fuzzy"
             | "FuzzyZh" | "FuzzyCh" | "FuzzySh" | "FuzzyNL" | "FuzzyFH" | "FuzzyRL" | "FuzzyAn" | "FuzzyEn"
             | "FuzzyIn" | "FuzzyIan" | "FuzzyUan" | "FuzzyUn" | "FuzzyAnAi" | "FuzzyHuangWang" | "FuzzyUnIong"
-            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "EmojiSuggest" | "Voice" | "VoiceCopy"
+            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "EmojiSuggest" | "Voice" | "VoiceCopy" | "TypingStats"
     ) {
         if !matches!(value.as_str(), "True" | "False") {
             return Err("Invalid boolean setting".into());
@@ -422,7 +509,9 @@ fn save_setting(key: String, value: String) -> Result<(), String> {
     } else {
         return Err("Setting is not editable here".into());
     }
-    write_updates(&config_path()?, &update)
+    write_updates(&config_path()?, &update)?;
+    reload_input_method_config();
+    Ok(())
 }
 
 fn write_updates(path: &Path, updates: &BTreeMap<String, String>) -> Result<(), String> {
@@ -469,6 +558,25 @@ fn write_updates(path: &Path, updates: &BTreeMap<String, String>) -> Result<(), 
     Ok(())
 }
 
+fn reload_input_method_config() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::{Command, Stdio};
+        let _ = Command::new("gdbus")
+            .args([
+                "call", "--session",
+                "--dest", "org.fcitx.Fcitx5",
+                "--object-path", "/controller",
+                "--method", "org.fcitx.Fcitx.Controller1.ReloadAddonConfig",
+                "wowtype",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
 #[tauri::command]
 fn platform_name() -> &'static str {
     env::consts::OS
@@ -487,6 +595,8 @@ fn main() {
             save_setting,
             load_custom_words,
             save_custom_words,
+            load_stats,
+            clear_stats,
             platform_name
         ])
         .run(tauri::generate_context!())

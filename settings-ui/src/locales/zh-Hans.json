@@ -193,5 +193,22 @@
   "action.import": "导入",
   "action.export": "导出",
   "status.importEmpty": "文件中没有可导入的词条。每行请使用“编码<TAB>词语”格式。",
-  "status.importFailed": "无法导入文件。请使用 UTF-8 文本文件，并按“编码<TAB>词语”格式填写。"
+  "status.importFailed": "无法导入文件。请使用 UTF-8 文本文件，并按“编码<TAB>词语”格式填写。",
+  "nav.stats": "输入统计",
+  "page.stats.title": "输入统计",
+  "page.stats.description": "查看每日输入字数和活跃时长。",
+  "group.typingStats": "打字统计",
+  "switch.typingStats": "记录打字统计",
+  "help.typingStats": "开启后，WowType 只会在这台设备上记录每日汇总数据。此功能默认关闭。",
+  "field.totalCharacters": "输入字数",
+  "field.activeTime": "活跃时长",
+  "help.statsPrivacy": "统计内容包括字数、字符类别、活跃时长、输入模式、按键次数和候选词位置，不会记录你输入的内容。",
+  "action.clearStats": "清除统计",
+  "confirm.clearStats": "确定清除全部打字统计吗？清除后无法恢复。",
+  "group.dailyStats": "每日统计",
+  "status.noStats": "暂无统计数据。开启打字统计后，WowType 会在这台设备上记录数据。",
+  "format.minutes": "{minutes} 分钟",
+  "label.activeMinutes": "活跃 {minutes} 分钟",
+  "status.statsCleared": "已清除统计数据。",
+  "status.statsClearFailed": "无法清除统计数据。请检查统计文件夹是否可写入。"
 }

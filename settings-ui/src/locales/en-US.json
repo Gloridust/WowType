@@ -193,5 +193,22 @@
   "action.import": "Import",
   "action.export": "Export",
   "status.importEmpty": "The file contains no usable words. Use one entry per line in code<TAB>word format.",
-  "status.importFailed": "The file could not be imported. Check that it is a UTF-8 text file with code<TAB>word entries."
+  "status.importFailed": "The file could not be imported. Check that it is a UTF-8 text file with code<TAB>word entries.",
+  "nav.stats": "Input statistics",
+  "page.stats.title": "Input statistics",
+  "page.stats.description": "Review your daily typing totals and active time.",
+  "group.typingStats": "Typing statistics",
+  "switch.typingStats": "Record typing statistics",
+  "help.typingStats": "When enabled, WowType stores daily aggregate counts on this device. This setting is off by default.",
+  "field.totalCharacters": "Characters typed",
+  "field.activeTime": "Active time",
+  "help.statsPrivacy": "Statistics include character totals, character categories, active time, input modes, key counts, and candidate positions. They never include what you type.",
+  "action.clearStats": "Clear statistics",
+  "confirm.clearStats": "Clear all recorded typing statistics? This cannot be undone.",
+  "group.dailyStats": "Daily totals",
+  "status.noStats": "No statistics yet. Turn on typing statistics to record counts on this device.",
+  "format.minutes": "{minutes} min",
+  "label.activeMinutes": "{minutes} min active",
+  "status.statsCleared": "Statistics cleared.",
+  "status.statsClearFailed": "Could not clear statistics. Check that the statistics folder is writable."
 }
