@@ -596,38 +596,51 @@ ENUMS = {
     "SettingsAccent": tuple(value for _label, value, *_colors in SETTINGS_ACCENTS),
 }
 
-# 设置窗口的样式（照微信输入法：强调色渐变的侧栏、强调色的选中块、圆角卡片）。
+# 设置窗口使用 libadwaita 原生导航、行和控件；卡片、字重、尺寸与强调色在这里统一适配主题。
 #
 # 底色和文字一律用 libadwaita 的颜色（{window_bg}、{card_fg} 这些，见 theme_css），成对跟着主题走。以前内容区、卡片的
 # 底色写死成浅色或深色、文字却跟着系统主题：KDE 把深色配色写进 ~/.config/gtk-4.0/gtk.css，libadwaita 又认成浅色时，
-# 浅色的字画在写死的浅色底上，整页淡得看不清（#255）。侧栏只在窗口底色上叠一层半透明的强调色，文字照样是窗口的字色。
+# 浅色的字画在写死的浅色底上，整页淡得看不清（#255）。侧栏和卡片使用系统语义底色，选中态才使用强调色。
 # 次要文字（行的副标题、dim-label、统计的说明）的透明度从 libadwaita 的 55% 提到 75%（侧栏 80%）：浅色下和卡片的对比度
 # 约 5.7:1（原来约 3.2:1），深色下约 7.7:1，都过 WCAG AA 的 4.5:1。
 STYLE = """
 .wt-sidebar {
   background-color: {window_bg};
-  background-image: linear-gradient(180deg, alpha({accent}, 0.16) 0%, alpha({accent}, 0.08) 40%, alpha({accent}, 0.02) 100%);
+  background-image: none;
   color: {window_fg};
 }
 .wt-sidebar headerbar { background: transparent; box-shadow: none; }
-.wt-brand { margin: 0 0 0 16px; }
+.wt-brand { margin: 0 0 0 18px; }
 .wt-side-top { min-height: 47px; }
 .wt-brand-name { font-weight: 650; font-size: 12pt; }
-.wt-nav { margin-top: 6px; }
-.wt-header-title { font-weight: 600; }
+.wt-nav { margin-top: 10px; }
+.wt-header-title { font-weight: 600; font-size: 12pt; }
 .wt-nav, .wt-nav row { background: transparent; color: inherit; }
-.wt-nav row { border-radius: 8px; margin: 2px 10px; padding: 8px 10px; }
-.wt-nav row label { font-weight: 500; }
-.wt-nav row:hover { background: alpha({accent}, 0.14); }
-.wt-nav row:selected { background: {strong}; color: #ffffff; }
-.wt-nav row:selected image, .wt-nav row:selected label { color: #ffffff; }
+.wt-nav row { border-radius: 9px; margin: 3px 10px; padding: 8px 11px; }
+.wt-nav row label { font-weight: 450; }
+.wt-nav row:hover { background: alpha({accent}, 0.08); }
+.wt-nav row:selected { background: alpha({accent}, 0.17); color: {accent_text}; }
+.wt-nav row:selected label { font-weight: 650; }
+.wt-nav row:selected image, .wt-nav row:selected label { color: {accent_text}; }
 .wt-content, .wt-content headerbar { background: {window_bg}; color: {window_fg}; box-shadow: none; }
-.wt-content row label.title { font-weight: 500; }
-.wt-content row label.subtitle { font-size: 9pt; }
-.wt-content preferencesgroup > box > box > label.heading { font-size: 10.5pt; font-weight: 600; }
-.wt-content preferencesgroup { margin-bottom: 12px; }
-.wt-content list.boxed-list { border-radius: 12px; }
-.wt-content preferencesgroup > box > box > label.heading { opacity: 0.82; }
+.wt-content preferencesgroup.wt-settings-group { margin-top: 8px; margin-bottom: 10px; }
+.wt-content .wt-settings-group label.heading { font-size: 10.5pt; font-weight: 650; opacity: 0.92; }
+.wt-content .wt-settings-group list.boxed-list {
+  background: {card_bg}; color: {card_fg}; border: 1px solid alpha(currentColor, 0.13);
+  border-radius: 13px; padding: 2px;
+}
+.wt-content .wt-settings-group row {
+  min-height: 54px; padding: 3px 8px; background: transparent;
+  border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+.wt-content .wt-settings-group row:last-child { border-bottom: none; }
+.wt-content .wt-settings-group row:hover { background: alpha({accent}, 0.045); }
+.wt-content .wt-settings-group row label.title { font-size: 10.5pt; font-weight: 450; }
+.wt-content .wt-settings-group row label.subtitle { font-size: 9pt; font-weight: 400; opacity: 0.78; }
+.wt-content .wt-settings-group spinbutton { min-width: 116px; }
+.wt-content .wt-settings-group dropdown { min-width: 132px; }
+.wt-content button { min-height: 32px; border-radius: 8px; }
+.wt-content entry, .wt-content spinbutton, .wt-content dropdown { border-radius: 8px; }
 .wt-stats-page { background-color: {window_bg}; color: {window_fg}; }
 .wt-stats-page stackswitcher button:checked { color: {accent_text}; }
 .wt-stats-page stackswitcher button { min-width: 0; padding-left: 14px; padding-right: 14px; }
@@ -5496,12 +5509,15 @@ class SettingsWindow(Adw.ApplicationWindow):
         )
         self.switches = {}
         self.quiet_switch = False
+        self.nav_split = None
         self.nav = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.nav.add_css_class("wt-nav")
         self.nav_rows = {}
         for name, title, icon, build in pages:
             self.building_title = title
-            self.stack.add_titled(build(), name, title)
+            page = build()
+            self.tag_settings_groups(page)
+            self.stack.add_titled(page, name, title)
             box = Gtk.Box(spacing=12)
             box.append(Gtk.Image(icon_name=icon))
             box.append(Gtk.Label(label=title, xalign=0))
@@ -5558,10 +5574,22 @@ class SettingsWindow(Adw.ApplicationWindow):
         content.set_content(self.toasts)
         content.set_hexpand(True)
 
-        split = Gtk.Box()
-        split.append(sidebar)
-        split.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
-        split.append(content)
+        if hasattr(Adw, "NavigationSplitView") and hasattr(Adw, "NavigationPage"):
+            # libadwaita 1.4+：宽窗是 GNOME 式分栏，窄窗自动折叠成原生导航栈。
+            split = Adw.NavigationSplitView()
+            split.set_min_sidebar_width(190)
+            split.set_max_sidebar_width(230)
+            split.set_sidebar_width_fraction(0.24)
+            split.set_sidebar(Adw.NavigationPage.new(sidebar, "设置导航"))
+            split.set_content(Adw.NavigationPage.new(content, "WowType 设置"))
+            split.add_css_class("wt-navigation-split")
+            self.nav_split = split
+        else:
+            # libadwaita 1.1–1.3 保留分栏导航；控件、卡片和主题仍使用同一套 GTK 样式。
+            split = Gtk.Box()
+            split.append(sidebar)
+            split.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+            split.append(content)
         self.set_content(split)
         self.set_size_request(600, 460)
         self.show_page(page or "general")
@@ -5575,6 +5603,20 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.update_files = []
         self.on_check_update()
 
+    def tag_settings_groups(self, widget):
+        """给各设置页的 libadwaita 分组加统一样式钩子，保留原生行和控件行为。"""
+        if isinstance(widget, Adw.PreferencesGroup):
+            widget.add_css_class("wt-settings-group")
+        if isinstance(widget, Gtk.SpinButton):
+            widget.set_size_request(124, -1)
+            widget.set_hexpand(False)
+            widget.set_halign(Gtk.Align.END)
+        child = widget.get_first_child()
+        while child is not None:
+            sibling = child.get_next_sibling()
+            self.tag_settings_groups(child)
+            child = sibling
+
     def new_page(self):
         """设置页。页面标题在顶栏（on_page_changed 换），页面里不再放一遍。
 
@@ -5586,11 +5628,15 @@ class SettingsWindow(Adw.ApplicationWindow):
         if name not in self.nav_rows:
             name = "general"
         self.stack.set_visible_child_name(name)
+        if self.nav_split is not None and self.nav_split.get_collapsed():
+            self.nav_split.set_show_content(True)
         self.on_page_changed()
 
     def on_nav_selected(self, _box, row):
         if row is not None and self.stack.get_visible_child_name() != row.page_name:
             self.stack.set_visible_child_name(row.page_name)
+        if row is not None and self.nav_split is not None and self.nav_split.get_collapsed():
+            self.nav_split.set_show_content(True)
 
     def on_page_changed(self, *_args):
         name = self.stack.get_visible_child_name()
