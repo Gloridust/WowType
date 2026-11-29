@@ -187,5 +187,7 @@
   "action.delete": "刪除",
   "status.noCustomWords": "目前沒有詞條。請在上方新增。",
   "status.noSearchMatches": "找不到符合條件的詞條。",
-  "status.wordRequired": "請填寫詞語和輸入編碼。內容不得包含定位字元或換行。"
+  "status.wordRequired": "請填寫詞語和輸入編碼。內容不得包含定位字元或換行。",
+  "action.decrease": "減少數值",
+  "action.increase": "增加數值"
 }

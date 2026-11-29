@@ -187,5 +187,7 @@
   "action.delete": "Delete",
   "status.noCustomWords": "No custom words yet. Add one above to get started.",
   "status.noSearchMatches": "No words match your search.",
-  "status.wordRequired": "Enter both a word and its spelling code. Tabs and line breaks are not allowed."
+  "status.wordRequired": "Enter both a word and its spelling code. Tabs and line breaks are not allowed.",
+  "action.decrease": "Decrease value",
+  "action.increase": "Increase value"
 }

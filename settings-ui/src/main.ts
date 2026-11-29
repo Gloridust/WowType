@@ -50,7 +50,7 @@ function switchRow(key: string, label: string, checked: boolean, help = "") {
 }
 
 function numberRow(key: string, label: string, help: string, value: number, min: number, max: number, disabled = false) {
-  return `<div class="setting-row number-row"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap stepper"><button type="button" data-step="-1" data-target="${key}" aria-label="−" ${disabled || value <= min ? "disabled" : ""}>${icon("remove")}</button><output>${value}</output><button type="button" data-step="1" data-target="${key}" aria-label="+" ${disabled || value >= max ? "disabled" : ""}>${icon("add")}</button></span></div>`;
+  return `<div class="setting-row number-row"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap stepper"><button type="button" data-step="-1" data-target="${key}" aria-label="${t("action.decrease")}" ${disabled || value <= min ? "disabled" : ""}>${icon("remove")}</button><output aria-live="polite">${value}</output><button type="button" data-step="1" data-target="${key}" aria-label="${t("action.increase")}" ${disabled || value >= max ? "disabled" : ""}>${icon("add")}</button></span></div>`;
 }
 
 function candidatesPage() {

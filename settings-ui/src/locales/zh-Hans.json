@@ -187,5 +187,7 @@
   "action.delete": "删除",
   "status.noCustomWords": "还没有词条。请在上方添加。",
   "status.noSearchMatches": "没有找到匹配的词条。",
-  "status.wordRequired": "请填写词语和输入编码。内容中不能包含制表符或换行。"
+  "status.wordRequired": "请填写词语和输入编码。内容中不能包含制表符或换行。",
+  "action.decrease": "减小数值",
+  "action.increase": "增大数值"
 }
