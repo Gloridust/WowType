@@ -189,5 +189,9 @@
   "status.noSearchMatches": "No words match your search.",
   "status.wordRequired": "Enter both a word and its spelling code. Tabs and line breaks are not allowed.",
   "action.decrease": "Decrease value",
-  "action.increase": "Increase value"
+  "action.increase": "Increase value",
+  "action.import": "Import",
+  "action.export": "Export",
+  "status.importEmpty": "The file contains no usable words. Use one entry per line in code<TAB>word format.",
+  "status.importFailed": "The file could not be imported. Check that it is a UTF-8 text file with code<TAB>word entries."
 }

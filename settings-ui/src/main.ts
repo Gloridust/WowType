@@ -148,7 +148,7 @@ function wordsPage() {
     <div class="word-form"><label><span>${t("field.word")}</span><input id="new-word" type="text" maxlength="512" autocomplete="off"></label>
     <label><span>${t("field.wordCode")}</span><input id="new-code" type="text" maxlength="128" autocomplete="off"></label>
     <button id="add-word" type="button">${icon("add")}<span>${t("action.add")}</span></button></div></section>
-    <section class="card"><h2>${icon("menu_book")}<span>${t("group.customWords")} (${customWords.length})</span></h2>
+    <section class="card"><div class="card-heading"><h2>${icon("menu_book")}<span>${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${t("action.import")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.export")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
     <label class="word-search">${icon("search")}<input id="word-search" type="search" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>
     <div class="word-list">${visible.length ? visible.slice(0, 500).map(({code, word}) =>
       `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${escape(word)}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
@@ -275,7 +275,7 @@ function bind() {
   root.querySelector<HTMLButtonElement>("#add-word")?.addEventListener("click", () => {
     const word = document.querySelector<HTMLInputElement>("#new-word")!.value.trim();
     const code = document.querySelector<HTMLInputElement>("#new-code")!.value.trim();
-    if (!word || !code || /[\\t\\r\\n]/.test(word) || /[\\t\\r\\n]/.test(code)) {
+    if (!word || !code || /[\t\r\n]/.test(word) || /[\t\r\n]/.test(code)) {
       status(t("status.wordRequired"));
       return;
     }
@@ -287,6 +287,44 @@ function bind() {
     customWords = customWords.filter((entry) => entry.word !== button.dataset.removeWord);
     void persistCustomWords();
   }));
+  root.querySelector<HTMLButtonElement>("#import-words")?.addEventListener("click", () => {
+    root.querySelector<HTMLInputElement>("#word-file")?.click();
+  });
+  root.querySelector<HTMLInputElement>("#word-file")?.addEventListener("change", async (event) => {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const rows = (await file.text()).replace(/^\uFEFF/, "").split(/\r?\n/).flatMap((line) => {
+        if (!line.trim() || line.startsWith("#")) return [];
+        const separator = line.indexOf("\t");
+        if (separator < 1) return [];
+        const code = line.slice(0, separator).trim();
+        const word = line.slice(separator + 1).trim();
+        return code && word && !/[\t\r\n]/.test(word) ? [{ code, word }] : [];
+      });
+      if (!rows.length) {
+        status(t("status.importEmpty"));
+        return;
+      }
+      for (const row of rows) customWords = customWords.filter((entry) => entry.word !== row.word);
+      customWords.push(...rows);
+      await persistCustomWords();
+    } catch {
+      status(t("status.importFailed"));
+    } finally {
+      input.value = "";
+    }
+  });
+  root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => {
+    const contents = ["# WowType custom words: code<TAB>word", ...customWords.map(({code, word}) => code + "\t" + word)].join("\n") + "\n";
+    const url = URL.createObjectURL(new Blob([contents], { type: "text/tab-separated-values;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "wowtype-custom-words.tsv";
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
 }
 
 async function persistCustomWords() {

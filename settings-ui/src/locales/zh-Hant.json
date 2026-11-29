@@ -189,5 +189,9 @@
   "status.noSearchMatches": "找不到符合條件的詞條。",
   "status.wordRequired": "請填寫詞語和輸入編碼。內容不得包含定位字元或換行。",
   "action.decrease": "減少數值",
-  "action.increase": "增加數值"
+  "action.increase": "增加數值",
+  "action.import": "匯入",
+  "action.export": "匯出",
+  "status.importEmpty": "檔案中沒有可匯入的詞條。每行請使用「編碼<TAB>詞語」格式。",
+  "status.importFailed": "無法匯入檔案。請使用 UTF-8 文字檔，並以「編碼<TAB>詞語」格式填寫。"
 }

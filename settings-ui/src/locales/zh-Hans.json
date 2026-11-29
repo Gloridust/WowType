@@ -189,5 +189,9 @@
   "status.noSearchMatches": "没有找到匹配的词条。",
   "status.wordRequired": "请填写词语和输入编码。内容中不能包含制表符或换行。",
   "action.decrease": "减小数值",
-  "action.increase": "增大数值"
+  "action.increase": "增大数值",
+  "action.import": "导入",
+  "action.export": "导出",
+  "status.importEmpty": "文件中没有可导入的词条。每行请使用“编码<TAB>词语”格式。",
+  "status.importFailed": "无法导入文件。请使用 UTF-8 文本文件，并按“编码<TAB>词语”格式填写。"
 }
