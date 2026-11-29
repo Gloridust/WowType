@@ -15,6 +15,7 @@ type Settings = {
   voice: boolean; voiceKey: string; voiceSilenceTimeout: number; voiceCopy: boolean;
   settingsTheme: string; settingsAccent: string; fontSizeEditable: boolean; platform: string;
 };
+type CustomWord = { code: string; word: string };
 
 const root = document.querySelector<HTMLElement>("#app")!;
 const localeChoices: string[] = [
@@ -30,7 +31,8 @@ let locale = manualLanguage === "system" ? systemLocale() : manualLanguage;
 let text = messagesFor(locale);
 let settings: Settings;
 let pending = new Set<string>();
-let currentPage: "candidates" | "input" | "emoji" | "voice" = "candidates";
+let currentPage: "candidates" | "input" | "emoji" | "voice" | "words" = "candidates";
+let customWords: CustomWord[] = [];
 
 function t(key: string): string { return text[key] ?? key; }
 function icon(name: string): string { return `<span class="icon" aria-hidden="true">${name}</span>`; }
@@ -137,6 +139,23 @@ function voicePage() {
   </section>`;
 }
 
+function wordsPage() {
+  const query = (document.querySelector<HTMLInputElement>("#word-search")?.value ?? "").trim().toLocaleLowerCase(locale);
+  const visible = [...customWords].reverse().filter(({ code, word }) =>
+    !query || word.toLocaleLowerCase(locale).includes(query) || code.replaceAll(" ", "").toLocaleLowerCase(locale).includes(query.replaceAll(" ", "")));
+  return `<section class="card"><h2>${icon("playlist_add")}<span>${t("group.addWord")}</span></h2>
+    <p class="card-intro">${t("help.customWords")}</p>
+    <div class="word-form"><label><span>${t("field.word")}</span><input id="new-word" type="text" maxlength="512" autocomplete="off"></label>
+    <label><span>${t("field.wordCode")}</span><input id="new-code" type="text" maxlength="128" autocomplete="off"></label>
+    <button id="add-word" type="button">${icon("add")}<span>${t("action.add")}</span></button></div></section>
+    <section class="card"><h2>${icon("menu_book")}<span>${t("group.customWords")} (${customWords.length})</span></h2>
+    <label class="word-search">${icon("search")}<input id="word-search" type="search" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>
+    <div class="word-list">${visible.length ? visible.slice(0, 500).map(({code, word}) =>
+      `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${escape(word)}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
+    ).join("") : `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`}</div>
+    </section>`;
+}
+
 function render() {
   text = messagesFor(locale);
   const isMac = settings.platform === "macos";
@@ -145,6 +164,7 @@ function render() {
     input: { nav: "nav.input", title: "page.input.title", description: "page.input.description" },
     emoji: { nav: "nav.emoji", title: "page.emoji.title", description: "page.emoji.description" },
     voice: { nav: "nav.voice", title: "page.voice.title", description: "page.voice.description" },
+    words: { nav: "nav.words", title: "page.words.title", description: "page.words.description" },
   }[currentPage];
   document.documentElement.lang = canonicalTag(locale);
   root.innerHTML = `<div class="window">
@@ -163,9 +183,10 @@ function render() {
         <button class="nav-item ${currentPage === "input" ? "active" : ""}" data-page="input" ${currentPage === "input" ? 'aria-current="page"' : ""}>${icon("keyboard")}<span>${t("nav.input")}</span></button>
         <button class="nav-item ${currentPage === "emoji" ? "active" : ""}" data-page="emoji" ${currentPage === "emoji" ? 'aria-current="page"' : ""}>${icon("emoji_emotions")}<span>${t("nav.emoji")}</span></button>
         <button class="nav-item ${currentPage === "voice" ? "active" : ""}" data-page="voice" ${currentPage === "voice" ? 'aria-current="page"' : ""}>${icon("mic")}<span>${t("nav.voice")}</span></button>
+        <button class="nav-item ${currentPage === "words" ? "active" : ""}" data-page="words" ${currentPage === "words" ? 'aria-current="page"' : ""}>${icon("menu_book")}<span>${t("nav.words")}</span></button>
       </aside>
       <main class="content"><div class="page-heading"><div><div class="eyebrow">${t(pageKeys.nav)}</div><h1>${t(pageKeys.title)}</h1><p>${t(pageKeys.description)}</p></div><span id="save-status" role="status" aria-live="polite"></span></div>
-        ${currentPage === "candidates" ? candidatesPage() : currentPage === "input" ? inputPage() : currentPage === "emoji" ? emojiPage() : voicePage()}
+        ${currentPage === "candidates" ? candidatesPage() : currentPage === "input" ? inputPage() : currentPage === "emoji" ? emojiPage() : currentPage === "voice" ? voicePage() : wordsPage()}
       </main>
     </div>
   </div>`;
@@ -191,7 +212,7 @@ function status(value: string) { const node = document.querySelector<HTMLElement
 
 function bind() {
   root.querySelectorAll<HTMLButtonElement>("[data-page]").forEach((button) => button.addEventListener("click", () => {
-    currentPage = button.dataset.page as "candidates" | "input" | "emoji" | "voice";
+    currentPage = button.dataset.page as "candidates" | "input" | "emoji" | "voice" | "words";
     render();
   }));
   root.querySelectorAll<HTMLSelectElement>("select[data-key]").forEach((element) => element.addEventListener("change", () => {
@@ -241,11 +262,49 @@ function bind() {
     const win = getCurrentWindow();
     if (button.dataset.window === "minimize") void win.minimize(); else void win.close();
   }));
+  root.querySelector<HTMLInputElement>("#word-search")?.addEventListener("input", () => {
+    const search = document.querySelector<HTMLInputElement>("#word-search")!;
+    const query = search.value;
+    const position = search.selectionStart;
+    render();
+    const replacement = document.querySelector<HTMLInputElement>("#word-search")!;
+    replacement.value = query;
+    replacement.focus();
+    if (position !== null) replacement.setSelectionRange(position, position);
+  });
+  root.querySelector<HTMLButtonElement>("#add-word")?.addEventListener("click", () => {
+    const word = document.querySelector<HTMLInputElement>("#new-word")!.value.trim();
+    const code = document.querySelector<HTMLInputElement>("#new-code")!.value.trim();
+    if (!word || !code || /[\\t\\r\\n]/.test(word) || /[\\t\\r\\n]/.test(code)) {
+      status(t("status.wordRequired"));
+      return;
+    }
+    customWords = customWords.filter((entry) => entry.word !== word);
+    customWords.push({ code, word });
+    void persistCustomWords();
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-remove-word]").forEach((button) => button.addEventListener("click", () => {
+    customWords = customWords.filter((entry) => entry.word !== button.dataset.removeWord);
+    void persistCustomWords();
+  }));
+}
+
+async function persistCustomWords() {
+  try {
+    await invoke("save_custom_words", { words: customWords });
+    status(t("status.saved"));
+    render();
+  } catch {
+    status(t("status.saveFailed"));
+  }
 }
 
 async function start() {
   try {
-    settings = await invoke<Settings>("load_settings");
+    [settings, customWords] = await Promise.all([
+      invoke<Settings>("load_settings"),
+      invoke<CustomWord[]>("load_custom_words"),
+    ]);
     render();
   } catch {
     root.innerHTML = `<main class="startup-error"><h1>${t("status.loadFailedTitle")}</h1><p>${t("status.loadFailed")}</p></main>`;

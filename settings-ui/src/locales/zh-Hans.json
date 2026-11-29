@@ -173,5 +173,19 @@
   "unit.milliseconds": "毫秒",
   "option.altRight": "右 Alt",
   "option.controlRight": "右 Control",
-  "option.menuKey": "菜单键"
+  "option.menuKey": "菜单键",
+  "nav.words": "自定义词库",
+  "page.words.title": "自定义词库",
+  "page.words.description": "添加、查找和管理常用词。",
+  "group.addWord": "添加词条",
+  "group.customWords": "我的词条",
+  "help.customWords": "添加人名、短语或其他常用内容，并填写输入时要使用的编码。",
+  "field.word": "词语或短句",
+  "field.wordCode": "输入编码",
+  "field.searchWords": "搜索词条",
+  "action.add": "添加词条",
+  "action.delete": "删除",
+  "status.noCustomWords": "还没有词条。请在上方添加。",
+  "status.noSearchMatches": "没有找到匹配的词条。",
+  "status.wordRequired": "请填写词语和输入编码。内容中不能包含制表符或换行。"
 }

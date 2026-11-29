@@ -140,6 +140,85 @@ fn config_path() -> Result<PathBuf, String> {
     Err("This platform is not supported".into())
 }
 
+fn custom_words_path() -> Result<PathBuf, String> {
+    if let Some(path) = env::var_os("WOWTYPE_CUSTOM") {
+        return Ok(PathBuf::from(path));
+    }
+    if let Some(dir) = env::var_os("WOWTYPE_DATA_DIR") {
+        return Ok(PathBuf::from(dir).join("custom.tsv"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let root = env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?;
+        return Ok(PathBuf::from(root).join("WowType").join("custom.tsv"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let root = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+            .ok_or("No data directory is available")?;
+        return Ok(root.join("wowtype").join("custom.tsv"));
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CustomWord {
+    code: String,
+    word: String,
+}
+
+#[tauri::command]
+fn load_custom_words() -> Result<Vec<CustomWord>, String> {
+    let path = custom_words_path()?;
+    let raw = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(raw.lines().filter_map(|line| {
+        if line.is_empty() || line.starts_with('#') { return None; }
+        let (code, word) = line.split_once('\t')?;
+        if code.trim().is_empty() || word.trim().is_empty() { return None; }
+        Some(CustomWord { code: code.trim().to_owned(), word: word.trim().to_owned() })
+    }).collect())
+}
+
+#[tauri::command]
+fn save_custom_words(words: Vec<CustomWord>) -> Result<(), String> {
+    let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
+    if words.len() > 100_000 { return Err("The custom word list is too large".into()); }
+    let mut unique = BTreeSet::new();
+    let mut output = String::from("# WowType custom words: code<TAB>word. Use \\\\n to add a line break in a word.\n");
+    for item in words {
+        let code = item.code.trim().replace('\'', " ").replace('’', " ");
+        let code = code.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let word = item.word.trim();
+        if code.is_empty() || word.is_empty()
+            || code.chars().any(|ch| matches!(ch, '\t' | '\n' | '\r'))
+            || word.chars().any(|ch| matches!(ch, '\t' | '\n' | '\r')) {
+            return Err("Each custom word needs a code and a word without tabs or line breaks".into());
+        }
+        if !code.chars().all(|ch| ch.is_alphabetic() || ch == ' ') {
+            return Err("Use Pinyin letters and spaces, or an alphabetic shortcut for the input code".into());
+        }
+        if code.len() > 128 || word.len() > 512 { return Err("A custom word entry is too long".into()); }
+        if !unique.insert(word.to_owned()) { return Err("A word can only appear once in the list".into()); }
+        output.push_str(&code);
+        output.push('\t');
+        output.push_str(word);
+        output.push('\n');
+    }
+    let path = custom_words_path()?;
+    let parent = path.parent().ok_or("Custom word path has no parent")?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    staged.write_all(output.as_bytes()).map_err(|error| error.to_string())?;
+    staged.as_file().sync_all().map_err(|error| error.to_string())?;
+    staged.persist(path).map_err(|error| error.error.to_string())?;
+    Ok(())
+}
+
 fn read_top_level(path: &Path) -> Result<BTreeMap<String, String>, String> {
     let raw = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -406,6 +485,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             load_settings,
             save_setting,
+            load_custom_words,
+            save_custom_words,
             platform_name
         ])
         .run(tauri::generate_context!())

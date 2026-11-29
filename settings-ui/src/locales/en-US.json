@@ -173,5 +173,19 @@
   "unit.milliseconds": "ms",
   "option.altRight": "Right Alt",
   "option.controlRight": "Right Control",
-  "option.menuKey": "Menu"
+  "option.menuKey": "Menu",
+  "nav.words": "Custom dictionary",
+  "page.words.title": "Custom dictionary",
+  "page.words.description": "Add, find, and manage words that you want to type your way.",
+  "group.addWord": "Add a word",
+  "group.customWords": "Your words",
+  "help.customWords": "Add names, phrases, or other words you use often. Enter the spelling code you want to type to find each word.",
+  "field.word": "Word or phrase",
+  "field.wordCode": "Spelling code",
+  "field.searchWords": "Search your words",
+  "action.add": "Add word",
+  "action.delete": "Delete",
+  "status.noCustomWords": "No custom words yet. Add one above to get started.",
+  "status.noSearchMatches": "No words match your search.",
+  "status.wordRequired": "Enter both a word and its spelling code. Tabs and line breaks are not allowed."
 }

@@ -173,5 +173,19 @@
   "unit.milliseconds": "毫秒",
   "option.altRight": "右 Alt",
   "option.controlRight": "右 Control",
-  "option.menuKey": "選單鍵"
+  "option.menuKey": "選單鍵",
+  "nav.words": "自訂詞庫",
+  "page.words.title": "自訂詞庫",
+  "page.words.description": "新增、搜尋及管理常用詞。",
+  "group.addWord": "新增詞條",
+  "group.customWords": "我的詞條",
+  "help.customWords": "新增人名、短語或其他常用內容，並填寫輸入時要使用的編碼。",
+  "field.word": "詞語或短句",
+  "field.wordCode": "輸入編碼",
+  "field.searchWords": "搜尋詞條",
+  "action.add": "新增詞條",
+  "action.delete": "刪除",
+  "status.noCustomWords": "目前沒有詞條。請在上方新增。",
+  "status.noSearchMatches": "找不到符合條件的詞條。",
+  "status.wordRequired": "請填寫詞語和輸入編碼。內容不得包含定位字元或換行。"
 }

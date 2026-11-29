@@ -106,9 +106,11 @@ export function localeFallbackChain(tag: string): string[] {
 
 export function messagesFor(tag: string): Messages {
   const canonical = canonicalTag(tag);
-  const exact = resources[canonical];
   const parsed = parsedTag(canonical);
-  const chain = exact ? [canonical] : parsed.language === "en" ? ["en-US"] : localeFallbackChain(canonical);
+  const chinese = normalizedChineseChain(canonical);
+  const chain = chinese.length
+    ? [...chinese.slice().reverse()]
+    : parsed.language === "en" ? ["en-US"] : localeFallbackChain(canonical);
   return Object.assign({}, resources["en-US"], ...chain.map((locale) => resources[locale] ?? {}));
 }
 
