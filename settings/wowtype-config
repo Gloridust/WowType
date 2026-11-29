@@ -5576,8 +5576,16 @@ class SettingsWindow(Adw.ApplicationWindow):
             widget.set_margin_top(6)
             widget.set_margin_bottom(6)
         if isinstance(widget, Adw.SpinRow):
-            # Adw.SpinRow 默认不扩展，导致数字控件停在行中间；扩展后由 ActionRow 后缀靠右放置。
+            # SpinRow 默认不扩展。让原生行与标题容器填满整行，数字控件才会落在最右侧。
             widget.set_hexpand(True)
+            header = widget.get_first_child()
+            if isinstance(header, Gtk.Box):
+                header.set_hexpand(True)
+                child = header.get_first_child()
+                while child is not None:
+                    if "title" in child.get_css_classes():
+                        child.set_hexpand(True)
+                    child = child.get_next_sibling()
         if isinstance(widget, (Gtk.SpinButton, Gtk.DropDown, Gtk.Switch)):
             widget.set_valign(Gtk.Align.CENTER)
             widget.set_hexpand(False)
