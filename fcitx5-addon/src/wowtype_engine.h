@@ -333,6 +333,9 @@ FCITX_CONFIGURATION(
     // 互译只翻一句（#191），默认关：关着时 Shift 照旧 中 → 英 → 译 → 中，双击 Shift 不切换
     fcitx::Option<bool> translateOneShot{
         this, "TranslateOneShot", "双击 Shift 单次互译（单按 Shift 只切中英，翻完一句自动回来）", false};
+    // 整理模式：「译」不翻译，改成把口语整理成书面文字（核心按互译语言 polish 处理）
+    fcitx::Option<bool> translatePolish{
+        this, "TranslatePolish", "整理模式（「译」改成把口语整理成书面文字，不翻译）", false};
     // 本地模型（腾讯混元 Hy-MT3 1.8B）：第一次翻译时起 llama-server，闲置后停掉。
     // 默认用本地模型；旧配置文件里没写这一项时见 loadWowtypeConfig
     fcitx::Option<bool> translateLocal{this, "TranslateLocal", "用本地模型翻译（HY-MT，离线）",
@@ -790,6 +793,7 @@ private:
     // 互译
     WowtypeTranslator *translator_ = nullptr;
     bool translateEnabled_ = false;
+    bool polishMode_ = false;  // 整理模式（TranslatePolish）：「译」改成整理口语
     /// 正在翻译的输入框（同一时间只译一个输入框的原文）。
     fcitx::TrackableObjectReference<fcitx::InputContext> translateIc_;
     std::unique_ptr<fcitx::EventSourceTime> translateTimer_;
