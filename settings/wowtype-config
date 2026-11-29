@@ -412,6 +412,7 @@ DEFAULTS = {
     "TranslateModel": "",
     "TranslateFormal": "False",
     "TranslateOneShot": "False",
+    "TranslatePolish": "False",
     "TranslateLocal": "True",
     "TranslateLocalModel": "",
     "TranslateLlamaServer": "",
@@ -434,6 +435,14 @@ RANGES = {
     "TranslateIdleMinutes": (0, 240),
     "VoiceSilenceTimeout": (0, 60000),
 }
+
+# 「整理模式」开关的说明
+POLISH_INFO = (
+    "打开以后，切到「整」（原来的「译」）说话或打字，停一下就把口语整理成书面文字："
+    "去掉嗯、那个这类口头语和说错后改口前的部分，补上标点，长的按意思分段。"
+    "回车用整理好的，Shift+回车用原话。\n\n"
+    "用的还是下面选的翻译引擎。本地模型要换成通用的指令模型（比如 Qwen），"
+    "默认的 HY-MT 只会翻译、不会整理。")
 
 # 互译语言（存盘名和插件的 WowtypeTranslateTarget、core/src/translate.rs 的 LANGUAGES 一致）
 TRANSLATE_LANGUAGES = [
@@ -7621,6 +7630,10 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.add_info(self.one_shot_row, ONE_SHOT_INFO)
         self.one_shot_row.connect("notify::active", lambda *_a: self.refresh_translate_status())
         intro.add(self.one_shot_row)
+        polish_row = self.make_switch(
+            "TranslatePolish", "整理模式", "「译」不翻译，改成把口语整理成书面文字")
+        self.add_info(polish_row, POLISH_INFO)
+        intro.add(polish_row)
         self.target_codes = [code for _, code, _ in TRANSLATE_LANGUAGES]
         self.target_row = Adw.ComboRow(
             title="翻译成", model=Gtk.StringList.new([label for label, _, _ in TRANSLATE_LANGUAGES]))

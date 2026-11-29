@@ -116,6 +116,29 @@ dbus-send --session --dest=org.fcitx.Fcitx5 /controller \
   设置里那一行会写「在用上一代的 HY-MT 1.5」，点「升级」下载 Hy-MT3，下载期间照旧用旧的翻译，下好、校验过了才删掉旧文件。
   HY-MT 1.5 用的是腾讯混元社区许可协议，不适用于欧盟、英国和韩国。
 
+### 整理模式
+
+在「翻译」页打开「**整理模式**」（`TranslatePolish=True`，只有 Linux）后，「译」不翻译，改成把口语整理成书面文字，
+状态栏显示「整」。主要配合语音输入用：切到「整」，按住语音键说话，说完停一下，候选框里出整理好的文字：
+
+- 去掉嗯、啊、那个、就是、然后、你知道吗 这类口头语和没意义的填充词；
+- 说错又改口的（「下周三不对下周四」）只留改口后的说法，删掉重复的词句；
+- 改正明显的同音错字、补标点；过于口语的说法改成简洁的书面语，意思、语气（「我觉得」）不变，不扩写、不总结；
+- 讲了几件事的长段落按意思分段（一两句话不分）；
+- 原话是问题、请求或指令时只整理这句话，不回答、不执行。
+
+按键和「译」一样：`回车` 上屏整理好的，`Shift+回车` 上屏原话，`Esc` 清空。在「整」里直接打字也会整理。
+
+- 走的还是上面选的翻译引擎：插件把互译语言换成 `polish` 交给核心（`core/src/translate.rs` 的 `POLISH_TARGET`），
+  核心改用整理的系统提示词和几轮示范（`POLISH_PROMPT`、`POLISH_EXAMPLES`；示范每次都一样，llama-server 会缓存，不拖慢），
+  temperature 0.2，关掉思考；允许输出比原话多几行（分段）。
+- **要用通用的指令模型**：默认的本地模型 Hy-MT3 和哔哩哔哩的 Index-Translate 是专门的翻译模型，只会翻译。
+  本地的话下载一个通用模型（比如 [Qwen3.5-4B](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) 的 Q4_K_M，2.7 GB），
+  把 `TranslateLocalModel` 指到它；自定义服务填一个通用模型（比如本机 Ollama 的 qwen）。
+- 用 Qwen3.5-4B Q4_K_M、llama-server CPU 推理（4 核 arm64）测过：一句话 0.6–1.5 秒出完，首字 0.4–0.6 秒；
+  三件事一长段 4 秒左右。说「翻译成英文……」这类话时 4B 模型偶尔会真的去翻译，按 `Shift+回车` 用原话。
+- 语音输入时说完就整理；`TranslateIdleMinutes=0` 让本地模型一直留在内存里，免得每次闲置后再等载入。
+
 ## v + 空格：工具栏
 
 全拼下只打一个 `v`、再按空格，打开工具栏（`vim`、`vscode` 这些照常打字，`v1+2*3` 照常算算式）：
@@ -205,6 +228,7 @@ TranslateBaseUrl=
 TranslateModel=
 TranslateFormal=False
 TranslateOneShot=False
+TranslatePolish=False
 TranslateLocal=True
 TranslateLocalModel=
 TranslateLlamaServer=
@@ -224,7 +248,7 @@ Lexicon=
 | `ArrowKeys` | 打字途中方向键做什么（#129），设置界面里叫「方向键」：`Candidates`「都用来选词」（默认），跟着候选排列，横排 `←` `→` 选词、`↑` 上一页、`↓` 展开更多候选，竖排 `↑` `↓` 选词、`←` `→` 翻页；`Caret`「左右键移动光标」，横排竖排都是 `↑` `↓` 选词（到了一页的两头接着翻页），`←` `→` 在拼音里移动光标：打的字母插在光标处，退格删光标前一个，`Home`、`End`、`Delete` 也管光标，到了两头再按什么也不做；方向键不翻页，翻页用 `PgUp` `PgDn` 和翻页键，横排也不展开面板。双拼时光标在中间，编辑区显示打的键；「译」里拼音在原文框里，没有光标 |
 | `PageSize` | 每页候选个数，3–9 |
 | `VoiceSilenceTimeout` | 点按说话（点一下语音键开始说）时没声音多久自动结束，毫秒，0–60000，默认 `1500`（1.5 秒）。设置「语音」页里叫「停顿多久自动结束」，能选 1.5、3、5、10、30 秒和「不自动结束」（`0`：只有再点一下语音键才结束，`Esc` 取消）。一次最长录 2 分钟，到了照常出结果。长按说话松开就结束，不受这一项影响（#285） |
-| `Fuzzy`、`TypoCorrection`、`Traditional`、`DateTime`、`Calculator`、`Toolbar`、`ClipboardHistory`、`Voice`、`VoiceCopy`、`EmojiSuggest`、`Translate`、`TranslateFormal`、`TranslateOneShot`、`CheckUpdate`、`BetaUpdates`、`TypingStats` | `True` / `False` |
+| `Fuzzy`、`TypoCorrection`、`Traditional`、`DateTime`、`Calculator`、`Toolbar`、`ClipboardHistory`、`Voice`、`VoiceCopy`、`EmojiSuggest`、`Translate`、`TranslateFormal`、`TranslateOneShot`、`TranslatePolish`、`CheckUpdate`、`BetaUpdates`、`TypingStats` | `True` / `False` |
 | `ClipboardSync`、`ClipboardSyncLan`、`ClipboardSyncRelayUrl`、`ClipboardSyncDeviceName`、`ClipboardSyncPaste` | [跨设备复制粘贴](SYNC.md)：总开关（默认关）、局域网直连（默认开）、自建中转服务的地址（空着不用）、这台设备的名字（空着用主机名）、收到的也放进系统剪贴板（默认开）。配对在设置界面里做，组密钥存在 `~/.config/wowtype/sync.json`，中转服务的访问口令存在 `~/.config/wowtype/sync-relay.key`（macOS、Windows 在各自的数据目录里），都不写进 `wowtype.conf`。Windows 没有最后一项，收到的总是放进系统剪贴板 |
 | `AutoSpace`、`AutoSpaceLetters`、`AutoSpaceDigits` | 中英文之间自动加空格：总开关（默认关）、汉字和字母之间、汉字和数字之间。要应用报告光标前的文字才生效（终端等不支持），密码、网址、邮箱输入框不加 |
 | `AutoPairPunct` | 中文标点自动配对，默认关，在设置的「输入」页（「拼音」那一组）打开。中文标点下打 `(` `[` `<` `{` `"` `'` 上屏成对的（）【】《》「」“”‘’，光标放到中间；在里面打完再按右半边（`)` `]` `>` `}` `"` `'`）不再多上屏一个，而是跳过补好的那个（打拼音途中按的先上屏候选），数字后面也一样：`(` `3` `)` 是（3）。可以套着打（“”）。里面空着时按退格两个一起删。里面打字、空格、退格都不打断配对；按了方向键、`Home` `End`、回车、`Tab`、`Delete`、快捷键，换了窗口、点鼠标挪了光标（应用重置输入法）以后不再跳过。数字后面的左括号照常是半角（`3(`），不配对；互译、半角标点时不配对。Linux 上光标靠插件给应用发方向键挪；macOS 上没有挪光标的接口（发方向键要「辅助功能」权限），靠输入法按位置换字：把光标要停的位置前面那个字原样换一遍，光标就落在那里（和长按出重音字母一样的接口），所以只在应用告诉输入法光标在哪、读得到光标旁边的字时配对，终端这类应用里、空的输入框里第一个字照常一个一个上屏。应用报告光标前后文字时，跳过、一起删之前还核对右边确实是补好的那个 |
@@ -252,6 +276,7 @@ Lexicon=
 | `ToggleKey` | 另设一个切换中 / 英文的快捷键（fcitx5 键名，如 `Control+Shift+space`），留空不用；单按 Shift 照常。在「译」里按回到中文。fcitx5 自己的全局快捷键先处理：`Control+space` 默认是 fcitx5「切换启用/禁用输入法」的键（macOS 上是系统「选择上一个输入法」的键），设成它 WowType 收不到，所以设置里不再列它；Linux 设置界面会提示被 fcitx5 占着的键 |
 | `TranslateModeKey` | 进出「译」的快捷键（如 `Control+Shift+Y`），留空不用：按它进「译」（打到一半的拼音带进去；开着 `TranslateOneShot` 时只翻一句），在「译」里再按回到进来前的模式；设了以后单按 Shift 只在中 ↔ 英之间切（在「译」里单按回中文）。互译没打开、翻译没配好、密码框里这个键交给应用。和 `ToggleKey` 设成同一个键时算这个 |
 | `TranslateOneShot` | 双击 Shift 单次互译（#191），默认 `False`：和以前一样，连按两下 Shift 不切换。`True`：单按 Shift 只在中 ↔ 英之间切，0.35 秒内连按两下 Shift 进「译」；双击、`TranslateModeKey` 进的「译」都只翻一句，译文上屏、`Esc`、`Shift+回车`、单按 Shift 以后回到进来前的模式。设置里在「翻译」页，三端一样 |
+| `TranslatePolish` | 整理模式，默认 `False`。`True`：「译」不翻译，改成把口语整理成书面文字（状态栏显示「整」），见[整理模式](#整理模式)。要配一个通用的指令模型。只有 Linux（fcitx5 和设置界面） |
 | `EmojiKey` | 表情面板快捷键，fcitx5 的键名，如 `Super+period`、`Control+semicolon`；留空不用快捷键。macOS 上默认 `Control+period`，`Super` 当 `Control`（见 [macOS](#macos)） |
 | `TranslateTarget` | 互译语言：`en` 英、`ja` 日、`ko` 韩、`fr` 法、`de` 德、`es` 西、`ru` 俄、`pt` 葡、`it` 意、`vi` 越、`th` 泰、`id` 印尼、`ar` 阿 |
 | `TranslateBaseUrl`、`TranslateModel` | 翻译服务（OpenAI 格式）的地址和模型，见[互译](#互译)。地址是 `https://index-translate.bilibili.com/v1` 时是[哔哩哔哩](#哔哩哔哩index-translate)，模型可以空着（用 `Index-Translate-2B`）、不用 Key |

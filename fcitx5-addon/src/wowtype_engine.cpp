@@ -1551,6 +1551,11 @@ void WowtypeEngine::applyConfig() {
     if (const char *env = std::getenv("WOWTYPE_TRANSLATE_TARGET"); env && *env) {
         translateTarget = env;
     }
+    // 整理模式：「译」不翻译，核心按 polish 把口语整理成书面文字（translate.rs 的 POLISH_TARGET）
+    polishMode_ = envOr("WOWTYPE_TRANSLATE_POLISH", *config_.translatePolish);
+    if (polishMode_) {
+        translateTarget = "polish";
+    }
     if (translateEnabled_ && !translator_) {
         translator_ = wowtype_translate_new();
     }
@@ -1564,7 +1569,7 @@ void WowtypeEngine::applyConfig() {
             if (localModel.empty()) {
                 localModel = userDataDir() + "/models/Hy-MT3-1.8B-Q4_K_M.gguf";
             }
-            translateModel = "本地 HY-MT";
+            translateModel = polishMode_ ? "本地模型" : "本地 HY-MT";
         }
         // 没选本地模型时传空串：不起进程、不占端口（已经起了的马上停掉）
         wowtype_translate_configure_local(
@@ -3019,14 +3024,14 @@ const char *WowtypeEngine::modeTitle() const {
     if (capsLockOn_) {
         return "大写英文";
     }
-    return translateMode_ ? "互译" : asciiMode_ ? "英文" : "中文";
+    return translateMode_ ? (polishMode_ ? "整理" : "互译") : asciiMode_ ? "英文" : "中文";
 }
 
 const char *WowtypeEngine::modeLabel() const {
     if (capsLockOn_) {
         return "EN";
     }
-    return translateMode_ ? "译" : asciiMode_ ? "英" : "中";
+    return translateMode_ ? (polishMode_ ? "整" : "译") : asciiMode_ ? "英" : "中";
 }
 
 void WowtypeEngine::showCapsLockInformation(fcitx::InputContext *ic) {
