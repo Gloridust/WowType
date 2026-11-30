@@ -149,7 +149,8 @@ curl -fsSL https://raw.githubusercontent.com/Gloridust/WowType/main/install.sh |
 ```
 
 它会下载最新的 `WowType-<版本>-macos.pkg`，按 `SHA256SUMS` 校验，然后只装给你自己（装到 `~/Library/Input Methods`），
-**不要管理员密码，也不用到「隐私与安全性」里放行**。装完自动加进输入法并切到 WowType，打 `nihao` 试试。
+**不要管理员密码，也不用到「隐私与安全性」里放行**。装完自动登记并加入输入法列表，不会擅自切换当前输入源；
+在菜单栏的输入法菜单中选择 WowType，再打 `nihao` 试试。
 以后再跑一遍同样的命令就是升级。
 
 #### 下载安装包

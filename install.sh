@@ -385,8 +385,13 @@ install_packages() {
       from_tty "${SUDO[@]}" pacman -U "${yes[@]}" "${paths[@]}"
       ;;
     dnf)
-      "${SUDO[@]}" dnf install -y "${paths[@]}" \
-        fcitx5-configtool fcitx5-gtk3 fcitx5-gtk4 fcitx5-qt5 fcitx5-qt6 fcitx5-autostart \
+      local -a fcitx_frontends=(fcitx5-configtool fcitx5-gtk3 fcitx5-gtk4 fcitx5-qt5 fcitx5-qt6)
+      if [[ "${XDG_SESSION_TYPE:-}" == wayland && ":${XDG_CURRENT_DESKTOP,,}:" == *:kde:* ]]; then
+        say "检测到 KDE Plasma Wayland：由 KWin 的虚拟键盘启动 Fcitx 5，不添加通用桌面自启动项。"
+      else
+        fcitx_frontends+=(fcitx5-autostart)
+      fi
+      "${SUDO[@]}" dnf install -y "${paths[@]}" "${fcitx_frontends[@]}" \
         python3-gobject gtk4 libadwaita gobject-introspection
       ;;
     zypper)

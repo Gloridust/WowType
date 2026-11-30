@@ -51,8 +51,7 @@ killall TextInputMenuAgent 2>/dev/null || true
 for _ in 1 2 3 4 5; do
   if "$bin" --enable >/dev/null 2>&1; then
     "$bin" --enable
-    "$bin" --select || true
-    echo "装好了。菜单栏的输入法里选 WowType 就能用。"
+    echo "已登记并加入输入法列表。需要使用时，在菜单栏的输入法菜单中选择 WowType。"
     exit 0
   fi
   sleep 1

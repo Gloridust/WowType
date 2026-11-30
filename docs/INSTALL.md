@@ -279,6 +279,24 @@ fcitx5 在跑但还没载入 WowType 时问你要不要重启它。）
 或打开 `fcitx5-configtool`，取消“仅显示当前语言”，搜索并添加 WowType。
 按 `Ctrl+Space` 切换，输入 `nihao`。重启 Fcitx 5 后，Chromium / Electron 程序可能需要退出后重新打开。
 
+### Fedora KDE Plasma Wayland 参考基线
+
+在 Fedora KDE Plasma Wayland 参考环境（Fedora 45、Plasma 6.8.3、Fcitx 5.1.23）中，KWin 的 `[Wayland] InputMethod`
+指向系统提供的 Fcitx 5 启动项，由 KWin 管理虚拟键盘会话；不要再额外启动第二个 Fcitx 进程。设置为「系统设置 → 键盘 → 虚拟键盘 → Fcitx 5」，然后注销并重新登录。
+
+该参考机装有 Fcitx 5 的 GTK 3/4 与 Qt 5/6 前端。登录环境中存在 `GTK_IM_MODULE=fcitx`、`QT_IM_MODULE=fcitx`、
+`XMODIFIERS=@im=fcitx` 和 `INPUT_METHOD=fcitx`，但这是这台机器的会话状态，不是所有 Wayland 桌面的通用配置；
+尤其不要把这些 X11 兼容变量写进所有 Wayland 会话。GTK、Qt 应用还需安装与当前发行版匹配的 Fcitx 前端；Qt Wayland 应用需有 Qt Wayland 插件。
+
+参考机的 Microsoft Edge 桌面启动项使用 `--ozone-platform=x11`，因此走 XWayland，而不是原生 Wayland。已确认启动后端；
+当前运行进程具体采用的输入法前端协议尚未能从环境信息中单独确认，也不能据此推断其他 Chromium/Electron 版本或启动模式。
+先用发行版提供的默认启动方式试打；只有确认具体应用无法输入时，才按该应用和版本的兼容说明调整，
+不要把旧版 Chromium 参数作为通用修复。Fcitx 5 重启后，彻底退出并重新打开 Chromium/Electron 应用再测试。
+
+该环境的持久化由 KDE 的虚拟键盘设置及 Fcitx 5 配置共同管理：WowType 已在 Fcitx 5 配置文件的 Default 输入组中，
+初次创建输入组时 WowType 作为默认输入法；已有输入组只添加 WowType，不覆盖用户原有默认选择。该用户目录配置不作为安装模板，
+安装时不得读取、复制或上传用户词库、学习数据或其他个人配置。
+
 ## 检查与排错
 
 ```bash
