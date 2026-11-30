@@ -309,7 +309,8 @@ function syncSettingControl(key: string) {
   const stepper = root.querySelector<HTMLElement>(`.stepper [data-target="${CSS.escape(key)}"]`)?.closest<HTMLElement>(".stepper");
   if (stepper) {
     const number = Number(value);
-    stepper.querySelector("output")!.textContent = String(number);
+    const input = stepper.querySelector<HTMLInputElement>("input[type=number]");
+    if (input) input.value = String(number);
     const min = key === "PageSize" ? 3 : 10;
     const max = key === "PageSize" ? 9 : 40;
     stepper.querySelector<HTMLButtonElement>('[data-step="-1"]')!.disabled = number <= min;
@@ -363,7 +364,7 @@ function switchRow(key: string, label: string, checked: boolean, help = "") {
 }
 
 function numberRow(key: string, label: string, help: string, value: number, min: number, max: number, disabled = false) {
-  return `<div class="setting-row number-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap stepper"><button type="button" data-step="-1" data-target="${key}" aria-label="${t("action.decrease")}" ${disabled || value <= min ? "disabled" : ""}>${icon("remove")}</button><output aria-live="polite">${value}</output><button type="button" data-step="1" data-target="${key}" aria-label="${t("action.increase")}" ${disabled || value >= max ? "disabled" : ""}>${icon("add")}</button></span></div>`;
+  return `<div class="setting-row number-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap stepper"><button type="button" data-step="-1" data-target="${key}" aria-label="${t("action.decrease")}" ${disabled || value <= min ? "disabled" : ""}>${icon("remove")}</button><input type="number" data-number="${key}" aria-label="${t(label)}" min="${min}" max="${max}" step="1" value="${value}" ${disabled ? "disabled" : ""}><button type="button" data-step="1" data-target="${key}" aria-label="${t("action.increase")}" ${disabled || value >= max ? "disabled" : ""}>${icon("add")}</button></span></div>`;
 }
 
 const previewSamples: Record<string, string[]> = {
@@ -736,9 +737,27 @@ function bind() {
     const next = Math.max(key === "PageSize" ? 3 : 10, Math.min(key === "PageSize" ? 9 : 40, settings[property] + Number(element.dataset.step)));
     settings[property] = next;
     const card = element.closest(".stepper")!;
-    card.querySelector("output")!.textContent = String(next);
+    const input = card.querySelector<HTMLInputElement>("input[type=number]");
+    if (input) input.value = String(next);
     card.querySelector<HTMLButtonElement>('[data-step="-1"]')!.disabled = next <= (key === "PageSize" ? 3 : 10);
     card.querySelector<HTMLButtonElement>('[data-step="1"]')!.disabled = next >= (key === "PageSize" ? 9 : 40);
+    refreshCandidatePreview();
+    void save(key, String(next), previous);
+  }));
+  root.querySelectorAll<HTMLInputElement>("input[data-number]").forEach((input) => input.addEventListener("change", () => {
+    const key = input.dataset.number!;
+    const min = Number(input.min);
+    const max = Number(input.max);
+    const raw = input.value === "" ? NaN : Number(input.value);
+    if (!Number.isFinite(raw)) { syncSettingControl(key); return; }
+    const next = Math.max(min, Math.min(max, Math.round(raw)));
+    const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? String(min);
+    const property = key === "PageSize" ? "pageSize" : "fontSize";
+    settings[property] = next;
+    input.value = String(next);
+    const stepper = input.closest<HTMLElement>(".stepper")!;
+    stepper.querySelector<HTMLButtonElement>('[data-step="-1"]')!.disabled = next <= min;
+    stepper.querySelector<HTMLButtonElement>('[data-step="1"]')!.disabled = next >= max;
     refreshCandidatePreview();
     void save(key, String(next), previous);
   }));
