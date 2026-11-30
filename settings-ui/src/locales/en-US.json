@@ -5,11 +5,9 @@
   "page.candidates.description": "Choose how candidates are arranged and selected.",
   "group.layout": "Layout and navigation",
   "field.layout": "Candidate layout",
-  "help.layout": "Choose how candidate words are arranged.",
   "option.horizontal": "Horizontal",
   "option.vertical": "Vertical",
   "field.pageSize": "Candidates per page",
-  "help.pageSize": "Choose how many candidate words appear on each page.",
   "field.fontSize": "Candidate font size",
   "help.fontSize": "Changes the candidate window only.",
   "field.arrowKeys": "Arrow key behavior",
@@ -210,5 +208,7 @@
   "format.minutes": "{minutes} min",
   "label.activeMinutes": "{minutes} min active",
   "status.statsCleared": "Statistics cleared.",
-  "status.statsClearFailed": "Could not clear statistics. Check that the statistics folder is writable."
+  "status.statsClearFailed": "Could not clear statistics. Check that the statistics folder is writable.",
+  "window.maximize": "Maximize",
+  "window.restore": "Restore"
 }

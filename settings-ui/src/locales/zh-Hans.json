@@ -5,11 +5,9 @@
   "page.candidates.description": "设置候选词的排列方式和选择操作。",
   "group.layout": "排列与导航",
   "field.layout": "候选词排列方向",
-  "help.layout": "选择候选词的排列方式。",
   "option.horizontal": "横向",
   "option.vertical": "纵向",
   "field.pageSize": "每页候选词数量",
-  "help.pageSize": "设置每页显示的候选词数量。",
   "field.fontSize": "候选词字号",
   "help.fontSize": "只影响候选框中的文字大小。",
   "field.arrowKeys": "方向键操作",
@@ -210,5 +208,7 @@
   "format.minutes": "{minutes} 分钟",
   "label.activeMinutes": "活跃 {minutes} 分钟",
   "status.statsCleared": "已清除统计数据。",
-  "status.statsClearFailed": "无法清除统计数据。请检查统计文件夹是否可写入。"
+  "status.statsClearFailed": "无法清除统计数据。请检查统计文件夹是否可写入。",
+  "window.maximize": "最大化",
+  "window.restore": "还原"
 }

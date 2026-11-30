@@ -37,15 +37,121 @@ let currentPage: "candidates" | "input" | "emoji" | "voice" | "words" | "stats" 
 let customWords: CustomWord[] = [];
 let statsReport: StatsReport = { enabled: false, days: [], totalChars: 0, activeMs: 0 };
 
+root.addEventListener("click", (event) => {
+  const target = event.target as HTMLElement;
+  const trigger = target.closest<HTMLButtonElement>(".select-trigger");
+  if (trigger) {
+    const wrapper = trigger.closest<HTMLElement>(".select-control")!;
+    const opening = trigger.getAttribute("aria-expanded") !== "true";
+    root.querySelectorAll<HTMLElement>(".select-control.open").forEach((item) => {
+      item.classList.remove("open");
+      item.querySelector(".select-trigger")?.setAttribute("aria-expanded", "false");
+    });
+    if (opening) {
+      wrapper.classList.add("open");
+      trigger.setAttribute("aria-expanded", "true");
+      const selected = wrapper.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]');
+      selected?.focus();
+      requestAnimationFrame(() => {
+        const menu = wrapper.querySelector<HTMLElement>(".select-menu")!;
+        wrapper.classList.toggle("drop-up", window.innerHeight - trigger.getBoundingClientRect().bottom < menu.getBoundingClientRect().height + 8);
+      });
+    }
+    event.preventDefault();
+    return;
+  }
+  const option = target.closest<HTMLButtonElement>(".select-option");
+  if (option) {
+    const wrapper = option.closest<HTMLElement>(".select-control")!;
+    const select = wrapper.querySelector<HTMLSelectElement>("select")!;
+    select.value = option.dataset.value!;
+    wrapper.querySelectorAll<HTMLButtonElement>(".select-option").forEach((item) => item.setAttribute("aria-selected", String(item === option)));
+    const triggerButton = wrapper.querySelector<HTMLButtonElement>(".select-trigger")!;
+    triggerButton.childNodes[0]!.textContent = option.textContent ?? "";
+    wrapper.classList.remove("open");
+    triggerButton.setAttribute("aria-expanded", "false");
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    triggerButton.focus();
+    event.preventDefault();
+    return;
+  }
+  root.querySelectorAll<HTMLElement>(".select-control.open").forEach((item) => {
+    item.classList.remove("open");
+    item.querySelector(".select-trigger")?.setAttribute("aria-expanded", "false");
+  });
+});
+
+root.addEventListener("keydown", (event) => {
+  const trigger = (event.target as HTMLElement).closest<HTMLButtonElement>(".select-trigger");
+  if (trigger && ["ArrowDown", "ArrowUp"].includes(event.key)) {
+    trigger.click();
+    event.preventDefault();
+    return;
+  }
+  const option = (event.target as HTMLElement).closest<HTMLButtonElement>(".select-option");
+  if (!option) return;
+  const wrapper = option.closest<HTMLElement>(".select-control")!;
+  const options = [...wrapper.querySelectorAll<HTMLButtonElement>(".select-option")];
+  const index = options.indexOf(option);
+  let next = -1;
+  if (event.key === "ArrowDown") next = (index + 1) % options.length;
+  if (event.key === "ArrowUp") next = (index - 1 + options.length) % options.length;
+  if (event.key === "Home") next = 0;
+  if (event.key === "End") next = options.length - 1;
+  if (next >= 0) { options[next]!.focus(); event.preventDefault(); }
+  if (event.key === "Escape") {
+    wrapper.classList.remove("open");
+    const trigger = wrapper.querySelector<HTMLButtonElement>(".select-trigger")!;
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.focus();
+    event.preventDefault();
+  }
+});
+
+document.addEventListener("pointerdown", (event) => {
+  if (root.contains(event.target as Node)) return;
+  root.querySelectorAll<HTMLElement>(".select-control.open").forEach((item) => {
+    item.classList.remove("open");
+    item.querySelector(".select-trigger")?.setAttribute("aria-expanded", "false");
+  });
+});
+
+async function refreshMaximizeButton() {
+  const button = root.querySelector<HTMLButtonElement>('[data-window="maximize"]');
+  if (!button) return;
+  const maximized = await getCurrentWindow().isMaximized().catch(() => false);
+  const label = t(maximized ? "window.restore" : "window.maximize");
+  button.setAttribute("aria-label", label);
+  button.title = label;
+  button.innerHTML = icon(maximized ? "close_fullscreen" : "crop_square");
+}
+
+window.addEventListener("resize", () => { void refreshMaximizeButton(); });
+root.addEventListener("dblclick", (event) => {
+  const target = event.target as HTMLElement;
+  if (settings?.platform === "macos" || !target.closest("[data-tauri-drag-region]") || target.closest(".title-actions")) return;
+  void getCurrentWindow().toggleMaximize();
+});
+
 function t(key: string): string { return text[key] ?? key; }
 function icon(name: string): string { return `<span class="icon" aria-hidden="true">${name}</span>`; }
 function escape(value: string): string { return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!); }
 
 const options = (values: Array<[string, string]>, selected: string) => values.map(([value, label]) =>
-  `<option value="${escape(value)}" ${value === selected ? "selected" : ""}>${t(label)}</option>`).join("");
+  `<option value="${escape(value)}" ${value === selected ? "selected" : ""}>${escape(t(label))}</option>`).join("");
+
+function dropdown(id: string, key: string, label: string, values: Array<[string, string]>, selected: string, compact = false) {
+  const selectedLabel = values.find(([value]) => value === selected)?.[1] ?? selected;
+  const accessibleLabel = t(label);
+  return `<span class="select-control ${compact ? "compact-select" : ""}">
+    <select ${id ? `id="${id}"` : ""} ${key ? `data-key="${key}"` : ""} tabindex="-1" aria-hidden="true">${options(values, selected)}</select>
+    <button type="button" class="select-trigger" aria-label="${escape(accessibleLabel)}" aria-haspopup="listbox" aria-expanded="false">${escape(t(selectedLabel))}${icon("expand_more")}</button>
+    <span class="select-menu" role="listbox" aria-label="${escape(accessibleLabel)}" hidden>${values.map(([value, optionLabel]) => `<button type="button" class="select-option" role="option" data-value="${escape(value)}" aria-selected="${value === selected}">${escape(t(optionLabel))}</button>`).join("")}</span>
+  </span>`;
+}
 
 function selectRow(key: string, label: string, help: string, values: Array<[string, string]>, selected: string) {
-  return `<label class="setting-row"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap"><span class="select-control"><select data-key="${key}" aria-label="${t(label)}">${options(values, selected)}</select>${icon("expand_more")}</span></span></label>`;
+  return `<label class="setting-row"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap">${dropdown("", key, label, values, selected)}</span></label>`;
 }
 
 function switchRow(key: string, label: string, checked: boolean, help = "") {
@@ -58,8 +164,8 @@ function numberRow(key: string, label: string, help: string, value: number, min:
 
 function candidatesPage() {
   return `<section class="card"><h2>${icon("view_agenda")}<span>${t("group.layout")}</span></h2>
-    ${selectRow("CandidateLayout", "field.layout", "help.layout", [["Horizontal","option.horizontal"],["Vertical","option.vertical"]], settings.layout)}
-    ${numberRow("PageSize", "field.pageSize", "help.pageSize", settings.pageSize, 3, 9)}
+    ${selectRow("CandidateLayout", "field.layout", "", [["Horizontal","option.horizontal"],["Vertical","option.vertical"]], settings.layout)}
+    ${numberRow("PageSize", "field.pageSize", "", settings.pageSize, 3, 9)}
     ${settings.fontSizeEditable ? numberRow("CandidateFontSize", "field.fontSize", "help.fontSize", settings.fontSize, 10, 40) : ""}
     ${selectRow("ArrowKeys", "field.arrowKeys", "help.arrowKeys", [["Candidates","option.candidates"],["Caret","option.caret"]], settings.arrowKeys)}
   </section>
@@ -182,22 +288,22 @@ function render() {
   text = messagesFor(locale);
   const isMac = settings.platform === "macos";
   const pageKeys = {
-    candidates: { nav: "nav.candidates", title: "page.candidates.title", description: "page.candidates.description" },
-    input: { nav: "nav.input", title: "page.input.title", description: "page.input.description" },
-    emoji: { nav: "nav.emoji", title: "page.emoji.title", description: "page.emoji.description" },
-    voice: { nav: "nav.voice", title: "page.voice.title", description: "page.voice.description" },
-    words: { nav: "nav.words", title: "page.words.title", description: "page.words.description" },
-    stats: { nav: "nav.stats", title: "page.stats.title", description: "page.stats.description" },
+    candidates: { title: "page.candidates.title", description: "page.candidates.description" },
+    input: { title: "page.input.title", description: "page.input.description" },
+    emoji: { title: "page.emoji.title", description: "page.emoji.description" },
+    voice: { title: "page.voice.title", description: "page.voice.description" },
+    words: { title: "page.words.title", description: "page.words.description" },
+    stats: { title: "page.stats.title", description: "page.stats.description" },
   }[currentPage];
   document.documentElement.lang = canonicalTag(locale);
   root.innerHTML = `<div class="window">
     <header class="titlebar" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region><img src="/wowtype.png" alt=""><span>${t("app.name")}</span></div>
       <div class="title-actions" data-tauri-drag-region="false">
-        <label class="compact-field" title="${t("field.theme")}">${icon("contrast")}<select id="theme" aria-label="${t("field.theme")}">${options([["System","option.system"],["Light","option.light"],["Dark","option.dark"]], settings.settingsTheme)}</select>${icon("expand_more")}</label>
-        <label class="compact-field" title="${t("field.accent")}">${icon("palette")}<select id="accent" aria-label="${t("field.accent")}">${options([["Green","accent.Green"],["Blue","accent.Blue"],["Purple","accent.Purple"],["Orange","accent.Orange"],["Pink","accent.Pink"]], settings.settingsAccent)}</select>${icon("expand_more")}</label>
-        <label class="compact-field language-field" title="Language">${icon("language")}<span class="compact-label">Language</span><select id="locale" aria-label="Language"><option value="system" ${manualLanguage === "system" ? "selected" : ""}>System Default</option>${localeChoices.map((tag) => `<option value="${tag}" ${tag === manualLanguage ? "selected" : ""}>${languageOptionNames()[tag] ?? tag}</option>`).join("")}</select>${icon("expand_more")}</label>
-        ${isMac ? "" : `<div class="window-buttons"><button data-window="minimize" aria-label="${t("window.minimize")}">${icon("remove")}</button><button data-window="close" aria-label="${t("window.close")}">${icon("close")}</button></div>`}
+        <div class="compact-field" title="${t("field.theme")}">${icon("contrast")}${dropdown("theme", "", "field.theme", [["System","option.system"],["Light","option.light"],["Dark","option.dark"]], settings.settingsTheme, true)}</div>
+        <div class="compact-field" title="${t("field.accent")}">${icon("palette")}${dropdown("accent", "", "field.accent", [["Green","accent.Green"],["Blue","accent.Blue"],["Purple","accent.Purple"],["Orange","accent.Orange"],["Pink","accent.Pink"]], settings.settingsAccent, true)}</div>
+        <div class="compact-field language-field" title="Language">${icon("language")}<span class="compact-label">Language</span>${dropdown("locale", "", "field.language", [["system","System Default"], ...localeChoices.map((tag) => [tag, languageOptionNames()[tag] ?? tag] as [string, string])], manualLanguage, true)}</div>
+        ${isMac ? "" : `<div class="window-buttons"><button data-window="minimize" aria-label="${t("window.minimize")}" title="${t("window.minimize")}">${icon("remove")}</button><button data-window="maximize" aria-label="${t("window.maximize")}" title="${t("window.maximize")}">${icon("crop_square")}</button><button data-window="close" aria-label="${t("window.close")}" title="${t("window.close")}">${icon("close")}</button></div>`}
       </div>
     </header>
     <div class="shell">
@@ -209,7 +315,7 @@ function render() {
         <button class="nav-item ${currentPage === "words" ? "active" : ""}" data-page="words" ${currentPage === "words" ? 'aria-current="page"' : ""}>${icon("menu_book")}<span>${t("nav.words")}</span></button>
         <button class="nav-item ${currentPage === "stats" ? "active" : ""}" data-page="stats" ${currentPage === "stats" ? 'aria-current="page"' : ""}>${icon("bar_chart")}<span>${t("nav.stats")}</span></button>
       </aside>
-      <main class="content"><div class="page-heading"><div><div class="eyebrow">${t(pageKeys.nav)}</div><h1>${t(pageKeys.title)}</h1><p>${t(pageKeys.description)}</p></div><span id="save-status" role="status" aria-live="polite"></span></div>
+      <main class="content"><div class="page-heading"><div><h1>${t(pageKeys.title)}</h1><p>${t(pageKeys.description)}</p></div><span id="save-status" role="status" aria-live="polite"></span></div>
         ${currentPage === "candidates" ? candidatesPage() : currentPage === "input" ? inputPage() : currentPage === "emoji" ? emojiPage() : currentPage === "voice" ? voicePage() : currentPage === "words" ? wordsPage() : statsPage()}
       </main>
     </div>
@@ -218,6 +324,7 @@ function render() {
   document.documentElement.dataset.accent = settings.settingsAccent.toLowerCase();
   root.classList.toggle("mac-shell", isMac);
   bind();
+  void refreshMaximizeButton();
 }
 
 async function save(key: string, value: string) {
@@ -285,7 +392,9 @@ function bind() {
   });
   root.querySelectorAll<HTMLButtonElement>("[data-window]").forEach((button) => button.addEventListener("click", () => {
     const win = getCurrentWindow();
-    if (button.dataset.window === "minimize") void win.minimize(); else void win.close();
+    if (button.dataset.window === "minimize") void win.minimize();
+    else if (button.dataset.window === "maximize") void win.toggleMaximize().then(refreshMaximizeButton);
+    else void win.close();
   }));
   root.querySelector<HTMLInputElement>("#word-search")?.addEventListener("input", () => {
     const search = document.querySelector<HTMLInputElement>("#word-search")!;
