@@ -188,12 +188,12 @@ Windows 10 1803 或更新、Windows 11，x64。**预览版**：输入行为和 L
 
 ### 安卓
 
-Android 7.0（API 24）或更新，**优先 arm64（arm64-v8a）**；也有 x86_64 包（模拟器 / Chromebook）。
+Android 7.0（API 24）或更新，**优先 arm64（arm64-v8a）**；发版只提供 arm64 APK，x86_64（模拟器 / Chromebook）按 [android/README.md](android/README.md) 自己构建。
 
 到 [Releases](https://github.com/Gloridust/WowType/releases) 下载 `WowType-<版本>-android-arm64-v8a.apk`，
 用 `adb install` 装，或者传到手机上点开装（要允许「安装未知应用」）。装完打开 WowType，
 点「启用 WowType」在系统设置里打开它，再在任何输入框里长按地球键选 WowType。
-词库和语言模型都在 APK 里，第一次载入要几秒；不联网，输入内容不离开手机。
+词库和语言模型都在 APK 里，第一次载入要几秒；打字不联网。语音用系统识别、互译可接 OpenAI 格式或哔哩哔哩接口，都是可选功能，开启后才联网。
 
 <p align="center"><img src="docs/images/android-keyboard-dark.jpg" width="300" alt="安卓版在微信对话框里的深色键盘：候选条、工具条（表情 / 剪贴板 / 更多 / 设置 / 收起键盘）和四行 QWERTY"><br><sub>安卓版：微信里的深色键盘和工具条</sub></p>
 

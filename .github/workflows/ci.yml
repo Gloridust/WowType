@@ -448,7 +448,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          rustup target add aarch64-linux-android
+          rustup target add aarch64-linux-android x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
           key: android
@@ -503,6 +503,12 @@ jobs:
           readelf -lW "$RUNNER_TEMP/libwowtype.so" | awk '$1 == "LOAD" { print $NF }' | sort -u | grep -qx '0x4000'
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk" > /dev/null
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk"
+      - name: 模拟器 / Chromebook 用的 x86_64 也能打包
+        # 不发进 Release；验证 android/README.md 里写的模拟器构建路径没坏
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then export WOWTYPE_VERSION=${GITHUB_REF_NAME#v}; fi
+          WOWTYPE_ANDROID_ABIS=x86_64 android/build.sh dist/data dist/android-x86_64
+          test -f dist/android-x86_64/WowType-*-android-x86_64.apk
       - uses: actions/upload-artifact@v4
         with:
           # 叫 pkg-*：发版任务按 pkg-* 收安装包
@@ -1024,8 +1030,8 @@ jobs:
 
           下载 \`WowType-${GITHUB_REF_NAME#v}-android-arm64-v8a.apk\`，用 \`adb install\`，或者传到手机上点开安装（要允许「安装未知应用」）。
           装完打开 WowType，点「启用 WowType」在系统设置里打开它，再在任何输入框里长按地球键选 WowType。
-          词库和语言模型都在包里，第一次载入要几秒，不联网；模拟器 / Chromebook 用 \`WowType-${GITHUB_REF_NAME#v}-android-x86_64.apk\`。
-          这一版还没有语音、互译、工具栏和表情面板，也还没有双拼 / 五笔 / 模糊音的设置入口，详见仓库里的 \`android/README.md\`。
+          词库和语言模型都在包里，第一次载入要几秒。打字不联网；语音（系统识别）、互译和检查更新是可选功能，开启后才联网。发版只带 arm64-v8a；模拟器 / Chromebook 需要按 \`android/README.md\` 自己打 x86_64 包。
+          工具栏、表情面板、双拼 / 五笔 / 模糊音设置也都在；真机上的浏览器、横屏、语音、互译还在补测，遇到问题请贴到仓库 issue。
 
           安装包里的词库来自 [rime-ice](https://github.com/iDvel/rime-ice)（GPL-3.0），词频另用了 [Tatoeba](https://tatoeba.org) 的中文句子（CC BY 2.0 FR）统计，词级语言模型 words.lm 和整句增强模型 nnlm.bin 是 CC BY-SA 4.0；详见安装包里的 DATA-SOURCE.txt。
           五笔 86 码表 wubi86.tsv 来自 [rime-wubi](https://github.com/rime/rime-wubi)（LGPL-3.0），作者和钉死的提交见随包的 WUBI-AUTHORS、WUBI-SOURCE.txt。
