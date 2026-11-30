@@ -12,6 +12,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
@@ -21,6 +22,7 @@ pub mod providers;
 
 const FORMAT_VERSION: u32 = 1;
 const SNAPSHOT_PATH: &str = "wowtype-sync.json";
+#[cfg(feature = "native-credentials")]
 const KEYRING_SERVICE: &str = "com.wowtype.git-sync";
 
 #[derive(Debug, Error)]
@@ -286,33 +288,137 @@ fn word_order(value: &WordRecord) -> (u64, &str, bool, u32) {
     )
 }
 
-/// Secrets are never serialized in repo config or the sync document.
-pub struct CredentialStore;
+/// Platform boundary for short-lived authentication material. Implementations
+/// must use secure storage and must not fall back to plaintext persistence.
+pub trait CredentialProvider: Send + Sync + std::fmt::Debug {
+    fn get(&self, entry: &str) -> Result<String>;
+    fn set(&self, entry: &str, secret: &str) -> Result<()>;
+    fn delete(&self, entry: &str) -> Result<()>;
+}
 
-impl CredentialStore {
-    fn entry(remote_name: &str) -> Result<keyring::Entry> {
-        keyring::Entry::new(KEYRING_SERVICE, remote_name)
+/// Host operating-system credential storage. This implementation is behind the
+/// `native-credentials` feature; mobile hosts can inject their own provider.
+#[derive(Debug, Default)]
+pub struct NativeCredentialProvider;
+
+#[cfg(feature = "native-credentials")]
+impl CredentialProvider for NativeCredentialProvider {
+    fn get(&self, entry: &str) -> Result<String> {
+        keyring_entry(entry)?
+            .get_password()
             .map_err(|error| SyncError::CredentialStore(error.to_string()))
     }
 
-    pub fn set(remote_name: &str, secret: &str) -> Result<()> {
-        Self::entry(remote_name)?
+    fn set(&self, entry: &str, secret: &str) -> Result<()> {
+        keyring_entry(entry)?
             .set_password(secret)
             .map_err(|error| SyncError::CredentialStore(error.to_string()))
     }
 
-    pub fn delete(remote_name: &str) -> Result<()> {
-        match Self::entry(remote_name)?.delete_credential() {
+    fn delete(&self, entry: &str) -> Result<()> {
+        match keyring_entry(entry)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(SyncError::CredentialStore(error.to_string())),
         }
     }
+}
 
-    pub(crate) fn get(remote_name: &str) -> Result<String> {
-        Self::entry(remote_name)?
-            .get_password()
-            .map_err(|error| SyncError::CredentialStore(error.to_string()))
+#[cfg(not(feature = "native-credentials"))]
+impl CredentialProvider for NativeCredentialProvider {
+    fn get(&self, _entry: &str) -> Result<String> {
+        Err(SyncError::CredentialStore(
+            "no secure credential provider is configured for this platform".into(),
+        ))
     }
+    fn set(&self, _entry: &str, _secret: &str) -> Result<()> {
+        Err(SyncError::CredentialStore(
+            "no secure credential provider is configured for this platform".into(),
+        ))
+    }
+    fn delete(&self, _entry: &str) -> Result<()> {
+        Err(SyncError::CredentialStore(
+            "no secure credential provider is configured for this platform".into(),
+        ))
+    }
+}
+
+#[cfg(feature = "native-credentials")]
+fn keyring_entry(entry: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new(KEYRING_SERVICE, entry)
+        .map_err(|error| SyncError::CredentialStore(error.to_string()))
+}
+
+pub fn default_credential_provider() -> Arc<dyn CredentialProvider> {
+    Arc::new(NativeCredentialProvider)
+}
+
+/// Authentication adapter for libgit2. The core owns Git operations while a
+/// host can supply platform-specific HTTPS/SSH credentials without requiring a
+/// desktop SSH agent or system credential API in shared business logic.
+pub trait GitAuthenticator: Send + Sync + std::fmt::Debug {
+    fn credential(
+        &self,
+        remote_name: &str,
+        url: &str,
+        username: Option<&str>,
+        allowed: git2::CredentialType,
+        secrets: &dyn CredentialProvider,
+    ) -> std::result::Result<Cred, git2::Error>;
+}
+
+#[derive(Debug, Default)]
+pub struct NativeGitAuthenticator;
+
+#[cfg(feature = "native-credentials")]
+impl GitAuthenticator for NativeGitAuthenticator {
+    fn credential(
+        &self,
+        remote_name: &str,
+        _url: &str,
+        username: Option<&str>,
+        allowed: git2::CredentialType,
+        secrets: &dyn CredentialProvider,
+    ) -> std::result::Result<Cred, git2::Error> {
+        if allowed.contains(git2::CredentialType::SSH_KEY) {
+            return Cred::ssh_key_from_agent(username.unwrap_or("git")).map_err(|_| {
+                git2::Error::from_str(
+                    "No SSH key is available in the system SSH agent. Load a key or use an HTTPS remote.",
+                )
+            });
+        }
+        if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT) {
+            let secret = secrets
+                .get(remote_name)
+                .map_err(|error| git2::Error::from_str(&error.to_string()))?;
+            return Cred::userpass_plaintext(username.unwrap_or("wowtype"), &secret);
+        }
+        if allowed.contains(git2::CredentialType::DEFAULT) {
+            return Cred::default();
+        }
+        Err(git2::Error::from_str(
+            "No supported secure Git authentication method is available.",
+        ))
+    }
+}
+
+#[cfg(not(feature = "native-credentials"))]
+impl GitAuthenticator for NativeGitAuthenticator {
+    fn credential(
+        &self,
+        _remote_name: &str,
+        _url: &str,
+        _username: Option<&str>,
+        _allowed: git2::CredentialType,
+        _secrets: &dyn CredentialProvider,
+    ) -> std::result::Result<Cred, git2::Error> {
+        Err(git2::Error::from_str(
+            "No platform Git authentication adapter is configured. Add secure credentials or use an authenticated HTTPS remote.",
+        ))
+    }
+}
+
+pub fn default_git_authenticator() -> Arc<dyn GitAuthenticator> {
+    Arc::new(NativeGitAuthenticator)
 }
 
 /// A small embedded-libgit2 repository for local backups and remote sync.
@@ -321,10 +427,24 @@ pub struct BackupRepository {
     repo: Repository,
     root: PathBuf,
     device_id: String,
+    credential_provider: Arc<dyn CredentialProvider>,
+    git_authenticator: Arc<dyn GitAuthenticator>,
 }
 
 impl BackupRepository {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_adapters(
+            path,
+            default_credential_provider(),
+            default_git_authenticator(),
+        )
+    }
+
+    pub fn open_with_adapters(
+        path: impl AsRef<Path>,
+        credential_provider: Arc<dyn CredentialProvider>,
+        git_authenticator: Arc<dyn GitAuthenticator>,
+    ) -> Result<Self> {
         let root = path.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
         let is_new = !root.join(".git").exists();
@@ -357,6 +477,8 @@ impl BackupRepository {
             repo,
             root,
             device_id,
+            credential_provider,
+            git_authenticator,
         })
     }
 
@@ -384,16 +506,16 @@ impl BackupRepository {
         if self.repo.find_remote(name).is_ok() {
             self.repo.remote_delete(name)?;
         }
-        CredentialStore::delete(name)
+        self.credential_provider.delete(name)
     }
 
     pub fn save_secret(&self, remote_name: &str, secret: &str) -> Result<()> {
-        CredentialStore::set(remote_name, secret)
+        self.credential_provider.set(remote_name, secret)
     }
 
     pub fn copy_secret(&self, from_entry: &str, to_entry: &str) -> Result<()> {
-        let secret = CredentialStore::get(from_entry)?;
-        CredentialStore::set(to_entry, &secret)
+        let secret = self.credential_provider.get(from_entry)?;
+        self.credential_provider.set(to_entry, &secret)
     }
 
     pub fn snapshot(&self, mut document: SyncDocument, message: &str) -> Result<git2::Oid> {
@@ -480,8 +602,11 @@ impl BackupRepository {
             return Err(SyncError::NetworkSyncDisabled);
         }
         let mut remote = self.repo.find_remote(remote_name)?;
-        let connection =
-            remote.connect_auth(Direction::Fetch, Some(credentials(remote_name)), None)?;
+        let connection = remote.connect_auth(
+            Direction::Fetch,
+            Some(self.remote_callbacks(remote_name)),
+            None,
+        )?;
         let default_branch = connection
             .default_branch()
             .ok()
@@ -496,7 +621,7 @@ impl BackupRepository {
             reference.delete()?;
         }
         let mut fetch = FetchOptions::new();
-        fetch.remote_callbacks(credentials(remote_name));
+        fetch.remote_callbacks(self.remote_callbacks(remote_name));
         remote.fetch(
             &["+refs/heads/*:refs/remotes/wowtype-sync/*"],
             Some(&mut fetch),
@@ -552,7 +677,7 @@ impl BackupRepository {
         )?;
 
         let mut push = PushOptions::new();
-        push.remote_callbacks(credentials(remote_name));
+        push.remote_callbacks(self.remote_callbacks(remote_name));
         remote.push(&[format!("HEAD:refs/heads/{branch}")], Some(&mut push))?;
         Ok(Some(oid))
     }
@@ -596,28 +721,23 @@ impl BackupRepository {
             &parents,
         )?)
     }
-}
 
-fn credentials(remote_name: &str) -> RemoteCallbacks<'static> {
-    let remote_name = remote_name.to_owned();
-    let mut callbacks = RemoteCallbacks::new();
-    callbacks.credentials(move |url, username, allowed| {
-        if allowed.contains(git2::CredentialType::SSH_KEY) {
-            return Cred::ssh_key_from_agent(username.unwrap_or("git"));
-        }
-        if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT) {
-            let secret = CredentialStore::get(&remote_name)
-                .map_err(|error| git2::Error::from_str(&error.to_string()))?;
-            return Cred::userpass_plaintext(username.unwrap_or("wowtype"), &secret);
-        }
-        if allowed.contains(git2::CredentialType::DEFAULT) {
-            return Cred::default();
-        }
-        Err(git2::Error::from_str(&format!(
-            "no supported secure credentials for {url}"
-        )))
-    });
-    callbacks
+    fn remote_callbacks(&self, remote_name: &str) -> RemoteCallbacks<'static> {
+        let remote_name = remote_name.to_owned();
+        let credential_provider = Arc::clone(&self.credential_provider);
+        let git_authenticator = Arc::clone(&self.git_authenticator);
+        let mut callbacks = RemoteCallbacks::new();
+        callbacks.credentials(move |url, username, allowed| {
+            git_authenticator.credential(
+                &remote_name,
+                url,
+                username,
+                allowed,
+                credential_provider.as_ref(),
+            )
+        });
+        callbacks
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

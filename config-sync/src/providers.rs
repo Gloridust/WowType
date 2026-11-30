@@ -1,10 +1,11 @@
 //! Provider-specific repository APIs. Git history and the data format remain
 //! owned by the shared libgit2 engine in the parent module.
 
-use crate::{CredentialStore, ProviderKind, Result, SyncError};
+use crate::{default_credential_provider, CredentialProvider, ProviderKind, Result, SyncError};
 use reqwest::{blocking::Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,12 +65,21 @@ impl ProviderAdapterSet {
         api_base: Option<&str>,
         namespace: Option<&str>,
     ) -> Option<Self> {
+        Self::new_with_credentials(kind, api_base, namespace, default_credential_provider())
+    }
+
+    pub fn new_with_credentials(
+        kind: ProviderKind,
+        api_base: Option<&str>,
+        namespace: Option<&str>,
+        credentials: Arc<dyn CredentialProvider>,
+    ) -> Option<Self> {
         let api = if let Some(base) = api_base.filter(|base| !base.is_empty()) {
-            ApiProvider::self_hosted(kind, base)?
+            ApiProvider::self_hosted(kind, base, Arc::clone(&credentials))?
         } else if kind == ProviderKind::Bitbucket {
-            ApiProvider::bitbucket(namespace?)
+            ApiProvider::bitbucket(namespace?, Arc::clone(&credentials))
         } else {
-            ApiProvider::hosted(kind)?
+            ApiProvider::hosted(kind, Arc::clone(&credentials))?
         };
         Some(match kind {
             ProviderKind::Github => Self::Github(GithubAdapter(api)),
@@ -176,10 +186,11 @@ pub struct ApiProvider {
     kind: ProviderKind,
     api_base: String,
     workspace: Option<String>,
+    credentials: Arc<dyn CredentialProvider>,
 }
 
 impl ApiProvider {
-    pub fn hosted(kind: ProviderKind) -> Option<Self> {
+    pub fn hosted(kind: ProviderKind, credentials: Arc<dyn CredentialProvider>) -> Option<Self> {
         let api_base = match kind {
             ProviderKind::Github => "https://api.github.com",
             ProviderKind::Gitee => "https://gitee.com/api/v5",
@@ -191,10 +202,15 @@ impl ApiProvider {
             kind,
             api_base: api_base.into(),
             workspace: None,
+            credentials,
         })
     }
 
-    pub fn self_hosted(kind: ProviderKind, api_base: impl Into<String>) -> Option<Self> {
+    pub fn self_hosted(
+        kind: ProviderKind,
+        api_base: impl Into<String>,
+        credentials: Arc<dyn CredentialProvider>,
+    ) -> Option<Self> {
         if !matches!(
             kind,
             ProviderKind::Gitlab | ProviderKind::Gitea | ProviderKind::Forgejo
@@ -205,19 +221,24 @@ impl ApiProvider {
             kind,
             api_base: api_base.into().trim_end_matches('/').to_owned(),
             workspace: None,
+            credentials,
         })
     }
 
-    pub fn bitbucket(workspace: impl Into<String>) -> Self {
+    pub fn bitbucket(
+        workspace: impl Into<String>,
+        credentials: Arc<dyn CredentialProvider>,
+    ) -> Self {
         Self {
             kind: ProviderKind::Bitbucket,
             api_base: "https://api.bitbucket.org/2.0".into(),
             workspace: Some(workspace.into()),
+            credentials,
         }
     }
 
     fn client(&self, credential_entry: &str) -> Result<(Client, String)> {
-        let token = CredentialStore::get(credential_entry)?;
+        let token = self.credentials.get(credential_entry)?;
         let client = Client::builder()
             .user_agent("WowType/0.1 config-sync")
             .timeout(Duration::from_secs(20))
