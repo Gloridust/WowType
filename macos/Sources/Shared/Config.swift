@@ -256,6 +256,17 @@ public struct WowtypeConfig: Equatable {
     public var toolbar = true
     /// 记录剪贴板历史（只在内存里，最多 20 条）。默认关：可能把复制的密码也记下来
     public var clipboardHistory = false
+    /// 跨设备复制粘贴（docs/SYNC.md）：一台设备上复制的文字，在配过对的另一台上直接粘贴。默认关；
+    /// 配对在设置窗口里做，组密钥在数据目录的 sync.json，中转服务的访问口令在 sync-relay.key
+    public var clipboardSync = false
+    /// 同一个局域网里直接传
+    public var clipboardSyncLan = true
+    /// 自己部署的中转服务地址，留空不用
+    public var clipboardSyncRelayUrl = ""
+    /// 这台设备的名字，留空用电脑的名字
+    public var clipboardSyncDeviceName = ""
+    /// 收到的也放进系统剪贴板（能直接 Command+V）
+    public var clipboardSyncPaste = true
     /// 语音输入：按住 voiceKey 说话，松开出字（模型在设置窗口里下载）
     public var voice = true
     /// 语音键，fcitx5 键名：Alt_R（右 Option）、Control_R、F8…；留空不用
@@ -277,6 +288,9 @@ public struct WowtypeConfig: Equatable {
     public var betaUpdates = false
     /// 打字统计（TypingStats，默认关）：开了才在本机按天记计数（字数、按键次数），不记打的内容
     public var typingStats = false
+    /// 开发者模式（DeveloperMode，默认关）：开了以后把每次上屏打的输入、当时的候选、选了第几个明文记在本机
+    /// （docs/DEVLOG.md），调排序用
+    public var developerMode = false
     /// 设置窗口的主题、强调色（只管设置窗口，输入法不读）
     public var settingsTheme = SettingsTheme.system
     public var settingsAccent = "Green"
@@ -296,7 +310,7 @@ public struct WowtypeConfig: Equatable {
     public var translateOneShot = false
     /// 用本地模型（HY-MT），默认是。配置文件里没写这一项、又填了 TranslateBaseUrl 时是 False（见 parse，三端一样）
     public var translateLocal = true
-    /// 本地模型文件，留空用数据目录下 models/HY-MT1.5-1.8B-Q4_K_M.gguf
+    /// 本地模型文件，留空用数据目录下 models/Hy-MT3-1.8B-Q4_K_M.gguf
     public var translateLocalModel = ""
     /// llama-server 的路径，留空自己找
     public var translateLlamaServer = ""
@@ -418,9 +432,12 @@ public struct WowtypeConfig: Equatable {
         "ShuangpinAbbrev", "WubiAutoCommit", "WubiHint", "ShiftToggle", "InitialMode", "WindowMode",
         "Traditional",
         "PunctuationStyle", "AutoPairPunct", "DateTime", "Calculator", "EmojiSuggest", "AutoSpace", "AutoSpaceLetters",
-        "AutoSpaceDigits", "Lexicon", "Toolbar", "ClipboardHistory", "Voice", "VoiceKey", "VoiceSilenceTimeout",
+        "AutoSpaceDigits", "Lexicon", "Toolbar", "ClipboardHistory",
+        "ClipboardSync", "ClipboardSyncLan", "ClipboardSyncRelayUrl", "ClipboardSyncDeviceName", "ClipboardSyncPaste",
+        "Voice", "VoiceKey", "VoiceSilenceTimeout",
         "VoiceCopy", "EmojiKey",
-        "ToggleKey", "TranslateModeKey", "CheckUpdate", "BetaUpdates", "TypingStats", "SettingsTheme", "SettingsAccent",
+        "ToggleKey", "TranslateModeKey", "CheckUpdate", "BetaUpdates", "TypingStats", "DeveloperMode",
+        "SettingsTheme", "SettingsAccent",
         "Translate", "TranslateTarget", "TranslateBaseUrl", "TranslateModel", "TranslateFormal", "TranslateOneShot",
         "TranslateLocal", "TranslateLocalModel", "TranslateLlamaServer", "TranslateIdleMinutes",
     ]
@@ -441,9 +458,12 @@ public struct WowtypeConfig: Equatable {
         "DateTime": \.dateTime, "Calculator": \.calculator, "EmojiSuggest": \.emojiSuggest,
         "AutoSpace": \.autoSpace, "AutoSpaceLetters": \.autoSpaceLetters, "AutoSpaceDigits": \.autoSpaceDigits,
         "Toolbar": \.toolbar, "ClipboardHistory": \.clipboardHistory, "Voice": \.voice, "VoiceCopy": \.voiceCopy,
+        "ClipboardSync": \.clipboardSync, "ClipboardSyncLan": \.clipboardSyncLan,
+        "ClipboardSyncPaste": \.clipboardSyncPaste,
         "Translate": \.translate, "TranslateFormal": \.translateFormal, "TranslateOneShot": \.translateOneShot,
         "TranslateLocal": \.translateLocal,
         "CheckUpdate": \.checkUpdate, "BetaUpdates": \.betaUpdates, "TypingStats": \.typingStats,
+        "DeveloperMode": \.developerMode,
     ]
 
     /// 按文件里的写法改一项。不认识的键、认不出的值不管（保持原值）。
@@ -501,6 +521,8 @@ public struct WowtypeConfig: Equatable {
         case "TranslateTarget":
             if let v = matchName(value, WowtypeConfig.translateTargets) { translateTarget = v }
         case "TranslateBaseUrl": translateBaseUrl = value
+        case "ClipboardSyncRelayUrl": clipboardSyncRelayUrl = value
+        case "ClipboardSyncDeviceName": clipboardSyncDeviceName = value
         case "TranslateModel": translateModel = value
         case "TranslateLocalModel": translateLocalModel = value
         case "TranslateLlamaServer": translateLlamaServer = value
@@ -538,6 +560,8 @@ public struct WowtypeConfig: Equatable {
         case "SettingsAccent": return settingsAccent
         case "TranslateTarget": return translateTarget
         case "TranslateBaseUrl": return translateBaseUrl
+        case "ClipboardSyncRelayUrl": return clipboardSyncRelayUrl
+        case "ClipboardSyncDeviceName": return clipboardSyncDeviceName
         case "TranslateModel": return translateModel
         case "TranslateLocalModel": return translateLocalModel
         case "TranslateLlamaServer": return translateLlamaServer
@@ -772,6 +796,14 @@ public struct WowtypeConfig: Equatable {
         Toolbar=\(b(d.toolbar))
         # 工具栏里记剪贴板历史（只在内存里，最多 20 条）。可能把复制的密码也记下来，默认关
         ClipboardHistory=\(b(d.clipboardHistory))
+        # 跨设备复制粘贴：一台设备上复制的文字，在配过对的另一台上直接粘贴（配对在设置窗口「输入」页做）。
+        # 内容端到端加密；同一个局域网里直接传，不在一个局域网时走自己部署的中转服务（留空不用）
+        ClipboardSync=\(b(d.clipboardSync))
+        ClipboardSyncLan=\(b(d.clipboardSyncLan))
+        ClipboardSyncRelayUrl=
+        ClipboardSyncDeviceName=
+        # 收到的也放进系统剪贴板（能直接 Command+V）；关掉只出现在 v + 空格的「剪贴板」里
+        ClipboardSyncPaste=\(b(d.clipboardSyncPaste))
 
         # 语音输入：按住语音键说话，松开出字（点按一下也行，说完停一下自动结束）。模型在设置窗口「语音」页下载
         Voice=\(b(d.voice))
@@ -796,6 +828,8 @@ public struct WowtypeConfig: Equatable {
         BetaUpdates=\(b(d.betaUpdates))
         # 打字统计：只在本机按天记字数、按键次数这些计数，不记打的内容；默认关，关着时什么都不记
         TypingStats=\(b(d.typingStats))
+        # 开发者模式：把每次上屏打的输入、当时的候选、选了第几个明文记进数据目录的 devlog.jsonl（调排序用）；默认关
+        DeveloperMode=\(b(d.developerMode))
         # 设置窗口的主题：System 跟随系统、Light 浅色、Dark 深色（只管设置窗口，不管候选框）
         SettingsTheme=\(d.settingsTheme.rawValue)
         # 设置窗口的强调色：Green 绿色、Blue 蓝色、Purple 紫色、Orange 橙色、Pink 粉色
@@ -818,12 +852,12 @@ public struct WowtypeConfig: Equatable {
         # 双击 Shift 单次互译：打开后单按 Shift 只在中英之间切，0.35 秒内连按两下 Shift（或按互译键）
         # 进「译」只翻一句，译文上屏（或 Esc、单按 Shift 放弃）后回到原来的模式。关着时双击 Shift 不切换
         TranslateOneShot=\(b(d.translateOneShot))
-        # 用本地模型（腾讯 HY-MT 1.5 1.8B，离线）翻译，默认 True；False 用上面的服务。
+        # 用本地模型（腾讯混元 Hy-MT3 1.8B，离线）翻译，默认 True；False 用上面的服务。
         # 删掉这一行时：上面填了 TranslateBaseUrl 就当 False（以前的设置照旧用服务），没填就是 True。
         # 模型和运行它的 llama-server 在设置窗口「翻译」页一键下载，放在数据目录的 models/ 和 llama/
         # （模型不是开源许可，不适用于欧盟、英国和韩国，见 docs/CONFIG.md）
         TranslateLocal=\(b(d.translateLocal))
-        # 模型文件的位置，留空用 models/HY-MT1.5-1.8B-Q4_K_M.gguf
+        # 模型文件的位置，留空用 models/Hy-MT3-1.8B-Q4_K_M.gguf
         TranslateLocalModel=
         # llama-server 的位置，留空先用设置里下载的，再在 /opt/homebrew/bin、/usr/local/bin 等处找
         TranslateLlamaServer=

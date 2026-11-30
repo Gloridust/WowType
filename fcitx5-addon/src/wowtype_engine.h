@@ -268,6 +268,19 @@ FCITX_CONFIGURATION(
     // 默认关：fcitx5 的 clipboard 插件不告诉我们哪条是密码管理器复制的密码
     fcitx::Option<bool> clipboardHistory{this, "ClipboardHistory",
                                          "记录剪贴板历史（只在内存里，最多 20 条）", false};
+    // 跨设备复制粘贴：一台设备上复制的文字，在配过对的另一台上直接粘贴。默认关（和剪贴板历史一样，
+    // clipboard 插件不告诉我们哪条是密码管理器复制的密码）；配对在 WowType 设置里做
+    fcitx::Option<bool> clipboardSync{this, "ClipboardSync",
+                                      "跨设备复制粘贴（先在 WowType 设置里配对）", false};
+    fcitx::Option<bool> clipboardSyncLan{this, "ClipboardSyncLan",
+                                         "跨设备复制粘贴：同一个局域网里直接传", true};
+    fcitx::Option<std::string> clipboardSyncRelayUrl{
+        this, "ClipboardSyncRelayUrl", "跨设备复制粘贴：自己部署的中转服务地址（留空不用）", ""};
+    fcitx::Option<std::string> clipboardSyncDeviceName{
+        this, "ClipboardSyncDeviceName", "跨设备复制粘贴：这台设备的名字（留空用主机名）", ""};
+    fcitx::Option<bool> clipboardSyncPaste{
+        this, "ClipboardSyncPaste",
+        "跨设备复制粘贴：收到的也放进系统剪贴板（能直接 Ctrl+V）", true};
     fcitx::Option<bool> autoSpace{this, "AutoSpace", "汉字和英文、数字之间自动加空格", false};
     fcitx::Option<bool> autoSpaceLetters{this, "AutoSpaceLetters", "汉字和英文字母之间", true};
     fcitx::Option<bool> autoSpaceDigits{this, "AutoSpaceDigits", "汉字和数字之间", true};
@@ -301,6 +314,9 @@ FCITX_CONFIGURATION(
     // 打字统计默认关；开了也只在本机记每天的计数（字数、按键次数），不记打的内容，见 docs/CONFIG.md
     fcitx::Option<bool> typingStats{this, "TypingStats",
                                     "打字统计（只在本机记每天的字数和按键次数，不记打的内容）", false};
+    // 开发者模式默认关；开了以后核心把打的字、当时的候选、选了第几个明文记在本机，调排序用，见 docs/DEVLOG.md
+    fcitx::Option<bool> developerMode{this, "DeveloperMode",
+                                      "开发者模式（把打的字、候选和选了第几个明文记在本机，调试用）", false};
     // 互译：API Key 不放这里（这个文件谁都能读），在 ~/.config/wowtype/translate.key（0600）
     fcitx::Option<bool> translate{this, "Translate", "互译（打中文出外文，单按 Shift 或互译键切到「译」）",
                                   false};
@@ -317,7 +333,7 @@ FCITX_CONFIGURATION(
     // 互译只翻一句（#191），默认关：关着时 Shift 照旧 中 → 英 → 译 → 中，双击 Shift 不切换
     fcitx::Option<bool> translateOneShot{
         this, "TranslateOneShot", "双击 Shift 单次互译（单按 Shift 只切中英，翻完一句自动回来）", false};
-    // 本地模型（腾讯 HY-MT 1.5 1.8B）：第一次翻译时起 llama-server，闲置后停掉。
+    // 本地模型（腾讯混元 Hy-MT3 1.8B）：第一次翻译时起 llama-server，闲置后停掉。
     // 默认用本地模型；旧配置文件里没写这一项时见 loadWowtypeConfig
     fcitx::Option<bool> translateLocal{this, "TranslateLocal", "用本地模型翻译（HY-MT，离线）",
                                        true};
@@ -528,6 +544,8 @@ private:
     /// 现在的模式：「中文」「英文」「互译」；提示框和托盘上的一个字「中」「英」「译」。
     const char *modeTitle() const;
     const char *modeLabel() const;
+    /// 提示 CapsLock 状态：开着显示 EN，关着显示当前模式；同时更新状态栏。
+    void showCapsLockInformation(fcitx::InputContext *ic);
     /// 现在是互译模式，而且这个输入框能用（密码框里不翻译、不往外发）。
     bool translating(fcitx::InputContext *ic) const;
     /// 这个输入框能翻译：不是密码框。
@@ -553,6 +571,19 @@ private:
     void fillToolPanel(fcitx::InputContext *ic, WowtypeState *state);
     /// 剪贴板历史：从 fcitx5 的 clipboard 插件拿最新一条交给核心（没有这个插件就什么都不做）。
     void sampleClipboard(fcitx::InputContext *ic);
+    /// fcitx5 的 clipboard 插件里最新的一条（还没复制过东西是空串）；现在读不了——密码框里、
+    /// 没有输入框、没有这个插件——是 nullopt。
+    std::optional<std::string> latestClipboard(fcitx::InputContext *ic);
+
+    // 跨设备复制粘贴
+    /// 配对文件（设备编号、组密钥），WowType 设置配对时写。
+    std::string syncStateFile() const;
+    /// 放中转服务访问口令的文件。
+    std::string syncRelayKeyFile() const;
+    /// 照设置起停同步（applyConfig 里调）。
+    void applySync();
+    /// 每秒一次：把本机剪贴板交给核心，取别的设备复制过来的。
+    void tickSync();
 
 public:
 
@@ -674,6 +705,12 @@ private:
     bool calculator_ = true;
     bool toolbar_ = true;
     bool clipboardHistory_ = false;
+    /// 跨设备复制粘贴（核心没带 sync 特性时一直是 nullptr）
+    WowtypeSync *sync_ = nullptr;
+    bool syncEnabled_ = false;
+    /// 收到的也放进系统剪贴板
+    bool syncPaste_ = true;
+    std::unique_ptr<fcitx::EventSourceTime> syncTimer_;
     /// 双拼时编辑区显示打的键（#122）
     bool shuangpinShowKeys_ = false;
     /// 双拼的简拼：每个键都是声母时也当简拼（sm -> 什么，#268）
@@ -707,6 +744,8 @@ private:
     bool asciiMode_ = false;
     /// 互译模式（和英文模式一样全局生效）。
     bool translateMode_ = false;
+    /// 大写锁定开着：字母直接给应用，提示显示 EN（#271）。按 CapsLock 翻转，别的键按原始状态校正。
+    bool capsLockOn_ = false;
     /// 进「译」之前的模式（WOWTYPE_MODE_*）：别的输入框里进的「译」，在这个输入框里按互译键也回到那儿。
     int translateFrom_ = WOWTYPE_MODE_CHINESE;
     bool traditional_ = false;
@@ -722,6 +761,8 @@ private:
     /// 打字统计（按天聚合，见 core/src/stats.rs）；数据目录找不到时为空。TypingStats 关着时记录器什么都不做。
     WowtypeStats *stats_ = nullptr;
     bool typingStats_ = false;
+    /// 开发者模式（DeveloperMode，默认关）：开着时核心把每次选词、上屏记进 devlog.jsonl（core/src/devlog.rs）。
+    bool developerMode_ = false;
 
     WowtypeVoice *voice_ = nullptr;
     /// 语音结果同时复制到剪贴板（默认关）。

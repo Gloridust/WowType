@@ -121,6 +121,17 @@ CUSTOM_FILE = os.environ.get("WOWTYPE_CUSTOM") or os.path.join(DATA_DIR, "custom
 STATS_FILE = os.path.join(DATA_DIR, "stats.json")
 STATS_CLEAR_FILE = os.path.join(DATA_DIR, "stats.clear")
 STATS_BAD_FILE = STATS_FILE + ".bad"
+# 开发者模式（DeveloperMode 开着时）：输入法把每次上屏明文记进 DEVLOG_FILE，一行一个 JSON（core/src/devlog.rs、
+# docs/DEVLOG.md），超过 16 MB 换一个、旧的留一份 .1。设置界面只看大小、导出、清空；「导出日志」不带它。
+DEVLOG_FILE = os.environ.get("WOWTYPE_DEVLOG") or os.path.join(DATA_DIR, "devlog.jsonl")
+DEVLOG_WARNING = (
+    "打开以后，WowType 会把你打的字明文记在这台电脑上：每次上屏的拼音、光标前的几个字、"
+    "当时的候选、选了第几个，还有在哪个应用里打的。\n\n"
+    "密码框里的不记；但终端里的密码提示这类没有标成密码框的地方，在中文模式下打的密码会被记下来。\n\n"
+    "记录只存在本机，不上传，「导出日志」也不带它。调试完请关掉，并清空记录。")
+DEVLOG_INFO = (
+    "调排序用：记下每次上屏打的拼音、当时的候选和选了第几个，放弃的、上屏后马上退格的也记。"
+    "用 tools/devlog.py 看汇总、转成评测用例。默认关，记录是明文的。")
 VOICE_MODEL_DIR = os.environ.get("WOWTYPE_VOICE_MODEL_DIR") or os.path.join(DATA_DIR, "wtlocal")
 STATE_DIR = os.path.join(_xdg("XDG_STATE_HOME", "~/.local/state"), "wowtype")
 # 插件和设置界面共用的日志（插件那边见 fcitx5-addon/src/wowtype_log.h），不记打的字
@@ -129,6 +140,14 @@ STATE_FILE = os.path.join(STATE_DIR, "state.json")
 # 互译用的 API Key 单独存一个只有自己能读的文件（wowtype.conf 别的程序也能读），插件每次请求时现读
 TRANSLATE_KEY_FILE = os.environ.get("WOWTYPE_TRANSLATE_KEY_FILE") or os.path.join(
     _xdg("XDG_CONFIG_HOME", "~/.config"), "wowtype", "translate.key")
+# 跨设备复制粘贴：配对文件（设备编号、组密钥、配过对的设备）和中转服务的访问口令，都只有自己能读。
+# 配对由 wowtype-sync 命令行做（和插件用的是同一份代码），插件盯着配对文件、变了自己跟上
+SYNC_STATE_FILE = os.environ.get("WOWTYPE_SYNC_STATE_FILE") or os.path.join(
+    _xdg("XDG_CONFIG_HOME", "~/.config"), "wowtype", "sync.json")
+SYNC_RELAY_KEY_FILE = os.environ.get("WOWTYPE_SYNC_RELAY_KEY_FILE") or os.path.join(
+    _xdg("XDG_CONFIG_HOME", "~/.config"), "wowtype", "sync-relay.key")
+SYNC_RELAY_GUIDE = f"{HOMEPAGE}/tree/main/relay/cloudflare"
+SYNC_PORT = 39217
 ISSUES_URL = f"{HOMEPAGE}/issues/new"
 # 界面上的中文标点要用简体中文字体画，见 SettingsApp.update_font_css；装了哪个用哪个
 CJK_SC_FONTS = ["Noto Sans CJK SC", "Source Han Sans SC", "Source Han Sans CN",
@@ -369,6 +388,11 @@ DEFAULTS = {
     "Calculator": "True",
     "Toolbar": "True",
     "ClipboardHistory": "False",
+    "ClipboardSync": "False",
+    "ClipboardSyncLan": "True",
+    "ClipboardSyncRelayUrl": "",
+    "ClipboardSyncDeviceName": "",
+    "ClipboardSyncPaste": "True",
     "AutoSpace": "False",
     "AutoSpaceLetters": "True",
     "AutoSpaceDigits": "True",
@@ -396,6 +420,7 @@ DEFAULTS = {
     "BetaUpdates": "False",
     # 打字统计默认关：关着时输入法什么都不记
     "TypingStats": "False",
+    "DeveloperMode": "False",
     # 设置窗口自己的主题和强调色（输入法不读），见 SETTINGS_THEMES、SETTINGS_ACCENTS
     "SettingsTheme": "System",
     "SettingsAccent": "Green",
@@ -833,6 +858,83 @@ def clear_stats(path=None, clear_path=None):
             os.remove(name)
         except FileNotFoundError:
             pass
+
+
+def devlog_files(path=None):
+    """开发者模式的记录文件，旧的在前（换下来的 .1、现在的）；只列存在的。"""
+    path = path or DEVLOG_FILE
+    return [name for name in (path + ".1", path) if os.path.isfile(name)]
+
+
+def devlog_summary(path=None):
+    """(条数, 字节数)：一行一条。读不了的当没有。"""
+    lines = size = 0
+    for name in devlog_files(path):
+        try:
+            size += os.path.getsize(name)
+            with open(name, "rb") as f:
+                lines += sum(chunk.count(b"\n") for chunk in iter(lambda: f.read(1 << 20), b""))
+        except OSError:
+            pass
+    return lines, size
+
+
+def clear_devlog(path=None):
+    """清空开发者模式的记录（和 core 的 devlog::clear 一样：删掉记录和换下来的旧文件）。输入法开着关着都行。"""
+    path = path or DEVLOG_FILE
+    for name in (path, path + ".1"):
+        try:
+            os.remove(name)
+        except FileNotFoundError:
+            pass
+
+
+def export_devlog(dest, path=None):
+    """把记录（旧的在前）合成一个文件存到 dest，只有自己能读。返回条数。"""
+    files = devlog_files(path)
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        os.chmod(dest, 0o600)
+        for name in files:
+            with open(name, "rb") as f:
+                shutil.copyfileobj(f, out)
+    with open(dest, "rb") as f:
+        return sum(chunk.count(b"\n") for chunk in iter(lambda: f.read(1 << 20), b""))
+
+
+def devlog_size(n):
+    return f"{n / 1e6:.1f} MB" if n >= 1e6 else f"{max(n / 1e3, 0.1):.1f} KB"
+
+
+def devlog_self_test():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "wowtype", "devlog.jsonl")
+        assert devlog_files(path) == [] and devlog_summary(path) == (0, 0)
+        clear_devlog(path)  # 没有文件也不报错
+        os.makedirs(os.path.dirname(path))
+        with open(path + ".1", "w", encoding="utf-8") as f:
+            f.write('{"e":"commit","text":"旧"}\n')
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('{"e":"commit","text":"你好"}\n{"e":"backspace","text":"你好"}\n')
+        assert devlog_files(path) == [path + ".1", path]
+        count, size = devlog_summary(path)
+        assert count == 3 and size == os.path.getsize(path) + os.path.getsize(path + ".1"), (count, size)
+        # 导出：旧的在前合成一个，只有自己能读
+        dest = os.path.join(tmp, "out.jsonl")
+        assert export_devlog(dest, path) == 3
+        with open(dest, encoding="utf-8") as f:
+            texts = [json.loads(line).get("text") for line in f]
+        assert texts == ["旧", "你好", "你好"], texts
+        assert os.stat(dest).st_mode & 0o777 == 0o600
+        clear_devlog(path)
+        assert devlog_files(path) == [] and devlog_summary(path) == (0, 0)
+        assert export_devlog(dest, path) == 0 and os.path.getsize(dest) == 0
+    # 「导出日志」不带打字记录
+    assert not {"DEVLOG_FILE", "devlog_files", "export_devlog"} & set(collect_diagnostics.__code__.co_names)
+    assert (devlog_size(512), devlog_size(2_500_000)) == ("0.5 KB", "2.5 MB")
+    assert DEFAULTS["DeveloperMode"] == "False"
+    print("devlog self-test ok")
 
 
 def stats_self_test():
@@ -3427,6 +3529,91 @@ CHECK_TOOL = shutil.which("wowtype-check") or os.path.join(os.path.dirname(os.pa
                                                            "wowtype-check")
 
 
+# 跨设备复制粘贴的配对工具（核心的一部分）。老的安装包、不带同步编的核心里没有它
+def sync_tool():
+    return os.environ.get("WOWTYPE_SYNC_BIN") or shutil.which("wowtype-sync") or next(
+        (path for path in (
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "wowtype-sync"),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "release",
+                         "wowtype-sync"),
+        ) if os.access(path, os.X_OK)), None)
+
+
+def sync_devices(path=None):
+    """配对文件里记着的：（配没配对, 一起配过对的设备的名字）。不读、不显示组密钥。"""
+    try:
+        with open(path or SYNC_STATE_FILE, encoding="utf-8") as f:
+            state = json.load(f)
+        names = [str(d.get("name") or "没起名字的设备") for d in state.get("devices", [])]
+        return bool(state.get("group_key")), names
+    except (OSError, ValueError, AttributeError):
+        return False, []
+
+
+def sync_command(command, values, *more):
+    """wowtype-sync 的命令行：照设置带上配对文件、设备名、局域网开没开、中转服务。口令只给文件名。"""
+    args = [sync_tool(), command, *more, "--state", SYNC_STATE_FILE,
+            "--name", values.get("ClipboardSyncDeviceName", "").strip() or os.uname().nodename]
+    if values.get("ClipboardSyncLan", "True") != "True":
+        args.append("--no-lan")
+    relay = values.get("ClipboardSyncRelayUrl", "").strip()
+    if relay:
+        args += ["--relay", relay, "--relay-key-file", SYNC_RELAY_KEY_FILE]
+    # 测试、排查用：加入时不靠广播找，直接连这个 地址:端口（广播被防火墙挡了的时候）
+    host = os.environ.get("WOWTYPE_SYNC_PAIR_HOST")
+    if command == "pair-join" and host:
+        args += ["--host", host]
+    return args
+
+
+def sync_result(output):
+    """wowtype-sync 最后一行：paired 名字 / ok → (True, 名字)；error 说明 → (False, 说明)。"""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    last = lines[-1] if lines else ""
+    word, _, rest = last.partition(" ")
+    if word in ("paired", "ok"):
+        return True, rest
+    return False, rest if word == "error" and rest else "配对工具没有回话"
+
+
+def sync_self_test():
+    """配对文件、命令行参数、结果的解析。"""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "sync.json")
+        assert sync_devices(path) == (False, [])
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("坏了")
+        assert sync_devices(path) == (False, [])
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"device_id": "00", "group_key": None, "devices": []}, f)
+        assert sync_devices(path) == (False, [])
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"group_key": "abc", "devices": [{"id": "1", "name": "书房"}, {"id": "2"}]}, f)
+        assert sync_devices(path) == (True, ["书房", "没起名字的设备"])
+    assert sync_result("code 123456 300\npaired 书房 的电脑\n") == (True, "书房 的电脑")
+    assert sync_result("ok\n") == (True, "")
+    assert sync_result("error 配对码不对\n") == (False, "配对码不对")
+    assert sync_result("") == (False, "配对工具没有回话")
+    global sync_tool
+    real = sync_tool
+    sync_tool = lambda: "wowtype-sync"  # noqa: E731
+    try:
+        args = sync_command("pair-join", {"ClipboardSyncDeviceName": " 客厅 "}, "123456")
+        assert args[:3] == ["wowtype-sync", "pair-join", "123456"] and args[-2:] == ["--name", "客厅"]
+        assert "--no-lan" not in args and "--relay" not in args
+        args = sync_command("pair-host", {"ClipboardSyncLan": "False",
+                                          "ClipboardSyncRelayUrl": " https://r.example.workers.dev "})
+        assert "--no-lan" in args
+        assert args[-4:] == ["--relay", "https://r.example.workers.dev",
+                             "--relay-key-file", SYNC_RELAY_KEY_FILE]
+        # 访问口令不出现在命令行里
+        assert args[args.index("--name") + 1] == os.uname().nodename
+    finally:
+        sync_tool = real
+    print("sync self-test ok")
+
+
 def check_nnlm_file(path):
     """用核心的读取代码试着解析模型：读得出来返回字表大小，读不出来抛 ValueError。"""
     if not os.access(CHECK_TOOL, os.X_OK):
@@ -3809,17 +3996,20 @@ def lexicon_self_test():
 # ---------------------------------------------------------------- 互译
 
 
-# 本地翻译模型：腾讯混元 HY-MT 1.5 1.8B（GGUF，Q4_K_M）。不随 WowType 分发，用户确认许可后下载
-LOCAL_MODEL_FILE = "HY-MT1.5-1.8B-Q4_K_M.gguf"
+# 本地翻译模型：腾讯混元 Hy-MT3 1.8B（GGUF，Q4_K_M，Apache-2.0）。不随 WowType 分发，用户点了才下载
+LOCAL_MODEL_FILE = "Hy-MT3-1.8B-Q4_K_M.gguf"
 LOCAL_MODEL_URL = os.environ.get("WOWTYPE_LOCAL_MODEL_URL") or (
-    "https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/" + LOCAL_MODEL_FILE)
+    "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/" + LOCAL_MODEL_FILE)
 LOCAL_MODEL_SHA256 = os.environ.get("WOWTYPE_LOCAL_MODEL_SHA256") or (
-    "4383ac0c3c8e476de98ff979c2a3f069f8c4fb385e7860cf2d28da896cc477c7")
-LOCAL_MODEL_SIZE = 1133080512
-LOCAL_MODEL_PAGE = "https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF"
-LOCAL_MODEL_LICENSE = LOCAL_MODEL_PAGE + "/blob/main/License.txt"
-LOCAL_MODEL_TERMS = ("模型属于腾讯，用的是《腾讯混元社区许可协议》：不适用于欧盟、英国和韩国境内，"
-                     "月活超过 1 亿的产品要另外向腾讯申请。模型从 Hugging Face 下载，WowType 不分发它。")
+    "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942")
+LOCAL_MODEL_SIZE = 1348432160
+LOCAL_MODEL_PAGE = "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF"
+LOCAL_MODEL_LICENSE = LOCAL_MODEL_PAGE + "/blob/main/LICENSE.txt"
+LOCAL_MODEL_TERMS = "模型是腾讯混元的 Hy-MT3 1.8B，Apache-2.0 许可。从 Hugging Face 下载，WowType 不分发它。"
+# 上一代的默认模型（HY-MT 1.5 1.8B）：升级前下载过的照旧能用（核心 llama::LEGACY_MODEL_FILE 也认），
+# 设置里给「升级」，新的下好以后删掉它
+LEGACY_MODEL_FILE = "HY-MT1.5-1.8B-Q4_K_M.gguf"
+LEGACY_MODEL_NAME = "HY-MT 1.5"
 MODELS_DIR = os.path.join(DATA_DIR, "models")
 
 
@@ -3832,9 +4022,44 @@ TRANSLATE_ENGINES = [
 BILIBILI_PRIVACY = "要翻译的文字会发到哔哩哔哩的服务器（index-translate.bilibili.com）"
 
 
-def local_model_path(values):
+def local_model_dest(values, models_dir=None):
+    """模型下载到哪：设置里写了 TranslateLocalModel 就是那里，没写是 models/ 下现在这一代的文件。"""
     custom = values.get("TranslateLocalModel", "").strip()
-    return os.path.expanduser(custom) if custom else os.path.join(MODELS_DIR, LOCAL_MODEL_FILE)
+    return os.path.expanduser(custom) if custom else os.path.join(
+        models_dir or MODELS_DIR, LOCAL_MODEL_FILE)
+
+
+def legacy_model_path(values, models_dir=None):
+    """还在用上一代模型时它的位置：没自己写位置、新的没下载、models/ 里有上一代的文件。不是返回 None。"""
+    if values.get("TranslateLocalModel", "").strip():
+        return None
+    models_dir = models_dir or MODELS_DIR
+    legacy = os.path.join(models_dir, LEGACY_MODEL_FILE)
+    if os.path.isfile(legacy) and not os.path.isfile(os.path.join(models_dir, LOCAL_MODEL_FILE)):
+        return legacy
+    return None
+
+
+def local_model_path(values, models_dir=None):
+    """输入法现在会用的模型文件（和核心 LocalConfig::model_file 一样：新的不在、上一代的在就用上一代的）。"""
+    return legacy_model_path(values, models_dir) or local_model_dest(values, models_dir)
+
+
+def remove_legacy_model(models_dir=None):
+    """新模型下好以后删掉上一代的（连同没下完的 .part）。返回空出多少字节。"""
+    models_dir = models_dir or MODELS_DIR
+    if not os.path.isfile(os.path.join(models_dir, LOCAL_MODEL_FILE)):
+        return 0
+    freed = 0
+    for name in (LEGACY_MODEL_FILE, LEGACY_MODEL_FILE + ".part"):
+        path = os.path.join(models_dir, name)
+        try:
+            size = os.path.getsize(path)
+            os.unlink(path)
+            freed += size
+        except OSError:
+            pass
+    return freed
 
 
 # llama-server：系统里没有时从 llama.cpp 官方发布页下载（MIT 许可）。钉死一个构建和它的 SHA256，
@@ -4013,16 +4238,10 @@ def download_model(dest, url=None, sha256=None, progress=None, cancelled=None, t
     return dest
 
 
-def download_model_cli(accepted):
-    """命令行下载本地翻译模型；要先同意许可（--accept-license）。"""
+def download_model_cli():
+    """命令行下载本地翻译模型。Apache-2.0 许可，不用另外确认（以前的 --accept-license 还认，不起作用）。"""
     print(LOCAL_MODEL_TERMS)
-    print(f"协议全文：{LOCAL_MODEL_LICENSE}\n")
-    if not accepted:
-        if not sys.stdin.isatty():
-            print("加 --accept-license 表示接受上面的许可")
-            return 2
-        if input("接受这份许可并下载？[y/N] ").strip().lower() not in ("y", "yes"):
-            return 1
+    print(f"许可全文：{LOCAL_MODEL_LICENSE}\n")
     dest = os.path.join(MODELS_DIR, LOCAL_MODEL_FILE)
 
     def progress(done, total):
@@ -4034,6 +4253,8 @@ def download_model_cli(accepted):
         else:
             download_model(dest, progress=progress)
             print(f"\n模型好了：{dest}")
+        if freed := remove_legacy_model():
+            print(f"已删除上一代的 {LEGACY_MODEL_NAME}，空出 {human_size(freed)}")
         if server := find_llama_server(read_config().get("TranslateLlamaServer", "")):
             print(f"llama-server：{server}")
         elif llama_asset():
@@ -4441,6 +4662,27 @@ def download_self_test():
             assert not os.path.exists(dest) and os.path.exists(dest + ".part")
         assert local_model_path({"TranslateLocalModel": ""}).endswith(LOCAL_MODEL_FILE)
         assert local_model_path({"TranslateLocalModel": "~/x.gguf"}) == os.path.expanduser("~/x.gguf")
+        # 上一代模型：新的没下载时照旧用它，新的下好了删掉它；自己写了位置的不管
+        models = os.path.join(tmp, "generations")
+        os.makedirs(models)
+        new, old = os.path.join(models, LOCAL_MODEL_FILE), os.path.join(models, LEGACY_MODEL_FILE)
+        none, custom = {"TranslateLocalModel": ""}, {"TranslateLocalModel": "~/x.gguf"}
+        assert legacy_model_path(none, models) is None and local_model_path(none, models) == new
+        assert remove_legacy_model(models) == 0
+        with open(old, "wb") as f:
+            f.write(b"old!")
+        with open(old + ".part", "wb") as f:
+            f.write(b"x")
+        assert legacy_model_path(none, models) == old and local_model_path(none, models) == old
+        assert local_model_dest(none, models) == new, "升级下到新文件名"
+        assert legacy_model_path(custom, models) is None
+        assert local_model_path(custom, models) == os.path.expanduser("~/x.gguf")
+        assert remove_legacy_model(models) == 0 and os.path.isfile(old), "新的还没下好不删旧的"
+        with open(new, "wb") as f:
+            f.write(b"new")
+        assert legacy_model_path(none, models) is None and local_model_path(none, models) == new
+        assert remove_legacy_model(models) == 5
+        assert not os.path.exists(old) and not os.path.exists(old + ".part") and os.path.isfile(new)
     server.shutdown()
 
 
@@ -5105,6 +5347,7 @@ class _AlertDialog:
     def __init__(self, heading="", body=""):
         self.heading, self.body = heading, body
         self.responses, self.styles, self.handlers = [], {}, []
+        self.dialog = None
 
     def add_response(self, response_id, label):
         self.responses.append((response_id, label))
@@ -5131,7 +5374,14 @@ class _AlertDialog:
             for handler in self.handlers:
                 handler(self, answer)
         dialog.connect("response", answered)
+        self.dialog = dialog
         dialog.present()
+
+    def close(self):
+        """跟 Adw.Dialog.close 一样：关掉算取消。"""
+        dialog, self.dialog = self.dialog, None
+        if dialog is not None:
+            dialog.response(Gtk.ResponseType.DELETE_EVENT)
 
 
 class _AboutDialog:
@@ -5954,7 +6204,115 @@ class SettingsWindow(Adw.ApplicationWindow):
         issue_row.connect("activated", lambda _row: self.open_url(ISSUES_URL))
         help_group.add(issue_row)
         page.add(help_group)
+
+        # 开发者：默认关，打开要先确认（记下来的是明文的打字记录），见 docs/DEVLOG.md
+        dev_group = Adw.PreferencesGroup(title="开发者")
+        self.devmode_row = SwitchRow(title="开发者模式")
+        self.devmode_row.set_subtitle("把打的字、候选和选了第几个明文记在本机，调试用")
+        self.devmode_row.set_active(self.values["DeveloperMode"] == "True")
+        self.add_info(self.devmode_row, DEVLOG_INFO)
+        # 不进 self.switches：打开要先确认，不能和别的开关一样一拨就存
+        self.devmode_row.connect("notify::active", self.on_developer_mode)
+        dev_group.add(self.devmode_row)
+        self.devlog_row = Adw.ActionRow(title="打字记录")
+        self.devlog_export = Gtk.Button(label="导出…", valign=Gtk.Align.CENTER)
+        self.devlog_export.connect("clicked", self.on_devlog_export)
+        self.devlog_row.add_suffix(self.devlog_export)
+        self.devlog_clear = Gtk.Button(label="清空", valign=Gtk.Align.CENTER)
+        self.devlog_clear.add_css_class("destructive-action")
+        self.devlog_clear.connect("clicked", self.on_devlog_clear)
+        self.devlog_row.add_suffix(self.devlog_clear)
+        dev_group.add(self.devlog_row)
+        page.add(dev_group)
+        self.refresh_devlog()
+        GLib.timeout_add_seconds(3, self.devlog_tick)
         return page
+
+    def devlog_tick(self):
+        if self.stack.get_visible_child_name() == "general":
+            self.refresh_devlog()
+        return True
+
+    def refresh_devlog(self):
+        """「打字记录」那一行：有多少条、多大；没有记录时导出和清空点不了。"""
+        count, size = devlog_summary()
+        on = self.values.get("DeveloperMode") == "True"
+        if count:
+            text = f"{count} 条，{devlog_size(size)}，在 {_home(DEVLOG_FILE)}"
+            if not on:
+                text += "（开发者模式关着，不再记新的）"
+        else:
+            text = "还没有记录" if on else "开发者模式关着，什么都不记"
+        self.devlog_row.set_subtitle(GLib.markup_escape_text(text))
+        self.devlog_export.set_sensitive(count > 0)
+        self.devlog_clear.set_sensitive(bool(devlog_files()))
+
+    def on_developer_mode(self, row, _param):
+        if self.quiet_switch:
+            return
+        if not row.get_active():
+            self.set_value("DeveloperMode", "False")
+            self.refresh_devlog()
+            return
+        if self.values.get("DeveloperMode") == "True":
+            return
+        # 先拨回去：点了「打开」才真的打开
+        self.set_developer_switch(False)
+        self.devmode_dialog = self.confirm("打开开发者模式？", DEVLOG_WARNING, "打开，开始记录",
+                                           self.developer_mode_confirmed)
+
+    def set_developer_switch(self, on):
+        self.quiet_switch = True
+        self.devmode_row.set_active(on)
+        self.quiet_switch = False
+
+    def developer_mode_confirmed(self):
+        self.set_developer_switch(True)
+        self.set_value("DeveloperMode", "True")
+        self.refresh_devlog()
+
+    def devlog_clear_now(self):
+        try:
+            clear_devlog()
+        except OSError as e:
+            self.toast(f"清空失败：{e}")
+        else:
+            self.toast("打字记录已清空")
+        self.refresh_devlog()
+
+    def on_devlog_clear(self, _button):
+        count, _size = devlog_summary()
+        clear = self.devlog_clear_now
+        dialog = AlertDialog(heading="清空打字记录？",
+                             body=f"已经记下的 {count} 条都会删掉，不能恢复。开关保持现在的位置。")
+        dialog.add_response("cancel", "取消")
+        dialog.add_response("clear", "清空")
+        dialog.set_response_appearance("clear", ResponseAppearance.DESTRUCTIVE)
+        dialog.connect("response", lambda _d, response: response == "clear" and clear())
+        dialog.present(self)
+        self.devlog_clear_dialog = dialog
+
+    def on_devlog_export(self, _button):
+        dialog = FileDialog(title="导出打字记录", initial_name=time.strftime("wowtype-devlog-%Y%m%d-%H%M%S.jsonl"))
+        downloads = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)
+        if downloads and os.path.isdir(downloads):
+            dialog.set_initial_folder(Gio.File.new_for_path(downloads))
+
+        def chosen(dialog, result):
+            try:
+                file = dialog.save_finish(result)
+            except GLib.Error:
+                return  # 取消
+            self.devlog_export_to(file.get_path())
+        dialog.save(self, None, chosen)
+
+    def devlog_export_to(self, path):
+        try:
+            count = export_devlog(path)
+        except OSError as e:
+            self.toast(f"导出失败：{e}")
+            return
+        self.toast(f"{count} 条打字记录已保存到 {_home(path)}（明文，别随手发给别人）")
 
     # ---------------- 词库（在「输入」页最上面）
 
@@ -6359,8 +6717,251 @@ class SettingsWindow(Adw.ApplicationWindow):
         auto_space.add_row(self.make_switch("AutoSpaceDigits", "汉字和数字之间", None))
         extras.add(auto_space)
         page.add(extras)
+        page.add(self.build_sync())
         self.show_scheme(self.values["InputScheme"])
         return page
+
+    # ---------------- 跨设备复制粘贴
+
+    def build_sync(self):
+        group = Adw.PreferencesGroup(title="跨设备复制粘贴")
+        group.set_header_suffix(self.info_button(
+            "一台电脑上复制的文字，在另一台装了 WowType 的电脑上直接粘贴：按 Ctrl+V，"
+            "或者打 v 再按空格，在「剪贴板」里选。只传文字（最多 16 KB），不传图片和文件。\n\n"
+            "没有账号，也不经过 WowType 的服务器。两台设备用 6 位配对码配一次对，之后的内容都在设备上加密，"
+            "只有配过对的设备解得开。\n\n"
+            "同一个局域网里设备之间直接传"
+            f"（防火墙要放行 {SYNC_PORT} 端口的 UDP 和 TCP）。"
+            "不在同一个局域网时，可以自己部署一个中转服务（Cloudflare Worker，免费套餐够用），"
+            "它只看得到密文。\n\n"
+            "注意：从密码管理器复制的密码也会被传过去，输入法分不出哪条是密码。",
+            [("怎么部署中转服务", SYNC_RELAY_GUIDE)]))
+        self.sync_switch = self.make_switch("ClipboardSync", "跨设备复制粘贴", None)
+        self.sync_switch.connect("notify::active", lambda *_a: self.refresh_sync())
+        group.add(self.sync_switch)
+
+        self.sync_pair_row = Adw.ActionRow(title="配对")
+        self.sync_host_button = Gtk.Button(label="显示配对码", valign=Gtk.Align.CENTER)
+        self.sync_host_button.connect("clicked", self.on_sync_host)
+        self.sync_pair_row.add_suffix(self.sync_host_button)
+        self.sync_unpair_button = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+                                             tooltip_text="取消配对（这台设备不再收发）")
+        self.sync_unpair_button.add_css_class("flat")
+        self.sync_unpair_button.connect("clicked", self.on_sync_unpair)
+        self.sync_pair_row.add_suffix(self.sync_unpair_button)
+        group.add(self.sync_pair_row)
+
+        self.sync_code_row = EntryRow(title="输入另一台设备上显示的配对码", show_apply_button=False)
+        self.sync_code_row.set_input_purpose(Gtk.InputPurpose.DIGITS)
+        self.sync_code_row.connect("entry-activated", self.on_sync_join)
+        self.sync_join_button = Gtk.Button(label="配对", valign=Gtk.Align.CENTER)
+        self.sync_join_button.connect("clicked", lambda _b: self.on_sync_join(self.sync_code_row))
+        self.sync_code_row.add_suffix(self.sync_join_button)
+        group.add(self.sync_code_row)
+
+        more = Adw.ExpanderRow(title="更多选项")
+        more.add_row(self.make_switch("ClipboardSyncLan", "同一个局域网里直接传", None))
+        self.sync_relay_row = EntryRow(title="中转服务地址（https://…，不用就留空）",
+                                       show_apply_button=False)
+        self.sync_relay_row.set_text(self.values["ClipboardSyncRelayUrl"])
+        self.sync_relay_row.connect("changed", lambda row: self.set_value(
+            "ClipboardSyncRelayUrl", row.get_text().strip()))
+        more.add_row(self.sync_relay_row)
+        self.sync_token_row = PasswordEntryRow(title="中转服务的访问口令")
+        self.sync_token_row.set_text(read_translate_key(SYNC_RELAY_KEY_FILE))
+        self.sync_token_row.connect("changed", self.on_sync_token_changed)
+        more.add_row(self.sync_token_row)
+        self.sync_ping_row = Adw.ActionRow(title="测试中转服务")
+        self.sync_ping_button = Gtk.Button(label="测试", valign=Gtk.Align.CENTER)
+        self.sync_ping_button.connect("clicked", self.on_sync_ping)
+        self.sync_ping_row.add_suffix(self.sync_ping_button)
+        more.add_row(self.sync_ping_row)
+        name = EntryRow(title=f"这台设备的名字（留空是 {os.uname().nodename}）", show_apply_button=False)
+        name.set_text(self.values["ClipboardSyncDeviceName"])
+        name.connect("changed", lambda row: self.set_value(
+            "ClipboardSyncDeviceName", row.get_text().strip()))
+        more.add_row(name)
+        more.add_row(self.make_switch("ClipboardSyncPaste", "收到的放进系统剪贴板",
+                                      "关掉以后只出现在 v + 空格的「剪贴板」里"))
+        group.add(more)
+        self.sync_more = more
+        self.sync_host = None       # 正在显示配对码时的 wowtype-sync 进程
+        self.sync_host_info = None  # 它打出来的（配对码, 另一台可以直接连的地址）
+        self.sync_busy = False      # 正在加入 / 测试
+        self.sync_token_source = 0
+        self.refresh_sync()
+        return group
+
+    def refresh_sync(self, note=None):
+        """照现在的状态改「配对」那一行。note：正在显示的配对码之类，盖过平常的说明。"""
+        if not hasattr(self, "sync_pair_row"):
+            return
+        tool = sync_tool()
+        paired, names = sync_devices()
+        hosting = self.sync_host is not None
+        if note:
+            text = note
+        elif not tool:
+            text = "这个安装包里没有配对工具（wowtype-sync），更新 WowType 以后再试"
+        elif paired and names:
+            text = "已经和 " + "、".join(names) + " 配对"
+        elif paired:
+            text = "已经配对"
+        else:
+            text = "还没有配对：在一台设备上显示配对码，在另一台上输入"
+        self.sync_pair_row.set_subtitle(GLib.markup_escape_text(text))
+        self.sync_host_button.set_label("取消" if hosting else "显示配对码")
+        self.sync_host_button.set_sensitive(bool(tool) and not self.sync_busy)
+        self.sync_unpair_button.set_visible(paired and not hosting)
+        self.sync_code_row.set_sensitive(bool(tool) and not hosting and not self.sync_busy)
+        self.sync_ping_button.set_sensitive(bool(tool) and not self.sync_busy)
+
+    def on_sync_token_changed(self, _row):
+        if self.sync_token_source:
+            GLib.source_remove(self.sync_token_source)
+        self.sync_token_source = GLib.timeout_add(400, self.save_sync_token)
+
+    def save_sync_token(self):
+        self.sync_token_source = 0
+        try:
+            write_translate_key(self.sync_token_row.get_text(), SYNC_RELAY_KEY_FILE)
+        except OSError as e:
+            self.toast(f"访问口令保存失败：{e.strerror}")
+        else:
+            # 插件每次重新配置时读口令文件
+            self.fcitx.reload()
+        return GLib.SOURCE_REMOVE
+
+    def sync_flush(self):
+        """跑 wowtype-sync 之前：没存的访问口令先存上（它从文件里读）。"""
+        if self.sync_token_source:
+            GLib.source_remove(self.sync_token_source)
+            self.save_sync_token()
+
+    def on_sync_host(self, _button):
+        """「显示配对码」：起 wowtype-sync pair-host，它先打一行配对码，配上了再打一行结果。"""
+        if self.sync_host is not None:
+            # 「取消」：结束进程，读输出的线程会收尾
+            self.sync_host.terminate()
+            return
+        self.sync_flush()
+        try:
+            process = subprocess.Popen(sync_command("pair-host", self.values), stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+        except OSError as e:
+            self.toast(f"配对工具起不来：{e.strerror}")
+            return
+        self.sync_host = process
+        self.refresh_sync("正在准备配对码…")
+        log("跨设备复制粘贴：开始配对（显示配对码）")
+
+        def work():
+            output = []
+            for line in process.stdout:
+                output.append(line)
+                word, _, rest = line.strip().partition(" ")
+                if word == "code":
+                    code = rest.split()[0]
+                    self.sync_host_info = (code, (rest.split() + [""] * 3)[2])
+                    GLib.idle_add(self.refresh_sync,
+                                  f"配对码 {code[:3]} {code[3:]}：在另一台设备的 WowType 设置里输入，5 分钟内有效")
+            process.wait()
+            GLib.idle_add(self.sync_host_done, process, "".join(output))
+        threading.Thread(target=work, daemon=True).start()
+
+    def sync_host_done(self, process, output):
+        if self.sync_host is process:
+            self.sync_host = None
+            self.sync_host_info = None
+        ok, text = sync_result(output)
+        if ok:
+            log("跨设备复制粘贴：配对成功")
+            self.toast(f"已经和 {text} 配对")
+            self.fcitx.reload()
+        elif process.returncode is not None and process.returncode < 0:
+            log("跨设备复制粘贴：取消了配对")
+        else:
+            log(f"跨设备复制粘贴：没配上：{text}")
+            self.toast(text)
+        self.refresh_sync()
+
+    def sync_run(self, args, done):
+        """后台跑一条 wowtype-sync，跑完在主线程调 done(成没成, 说明)。"""
+        self.sync_flush()
+        self.sync_busy = True
+        self.refresh_sync()
+
+        def work():
+            try:
+                result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                                        timeout=90)
+                outcome = sync_result(result.stdout)
+            except subprocess.TimeoutExpired:
+                outcome = (False, "等太久了，没有结果")
+            except OSError as e:
+                outcome = (False, f"配对工具起不来：{e.strerror}")
+
+            def finish():
+                self.sync_busy = False
+                done(*outcome)
+                self.refresh_sync()
+            GLib.idle_add(finish)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_sync_join(self, row):
+        code = "".join(ch for ch in row.get_text() if not ch.isspace() and ch != "-")
+        if not (len(code) == 6 and code.isascii() and code.isdigit()):
+            self.toast("配对码是 6 位数字")
+            return
+        self.refresh_sync("正在找另一台设备…")
+
+        def done(ok, text):
+            if ok:
+                log("跨设备复制粘贴：配对成功（输入配对码）")
+                row.set_text("")
+                self.toast(f"已经和 {text} 配对")
+                self.fcitx.reload()
+            else:
+                log(f"跨设备复制粘贴：没配上：{text}")
+                self.toast(text)
+        self.sync_run(sync_command("pair-join", self.values, code), done)
+
+    def on_sync_unpair(self, _button):
+        dialog = AlertDialog(
+            heading="取消配对？",
+            body="这台设备不再收到别的设备复制的内容，也不再把这里复制的发出去。"
+                 "别的设备之间不受影响；以后想恢复，重新配一次对就行。")
+        dialog.add_response("cancel", "不取消")
+        dialog.add_response("unpair", "取消配对")
+        dialog.set_response_appearance("unpair", ResponseAppearance.DESTRUCTIVE)
+
+        def answered(_dialog, response):
+            if response != "unpair":
+                return
+
+            def done(ok, text):
+                if ok:
+                    log("跨设备复制粘贴：取消了配对")
+                    self.toast("已取消配对")
+                    self.fcitx.reload()
+                else:
+                    self.toast(text)
+            self.sync_run([sync_tool(), "unpair", "--state", SYNC_STATE_FILE], done)
+        dialog.connect("response", answered)
+        dialog.present(self)
+
+    def on_sync_ping(self, _button):
+        relay = self.sync_relay_row.get_text().strip()
+        if not relay:
+            self.toast("先填中转服务的地址")
+            return
+        self.sync_ping_row.set_subtitle("正在连接…")
+
+        def done(ok, text):
+            self.sync_ping_row.set_subtitle(GLib.markup_escape_text(
+                "连得上，访问口令也对" if ok else text))
+        self.sync_run([sync_tool(), "ping", "--relay", relay,
+                       "--relay-key-file", SYNC_RELAY_KEY_FILE], done)
 
     def show_scheme(self, scheme):
         """双拼、五笔各自的设置只在选了它时显示；双拼、五笔时 v 是字母键：计算器换成大写 V，
@@ -7155,7 +7756,7 @@ class SettingsWindow(Adw.ApplicationWindow):
     def build_local_translate(self):
         group = Adw.PreferencesGroup(title="离线翻译模型")
         group.set_header_suffix(self.info_button(
-            "腾讯混元的翻译模型 HY-MT。翻译时占 1.5 GB 左右内存，一会儿不用就自动释放。"
+            "腾讯混元的翻译模型 Hy-MT3。翻译时占 2 GB 左右内存，一会儿不用就自动释放。"
             "找不到 llama-server 时一起下载 llama.cpp 官方的（MIT 许可）。\n\n"
             + LOCAL_MODEL_TERMS, [("许可协议全文", LOCAL_MODEL_LICENSE)]))
         self.local_model_row = Adw.ActionRow(title="翻译模型")
@@ -7171,6 +7772,9 @@ class SettingsWindow(Adw.ApplicationWindow):
         group.add(self.local_model_row)
         self.local_cancel = None
         self.local_stage = "model"
+        # 新模型已经在了、上一代的还留着（上次升级到一半关了窗口）：补删，腾出 1 GB 多
+        if not self.values["TranslateLocalModel"] and (freed := remove_legacy_model()):
+            log(f"删掉上一代的本地翻译模型，空出 {human_size(freed)}")
 
         # 一般用不着的放进折叠项
         more = Adw.ExpanderRow(title="更多选项")
@@ -7200,11 +7804,13 @@ class SettingsWindow(Adw.ApplicationWindow):
         return os.path.isfile(local_model_path(self.values)) and bool(
             find_llama_server(self.values["TranslateLlamaServer"]))
 
-    def local_missing(self):
+    def local_missing(self, upgrade=False):
         """还差什么没下载：（要不要模型, 要不要 llama-server, 一共多少字节）。
 
-        llama-server 只在系统里没有、这台机器又有现成的官方包时才算。"""
-        want_model = not os.path.isfile(local_model_path(self.values))
+        llama-server 只在系统里没有、这台机器又有现成的官方包时才算。upgrade：还在用上一代模型时
+        把新模型也算进去（点「升级」时）。"""
+        want_model = not os.path.isfile(local_model_path(self.values)) or (
+            upgrade and bool(legacy_model_path(self.values)))
         asset = llama_asset()
         want_llama = bool(asset) and not find_llama_server(self.values["TranslateLlamaServer"])
         size = (LOCAL_MODEL_SIZE if want_model else 0) + (asset[1] if want_llama else 0)
@@ -7224,8 +7830,14 @@ class SettingsWindow(Adw.ApplicationWindow):
         server = find_llama_server(self.values["TranslateLlamaServer"])
         mine = downloaded_llama_server()
         want_model, want_llama, size = self.local_missing()
+        # 还在用上一代模型：能用，另给「升级」
+        legacy = bool(legacy_model_path(self.values))
         if downloading:
             pass  # 进度由下载线程更新
+        elif not want_model and server and legacy:
+            self.local_model_row.set_subtitle(GLib.markup_escape_text(
+                f"在用上一代的 {LEGACY_MODEL_NAME}（{human_size(os.path.getsize(path))}），"
+                f"可以升级到 Hy-MT3（{human_size(LOCAL_MODEL_SIZE)}）"))
         elif not want_model and server:
             self.local_model_row.set_subtitle(GLib.markup_escape_text(
                 f"已下载（{human_size(os.path.getsize(path))}）"))
@@ -7236,8 +7848,9 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.local_model_row.set_subtitle("还差 llama.cpp，见「更多选项」")
         else:
             self.local_model_row.set_subtitle(GLib.markup_escape_text(f"要下载 {human_size(size)}"))
-        self.local_download.set_label("取消" if downloading else "下载")
-        self.local_download.set_visible(downloading or want_model or want_llama)
+        upgrade = legacy and not want_model and not want_llama
+        self.local_download.set_label("取消" if downloading else "升级" if upgrade else "下载")
+        self.local_download.set_visible(downloading or want_model or want_llama or legacy)
         self.local_delete.set_visible(
             not downloading and not self.values["TranslateLocalModel"]
             and (os.path.isfile(path) or bool(mine)))
@@ -7257,36 +7870,43 @@ class SettingsWindow(Adw.ApplicationWindow):
         if self.local_cancel is not None:
             self.local_cancel.set()
             return
+        # 模型能用、只差 llama-server 时先把它补上；都齐了、还在用上一代模型，点的就是「升级」
         want_model, want_llama, size = self.local_missing()
-        if not want_model or os.path.exists(local_model_path(self.values) + ".part"):
-            # 只差 llama-server，或者模型下到一半（开始下时已经同意过许可）：不用再确认，接着下（和 macOS 一样）
-            self.start_local_download()
+        upgrade = not want_model and not want_llama and bool(legacy_model_path(self.values))
+        if upgrade:
+            want_model, want_llama, size = self.local_missing(upgrade=True)
+        if not want_model or os.path.exists(local_model_dest(self.values) + ".part"):
+            # 只差 llama-server，或者模型下到一半（开始下时已经确认过）：不用再确认，接着下（和 macOS 一样）
+            self.start_local_download(upgrade)
             return
         extra = ("同时下载运行模型的程序 llama-server（llama.cpp 官方发布，MIT 许可）。"
                  if want_llama else "")
+        if upgrade:
+            extra = f"下好以后删掉上一代的 {LEGACY_MODEL_NAME}，下载期间照旧用它翻译。"
         dialog = AlertDialog(
-            heading="下载离线翻译模型？",
-            body=f"一共 {human_size(size)}，下载完会校验文件。{extra}\n\n"
-                 f"{LOCAL_MODEL_TERMS}\n\n点「同意并下载」表示你接受这份许可。")
+            heading="升级离线翻译模型？" if upgrade else "下载离线翻译模型？",
+            body=f"一共 {human_size(size)}，下载完会校验文件。{extra}\n\n{LOCAL_MODEL_TERMS}")
         dialog.add_response("cancel", "取消")
-        dialog.add_response("accept", "同意并下载")
+        dialog.add_response("accept", "升级" if upgrade else "下载")
         dialog.set_response_appearance("accept", ResponseAppearance.SUGGESTED)
 
         def answered(_dialog, response):
             if response == "accept":
-                self.start_local_download()
+                self.start_local_download(upgrade)
         dialog.connect("response", answered)
         dialog.present(self)
 
-    def start_local_download(self):
+    def start_local_download(self, upgrade=False):
         """把还差的都下了：模型，和系统里没有时的 llama-server。进度都显示在「翻译模型」那一行。
 
         模型下到现在用的位置：设置里写了 TranslateLocalModel 就下到那里，没写下到 models/（和 macOS 一样），
-        下完就能用，不会出现下好了却还显示缺模型。"""
-        dest = local_model_path(self.values)
-        want_model, want_llama, _size = self.local_missing()
+        下完就能用，不会出现下好了却还显示缺模型。upgrade：还在用上一代模型，把新的下到 models/，
+        校验过了再删旧的。"""
+        dest = local_model_dest(self.values)
+        want_model, want_llama, _size = self.local_missing(upgrade)
         if self.local_cancel is not None or not (want_model or want_llama):
             return
+        default_place = not self.values["TranslateLocalModel"]
         cancel = threading.Event()
         self.local_cancel = cancel
         self.local_model_row.set_subtitle("正在连接…")
@@ -7306,6 +7926,8 @@ class SettingsWindow(Adw.ApplicationWindow):
             try:
                 if want_model:
                     download_model(dest, progress=progress_of("模型"), cancelled=cancel.is_set)
+                    if default_place:
+                        remove_legacy_model()
                 if want_llama:
                     install_llama_server(progress=progress_of("运行程序"), cancelled=cancel.is_set)
             except DownloadCancelled:
@@ -7335,6 +7957,11 @@ class SettingsWindow(Adw.ApplicationWindow):
         try:
             if freed:
                 os.unlink(path)
+            # 升级下到一半的也一起删
+            part = local_model_dest(self.values) + ".part"
+            if os.path.isfile(part):
+                freed += os.path.getsize(part)
+                os.unlink(part)
         except OSError as e:
             self.toast(f"删不掉：{e.strerror}")
         else:
@@ -8012,6 +8639,8 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.page_row.set_value(int(DEFAULTS["PageSize"]))
             for key, row in self.switches.items():
                 row.set_active(DEFAULTS[key] == "True")
+            self.set_developer_switch(False)
+            self.refresh_devlog()
             self.scheme_checks[DEFAULTS["InputScheme"]].set_active(True)
             self.scheme_row.set_selected(0)
             self.shift_row.set_selected(0)
@@ -8179,7 +8808,7 @@ if __name__ == "__main__":
             print(f"已保存到 {export_diagnostics(os.path.abspath(target))}")
         sys.exit(0)
     if "--download-model" in sys.argv:
-        sys.exit(download_model_cli("--accept-license" in sys.argv))
+        sys.exit(download_model_cli())
     for flag in ("--install-voice-model", "--remove-voice-model"):
         if flag in sys.argv:
             at = sys.argv.index(flag)
@@ -8213,9 +8842,11 @@ if __name__ == "__main__":
         setup_self_test()
         lexicon_update_self_test()
         voice_model_self_test()
+        sync_self_test()
         lexicon_self_test()
         stale_copy_self_test()
         stats_self_test()
+        devlog_self_test()
         nnlm_self_test()
         nnlm_choice_self_test()
         # fcitx5 默认配置：左 Shift 是「临时切换输入法」

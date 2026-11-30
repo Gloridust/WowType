@@ -63,6 +63,13 @@ private:
 
 Clipboard *fakeClipboard = nullptr;
 
+/// 用系统装的 clipboard 插件（WOWTYPE_HARNESS_REAL_CLIPBOARD=1）。addon-test.sh 没给时传的是空串，
+/// 空串也算没给——以前只看有没有这个变量，假剪贴板那些用例一直没跑到。
+bool realClipboard() {
+    const char *value = std::getenv("WOWTYPE_HARNESS_REAL_CLIPBOARD");
+    return value && *value;
+}
+
 class FakeClipboardFactory final : public AddonFactory {
 public:
     AddonInstance *create(AddonManager * /*manager*/) override {
@@ -293,6 +300,40 @@ void runCases(Instance &instance) {
     type(ic.get(), "Hello<sp>");
     check(ic->committed == "Hello", "大写保留 Hello，实际 " + ic->committed);
 
+    // #271：fcitx5 的 KeyEvent::key() 会去掉 CapsLock，插件要从 rawKey/origKey 补回来。
+    // 没在打字时开着大写锁定按 A/P/I 直接交给应用，不进编辑区
+    fresh(ic.get());
+    {
+        std::string eaten;
+        for (const char c : {'A', 'P', 'I'}) {
+            KeyEvent press(ic.get(), Key(static_cast<KeySym>(c), KeyState::CapsLock), false);
+            if (ic->keyEvent(press)) {
+                eaten += c;
+            }
+            KeyEvent release(ic.get(), Key(static_cast<KeySym>(c), KeyState::CapsLock), true);
+            ic->keyEvent(release);
+        }
+        check(eaten.empty() && preedit(ic.get()).empty() && page(ic.get()).empty() && ic->committed.empty(),
+              "大写锁定下 API 直接交给应用，实际 编辑区「" + preedit(ic.get()) + "」上屏「" + ic->committed +
+                  "」被吃掉「" + eaten + "」");
+    }
+    // 大写锁定下标点也按英文半角交给应用（API_KEY）
+    fresh(ic.get());
+    {
+        std::string eaten;
+        for (const char c : {'_', ':', ',', '.'}) {
+            KeyEvent press(ic.get(), Key(static_cast<KeySym>(c), KeyState::CapsLock), false);
+            if (ic->keyEvent(press)) {
+                eaten += c;
+            }
+            KeyEvent release(ic.get(), Key(static_cast<KeySym>(c), KeyState::CapsLock), true);
+            ic->keyEvent(release);
+        }
+        check(eaten.empty() && preedit(ic.get()).empty() && page(ic.get()).empty() && ic->committed.empty(),
+              "大写锁定下标点直接交给应用，实际 编辑区「" + preedit(ic.get()) + "」上屏「" + ic->committed +
+                  "」被吃掉「" + eaten + "」");
+    }
+
     // 打全了的拼音正好是一个词：它排第一，不被高频补全（重点）、单字（看）换掉
     fresh(ic.get());
     type(ic.get(), "zhongdi<sp>");
@@ -434,6 +475,31 @@ void runCases(Instance &instance) {
                 std::string(Instance::version()).c_str());
 #endif
 
+    // #271：打字途中按 CapsLock 先把编辑区原样上屏，再交给应用；提示显示 EN，再按一次回到当前模式
+    fresh(ic.get());
+    type(ic.get(), "nihao");
+    {
+        const std::string modeBefore = instance.inputMethodLabel(ic.get());
+        check(!preedit(ic.get()).empty(), "CapsLock 前编辑区有拼音：" + preedit(ic.get()));
+        KeyEvent press(ic.get(), Key(FcitxKey_Caps_Lock), false);
+        const bool taken = ic->keyEvent(press);
+        check(!taken, "CapsLock 按下交给应用");
+        check(ic->committed == "nihao", "CapsLock 先把编辑区的 nihao 原样上屏，实际 " + ic->committed);
+        check(preedit(ic.get()).empty() && page(ic.get()).empty(),
+              "上屏后编辑区和候选清空，实际 " + preedit(ic.get()));
+        check(instance.inputMethodLabel(ic.get()) == "EN",
+              "CapsLock 开着提示 EN，实际 " + instance.inputMethodLabel(ic.get()));
+        KeyEvent release(ic.get(), Key(FcitxKey_Caps_Lock, KeyState::CapsLock), true);
+        ic->keyEvent(release);
+        KeyEvent off(ic.get(), Key(FcitxKey_Caps_Lock, KeyState::CapsLock), false);
+        const bool offTaken = ic->keyEvent(off);
+        check(!offTaken, "关闭 CapsLock 也交给应用");
+        KeyEvent offRelease(ic.get(), Key(FcitxKey_Caps_Lock), true);
+        ic->keyEvent(offRelease);
+        check(instance.inputMethodLabel(ic.get()) == modeBefore,
+              "关闭 CapsLock 后提示回到当前模式，实际 " + instance.inputMethodLabel(ic.get()));
+    }
+
     // 打字途中会话不管的键（小键盘的 + - * / .、F 键、Insert、不是 ASCII 的键……）都吃掉：
     // 交给应用的话，小键盘的 + 先到应用、上屏后成了「+你好」，F5 把网页刷新掉
     fresh(ic.get());
@@ -462,9 +528,10 @@ void runCases(Instance &instance) {
                   ic->passed.empty(),
               "吃掉以后编辑区和候选不动：" + preedit(ic.get()) + " 上屏「" + ic->committed + "」");
         // 修饰键、锁定键本身，松开的键，带 Ctrl / Alt / Super 的组合键照常交给应用
+        // （CapsLock 另有上屏和 EN 提示，前面单独测）
         std::string eaten;
         for (const KeySym sym : {FcitxKey_Control_L, FcitxKey_Alt_L, FcitxKey_Super_L,
-                                 FcitxKey_Caps_Lock, FcitxKey_Num_Lock, FcitxKey_ISO_Level3_Shift}) {
+                                 FcitxKey_Num_Lock, FcitxKey_ISO_Level3_Shift}) {
             KeyEvent press(ic.get(), Key(sym), false);
             if (ic->keyEvent(press)) {
                 eaten += Key(sym).toString() + " ";
@@ -1495,7 +1562,7 @@ void runCases(Instance &instance) {
           "常用语按文件顺序：" + join(page(ic.get())));
     type(ic.get(), "2");
     check(ic->committed == "我的邮箱" && page(ic.get()).empty(), "数字键选常用语：" + ic->committed);
-    if (std::getenv("WOWTYPE_HARNESS_REAL_CLIPBOARD")) {
+    if (realClipboard()) {
         // 系统装的 clipboard 插件（没有显示器，历史是空的）：只确认调用它不出错
         fresh(ic.get());
         type(ic.get(), "v<sp>1");
@@ -1698,6 +1765,50 @@ void runCases(Instance &instance) {
         check(ic->committed == "测子", "常用语点下一页后点第二个，实际 " + ic->committed);
     }
     fresh(ic.get());
+
+    // 开发者模式（默认关）：打开以后每次上屏在 devlog.jsonl 里记一行（打了什么、选了第几个），关掉就不记
+    {
+        const std::string devlog = std::string(std::getenv("XDG_DATA_HOME")) + "/wowtype/devlog.jsonl";
+        auto lines = [&devlog]() {
+            std::vector<std::string> out;
+            std::ifstream in(devlog);
+            for (std::string line; std::getline(in, line);) {
+                out.push_back(line);
+            }
+            return out;
+        };
+        auto has = [](const std::string &line, const std::string &part) {
+            return line.find(part) != std::string::npos;
+        };
+        type(ic.get(), "nihao<sp>");
+        check(lines().empty(), "开发者模式关着时什么都不记");
+        std::ofstream(configDir + "/wowtype.conf") << "DeveloperMode=True\n";
+        addon->reloadConfig();
+        fresh(ic.get());
+        type(ic.get(), "nihao<sp>");
+        const std::string committed = ic->committed;
+        auto got = lines();
+        check(got.size() == 1 && has(got[0], "\"e\":\"commit\"") && has(got[0], "\"input\":\"nihao\"") &&
+                  has(got[0], "\"text\":\"" + committed + "\"") && has(got[0], "\"pick\":1") &&
+                  has(got[0], "\"via\":\"space\"") && has(got[0], "\"cands\":[") &&
+                  has(got[0], "\"app\":\"wowtype-harness\""),
+              "开发者模式：上屏记一行（输入、上屏的字、选了第几个、怎么选的、候选、应用）：" +
+                  (got.empty() ? std::string("没有记录") : got[0]));
+        type(ic.get(), "<bs>");
+        got = lines();
+        check(got.size() == 2 && has(got[1], "\"e\":\"backspace\""), "开发者模式：上屏后紧接着退格记一行");
+        type(ic.get(), "ni<esc>");
+        got = lines();
+        check(got.size() == 3 && has(got[2], "\"e\":\"abandon\"") && has(got[2], "\"input\":\"ni\""),
+              "开发者模式：Esc 放弃记一行");
+        std::ofstream(configDir + "/wowtype.conf") << "DeveloperMode=False\n";
+        addon->reloadConfig();
+        fresh(ic.get());
+        type(ic.get(), "nihao<sp>");
+        check(lines().size() == 3, "开发者模式关掉以后不再记");
+        std::filesystem::remove(devlog);
+        fresh(ic.get());
+    }
 
     // 删掉文件再 reload：回到默认
     std::filesystem::remove(configDir + "/wowtype.conf");
@@ -1980,23 +2091,31 @@ void runCases(Instance &instance) {
         check(tapShift(FcitxKey_Shift_L) && label() == "中", "#253：左 Shift 双击也不切");
         settle();
         fresh(ic.get());
-        // 单按：先不切；接着打字时先切，这个字母照英文交给应用（和以前单按立刻切一样）
-        check(tapShift(FcitxKey_Shift_R) && label() == "中", "#253：单按先不切（等双击）");
+        // 单按：没在打字时松开就切（#310），接着打的字母照英文交给应用
+        check(tapShift(FcitxKey_Shift_R) && label() == "英", "#310：没在打字时单按马上切英文：" + label());
         type(ic.get(), "a");
         check(ic->passed == "a" && ic->committed.empty() && preedit(ic.get()).empty() && label() == "英",
               "#253：单按以后接着打字：先切英文，a 交给应用：" + ic->passed + " " + label());
         fresh(ic.get());
-        // 慢的第二下（过了间隔才按下）：第一下照切，第二下自己再等
+        // 慢的第二下（过了间隔才按下）：不算双击，第一下不撤，第二下松开再切回来
         tapShift(FcitxKey_Shift_R);
         settle();
         KeyEvent slowPress(ic.get(), Key(FcitxKey_Shift_R), false);
-        check(!ic->keyEvent(slowPress) && label() == "中", "#253：过了间隔才按第二下：第一下照切（回中文）");
+        check(!ic->keyEvent(slowPress) && label() == "中", "#253：过了间隔才按第二下：第一下不撤（还是中）");
         KeyEvent slowRelease(ic.get(), Key(FcitxKey_Shift_R, KeyState::Shift), true);
-        check(!ic->keyEvent(slowRelease) && label() == "中", "#253：第二下松开也交给应用，先不切");
-        // 等着的时候输入框重置（点了别处、换窗口）：那一下照切
+        check(!ic->keyEvent(slowRelease) && label() == "英", "#253：第二下松开也交给应用，马上切英文");
+        settle();
+        tapShift(FcitxKey_Shift_R);
+        settle();
+        check(label() == "中", "#253：再单按回中文：" + label());
+        // 打到一半单按先等着；等的时候输入框重置（点了别处、换窗口）：那一下照切
+        type(ic.get(), "ni");
+        tapShift(FcitxKey_Shift_R);
+        check(label() == "中", "#253：打到一半单按先等双击：" + label());
         ic->focusOut();
         ic->focusIn();
         check(label() == "英", "#253：等双击时输入框重置，照切英文：" + label());
+        fresh(ic.get());
         type(ic.get(), "b");
         check(ic->passed == "b" && label() == "英", "#253：重置后是英文：" + ic->passed);
         fresh(ic.get());
@@ -3142,16 +3261,18 @@ void runTranslateCase(Instance &instance, std::function<void()> done) {
     auto label = [c](HarnessInputContext *ic) { return c->instance.inputMethodLabel(ic); };
     auto waitedFrom = std::make_shared<uint64_t>(0);
     auto tappedLabel = std::make_shared<std::string>();
-    s.push_back({"#253：单按 Shift 先不切，0.35 秒后定时器里切英文",
-                 [addon, reset, label, tappedLabel](HarnessInputContext *ic) {
+    // 下一步要连按的，这一步的检查先等过双击间隔，免得两步的单按连成一次双击
+    s.push_back({"#310：没在打字时单按 Shift 马上切英文",
+                 [addon, reset, label, tappedLabel, waitedFrom](HarnessInputContext *ic) {
                      ::unsetenv("WOWTYPE_SHIFT_DOUBLE_TAP");
                      addon->reloadConfig();
                      reset(ic);
                      tapKey(ic, FcitxKey_Shift_R);
                      *tappedLabel = label(ic);
+                     *waitedFrom = now(CLOCK_MONOTONIC);
                  },
-                 [label, tappedLabel](HarnessInputContext *ic) {
-                     return *tappedLabel == "中" && label(ic) == "英";
+                 [label, tappedLabel, waitedFrom](HarnessInputContext *ic) {
+                     return *tappedLabel == "英" && label(ic) == "英" && now(CLOCK_MONOTONIC) - *waitedFrom > 450000;
                  }});
     s.push_back({"#253：双击 Shift 过了间隔也不切",
                  [waitedFrom](HarnessInputContext *ic) {
@@ -3162,9 +3283,27 @@ void runTranslateCase(Instance &instance, std::function<void()> done) {
                  [label, waitedFrom](HarnessInputContext *ic) {
                      return now(CLOCK_MONOTONIC) - *waitedFrom > 700000 && label(ic) == "英";
                  }});
-    s.push_back({"#253：再单按一下，定时器里切回中文",
+    s.push_back({"#253：再单按一下，马上切回中文",
                  [](HarnessInputContext *ic) { tapKey(ic, FcitxKey_Shift_R); },
                  [label](HarnessInputContext *ic) { return label(ic) == "中"; }});
+    s.push_back({"#253：打到一半单按先等，0.35 秒后定时器里切英文、字母原样上屏",
+                 [reset, label, tappedLabel](HarnessInputContext *ic) {
+                     reset(ic);
+                     type(ic, "ni");
+                     tapKey(ic, FcitxKey_Shift_R);
+                     *tappedLabel = label(ic);
+                 },
+                 [label, tappedLabel](HarnessInputContext *ic) {
+                     return *tappedLabel == "中" && label(ic) == "英" && ic->committed == "ni";
+                 }});
+    s.push_back({"#253：单按回中文（等过双击间隔再接着测）",
+                 [waitedFrom](HarnessInputContext *ic) {
+                     tapKey(ic, FcitxKey_Shift_R);
+                     *waitedFrom = now(CLOCK_MONOTONIC);
+                 },
+                 [label, waitedFrom](HarnessInputContext *ic) {
+                     return label(ic) == "中" && now(CLOCK_MONOTONIC) - *waitedFrom > 450000;
+                 }});
     // #191：互译只翻一句（TranslateOneShot）。双击判断开着（上面 #253 的几步打开的），单按要等定时器切
     auto oneShotConfig = [c, addon, url](bool on) {
         std::ofstream(c->configFile) << "Translate=True\nTranslateBaseUrl=" << url
@@ -3179,8 +3318,8 @@ void runTranslateCase(Instance &instance, std::function<void()> done) {
                      tapKey(ic, FcitxKey_Shift_R);
                      *tappedLabel = label(ic);
                      tapKey(ic, FcitxKey_Shift_R);
-                     check(*tappedLabel == "中" && label(ic) == "译",
-                           "#191：第一下先等着，第二下进「译」：" + *tappedLabel + " " + label(ic));
+                     check(*tappedLabel == "英" && label(ic) == "译",
+                           "#191：第一下马上切，第二下撤回再进「译」：" + *tappedLabel + " " + label(ic));
                      type(ic, "zhongguo<sp>");
                  },
                  [label](HarnessInputContext *ic) {
@@ -3197,11 +3336,14 @@ void runTranslateCase(Instance &instance, std::function<void()> done) {
                             inlineText(ic).empty();
                  }});
     s.push_back({"#191：单次互译开着，单按 Shift 只切中英（先到英文）",
-                 [reset](HarnessInputContext *ic) {
+                 [reset, waitedFrom](HarnessInputContext *ic) {
                      reset(ic);
                      tapKey(ic, FcitxKey_Shift_R);
+                     *waitedFrom = now(CLOCK_MONOTONIC);
                  },
-                 [label](HarnessInputContext *ic) { return label(ic) == "英"; }});
+                 [label, waitedFrom](HarnessInputContext *ic) {
+                     return label(ic) == "英" && now(CLOCK_MONOTONIC) - *waitedFrom > 450000;
+                 }});
     s.push_back({"#191：英文里双击进「译」，等译文出来",
                  [label](HarnessInputContext *ic) {
                      tapKey(ic, FcitxKey_Shift_R);
@@ -3458,6 +3600,150 @@ void runVoiceCase(Instance &instance, std::function<void()> done) {
             c->ic.reset();
             done();
             // 定时器自己的回调里不能删定时器，交给下一轮事件循环
+            dispatcher->schedule([c]() { delete c; });
+            return true;
+        });
+}
+
+/// 跨设备复制粘贴：这里的输入法是一台设备，addon-test.sh 用 `wowtype-sync listen` 起了另一台
+/// （同一组，收到什么写进 WOWTYPE_HARNESS_SYNC_PEER_OUT），第三台用 `wowtype-sync send` 往这边送。
+/// 每格 0.1 秒，靠事件循环里的定时器推进（输入法每秒采一次剪贴板）。
+struct SyncCase {
+    Instance &instance;
+    std::unique_ptr<HarnessInputContext> ic;
+    std::unique_ptr<EventSourceTime> timer;
+    std::string peerOut;
+    std::string sendCommand;
+    int stage = 0;
+    int ticks = 0;
+};
+
+std::string readFile(const std::string &path) {
+    std::ifstream in(path);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void runSyncCase(Instance &instance, std::function<void()> done) {
+    const char *peerOut = std::getenv("WOWTYPE_HARNESS_SYNC_PEER_OUT");
+    const char *sendCommand = std::getenv("WOWTYPE_HARNESS_SYNC_SEND");
+    if (!peerOut || !*peerOut || !sendCommand || !*sendCommand || !fakeClipboard) {
+        std::printf("skip 跨设备复制粘贴（addon-test.sh 没起另一台设备：out=%d send=%d 假剪贴板=%d）\n",
+                    peerOut && *peerOut, sendCommand && *sendCommand, fakeClipboard != nullptr);
+        done();
+        return;
+    }
+    auto *c = new SyncCase{instance, std::make_unique<HarnessInputContext>(instance.inputContextManager()),
+                           {}, peerOut, sendCommand};
+    const std::string confDir = std::string(std::getenv("XDG_CONFIG_HOME")) + "/fcitx5/conf";
+    std::filesystem::create_directories(confDir);
+    auto *addon = instance.addonManager().addon("wowtype");
+    // 打开同步以前剪贴板里就有东西：不该发出去
+    setClipboard("打开同步以前就在剪贴板里的");
+    // 收到的不往系统剪贴板放（测试里没有、也不该碰真的剪贴板）
+    std::ofstream(confDir + "/wowtype.conf") << "ClipboardSync=True\nClipboardSyncPaste=False\n";
+    addon->reloadConfig();
+    c->ic->focusIn();
+    instance.setCurrentInputMethod(c->ic.get(), "wowtype", true);
+    c->timer = instance.eventLoop().addTimeEvent(
+        CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + 100000, 0,
+        [c, done, addon, confDir](EventSourceTime *source, uint64_t) {
+            ++c->ticks;
+            const std::string received = readFile(c->peerOut);
+            bool finished = false;
+            switch (c->stage) {
+            case 0:
+                // 等两边互相发现、输入法采到基准（每秒采一次）
+                if (c->ticks >= 30) {
+                    check(received.find("recv ") == std::string::npos,
+                          "跨设备：打开同步时剪贴板里原有的不发：" + received);
+                    setClipboard("从这台复制的\n第二行");
+                    c->stage = 1;
+                    c->ticks = 0;
+                }
+                break;
+            case 1:
+                if (received.find("从这台复制的\\n第二行") != std::string::npos || c->ticks > 150) {
+                    check(received.find("\t从这台复制的\\n第二行\n") != std::string::npos,
+                          "跨设备：这台复制的到了另一台：" + received);
+                    check(received.find("原有的") == std::string::npos, "跨设备：原有的一直没发");
+                    check(std::system(c->sendCommand.c_str()) == 0, "跨设备：第三台送得进来");
+                    c->stage = 2;
+                    c->ticks = 0;
+                }
+                break;
+            case 2: {
+                // 另一台复制的：在工具栏的「剪贴板」里（没开剪贴板历史，所以只有收到的这一条）
+                fresh(c->ic.get());
+                type(c->ic.get(), "v<sp>1");
+                const auto items = page(c->ic.get());
+                if (!items.empty() || c->ticks > 150) {
+                    check(items.size() == 1 && items[0] == "第三台复制的\u23CE换行",
+                          "跨设备：别的设备复制的出现在剪贴板里：" + join(items));
+                    type(c->ic.get(), "<cr>");
+                    check(c->ic->committed == "第三台复制的\n换行",
+                          "跨设备：选它上屏，换行原样：" + c->ic->committed);
+                    // 收到的被放进系统剪贴板、又当成本机复制的采回来：不往回发
+                    setClipboard("第三台复制的\n换行");
+                    c->stage = 3;
+                    c->ticks = 0;
+                } else {
+                    type(c->ic.get(), "<esc>");
+                }
+                break;
+            }
+            case 3:
+                if (c->ticks >= 25) {
+                    check(received.find("第三台复制的") == std::string::npos,
+                          "跨设备：别的设备传来的不往回发：" + received);
+                    // 关掉以后复制的不发
+                    std::ofstream(confDir + "/wowtype.conf") << "";
+                    addon->reloadConfig();
+                    setClipboard("关掉以后复制的");
+                    c->stage = 4;
+                    c->ticks = 0;
+                }
+                break;
+            case 4:
+                if (c->ticks >= 25) {
+                    check(received.find("关掉以后复制的") == std::string::npos,
+                          "跨设备：关掉以后不发：" + received);
+                    fresh(c->ic.get());
+                    type(c->ic.get(), "v<sp>1");
+                    check(page(c->ic.get()).empty(), "跨设备：关掉以后收到的也清掉：" + join(page(c->ic.get())));
+                    type(c->ic.get(), "<esc>");
+                    // 刚开机、还没复制过东西（剪贴板是空的）时打开：之后第一次复制的要发得出去
+                    setClipboard("");
+                    std::ofstream(confDir + "/wowtype.conf") << "ClipboardSync=True\nClipboardSyncPaste=False\n";
+                    addon->reloadConfig();
+                    c->stage = 5;
+                    c->ticks = 0;
+                }
+                break;
+            case 5:
+                if (c->ticks >= 30) {
+                    setClipboard("开机后第一次复制的");
+                    c->stage = 6;
+                    c->ticks = 0;
+                }
+                break;
+            default:
+                if (received.find("开机后第一次复制的") != std::string::npos || c->ticks > 150) {
+                    check(received.find("\t开机后第一次复制的\n") != std::string::npos,
+                          "跨设备：剪贴板原来是空的，第一次复制的也发：" + received);
+                    std::ofstream(confDir + "/wowtype.conf") << "";
+                    addon->reloadConfig();
+                    finished = true;
+                }
+                break;
+            }
+            if (!finished) {
+                source->setNextInterval(100000);
+                source->setOneShot();
+                return true;
+            }
+            setClipboard("");
+            c->ic.reset();
+            done();
             dispatcher->schedule([c]() { delete c; });
             return true;
         });
@@ -4233,7 +4519,7 @@ int main(int argc, char **argv) {
     FakeClipboardFactory clipboardFactory;
     StaticAddonRegistry registry{{"clipboard", &clipboardFactory}};
     instance.addonManager().registerDefaultLoader(
-        std::getenv("WOWTYPE_HARNESS_REAL_CLIPBOARD") ? nullptr : &registry);
+        realClipboard() ? nullptr : &registry);
     EventDispatcher mainDispatcher;
     mainDispatcher.attach(&instance.eventLoop());
     dispatcher = &mainDispatcher;
@@ -4248,8 +4534,10 @@ int main(int argc, char **argv) {
             runGridOverlayCase(instance, [&instance]() {
                 runVoiceCase(instance, [&instance]() {
                     runVoiceCancelCases(instance, [&instance]() {
+                    runSyncCase(instance, [&instance]() {
                         std::printf(failures ? "KEY HARNESS FAILED (%d)\n" : "KEY HARNESS OK\n", failures);
                         instance.exit();
+                    });
                     });
                 });
             });

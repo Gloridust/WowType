@@ -37,6 +37,7 @@
 #include "app_update.h"
 #include "config.h"
 #include "custom_words.h"
+#include "json.h"
 #include "look.h"
 #include "stats_view.h"
 #include "translate_engine.h"
@@ -47,6 +48,11 @@
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using namespace wowtype;
+
+// 跨设备复制粘贴的后台进程（wowtype-settings.exe --sync-agent），定义在文件后面
+void setSyncAgent(bool enabled);
+void closeSyncAgent();
+int runSyncAgent(HINSTANCE instance);
 
 namespace {
 
@@ -94,15 +100,40 @@ constexpr int kIdCustomUrl = 125;
 constexpr int kIdCustomModel = 126;
 constexpr int kIdCustomTest = 127;
 constexpr UINT_PTR kTimerTranslateTest = 1;
+// 跨设备复制粘贴（docs/SYNC.md）
+constexpr int kIdSyncHost = 128;
+constexpr int kIdSyncCode = 129;
+constexpr int kIdSyncJoin = 130;
+constexpr int kIdSyncUnpair = 131;
+constexpr int kIdSyncToken = 132;
+constexpr int kIdSyncPing = 133;
+constexpr int kIdDevlogExport = 134;
+constexpr int kIdDevlogClear = 135;
+/// 勾上「开发者模式」时问一句（三端一样，Linux 是 DEVLOG_WARNING）。
+constexpr wchar_t kDeveloperWarning[] =
+    L"打开以后，WowType 会把你打的字明文记在这台电脑上：每次上屏的拼音、光标前的几个字、当时的候选、"
+    L"选了第几个，还有在哪个应用里打的。\n\n"
+    L"密码框里的不记；但终端里的密码提示这类没有标成密码框的地方，在中文模式下打的密码会被记下来。\n\n"
+    L"记录只存在本机（数据目录的 devlog.jsonl），不上传，「复制诊断信息」也不带它。调试完请关掉，并清空记录。\n\n"
+    L"点「确定」以后再点「保存」才开始记。";
+constexpr UINT_PTR kTimerSyncPair = 2;
+constexpr UINT kMessageSyncPing = WM_APP + 7;
+constexpr wchar_t kSyncAgentClass[] = L"WowTypeSyncAgent";
+constexpr wchar_t kSyncRunValue[] = L"WowTypeSync";
+constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr ULONGLONG kTranslateTestTimeoutMs = 45000;
 constexpr UINT kMessageProgress = WM_APP + 3;
 
-// 本地翻译模型（腾讯混元 HY-MT 1.5 1.8B，GGUF）和 llama.cpp 的 Windows 包：和 Linux 设置界面（settings/wowtype-config 的
-// LOCAL_MODEL_*、LLAMA_BUILD）、macOS 的 LocalModel.swift 同一个模型、同一个 llama.cpp 构建（windows/test.sh 核对）
-constexpr char kLocalModelFile[] = "HY-MT1.5-1.8B-Q4_K_M.gguf";
+// 本地翻译模型（腾讯混元 Hy-MT3 1.8B，GGUF，Apache-2.0）和 llama.cpp 的 Windows 包：和 Linux 设置界面
+// （settings/wowtype-config 的 LOCAL_MODEL_*、LLAMA_BUILD）、macOS 的 LocalModel.swift 同一个模型、同一个
+// llama.cpp 构建（windows/test.sh 核对）
+constexpr char kLocalModelFile[] = "Hy-MT3-1.8B-Q4_K_M.gguf";
 constexpr wchar_t kLocalModelUrl[] =
-    L"https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF/resolve/main/HY-MT1.5-1.8B-Q4_K_M.gguf";
-constexpr char kLocalModelSha256[] = "4383ac0c3c8e476de98ff979c2a3f069f8c4fb385e7860cf2d28da896cc477c7";
+    L"https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf";
+constexpr char kLocalModelSha256[] = "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942";
+// 上一代的默认模型（HY-MT 1.5 1.8B）：升级前下载过的照旧能用（核心 llama::LEGACY_MODEL_FILE 认它），
+// 再点下载会下新的，下好以后删掉它（和 Linux 设置的 LEGACY_MODEL_FILE 一样）
+constexpr wchar_t kLegacyModelFile[] = L"HY-MT1.5-1.8B-Q4_K_M.gguf";
 constexpr char kLlamaBuild[] = "b12110";
 #if defined(_M_ARM64)
 constexpr wchar_t kLlamaUrl[] = L"https://github.com/ggml-org/llama.cpp/releases/download/b12110/llama-b12110-bin-win-cpu-arm64.zip";
@@ -139,11 +170,15 @@ const std::vector<Page> &pages() {
         {L"候选", {"CandidateLayout", "PageSize", "CandidateFontSize", "ArrowKeys", "PageKeysMinusEqual",
                    "PageKeysBracket", "PageKeysCommaPeriod", "PageKeysTab", "SelectKeys", "PickChar", "Association"}},
         {L"输入", {"TypoCorrection", "RareExtChars", "InlineSpaceSeparator", "DateTime", "Calculator", "AutoSpace", "AutoSpaceLetters",
-                   "AutoSpaceDigits", "EmojiSuggest"}},
+                   "AutoSpaceDigits", "EmojiSuggest",
+                   // 开发者模式排在最后：勾上要先确认，下面是导出、清空打字记录的两个按钮（docs/DEVLOG.md）
+                   "DeveloperMode"}},
         {L"模糊音", {"Fuzzy", "FuzzyZh", "FuzzyCh", "FuzzySh", "FuzzyNL", "FuzzyFH", "FuzzyRL", "FuzzyAn", "FuzzyEn",
                      "FuzzyIn", "FuzzyIan", "FuzzyUan", "FuzzyUn", "FuzzyAnAi", "FuzzyHuangWang", "FuzzyUnIong",
                      "FuzzyEngOng"}},
         {L"标点与表情", {"AutoPairPunct", "EmojiKey", "Toolbar", "ClipboardHistory"}},
+        // 配对、访问口令、测试中转服务在这一页下面（refreshSync）
+        {L"跨设备", {"ClipboardSync", "ClipboardSyncLan", "ClipboardSyncRelayUrl", "ClipboardSyncDeviceName"}},
         {L"语音", {"Voice", "VoiceKey", "VoiceSilenceTimeout", "VoiceCopy"}},
         // TranslateLocal、TranslateBaseUrl、TranslateModel 不单独列：「翻译引擎」下拉框和它下面的框写它们
         // （translate::EngineChoice，和 Linux、macOS 一样）。本地模型的三项只在选了本地翻译时出现（isLocalTranslateKey）
@@ -169,6 +204,7 @@ const std::map<std::string, std::wstring> &labels() {
         {"Traditional", L"输出繁体字"},
         {"Lexicon", L"词库文件（留空用自带的）"},
         {"TypingStats", L"打字统计（只在本机记计数，不记内容）"},
+        {"DeveloperMode", L"开发者模式（把打的字、候选和选了第几个明文记在本机，调试用）"},
         // 主题、强调色两个下拉框排在同一行（layout），强调色那一行不另写名字
         {"SettingsTheme", L"设置窗口的主题、强调色"},
         {"CandidateLayout", L"候选排列"},
@@ -213,6 +249,10 @@ const std::map<std::string, std::wstring> &labels() {
         {"EmojiKey", L"表情面板快捷键"},
         {"Toolbar", L"v + 空格打开工具栏"},
         {"ClipboardHistory", L"记剪贴板历史（只在内存里）"},
+        {"ClipboardSync", L"跨设备复制粘贴（一台电脑上复制，另一台上直接粘贴）"},
+        {"ClipboardSyncLan", L"同一个局域网里直接传"},
+        {"ClipboardSyncRelayUrl", L"中转服务地址（https://…，不用就留空）"},
+        {"ClipboardSyncDeviceName", L"这台设备的名字（留空用电脑名）"},
         {"Voice", L"语音输入"},
         {"VoiceKey", L"语音键（Alt_R、Control_R、F8……）"},
         {"VoiceSilenceTimeout", widen(kVoiceSilenceTitle)},
@@ -277,6 +317,18 @@ std::wstring installDir() {
     std::wstring path(buffer, n);
     const auto slash = path.find_last_of(L"\\/");
     return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+}
+
+/// 新模型（models\ 下的 kLocalModelFile）在了就删掉旁边上一代的，连同它没下完的半截。llama-server 还开着
+/// 旧模型时删不掉：核心下一次用新模型起 llama-server 前会补删（LocalConfig::remove_legacy_model）。
+void removeLegacyModel(const std::wstring &dir) {
+    const std::wstring models = dir + L"\\models\\";
+    if (GetFileAttributesW((models + widen(kLocalModelFile)).c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    for (const wchar_t *suffix : {L"", L".download", L".download.part"}) {
+        DeleteFileW((models + kLegacyModelFile + suffix).c_str());
+    }
 }
 
 std::wstring dataDir() {
@@ -500,6 +552,8 @@ private:
     int statsPage() const { return static_cast<int>(pages().size()) + 1; }
     void refreshStats();
     void clearStats();
+    void exportDevlog();
+    void clearDevlog();
     void copyDiagnostics();
     // 自定义词页
     void loadWords();
@@ -525,6 +579,16 @@ private:
     bool updateAfterCheck_ = false;
     std::optional<update::Release> release_;
     int pageNamed(const wchar_t *title) const;
+    // 跨设备复制粘贴
+    void refreshSync(const wchar_t *note = nullptr);
+    bool saveSyncToken();
+    bool startSyncPairing(bool host);
+    void hostSyncPairing();
+    void joinSyncPairing();
+    void pollSyncPairing();
+    void stopSyncPairing();
+    void unpairSync();
+    void pingSyncRelay();
     HWND child(const wchar_t *cls, const wchar_t *text, DWORD style, int id);
 
     HINSTANCE instance_ = nullptr;
@@ -567,6 +631,9 @@ private:
     HWND removeWord_ = nullptr;
     HWND importWords_ = nullptr;
     HWND nnlm_ = nullptr;
+    /// 开发者模式的打字记录（数据目录的 devlog.jsonl）：导出、清空
+    HWND devlogExport_ = nullptr;
+    HWND devlogClear_ = nullptr;
     HWND statsText_ = nullptr;
     HWND statsChart_ = nullptr;
     HWND statsRefresh_ = nullptr;
@@ -575,6 +642,21 @@ private:
     HWND voiceModel_ = nullptr;
     HWND voiceDownload_ = nullptr;
     HWND localModel_ = nullptr;
+    // 跨设备复制粘贴：配对的状态、显示配对码、输入配对码、取消配对、中转服务的访问口令、测试
+    HWND syncStatus_ = nullptr;
+    HWND syncHost_ = nullptr;
+    HWND syncCodeLabel_ = nullptr;
+    HWND syncCode_ = nullptr;
+    HWND syncJoin_ = nullptr;
+    HWND syncUnpair_ = nullptr;
+    HWND syncTokenLabel_ = nullptr;
+    HWND syncToken_ = nullptr;
+    HWND syncPing_ = nullptr;
+    /// 正在走的配对（主持或者加入）；没有是空
+    WowtypeSyncPairing *syncPairing_ = nullptr;
+    bool syncHosting_ = false;
+    bool syncPinging_ = false;
+    std::string syncTokenLoaded_;
     HWND updateCheck_ = nullptr;
     HWND updateInstall_ = nullptr;
     bool downloading_ = false;
@@ -765,8 +847,19 @@ void SettingsWindow::build() {
                          kIdDiagnostics);
     voiceDownload_ = child(L"BUTTON", L"下载语音模型（约 100 MB，从微信输入法的服务器）…", BS_PUSHBUTTON | WS_TABSTOP,
                            kIdVoiceDownload);
-    localModel_ = child(L"BUTTON", L"下载本地翻译模型（1.13 GB）和 llama-server…", BS_PUSHBUTTON | WS_TABSTOP, kIdLocalModel);
+    localModel_ = child(L"BUTTON", L"下载本地翻译模型（1.35 GB）和 llama-server…", BS_PUSHBUTTON | WS_TABSTOP, kIdLocalModel);
+    syncStatus_ = child(L"STATIC", L"", SS_LEFT, 0);
+    syncHost_ = child(L"BUTTON", L"显示配对码（在另一台设备上输入）", BS_PUSHBUTTON | WS_TABSTOP, kIdSyncHost);
+    syncCodeLabel_ = child(L"STATIC", L"另一台设备上显示的配对码", SS_LEFT, 0);
+    syncCode_ = child(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, kIdSyncCode);
+    syncJoin_ = child(L"BUTTON", L"配对", BS_PUSHBUTTON | WS_TABSTOP, kIdSyncJoin);
+    syncUnpair_ = child(L"BUTTON", L"取消配对", BS_PUSHBUTTON | WS_TABSTOP, kIdSyncUnpair);
+    syncTokenLabel_ = child(L"STATIC", L"中转服务的访问口令", SS_LEFT, 0);
+    syncToken_ = child(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP, kIdSyncToken);
+    syncPing_ = child(L"BUTTON", L"测试中转服务", BS_PUSHBUTTON | WS_TABSTOP, kIdSyncPing);
     nnlm_ = child(L"BUTTON", L"导入整句增强模型（微信输入法的 nlrgpt2_nnlm.bin）…", BS_PUSHBUTTON | WS_TABSTOP, kIdNnlm);
+    devlogExport_ = child(L"BUTTON", L"导出打字记录（开发者模式记的，明文）…", BS_PUSHBUTTON | WS_TABSTOP, kIdDevlogExport);
+    devlogClear_ = child(L"BUTTON", L"清空打字记录", BS_PUSHBUTTON | WS_TABSTOP, kIdDevlogClear);
     voiceModel_ = child(L"BUTTON", L"导入语音模型（含 .xnet 和 dict.decoder.utf8.txt 的文件夹）…",
                         BS_PUSHBUTTON | WS_TABSTOP, kIdVoiceModel);
     dataDirButton_ = child(L"BUTTON", L"打开数据目录", BS_PUSHBUTTON | WS_VISIBLE | WS_TABSTOP, kIdDataDir);
@@ -877,12 +970,35 @@ void SettingsWindow::layout() {
     // 输入页、语音页最后各有一个导入模型的按钮
     using ButtonOnPage = std::pair<HWND, const wchar_t *>;
     for (const auto &[button, title] :
-         {ButtonOnPage{nnlm_, L"输入"}, ButtonOnPage{voiceDownload_, L"语音"}, ButtonOnPage{voiceModel_, L"语音"},
+         {ButtonOnPage{nnlm_, L"输入"}, ButtonOnPage{devlogExport_, L"输入"}, ButtonOnPage{devlogClear_, L"输入"},
+          ButtonOnPage{voiceDownload_, L"语音"}, ButtonOnPage{voiceModel_, L"语音"},
           ButtonOnPage{updateCheck_, L"常规"}, ButtonOnPage{updateInstall_, L"常规"}, ButtonOnPage{diagnostics_, L"常规"}}) {
         const auto page = static_cast<std::size_t>(pageNamed(title));
         MoveWindow(button, margin * 2, y[page] + scale(6), width - margin * 4, scale(28), FALSE);
         y[page] += rowHeight + scale(6);
         bottom = std::max(bottom, y[page]);
+    }
+    // 「跨设备」页：开关这些下面是配对的状态和按钮，再下面是中转服务的访问口令
+    {
+        const auto page = static_cast<std::size_t>(pageNamed(L"跨设备"));
+        const int full = width - margin * 4;
+        const int labelWidth = scale(250);
+        int at = y[page] + scale(6);
+        MoveWindow(syncStatus_, margin * 2, at, full, scale(40), FALSE);
+        at += scale(44);
+        MoveWindow(syncHost_, margin * 2, at, scale(280), scale(28), FALSE);
+        MoveWindow(syncUnpair_, margin * 2 + scale(290), at, scale(110), scale(28), FALSE);
+        at += rowHeight + scale(6);
+        MoveWindow(syncCodeLabel_, margin * 2, at + scale(4), labelWidth, scale(22), FALSE);
+        MoveWindow(syncCode_, margin * 2 + scale(260), at, scale(110), scale(24), FALSE);
+        MoveWindow(syncJoin_, margin * 2 + scale(380), at - scale(1), scale(80), scale(26), FALSE);
+        at += rowHeight + scale(6);
+        MoveWindow(syncTokenLabel_, margin * 2, at + scale(4), labelWidth, scale(22), FALSE);
+        MoveWindow(syncToken_, margin * 2 + scale(260), at, full - scale(260) - scale(140), scale(24), FALSE);
+        MoveWindow(syncPing_, margin * 2 + full - scale(130), at - scale(1), scale(130), scale(26), FALSE);
+        at += rowHeight;
+        y[page] = at;
+        bottom = std::max(bottom, at);
     }
     // 自定义词页：上面是列表，下面是加词的两个框和按钮
     // 1366×768 的屏幕上也要放得下（CI 的截图里 500 太高，下面的按钮被任务栏挡住）
@@ -945,6 +1061,15 @@ void SettingsWindow::showPage(int page) {
     }
     refreshTranslate();
     ShowWindow(nnlm_, page == pageNamed(L"输入") ? SW_SHOW : SW_HIDE);
+    ShowWindow(devlogExport_, page == pageNamed(L"输入") ? SW_SHOW : SW_HIDE);
+    ShowWindow(devlogClear_, page == pageNamed(L"输入") ? SW_SHOW : SW_HIDE);
+    for (HWND h : {syncStatus_, syncHost_, syncCodeLabel_, syncCode_, syncJoin_, syncUnpair_, syncTokenLabel_,
+                   syncToken_, syncPing_}) {
+        ShowWindow(h, page == pageNamed(L"跨设备") ? SW_SHOW : SW_HIDE);
+    }
+    if (page == pageNamed(L"跨设备")) {
+        refreshSync();
+    }
     ShowWindow(diagnostics_, page == pageNamed(L"常规") ? SW_SHOW : SW_HIDE);
     ShowWindow(updateCheck_, page == pageNamed(L"常规") ? SW_SHOW : SW_HIDE);
     ShowWindow(updateInstall_, page == pageNamed(L"常规") ? SW_SHOW : SW_HIDE);
@@ -1004,6 +1129,11 @@ void SettingsWindow::load() {
         apiKeyLoaded_.pop_back();
     }
     SetWindowTextW(apiKey_, widen(apiKeyLoaded_).c_str());
+    syncTokenLoaded_ = readFile(dataDir() + L"\\sync-relay.key").value_or("");
+    while (!syncTokenLoaded_.empty() && (syncTokenLoaded_.back() == '\n' || syncTokenLoaded_.back() == '\r')) {
+        syncTokenLoaded_.pop_back();
+    }
+    SetWindowTextW(syncToken_, widen(syncTokenLoaded_).c_str());
     translate_.load(base_);
     syncTranslateControls();
     if (!lookApplied_.empty()) {
@@ -1212,8 +1342,14 @@ bool SettingsWindow::save() {
         }
         apiKeyLoaded_ = key;
     }
+    if (!saveSyncToken()) {
+        SetWindowTextW(status_, L"保存失败：写不了 sync-relay.key");
+        return false;
+    }
     // 读回来：写进去的就是窗口里的（数字夹到范围里、写错的快捷键保持原样）
     load();
+    // 跨设备复制粘贴开着：后台进程要在（登录时自己起）；关了：不再自己起，开着的那个看到设置变了会退
+    setSyncAgent(base_.flag("ClipboardSync"));
     SetWindowTextW(status_, L"已保存，下一次按键时生效");
     return true;
 }
@@ -1463,8 +1599,8 @@ void SettingsWindow::downloadLocalModel() {
         return;
     }
     if (MessageBoxW(hwnd_,
-                    L"本地翻译用腾讯混元 HY-MT 1.5 1.8B（1.13 GB），从 Hugging Face 下载，WowType 不分发它。\n"
-                    L"模型用的是《腾讯混元社区许可协议》：不适用于欧盟、英国和韩国境内，月活超过 1 亿的产品要另外向腾讯申请。\n"
+                    L"本地翻译用腾讯混元 Hy-MT3 1.8B（1.35 GB，Apache-2.0 许可），从 Hugging Face 下载，WowType 不分发它。\n"
+                    L"以前下载过上一代 HY-MT 1.5 的，新的下好以后会删掉它，下载期间照旧用它翻译。\n"
                     L"找不到 llama-server 时一起下载 llama.cpp 官方的 Windows 程序（MIT 许可）。继续吗？",
                     L"下载本地翻译模型", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) {
         return;
@@ -1475,12 +1611,13 @@ void SettingsWindow::downloadLocalModel() {
     const std::wstring dir = dataDir();
     const Config config = fromControls();
     std::wstring model = widen(config.value("TranslateLocalModel"));
-    if (model.empty()) {
+    const bool defaultPlace = model.empty();
+    if (defaultPlace) {
         model = dir + L"\\models\\" + widen(kLocalModelFile);
     }
     const bool needLlama = !llamaServerFound(dir, config.value("TranslateLlamaServer"));
     HWND window = hwnd_;
-    std::thread([dir, model, needLlama, window] {
+    std::thread([dir, model, defaultPlace, needLlama, window] {
         auto *result = new std::wstring(L"本地翻译模型装好了，在这一页打开「互译」、翻译引擎选「本地翻译（离线）」就能用");
         CreateDirectoryW(dir.c_str(), nullptr);
         if (GetFileAttributesW(model.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -1500,6 +1637,9 @@ void SettingsWindow::downloadLocalModel() {
                 *result = L"模型下好了，但放不到 " + model;
             }
         }
+        if (defaultPlace) {
+            removeLegacyModel(dir);
+        }
         if (needLlama && result->find(L"装好了") != std::wstring::npos) {
             const std::wstring zip = dir + L"\\llama.zip";
             const std::wstring target = dir + L"\\llama";
@@ -1515,6 +1655,216 @@ void SettingsWindow::downloadLocalModel() {
             DeleteFileW(zip.c_str());
         }
         PostMessageW(window, kMessageLocalDone, 0, reinterpret_cast<LPARAM>(result));
+    }).detach();
+}
+
+// ---------------------------------------------------------------- 跨设备复制粘贴（docs/SYNC.md）
+//
+// 设置窗口只管配对和设置；收发在后台进程里（同一个程序带 --sync-agent，见 runSyncAgent）：输入法是加载进
+// 每个应用进程的 DLL，不能每个进程各起一份。配对走核心的 wowtype_sync_pair_*，和 Linux、macOS 是同一套代码。
+
+namespace {
+
+std::wstring syncStateFile() { return dataDir() + L"\\sync.json"; }
+std::wstring syncRelayKeyFile() { return dataDir() + L"\\sync-relay.key"; }
+
+/// ClipboardSyncDeviceName 留空时用电脑名
+std::string syncDeviceName(const Config &config) {
+    std::string name = config.value("ClipboardSyncDeviceName");
+    if (name.empty()) {
+        wchar_t buffer[MAX_COMPUTERNAME_LENGTH + 1] = {};
+        DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
+        if (GetComputerNameW(buffer, &size)) {
+            name = narrow(buffer);
+        }
+    }
+    return name;
+}
+
+/// 配对文件里记着的：配没配对、和谁配的（顿号隔开）。不读密钥。
+std::pair<bool, std::wstring> syncPaired() {
+    const std::string state = narrow(syncStateFile());
+    const char *text = wowtype_sync_paired(state.c_str());
+    Json json;
+    if (!text || !parseJson(text, json)) {
+        return {false, L""};
+    }
+    const Json *paired = json.field("paired");
+    std::wstring names;
+    if (const Json *devices = json.field("devices")) {
+        for (const Json &device : devices->items) {
+            names += (names.empty() ? L"" : L"、") + widen(device.str());
+        }
+    }
+    return {paired && paired->truthy(), names};
+}
+
+} // namespace
+
+void SettingsWindow::refreshSync(const wchar_t *note) {
+    const auto [paired, names] = syncPaired();
+    const bool busy = syncPairing_ != nullptr || syncPinging_;
+    std::wstring text;
+    if (note) {
+        text = note;
+    } else if (paired) {
+        text = names.empty() ? L"已经配对" : L"已经和 " + names + L" 配对";
+    } else {
+        text = L"还没有配对：在一台设备上显示配对码，在另一台上输入。";
+    }
+    SetWindowTextW(syncStatus_, text.c_str());
+    SetWindowTextW(syncHost_, syncHosting_ ? L"取消" : L"显示配对码（在另一台设备上输入）");
+    EnableWindow(syncHost_, syncHosting_ || !busy);
+    EnableWindow(syncCode_, !busy);
+    EnableWindow(syncJoin_, !busy);
+    EnableWindow(syncPing_, !busy);
+    EnableWindow(syncUnpair_, paired && !busy);
+}
+
+/// 访问口令框里的和文件里的不一样就写文件（空的删掉）。配对、测试之前也要先写：核心从文件里读。
+bool SettingsWindow::saveSyncToken() {
+    wchar_t buffer[1024] = {};
+    GetWindowTextW(syncToken_, buffer, 1024);
+    const std::string token = narrow(buffer);
+    if (token == syncTokenLoaded_) {
+        return true;
+    }
+    CreateDirectoryW(dataDir().c_str(), nullptr);
+    if (token.empty()) {
+        DeleteFileW(syncRelayKeyFile().c_str());
+    } else if (!writeFile(syncRelayKeyFile(), token + "\n")) {
+        return false;
+    }
+    syncTokenLoaded_ = token;
+    return true;
+}
+
+bool SettingsWindow::startSyncPairing(bool host) {
+    if (syncPairing_ || syncPinging_) {
+        return false;
+    }
+    if (!saveSyncToken()) {
+        SetWindowTextW(status_, L"写不了 sync-relay.key");
+        return false;
+    }
+    CreateDirectoryW(dataDir().c_str(), nullptr);
+    const Config config = fromControls();
+    const std::string state = narrow(syncStateFile());
+    const std::string name = syncDeviceName(config);
+    const std::string relay = config.value("ClipboardSyncRelayUrl");
+    const std::string key = narrow(syncRelayKeyFile());
+    WowtypeSyncPairConfig pair{};
+    pair.size = sizeof(pair);
+    pair.state_file = state.c_str();
+    pair.device_name = name.c_str();
+    pair.lan = config.flag("ClipboardSyncLan") ? 1 : 0;
+    pair.relay_url = relay.c_str();
+    pair.relay_key_file = key.c_str();
+    if (host) {
+        syncPairing_ = wowtype_sync_pair_host(&pair);
+    } else {
+        wchar_t buffer[64] = {};
+        GetWindowTextW(syncCode_, buffer, 64);
+        const std::string code = narrow(buffer);
+        syncPairing_ = wowtype_sync_pair_join(&pair, code.c_str());
+    }
+    if (!syncPairing_) {
+        SetWindowTextW(status_, L"这个版本没带跨设备复制粘贴");
+        return false;
+    }
+    syncHosting_ = host;
+    SetTimer(hwnd_, kTimerSyncPair, 200, nullptr);
+    refreshSync(host ? L"正在准备配对码……" : L"正在找另一台设备……");
+    return true;
+}
+
+void SettingsWindow::hostSyncPairing() {
+    if (syncHosting_) {
+        // 「取消」
+        stopSyncPairing();
+        refreshSync();
+        return;
+    }
+    startSyncPairing(true);
+}
+
+void SettingsWindow::joinSyncPairing() {
+    startSyncPairing(false);
+}
+
+void SettingsWindow::pollSyncPairing() {
+    if (!syncPairing_) {
+        KillTimer(hwnd_, kTimerSyncPair);
+        return;
+    }
+    const int state = wowtype_sync_pairing_state(syncPairing_);
+    const std::wstring text = widen(wowtype_sync_pairing_text(syncPairing_));
+    if (state == WOWTYPE_SYNC_PAIR_STARTING) {
+        return;
+    }
+    if (state == WOWTYPE_SYNC_PAIR_WAITING) {
+        const std::wstring code = text.size() == 6 ? text.substr(0, 3) + L" " + text.substr(3) : text;
+        refreshSync((L"配对码 " + code + L"：在另一台设备的 WowType 设置里输入，5 分钟内有效。").c_str());
+        return;
+    }
+    const bool done = state == WOWTYPE_SYNC_PAIR_DONE;
+    stopSyncPairing();
+    if (done) {
+        SetWindowTextW(syncCode_, L"");
+        SetWindowTextW(status_, (L"已经和 " + text + L" 配对").c_str());
+    } else {
+        SetWindowTextW(status_, text.c_str());
+    }
+    refreshSync();
+}
+
+/// 放掉正在走的配对（还在等的话就是取消）。
+void SettingsWindow::stopSyncPairing() {
+    KillTimer(hwnd_, kTimerSyncPair);
+    if (syncPairing_) {
+        wowtype_sync_pairing_free(syncPairing_);
+        syncPairing_ = nullptr;
+    }
+    syncHosting_ = false;
+}
+
+void SettingsWindow::unpairSync() {
+    if (MessageBoxW(hwnd_,
+                    L"这台设备不再收到别的设备复制的内容，也不再把这里复制的发出去。\n"
+                    L"别的设备之间不受影响；以后想恢复，重新配一次对就行。",
+                    L"取消配对？", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) {
+        return;
+    }
+    const std::string state = narrow(syncStateFile());
+    SetWindowTextW(status_, wowtype_sync_unpair(state.c_str()) == 0 ? L"已取消配对" : L"配对文件改不了");
+    refreshSync();
+}
+
+void SettingsWindow::pingSyncRelay() {
+    if (syncPairing_ || syncPinging_) {
+        return;
+    }
+    if (!saveSyncToken()) {
+        SetWindowTextW(status_, L"写不了 sync-relay.key");
+        return;
+    }
+    const std::string relay = fromControls().value("ClipboardSyncRelayUrl");
+    if (relay.empty()) {
+        SetWindowTextW(status_, L"先填中转服务的地址");
+        return;
+    }
+    syncPinging_ = true;
+    SetWindowTextW(status_, L"正在连接中转服务……");
+    refreshSync();
+    const std::string key = narrow(syncRelayKeyFile());
+    HWND window = hwnd_;
+    // 要连网，放后台线程；结果用消息带回来
+    std::thread([relay, key, window] {
+        auto *result = new std::wstring(L"中转服务连得上，访问口令也对");
+        if (wowtype_sync_ping(relay.c_str(), key.c_str()) != 0) {
+            *result = widen(wowtype_last_error());
+        }
+        PostMessageW(window, kMessageSyncPing, 0, reinterpret_cast<LPARAM>(result));
     }).detach();
 }
 
@@ -1688,6 +2038,47 @@ void SettingsWindow::clearStats() {
     }
     refreshStats();
     SetWindowTextW(status_, L"统计清空了");
+}
+
+void SettingsWindow::exportDevlog() {
+    // 换下来的旧文件（.1）在前，合成一个
+    const std::wstring path = dataDir() + L"\\devlog.jsonl";
+    const std::string all = readFile(path + L".1").value_or("") + readFile(path).value_or("");
+    if (all.empty()) {
+        SetWindowTextW(status_, L"还没有打字记录（开发者模式开着、打过字才有）");
+        return;
+    }
+    wchar_t file[MAX_PATH * 2] = L"wowtype-devlog.jsonl";
+    OPENFILENAMEW save{};
+    save.lStructSize = sizeof save;
+    save.hwndOwner = hwnd_;
+    save.lpstrFilter = L"打字记录（*.jsonl）\0*.jsonl\0所有文件\0*.*\0";
+    save.lpstrFile = file;
+    save.nMaxFile = static_cast<DWORD>(std::size(file));
+    save.lpstrDefExt = L"jsonl";
+    save.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&save)) {
+        return;
+    }
+    if (!writeFile(file, all)) {
+        SetWindowTextW(status_, L"导出失败");
+        return;
+    }
+    const auto count = std::count(all.begin(), all.end(), '\n');
+    SetWindowTextW(status_, (std::to_wstring(count) + L" 条打字记录已保存（明文，别随手发给别人）").c_str());
+}
+
+void SettingsWindow::clearDevlog() {
+    if (MessageBoxW(hwnd_, L"清空所有打字记录？清空以后找不回来。开关保持现在的位置。", L"WowType",
+                    MB_OKCANCEL | MB_ICONQUESTION) != IDOK) {
+        return;
+    }
+    // 和另两端一样由核心清：删掉 devlog.jsonl 和换下来的 devlog.jsonl.1
+    if (wowtype_devlog_clear(narrow(dataDir() + L"\\devlog.jsonl").c_str()) != 0) {
+        SetWindowTextW(status_, L"清空失败");
+        return;
+    }
+    SetWindowTextW(status_, L"打字记录清空了");
 }
 
 void SettingsWindow::copyDiagnostics() {
@@ -2032,6 +2423,12 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         case kIdStatsClear:
             clearStats();
             return 0;
+        case kIdDevlogExport:
+            exportDevlog();
+            return 0;
+        case kIdDevlogClear:
+            clearDevlog();
+            return 0;
         case kIdDiagnostics:
             copyDiagnostics();
             return 0;
@@ -2087,6 +2484,18 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         case kIdNnlm:
             importNnlm();
             return 0;
+        case kIdSyncHost:
+            hostSyncPairing();
+            return 0;
+        case kIdSyncJoin:
+            joinSyncPairing();
+            return 0;
+        case kIdSyncUnpair:
+            unpairSync();
+            return 0;
+        case kIdSyncPing:
+            pingSyncRelay();
+            return 0;
         case kIdVoiceModel:
             importVoiceModel();
             return 0;
@@ -2114,6 +2523,17 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             ShellExecuteW(hwnd_, L"open", dataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
         default:
+            // 开发者模式：勾上的时候先问一句（记下来的是明文的打字记录），不同意就退回去
+            if (HIWORD(wParam) == BN_CLICKED) {
+                for (const auto &row : rows_) {
+                    if (row.control == reinterpret_cast<HWND>(lParam) && std::string(row.def->key) == "DeveloperMode" &&
+                        SendMessageW(row.control, BM_GETCHECK, 0, 0) == BST_CHECKED &&
+                        MessageBoxW(hwnd_, kDeveloperWarning, L"打开开发者模式？",
+                                    MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) {
+                        SendMessageW(row.control, BM_SETCHECK, BST_UNCHECKED, 0);
+                    }
+                }
+            }
             // 主题、强调色的下拉框：选了马上换上（存盘还是点「保存」）
             if (HIWORD(wParam) == CBN_SELCHANGE) {
                 for (const auto &row : rows_) {
@@ -2138,7 +2558,18 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             pollTranslateTest();
             return 0;
         }
+        if (wParam == kTimerSyncPair) {
+            pollSyncPairing();
+            return 0;
+        }
         break;
+    case kMessageSyncPing: {
+        std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(lParam));
+        syncPinging_ = false;
+        SetWindowTextW(status_, text->c_str());
+        refreshSync();
+        return 0;
+    }
     case kMessageProgress: {
         std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(lParam));
         SetWindowTextW(status_, text->c_str());
@@ -2203,6 +2634,7 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_DESTROY:
         stopTranslateTest();
+        stopSyncPairing();
         if (backgroundBrush_) {
             DeleteObject(backgroundBrush_);
         }
@@ -2222,6 +2654,277 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
 /// 把 WowType 加进（或移出）当前用户的键盘列表（「设置 → 时间和语言 → 语言」里中文下面的键盘），没有中文就连中文一起加。
 /// 安装程序装完、卸载前以原来的用户身份调（--enable-input / --disable-input），和 macOS 装完加进输入法、Linux 加进 fcitx5 一样。
 /// 用系统 input.dll 的 InstallLayoutOrTip（Windows 文档里给输入法安装程序用的）。
+// ---- 跨设备复制粘贴的后台进程
+//
+// wowtype-settings.exe --sync-agent：一个不显示的窗口，听剪贴板变化，把复制的文字交给核心发出去；别的设备
+// 复制过来的放进系统剪贴板（Ctrl+V 就能贴，输入法的剪贴板历史也看得到）。开了「跨设备复制粘贴」并保存时由设置
+// 窗口起，以后登录时自己起（HKCU 的 Run）；设置里关掉以后它下一秒自己退。同一时间只有一个。
+
+namespace {
+
+struct SyncAgent {
+    WowtypeSync *sync = nullptr;
+    /// 剪贴板上现在的文字。nullopt：现在读不了，或者复制它的程序说了别拿走（密码管理器）
+    std::optional<std::string> text;
+    /// 上次看到的 wowtype.conf 原文（变了才重新配置）
+    std::optional<std::string> configText;
+    bool configured = false;
+};
+
+SyncAgent *syncAgent = nullptr;
+
+/// 复制的程序给剪贴板标了「别让监视剪贴板的程序拿走」（密码管理器会标）。
+bool clipboardExcluded() {
+    static const UINT exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    static const UINT history = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+    static const UINT cloud = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
+    if (exclude && IsClipboardFormatAvailable(exclude)) {
+        return true;
+    }
+    // 这两个是 DWORD：0 表示不许进剪贴板历史 / 不许传到别的设备
+    for (const UINT format : {history, cloud}) {
+        if (!format || !IsClipboardFormatAvailable(format)) {
+            continue;
+        }
+        if (HANDLE data = GetClipboardData(format)) {
+            if (GlobalSize(data) >= sizeof(DWORD)) {
+                if (const auto *value = static_cast<const DWORD *>(GlobalLock(data))) {
+                    const bool refused = *value == 0;
+                    GlobalUnlock(data);
+                    if (refused) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// 读剪贴板上的文字。读不了、标了别拿走是 nullopt；没有文字（复制的是图片、文件）是空串。
+std::optional<std::string> readClipboardText(HWND owner) {
+    bool opened = false;
+    // 别的程序正开着剪贴板时要等一下
+    for (int attempt = 0; attempt < 5 && !(opened = OpenClipboard(owner) != 0); ++attempt) {
+        Sleep(20);
+    }
+    if (!opened) {
+        return std::nullopt;
+    }
+    std::optional<std::string> text = std::string();
+    if (clipboardExcluded()) {
+        text = std::nullopt;
+    } else if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+        if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+            if (const auto *chars = static_cast<const wchar_t *>(GlobalLock(data))) {
+                text = narrow(chars);
+                GlobalUnlock(data);
+            }
+        }
+    }
+    CloseClipboard();
+    // 太长的核心反正不发，不留一大段在内存里
+    if (text && text->size() > 16 * 1024) {
+        text = std::string();
+    }
+    return text;
+}
+
+bool writeClipboardText(HWND owner, const std::string &text) {
+    const std::wstring wide = widen(text);
+    const SIZE_T bytes = (wide.size() + 1) * sizeof(wchar_t);
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!memory) {
+        return false;
+    }
+    if (auto *target = static_cast<wchar_t *>(GlobalLock(memory))) {
+        std::memcpy(target, wide.c_str(), bytes);
+        GlobalUnlock(memory);
+    }
+    bool opened = false;
+    for (int attempt = 0; attempt < 5 && !(opened = OpenClipboard(owner) != 0); ++attempt) {
+        Sleep(20);
+    }
+    if (!opened) {
+        GlobalFree(memory);
+        return false;
+    }
+    EmptyClipboard();
+    // 放进去以后内存归系统管；没放成要自己还
+    const bool placed = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
+    if (!placed) {
+        GlobalFree(memory);
+    }
+    CloseClipboard();
+    return placed;
+}
+
+/// 读设置、照着配核心。设置里关掉了返回 false（后台进程该退了）。
+bool configureSyncAgent(SyncAgent &agent) {
+    const auto text = readFile(dataDir() + L"\\wowtype.conf");
+    if (agent.configured && text == agent.configText) {
+        return true;
+    }
+    agent.configText = text;
+    agent.configured = true;
+    const Config config = text ? Config::parse(*text) : Config();
+    if (!config.flag("ClipboardSync")) {
+        return false;
+    }
+    if (!agent.sync) {
+        agent.sync = wowtype_sync_new();
+    }
+    if (!agent.sync) {
+        return false; // 核心没带同步
+    }
+    const std::string state = narrow(syncStateFile());
+    const std::string key = narrow(syncRelayKeyFile());
+    const std::string relay = config.value("ClipboardSyncRelayUrl");
+    const std::string name = syncDeviceName(config);
+    WowtypeSyncConfig raw{};
+    raw.size = sizeof(raw);
+    raw.enabled = 1;
+    raw.lan = config.flag("ClipboardSyncLan") ? 1 : 0;
+    raw.relay_url = relay.c_str();
+    raw.relay_key_file = key.c_str();
+    raw.state_file = state.c_str();
+    raw.device_name = name.c_str();
+    wowtype_sync_configure(agent.sync, &raw);
+    return true;
+}
+
+void tickSyncAgent(HWND hwnd, SyncAgent &agent) {
+    if (!configureSyncAgent(agent)) {
+        DestroyWindow(hwnd);
+        return;
+    }
+    // 没变也照报同一段（空的也报）：核心重新起来以后（刚配好对、换了设置）靠它认出「没变」，
+    // 第一次报的只当基准
+    if (agent.text) {
+        wowtype_sync_observe(agent.sync, agent.text->c_str());
+    }
+    // 最近十分钟有人动过键盘鼠标：中转服务那边保持连接，别的设备复制的马上能到
+    LASTINPUTINFO input{};
+    input.cbSize = sizeof(input);
+    if (GetLastInputInfo(&input) && GetTickCount() - input.dwTime < 10 * 60 * 1000) {
+        wowtype_sync_touch(agent.sync);
+    }
+    std::optional<std::string> latest;
+    while (const char *received = wowtype_sync_poll(agent.sync)) {
+        latest = received;
+    }
+    // 放进系统剪贴板：Ctrl+V 能贴。放进去会触发一次「剪贴板变了」，读回来的还是这一段，核心认得出来、不往回发
+    if (latest && writeClipboardText(hwnd, *latest)) {
+        agent.text = *latest;
+    }
+}
+
+LRESULT CALLBACK syncAgentProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_CLIPBOARDUPDATE:
+        if (syncAgent) {
+            syncAgent->text = readClipboardText(hwnd);
+        }
+        return 0;
+    case WM_TIMER:
+        if (syncAgent) {
+            tickSyncAgent(hwnd, *syncAgent);
+        }
+        return 0;
+    case WM_QUERYENDSESSION:
+        return TRUE;
+    case WM_ENDSESSION:
+    case WM_CLOSE:
+        // 注销、安装程序换新版本、卸载
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        RemoveClipboardFormatListener(hwnd);
+        KillTimer(hwnd, 1);
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+}
+
+} // namespace
+
+int runSyncAgent(HINSTANCE instance) {
+    // 同一时间只有一个
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\WowTypeSyncAgent");
+    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        return 0;
+    }
+    SyncAgent agent;
+    if (!configureSyncAgent(agent)) {
+        return 0; // 设置里没开
+    }
+    WNDCLASSEXW cls{};
+    cls.cbSize = sizeof(cls);
+    cls.lpfnWndProc = syncAgentProc;
+    cls.hInstance = instance;
+    cls.lpszClassName = kSyncAgentClass;
+    RegisterClassExW(&cls);
+    // 一个从不显示的普通窗口（不是只收消息的窗口）：安装程序换新版本时要找得到它、叫它退
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kSyncAgentClass, L"WowType 跨设备复制粘贴", WS_POPUP, 0, 0, 0, 0,
+                                nullptr, nullptr, instance, nullptr);
+    if (!hwnd) {
+        return 1;
+    }
+    syncAgent = &agent;
+    // 安装程序换完新版本以后把它再起起来
+    RegisterApplicationRestart(L"--sync-agent", 0);
+    agent.text = readClipboardText(hwnd);
+    AddClipboardFormatListener(hwnd);
+    SetTimer(hwnd, 1, 1000, nullptr);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    syncAgent = nullptr;
+    if (agent.sync) {
+        wowtype_sync_free(agent.sync);
+    }
+    ReleaseMutex(mutex);
+    CloseHandle(mutex);
+    return 0;
+}
+
+/// 叫正在跑的后台进程退（卸载、换版本）。
+void closeSyncAgent() {
+    if (HWND agent = FindWindowW(kSyncAgentClass, nullptr)) {
+        PostMessageW(agent, WM_CLOSE, 0, 0);
+    }
+}
+
+/// 开着：登录时自己起（HKCU 的 Run），现在没在跑就起一个。关了：不再自己起（开着的那个看到设置变了会退）。
+void setSyncAgent(bool enabled) {
+    if (!enabled) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kSyncRunValue);
+        return;
+    }
+    wchar_t path[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) {
+        return;
+    }
+    std::wstring command = L"\"" + std::wstring(path) + L"\" --sync-agent";
+    RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kSyncRunValue, REG_SZ, command.c_str(),
+                    static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
+    if (FindWindowW(kSyncAgentClass, nullptr)) {
+        return; // 已经在跑
+    }
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    // CreateProcessW 会改命令行那块内存，要给它一份能写的
+    if (CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+}
+
 int changeInputList(bool enable) {
     using InstallLayoutOrTipFn = BOOL(WINAPI *)(LPCWSTR, DWORD);
     HMODULE input = LoadLibraryW(L"input.dll");
@@ -2243,7 +2946,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return changeInputList(true);
     }
     if (wcsstr(GetCommandLineW(), L"--disable-input")) {
+        // 卸载：后台同步进程也停掉、不再登录时自己起
+        setSyncAgent(false);
+        closeSyncAgent();
         return changeInputList(false);
+    }
+    if (wcsstr(GetCommandLineW(), L"--sync-agent")) {
+        return runSyncAgent(instance);
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // 已经开着：切过去

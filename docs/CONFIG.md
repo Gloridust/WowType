@@ -97,10 +97,10 @@ dbus-send --session --dest=org.fcitx.Fcitx5 /controller \
 ### 本地模型（离线）
 
 不想把字发出去，可以在「翻译」页的「翻译引擎」里选「本地翻译（离线）」（设置里默认就是它），用腾讯混元的翻译模型
-[HY-MT 1.5 1.8B](https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF)（Q4_K_M，1.13 GB）在本机翻：
+[Hy-MT3 1.8B](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF)（Q4_K_M，1.35 GB）在本机翻：
 
-- 模型点「下载」获取，放在 `~/.local/share/wowtype/models/`（`TranslateLocalModel` 写了位置就下到那里），下载完校验 SHA256，断了再点会接着下（接着下时不用再确认许可）。两端一样。
-  命令行也行：`wowtype-config --download-model`（加 `--accept-license` 跳过确认）。
+- 模型点「下载」获取，放在 `~/.local/share/wowtype/models/`（`TranslateLocalModel` 写了位置就下到那里），下载完校验 SHA256，断了再点会接着下（接着下时不用再确认）。两端一样。
+  命令行也行：`wowtype-config --download-model`。
 - 跑模型用 llama.cpp 的 `llama-server`，不用自己装：系统里没有时，下载模型会顺带从
   [llama.cpp 的发布页](https://github.com/ggml-org/llama.cpp/releases)下载官方程序（x86_64 约 22 MB、
   arm64 约 18 MB，MIT 许可，钉死一个版本并校验 SHA256），解到 `~/.local/share/wowtype/llama/`，
@@ -109,10 +109,12 @@ dbus-send --session --dest=org.fcitx.Fcitx5 /controller \
   NixOS 跑不了官方程序，设置里不提供下载，在系统配置里装 `pkgs.llama-cpp`。
 - 第一次翻译时才启动 `llama-server`（只监听 127.0.0.1 的随机端口，载入要几秒），
   闲置 `TranslateIdleMinutes` 分钟（默认 5）后停掉，内存还回去；关掉互译或退出 fcitx5 时也停。
-  翻译时 llama-server 占 1.5 GB 左右内存，一句话 1–3 秒。
-- **许可**：模型用的是腾讯混元社区许可协议（Tencent HY Community License），不是开源协议。
-  它**不适用于欧盟、英国和韩国**；月活超过 1 亿的产品要另找腾讯授权。WowType 不分发这个模型，
-  是你自己从 Hugging Face 下载，下载前设置界面会让你确认。[协议全文](https://huggingface.co/tencent/HY-MT1.5-1.8B/blob/main/License.txt)
+  翻译时 llama-server 占 2 GB 左右内存，一句话 1–3 秒。
+- **许可**：Hy-MT3 是 Apache-2.0 许可，没有地区限制。WowType 不分发这个模型，是你自己从 Hugging Face 下载。
+  [许可全文](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/blob/main/LICENSE.txt)
+- **以前下载过 HY-MT 1.5 的**（0.7.11 及以前的默认模型，`models/HY-MT1.5-1.8B-Q4_K_M.gguf`）：照旧能用，不用重新下载。
+  设置里那一行会写「在用上一代的 HY-MT 1.5」，点「升级」下载 Hy-MT3，下载期间照旧用旧的翻译，下好、校验过了才删掉旧文件。
+  HY-MT 1.5 用的是腾讯混元社区许可协议，不适用于欧盟、英国和韩国。
 
 ## v + 空格：工具栏
 
@@ -180,6 +182,11 @@ DateTime=True
 Calculator=True
 Toolbar=True
 ClipboardHistory=False
+ClipboardSync=False
+ClipboardSyncLan=True
+ClipboardSyncRelayUrl=
+ClipboardSyncDeviceName=
+ClipboardSyncPaste=True
 AutoSpace=False
 AutoSpaceLetters=True
 AutoSpaceDigits=True
@@ -205,6 +212,7 @@ TranslateIdleMinutes=5
 CheckUpdate=True
 BetaUpdates=False
 TypingStats=False
+DeveloperMode=False
 SettingsTheme=System
 SettingsAccent=Green
 Lexicon=
@@ -217,6 +225,7 @@ Lexicon=
 | `PageSize` | 每页候选个数，3–9 |
 | `VoiceSilenceTimeout` | 点按说话（点一下语音键开始说）时没声音多久自动结束，毫秒，0–60000，默认 `1500`（1.5 秒）。设置「语音」页里叫「停顿多久自动结束」，能选 1.5、3、5、10、30 秒和「不自动结束」（`0`：只有再点一下语音键才结束，`Esc` 取消）。一次最长录 2 分钟，到了照常出结果。长按说话松开就结束，不受这一项影响（#285） |
 | `Fuzzy`、`TypoCorrection`、`Traditional`、`DateTime`、`Calculator`、`Toolbar`、`ClipboardHistory`、`Voice`、`VoiceCopy`、`EmojiSuggest`、`Translate`、`TranslateFormal`、`TranslateOneShot`、`CheckUpdate`、`BetaUpdates`、`TypingStats` | `True` / `False` |
+| `ClipboardSync`、`ClipboardSyncLan`、`ClipboardSyncRelayUrl`、`ClipboardSyncDeviceName`、`ClipboardSyncPaste` | [跨设备复制粘贴](SYNC.md)：总开关（默认关）、局域网直连（默认开）、自建中转服务的地址（空着不用）、这台设备的名字（空着用主机名）、收到的也放进系统剪贴板（默认开）。配对在设置界面里做，组密钥存在 `~/.config/wowtype/sync.json`，中转服务的访问口令存在 `~/.config/wowtype/sync-relay.key`（macOS、Windows 在各自的数据目录里），都不写进 `wowtype.conf`。Windows 没有最后一项，收到的总是放进系统剪贴板 |
 | `AutoSpace`、`AutoSpaceLetters`、`AutoSpaceDigits` | 中英文之间自动加空格：总开关（默认关）、汉字和字母之间、汉字和数字之间。要应用报告光标前的文字才生效（终端等不支持），密码、网址、邮箱输入框不加 |
 | `AutoPairPunct` | 中文标点自动配对，默认关，在设置的「输入」页（「拼音」那一组）打开。中文标点下打 `(` `[` `<` `{` `"` `'` 上屏成对的（）【】《》「」“”‘’，光标放到中间；在里面打完再按右半边（`)` `]` `>` `}` `"` `'`）不再多上屏一个，而是跳过补好的那个（打拼音途中按的先上屏候选），数字后面也一样：`(` `3` `)` 是（3）。可以套着打（“”）。里面空着时按退格两个一起删。里面打字、空格、退格都不打断配对；按了方向键、`Home` `End`、回车、`Tab`、`Delete`、快捷键，换了窗口、点鼠标挪了光标（应用重置输入法）以后不再跳过。数字后面的左括号照常是半角（`3(`），不配对；互译、半角标点时不配对。Linux 上光标靠插件给应用发方向键挪；macOS 上没有挪光标的接口（发方向键要「辅助功能」权限），靠输入法按位置换字：把光标要停的位置前面那个字原样换一遍，光标就落在那里（和长按出重音字母一样的接口），所以只在应用告诉输入法光标在哪、读得到光标旁边的字时配对，终端这类应用里、空的输入框里第一个字照常一个一个上屏。应用报告光标前后文字时，跳过、一起删之前还核对右边确实是补好的那个 |
 | `FuzzyZh`、`FuzzyCh`、`FuzzySh`、`FuzzyNL`、`FuzzyFH`、`FuzzyRL`、`FuzzyAn`、`FuzzyEn`、`FuzzyIn`、`FuzzyIan`、`FuzzyUan`、`FuzzyUn`、`FuzzyAnAi`、`FuzzyHuangWang`、`FuzzyUnIong`、`FuzzyEngOng` | 模糊音的各组（z=zh、c=ch、s=sh、n=l、f=h、r=l、an=ang、en=eng、in=ing、ian=iang、uan=uang、un=ong、an=ai、huang=wang、un=iong、eng=ong），`Fuzzy` 打开时才生效 |
@@ -227,6 +236,7 @@ Lexicon=
 | `Association` | 联想：选词、整句上屏以后给出一页常跟在后面的词（词级模型里的，加上自己用过的搭配）。按 `Tab` 进联想行，再用空格、回车、数字上屏，`Esc` 退出，也能用鼠标点；没按 `Tab` 时接着打字、数字、标点、空格、回车都照常（数字不选联想，中文后面常接着打数字）。五笔、互译、密码框里不出。默认关（0.5.0 预发布时默认开），在设置的「输入」页打开 |
 | `SettingsTheme`、`SettingsAccent` | 设置窗口自己的主题和强调色（「常规 → 设置窗口」），只管设置窗口，不管候选框，输入法不读；Linux、macOS、Windows 三端都有，选项一样，见下面的[设置窗口的主题和强调色](#设置窗口的主题和强调色) |
 | `TypingStats` | [打字统计](#打字统计)，默认关。关着时什么都不记、不建文件；打开以后只在本机记每天的聚合计数，不记打的内容。在设置的「统计」页打开、清除 |
+| `DeveloperMode` | [开发者模式](DEVLOG.md)，调排序用，默认关。关着时什么都不记、不建文件；打开以后把每次上屏**明文**记进数据目录的 `devlog.jsonl`：打的原始输入、光标前的上文、当时的候选、选了第几个，放弃的和上屏后马上退格的也记，密码框里的不记。在设置里打开要先确认（Linux、macOS 在「常规 → 开发者」，Windows 在「输入」页最后），那里也能导出、清空；「导出日志」不带它 |
 | `InputScheme` | 输入方案，设置界面里是「输入方案」的单选：`Quanpin` 拼音（默认）、`Shuangpin` 双拼、`Wubi86` 五笔 86。五笔要数据目录里有五笔码表 `wubi86.tsv`（安装包里带着，查找顺序和词库一样，环境变量是 `WOWTYPE_WUBI`）；没有时设置里「五笔输入」灰掉，配置文件里写了 `Wubi86` 的照全拼打，候选框上方提示没有码表。五笔怎么打见 [README 的五笔](../README.md#五笔) |
 | `Shuangpin` | 0.3.12 及以前的双拼开关，已经不是设置项。文件里没有 `InputScheme` 时，`Shuangpin=True` 读成 `InputScheme=Shuangpin`；有 `InputScheme` 时不看它。三端存盘时都不写它，下次存盘这一行就没了 |
 | `WubiAutoCommit` | 五笔打满四码、只有一个字词时直接上屏，默认 `True`。只在五笔时显示 |
@@ -246,7 +256,7 @@ Lexicon=
 | `TranslateTarget` | 互译语言：`en` 英、`ja` 日、`ko` 韩、`fr` 法、`de` 德、`es` 西、`ru` 俄、`pt` 葡、`it` 意、`vi` 越、`th` 泰、`id` 印尼、`ar` 阿 |
 | `TranslateBaseUrl`、`TranslateModel` | 翻译服务（OpenAI 格式）的地址和模型，见[互译](#互译)。地址是 `https://index-translate.bilibili.com/v1` 时是[哔哩哔哩](#哔哩哔哩index-translate)，模型可以空着（用 `Index-Translate-2B`）、不用 Key |
 | `TranslateLocal` | `True` 用本地模型（默认），`False` 用 `TranslateBaseUrl` 的翻译服务（哔哩哔哩或自定义，见[翻译引擎](#翻译引擎)）。配置文件里没写这一项、又填了 `TranslateBaseUrl` 时当 `False`（0.3.10 及以前填过翻译服务的照旧用服务）；Linux 插件、设置界面和 macOS 都这样 |
-| `TranslateLocalModel` | 本地模型文件，留空用 `~/.local/share/wowtype/models/HY-MT1.5-1.8B-Q4_K_M.gguf`，见[本地模型](#本地模型离线) |
+| `TranslateLocalModel` | 本地模型文件，留空用 `~/.local/share/wowtype/models/Hy-MT3-1.8B-Q4_K_M.gguf`，见[本地模型](#本地模型离线) |
 | `TranslateLlamaServer` | `llama-server` 的路径，留空先在 `PATH` 里找，再用设置里下载的那份 |
 | `TranslateIdleMinutes` | 本地模型闲置几分钟后释放，0–240，0 表示不自动释放 |
 | `Lexicon` | 词库文件路径，留空用默认的雾凇词库（查找顺序见[数据文件](#数据文件)）。设置界面切到万象时写的是 `~/.local/share/wowtype/dicts/wanxiang/lexicon.tsv`，见[可选词库](#可选词库万象拼音)。文件不存在时退回默认词库；环境变量 `WOWTYPE_LEXICON` 优先 |
@@ -290,6 +300,9 @@ Lexicon=
 | `WOWTYPE_LOG` | 日志文件路径，默认 `~/.local/state/wowtype/wowtype.log`；`0` 不写 |
 | `WOWTYPE_TRANSLATE=1`、`WOWTYPE_TRANSLATE_URL`、`WOWTYPE_TRANSLATE_MODEL`、`WOWTYPE_TRANSLATE_TARGET` | 互译开关、服务地址、模型、语言 |
 | `WOWTYPE_TRANSLATE_KEY_FILE` | 互译 Key 文件，默认 `~/.config/wowtype/translate.key` |
+| `WOWTYPE_CLIPBOARD_SYNC=1` | 打开[跨设备复制粘贴](SYNC.md) |
+| `WOWTYPE_SYNC_STATE_FILE`、`WOWTYPE_SYNC_RELAY_KEY_FILE` | 配对文件和中转服务访问口令文件的位置，默认 `~/.config/wowtype/sync.json`、`~/.config/wowtype/sync-relay.key` |
+| `WOWTYPE_SYNC_LAN_PORT`、`WOWTYPE_SYNC_PEERS`、`WOWTYPE_SYNC_BEACON_MS`、`WOWTYPE_SYNC_PAIR_HOST` | 测试、排查用：换局域网端口（默认 39217）；除了广播还往这些 `地址:端口` 发（逗号分开）；广播间隔（毫秒）；设置界面输入配对码时不靠广播找、直接连这个 `地址:端口` |
 
 临时试一下：`WOWTYPE_FUZZY=1 fcitx5 -r -d`。长期用写进 `~/.config/environment.d/wowtype.conf`，注销重新登录后生效。
 
@@ -351,14 +364,14 @@ macOS 还没有的功能不列；Linux 单独一页的「更新」在「常规�
   在「翻译引擎」里选本地翻译、[哔哩哔哩](#哔哩哔哩index-translate)（免费，不用 Key）或自定义翻译服务；自定义的填接口地址和模型（也可以直接改 `wowtype.conf` 里的 `Translate`、`TranslateBaseUrl`、`TranslateModel`）；API Key 也在那一页填，
   存在同一个目录的 `translate.key`（0600，只有自己能读），不写进 `wowtype.conf`。系统开着安全输入（密码框）时照常打中文，不翻译。
 - 本地模型（`TranslateLocal=True`）：和 Linux 一样一键下载。设置窗口「翻译」页选「本地翻译（离线）」，点「下载」，
-  确认许可后模型（1.13 GB）下到数据目录的 `models/`（`TranslateLocalModel` 写了位置就下到那里），下完校验 SHA256，断了再点会接着下；好了那一行写「已就绪」。
+  确认后模型（1.35 GB）下到数据目录的 `models/`（`TranslateLocalModel` 写了位置就下到那里），下完校验 SHA256，断了再点会接着下；好了那一行写「已就绪」。
   找不到 `llama-server` 时一起下载 llama.cpp 官方的 macOS 程序（和 Linux 同一个构建，Apple 芯片约 17 MB、Intel 约 12 MB，MIT 许可，钉死 SHA256），
   只解出 `llama-server` 和它的动态库到数据目录的 `llama/`，跑一次 `--version` 确认能用，不用 `brew install llama.cpp`。
   官方程序要 macOS 13.3 以上，更老的系统要自己装 llama.cpp。
-  命令行也行：`"~/Library/Input Methods/WowType.app/Contents/MacOS/WowType" --download-model`（加 `--accept-license` 跳过确认）。
+  命令行也行：`"~/Library/Input Methods/WowType.app/Contents/MacOS/WowType" --download-model`。
   模型文件的位置（`TranslateLocalModel`）、llama-server 的位置、闲置几分钟释放、删除模型都在「更多选项」里。
   `TranslateLlamaServer` 留空时依次找数据目录的 `llama/llama-server`、`/opt/homebrew/bin`、`/usr/local/bin`、`/opt/local/bin`（输入法是系统启动的，
-  `PATH` 里没有 Homebrew）。模型的许可和上面[本地模型](#本地模型离线)说的一样：不是开源协议，**不适用于欧盟、英国和韩国**。
+  `PATH` 里没有 Homebrew）。模型的许可、以前下载过上一代模型怎么升级，和上面[本地模型](#本地模型离线)说的一样。
 - [语音输入](../README.md#语音输入)用法和 Linux 一样：按住语音键说话，松开就上屏；点一下语音键开始说，停顿一会儿自动上屏；Esc 取消。
   - 语音键默认右 Option（`VoiceKey=Alt_R`，键名和 Linux 一样，一份配置两边通用），还能选右 Control、F8–F10。
     Mac 键盘没有菜单键，Linux 上的 `VoiceKey=Menu` 拷过来不起作用，设置里会标出来。
@@ -532,6 +545,8 @@ cargo run --release -p wowtype-core --bin wowtype-lmbuild -- \
 - **强调色**（`SettingsAccent`）：`Green` 绿色（默认，WowType 绿）、`Blue` 蓝色、`Purple` 紫色、`Orange` 橙色、`Pink` 粉色。
   用在选中的页面、按钮、开关和统计的图上。三端用同一张颜色表（[`spec/config.json`](../spec/config.json) 的 `SettingsAccent`）：
   每种颜色带一个放白字用的深一点的版本（和白字的对比度至少 4.7:1）、一个深色背景上当字用的浅一点的版本（至少 4.5:1）。
+  Windows 的设置窗口里只有选中的页面和统计的图跟它：勾选框、按钮、下拉框是系统控件，跟「设置 → 个性化 → 颜色」里的系统强调色（#312）。
+  三端的候选框都不跟它，选中的候选一直是 WowType 绿。
 
 不能自己写 CSS 换样式：macOS、Windows 的设置窗口不是用 CSS 画的，三端只做三端都有的选项。
 

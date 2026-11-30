@@ -376,8 +376,8 @@ do {
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 3.0)
     check(!c.shiftChanged(down: false, otherModifiers: false, now: 3.8) && !settleShift(c, at: 4.3), "按太久不算单按")
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 5.0)
-    _ = c.shiftChanged(down: false, otherModifiers: false, now: 5.1)
-    check(settleShift(c, at: 5.5) && c.mode == .chinese, "再单按切回中文")
+    check(c.shiftChanged(down: false, otherModifiers: false, now: 5.1) && c.mode == .chinese,
+          "再单按马上切回中文（没在打字，#310）")
 }
 
 do {
@@ -402,12 +402,11 @@ do {
     _ = c.shiftChanged(down: false, otherModifiers: false, now: 6.08)
     c.otherModifierChanged()
     check(c.mode == .chinese, "等双击时按了别的修饰键：先切回中文")
-    // 过了间隔才按第二下（轮询晚了）：第一下在按下时切，第二下自己再等
+    // 没在打字：单按松开马上切（#310）；过了间隔才按的第二下不算双击，松开再切回来
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 7.0)
-    _ = c.shiftChanged(down: false, otherModifiers: false, now: 7.08)
-    check(c.shiftChanged(down: true, otherModifiers: false, now: 7.6) && c.mode == .english, "过了间隔才按第二下：第一下照切")
-    _ = c.shiftChanged(down: false, otherModifiers: false, now: 7.68)
-    check(c.mode == .english && settleShift(c, at: 8.1) && c.mode == .chinese, "第二下到时间也切")
+    check(c.shiftChanged(down: false, otherModifiers: false, now: 7.08) && c.mode == .english, "没在打字：单按松开马上切英文")
+    check(!c.shiftChanged(down: true, otherModifiers: false, now: 7.6) && c.mode == .english, "过了间隔才按第二下：第一下不撤")
+    check(c.shiftChanged(down: false, otherModifiers: false, now: 7.68) && c.mode == .chinese, "第二下松开也马上切")
 }
 
 do {
@@ -858,8 +857,8 @@ withConfig({ $0.shiftToggle = .right }) { c, _ in
     check(!c.shiftChanged(down: false, otherModifiers: false, now: 1.1, right: false) && !settleShift(c, at: 1.5)
               && c.mode == .chinese, "只用右 Shift：左 Shift 不切")
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 2.0, right: true)
-    _ = c.shiftChanged(down: false, otherModifiers: false, now: 2.1, right: true)
-    check(settleShift(c, at: 2.5) && c.mode == .english, "右 Shift 切英文")
+    check(c.shiftChanged(down: false, otherModifiers: false, now: 2.1, right: true) && c.mode == .english,
+          "右 Shift 切英文")
     var off = c.config
     off.shiftToggle = .off
     c.apply(off)
@@ -962,6 +961,8 @@ do {
     all.translateLocalModel = "/Users/me/模型/HY-MT.gguf"
     all.translateLlamaServer = "/opt/homebrew/bin/llama-server"
     all.translateIdleMinutes = 30
+    all.clipboardSyncRelayUrl = "https://relay.example.workers.dev"
+    all.clipboardSyncDeviceName = "书房的 Mac"
     all.initialMode = .last
     all.windowMode = .english
     all.settingsTheme = .dark
@@ -1586,7 +1587,7 @@ do {
     _ = r.c.shiftChanged(down: false, otherModifiers: false, now: 1.1)
     _ = r.c.shiftChanged(down: true, otherModifiers: false, now: 2.0)
     _ = r.c.shiftChanged(down: false, otherModifiers: false, now: 2.1)
-    check(settleShift(r.c, at: 2.5) && r.c.mode == .translate, "单按两次 Shift 到译（隔开一秒，不算双击）")
+    check(r.c.mode == .translate, "单按两次 Shift 到译（隔开一秒，不算双击）")
     // #253：双击不进「译」，也不动
     _ = r.c.shiftChanged(down: true, otherModifiers: false, now: 3.0)
     _ = r.c.shiftChanged(down: false, otherModifiers: false, now: 3.08)
@@ -1758,7 +1759,8 @@ do {
     let off = translateRig()
     off.c.switchMode(to: .chinese)
     off.clock.now = shiftClock + 10
-    check(!doubleTapShift(off.c, at: off.clock.now) && off.c.mode == .chinese, "关着：双击 Shift 不切")
+    _ = doubleTapShift(off.c, at: off.clock.now)
+    check(off.c.mode == .chinese, "关着：双击 Shift 两下抵掉，还是中文")
     off.tick(1)
     check(off.c.mode == .chinese, "关着：过了间隔也不切")
     tapShift(off.c)
@@ -2151,6 +2153,94 @@ if !haveCurl() {
     check(false, "起假翻译服务")
 }
 
+// MARK: 跨设备复制粘贴（核心的 wowtype_sync_* 上面那层 Swift 封装）
+
+do {
+    let dir = "/tmp/wowtype-sync-test-\(getpid())"
+    mkdir(dir, 0o700)
+    let (stateA, stateB) = (dir + "/a.json", dir + "/b.json")
+    defer {
+        for name in ["a.json", "b.json", "relay.key"] { unlink(dir + "/" + name) }
+        rmdir(dir)
+    }
+    /// 等到 probe 为真，最多 seconds 秒
+    func waitFor(_ seconds: Int, _ probe: () -> Bool) -> Bool {
+        for _ in 0..<(seconds * 50) where !probe() { usleep(20_000) }
+        return probe()
+    }
+
+    var config = WowtypeConfig()
+    check(!config.clipboardSync && config.clipboardSyncLan && config.clipboardSyncPaste
+          && config.clipboardSyncRelayUrl.isEmpty && config.clipboardSyncDeviceName.isEmpty,
+          "跨设备复制粘贴默认关，局域网直连和放进系统剪贴板默认开")
+    check(SyncFiles.normalize(code: " 123 456 ") == "123456" && SyncFiles.normalize(code: "123-456") == "123456"
+          && SyncFiles.normalize(code: "12345") == nil && SyncFiles.normalize(code: "１２３４５６") == nil
+          && SyncFiles.normalize(code: "12345a") == nil, "配对码只认 6 位数字，空格、短横去掉")
+    check(SyncFiles.spaced("123456") == "123 456" && SyncFiles.spaced("12") == "12", "配对码显示成 123 456")
+    let none = SyncFiles.devices(stateFile: stateA)
+    check(!none.paired && none.names.isEmpty, "没有配对文件是还没配对")
+
+    // 输入法里的那一份：没打开不建，打开了没配对也不发
+    let sync = ClipboardSync()
+    sync.configure(config, stateFile: stateA, relayKeyFile: dir + "/relay.key", hostName: "测试机")
+    check(sync.status == nil && !sync.observe("a") && sync.poll() == nil, "没打开过：不建、不起线程")
+    config.clipboardSync = true
+    sync.configure(config, stateFile: stateA, relayKeyFile: dir + "/relay.key", hostName: "测试机")
+    check(waitFor(10) { sync.status?["enabled"] as? Bool == true }, "打开以后核心跟上", "\(String(describing: sync.status))")
+    check(sync.status?["paired"] as? Bool == false && sync.status?["relay"] as? String == "off",
+          "还没配对、没填中转服务", "\(String(describing: sync.status))")
+    check(!sync.observe("原有的") && !sync.observe("新复制的"), "没配对不发")
+    sync.touch()
+
+    // 配对：甲显示配对码，乙输入。取消的不留痕迹
+    let host = SyncPairSettings(stateFile: stateA, deviceName: "甲", lan: true, relayUrl: "", relayKeyFile: "")
+    let guest = SyncPairSettings(stateFile: stateB, deviceName: "乙", lan: true, relayUrl: "", relayKeyFile: "")
+    func codeOf(_ pairing: SyncPairing) -> String? {
+        _ = waitFor(10) { pairing.state != .starting }
+        if case .waiting(let code) = pairing.state { return code }
+        return nil
+    }
+    var hosting: SyncPairing? = SyncPairing(host: host)
+    let first = hosting.flatMap(codeOf)
+    check(first.map { $0.count == 6 && SyncFiles.normalize(code: $0) == $0 } == true, "主持：出 6 位配对码",
+          "\(String(describing: hosting?.state))")
+    hosting = nil
+    usleep(400_000)
+    check(!SyncFiles.devices(stateFile: stateA).paired, "取消配对码不留下组密钥")
+
+    hosting = SyncPairing(host: host)
+    if let pairing = hosting, let code = codeOf(pairing) {
+        let joining = SyncPairing(join: guest, code: code)
+        _ = waitFor(40) { joining.state != .starting }
+        if case .failed(let reason) = joining.state, reason.contains("没找到") {
+            // 没有能广播的网卡（有的 CI 容器）：真配对这一步跳过，核心自己的测试里有
+            print("skip 跨设备复制粘贴：这台机器上广播收不到自己（\(reason)）")
+        } else {
+            check(joining.state == .done(device: "甲"), "加入：配上了，对方叫甲", "\(joining.state)")
+            check(waitFor(10) { pairing.state == .done(device: "乙") }, "主持：配上了，对方叫乙", "\(pairing.state)")
+            let (a, b) = (SyncFiles.devices(stateFile: stateA), SyncFiles.devices(stateFile: stateB))
+            check(a.paired && a.names == ["乙"] && b.paired && b.names == ["甲"], "两边的配对文件都记下了对方", "\(a) \(b)")
+            // 输入法那一份盯着配对文件：配好了自己起来
+            check(waitFor(15) { sync.status?["paired"] as? Bool == true }, "配好对以后输入法那边自己跟上",
+                  "\(String(describing: sync.status))")
+            check(SyncFiles.unpair(stateFile: stateB) && !SyncFiles.devices(stateFile: stateB).paired
+                  && SyncFiles.devices(stateFile: stateA).paired, "取消配对只动自己")
+        }
+    } else {
+        check(false, "主持：第二次也出配对码", "\(String(describing: hosting?.state))")
+    }
+    hosting = nil
+
+    let bad = SyncPairing(join: guest, code: "12")
+    check(waitFor(10) { bad.state == .failed(reason: "配对码是 6 位数字") }, "配对码不对：说得出原因", "\(bad.state)")
+    check(SyncFiles.ping(relayUrl: "", relayKeyFile: "") == "还没有填中转服务的地址"
+          && SyncFiles.ping(relayUrl: "https://relay.example.com", relayKeyFile: dir + "/没有") == "还没有填中转服务的访问口令",
+          "测试中转服务：没填地址、没有口令都不联网就说得出原因")
+    writeFile(dir + "/relay.key", "token\n")
+    check(SyncFiles.ping(relayUrl: "http://relay.example.com", relayKeyFile: dir + "/relay.key")?.contains("https://") == true,
+          "中转服务的地址要 https")
+}
+
 // MARK: 本地翻译模型（和 Linux 设置的 download_model / install_llama_server 一样）
 
 do {
@@ -2165,15 +2255,17 @@ do {
     check(LocalModel.llamaAsset(machine: "arm64", os: (13, 2)) == nil && LocalModel.llamaAsset(machine: "x86_64", os: (12, 7)) == nil,
           "macOS 13.3 以下没有能下载的 llama-server")
     check(LocalModel.llamaAsset(machine: "ppc", os: (26, 0)) == nil, "不认识的 CPU 没有")
-    check(LocalModel.size == 1_133_080_512 && LocalModel.sha256.count == 64 && LocalModel.url.hasSuffix("/" + LocalModel.fileName),
+    check(LocalModel.size == 1_348_432_160 && LocalModel.sha256.count == 64 && LocalModel.url.hasSuffix("/" + LocalModel.fileName),
           "模型钉了大小和 SHA256")
     // 和 Linux 设置钉的是同一个模型、同一个 llama.cpp 构建（规格目录旁边就是 settings/）
     let specDir = getenv("WOWTYPE_SPEC_DIR").map { String(cString: $0) } ?? "spec"
     if let linux = readFile(specDir + "/../settings/wowtype-config") {
         check(linux.contains("\"\(LocalModel.sha256)\"") && linux.contains("LOCAL_MODEL_SIZE = \(LocalModel.size)")
               && linux.contains("LOCAL_MODEL_FILE = \"\(LocalModel.fileName)\"")
+              && linux.contains("LEGACY_MODEL_FILE = \"\(LocalModel.legacyFileName)\"")
+              && linux.contains("LEGACY_MODEL_NAME = \"\(LocalModel.legacyName)\"")
               && linux.contains("LLAMA_BUILD = \"\(LocalModel.llamaBuild)\""),
-              "模型的 SHA256、大小和 llama.cpp 构建号和 Linux 的 wowtype-config 一样")
+              "模型的 SHA256、大小、上一代的文件名和 llama.cpp 构建号和 Linux 的 wowtype-config 一样")
     } else {
         print("skip 对照 Linux 的模型校验值（没找到 settings/wowtype-config）")
     }
@@ -2202,8 +2294,26 @@ do {
     check(!LocalModel.plan(modelExists: true, serverFound: true, customServer: true, asset: arm, serverOutdated: true).wantLlama,
           "自己写了 llama-server 的位置：不管构建号")
 
+    // 上一代模型（HY-MT 1.5）：新的没下载时照旧用它，另给「升级」；自己写了位置、新的下好了都不算
+    let dir = "/data/models/"
+    let wanted = dir + LocalModel.fileName, legacyFile = dir + LocalModel.legacyFileName
+    check(LocalModel.legacyPath(defaultModel: wanted) { $0 == legacyFile } == legacyFile, "只有上一代的模型：用它")
+    check(LocalModel.legacyPath(defaultModel: wanted) { _ in true } == nil, "新的下好了：不看上一代的")
+    check(LocalModel.legacyPath(defaultModel: wanted) { _ in false } == nil, "都没有：没有上一代的")
+    check(LocalModel.legacyPath(defaultModel: dir + "mine.gguf") { $0 == legacyFile } == nil, "不是默认文件名的不替它找")
+    let aging = LocalModel.plan(modelExists: true, serverFound: true, customServer: false, asset: arm, legacy: true)
+    check(aging.ready && aging.legacy && aging.canUpgrade && !aging.canDownload, "上一代模型：已就绪，可以升级", "\(aging)")
+    let agingNoServer = LocalModel.plan(modelExists: true, serverFound: false, customServer: false, asset: arm, legacy: true)
+    check(agingNoServer.canDownload && !agingNoServer.canUpgrade && agingNoServer.bytes == 16_650_691,
+          "上一代模型还差 llama-server：先补 llama-server", "\(agingNoServer)")
+    check(!LocalModel.plan(modelExists: false, serverFound: true, customServer: false, asset: arm, legacy: true).legacy
+          && !LocalModel.plan(modelExists: true, serverFound: true, customServer: false, asset: arm).canUpgrade,
+          "没有模型、或者已经是新模型：没有升级")
+    let up = LocalModel.upgradePlan
+    check(up.wantModel && !up.wantLlama && up.canDownload && up.bytes == LocalModel.size, "升级只下新模型", "\(up)")
+
     // 和 Linux 设置的 human_size 一样：f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
-    check(LocalModel.sizeText(LocalModel.size + 16_650_691) == "1.15 GB", "大小写成 1.15 GB（和 Linux 一样）",
+    check(LocalModel.sizeText(LocalModel.size + 16_650_691) == "1.37 GB", "大小写成 1.37 GB（和 Linux 一样）",
           LocalModel.sizeText(LocalModel.size + 16_650_691))
     check(LocalModel.sizeText(16_650_691) == "17 MB" && LocalModel.sizeText(1_950_000_000) == "1.95 GB"
           && LocalModel.sizeText(2_004_000_000) == "2.00 GB" && LocalModel.sizeText(1_133_080_512) == "1.13 GB",
@@ -2807,6 +2917,64 @@ func checkStats() {
     rmdir(dir)
 }
 checkStats()
+
+/// 开发者模式的打字记录（docs/DEVLOG.md）：默认关；打开以后输入器打的每次上屏都记一行，能数、导出、清空。
+func checkDevLog() {
+    check(!WowtypeConfig().developerMode && WowtypeConfig.parse("DeveloperMode=True\n").developerMode,
+          "DeveloperMode 默认关、读得出来")
+    let dir = "/tmp/wowtype-devlog-\(getpid())"
+    mkdir(dir, 0o700)
+    let path = dir + "/" + DevLog.fileName
+    func lines() -> [String] {
+        guard let f = fopen(path, "r") else { return [] }
+        defer { fclose(f) }
+        var out: [String] = []
+        var buffer = [CChar](repeating: 0, count: 1 << 16)
+        while fgets(&buffer, Int32(buffer.count), f) != nil {
+            out.append(String(cString: buffer))
+        }
+        return out
+    }
+    let (c, client) = fresh()
+    type(c, "nihao ")
+    check(lines().isEmpty && DevLog.summary(path).count == 0, "开发者模式关着时什么都不记")
+    check(DevLog.statusText(path: path, enabled: false) == "开发者模式关着，什么都不记"
+          && DevLog.statusText(path: path, enabled: true) == "还没有记录", "打字记录的状态：没有记录")
+
+    DevLog.apply(enabled: true, path: path)
+    DevLog.setApp("com.example.Editor")
+    client.committed = ""
+    type(c, "nihao ")
+    var got = lines()
+    check(got.count == 1 && got[0].contains("\"e\":\"commit\"") && got[0].contains("\"input\":\"nihao\"")
+          && got[0].contains("\"pick\":1") && got[0].contains("\"via\":\"space\"")
+          && got[0].contains("\"app\":\"com.example.Editor\"") && got[0].contains("\"cands\":["),
+          "开发者模式：上屏记一行（输入、选了第几个、怎么选的、候选、应用）", got.first ?? "没有记录")
+    _ = c.handle(.key(Keysym.backspace))
+    got = lines()
+    check(got.count == 2 && got[1].contains("\"e\":\"backspace\""), "开发者模式：上屏后紧接着退格记一行")
+    check(DevLog.summary(path).count == 2 && DevLog.files(path) == [path], "打字记录有两条")
+    check(DevLog.statusText(path: path, enabled: true).hasPrefix("2 条，")
+          && DevLog.statusText(path: path, enabled: false).hasSuffix("（开发者模式关着，不再记新的）"),
+          "打字记录的状态：有记录", DevLog.statusText(path: path, enabled: true))
+
+    // 导出：旧的（.1）在前合成一个，只有自己能读
+    writeFile(path + ".1", "{\"e\":\"commit\",\"text\":\"旧\"}\n")
+    let out = dir + "/out.jsonl"
+    let exported = (try? DevLog.export(from: path, to: out)) ?? -1
+    var info = stat()
+    check(exported == 3 && stat(out, &info) == 0 && info.st_mode & 0o777 == 0o600, "导出三条，只有自己能读", "\(exported)")
+
+    // 关掉以后不再记；清空删掉两份
+    DevLog.apply(enabled: false, path: path)
+    type(c, "nihao ")
+    check(lines().count == 2, "开发者模式关掉以后不再记")
+    check(DevLog.clear(path: path) && DevLog.files(path).isEmpty && DevLog.summary(path).count == 0, "清空打字记录")
+    DevLog.setApp("")
+    unlink(out)
+    rmdir(dir)
+}
+checkDevLog()
 
 checkConfigContract()
 checkLexiconPackContract()

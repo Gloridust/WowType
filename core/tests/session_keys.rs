@@ -1866,12 +1866,23 @@ fn tap_shift(session: &mut Session, at: u64) -> (Frame, Frame) {
 }
 
 #[test]
-fn shift_double_tap_single_tap_toggles_after_window() {
+fn shift_double_tap_single_tap_toggles_at_once() {
     use wowtype_core::session::{Mode, SHIFT_DOUBLE_TAP_MS};
+    // 没在打字：单按松开就切，提示马上出来，不用等双击的间隔（#310）
     let mut session = double_tap_session();
     let (press, release) = tap_shift(&mut session, 1000);
     assert!(!press.handled && !press.mode_changed);
-    // 先不切，叫外壳到时间调 tick
+    assert!(release.mode_changed && release.mode == Mode::English);
+    assert_eq!(release.wake_after_ms, 0, "不用叫 tick");
+    assert!(!session.tick(1080 + SHIFT_DOUBLE_TAP_MS).mode_changed, "只切一次");
+    assert!(!type_keys(&mut session, "a").handled, "英文模式字母交给应用");
+    // 再单按一下回中文，也是马上
+    let (_, back) = tap_shift(&mut session, 6000);
+    assert!(back.mode_changed && back.mode == Mode::Chinese);
+    // 打到一半单按：切了撤不回去（字母会上屏），照旧先等，叫外壳到时间调 tick
+    let mut session = double_tap_session();
+    type_keys(&mut session, "nihao");
+    let (_, release) = tap_shift(&mut session, 1000);
     assert!(!release.mode_changed && release.mode == Mode::Chinese);
     assert_eq!(u64::from(release.wake_after_ms), SHIFT_DOUBLE_TAP_MS);
     let early = session.tick(1080 + 100);
@@ -1879,27 +1890,24 @@ fn shift_double_tap_single_tap_toggles_after_window() {
     assert_eq!(u64::from(early.wake_after_ms), SHIFT_DOUBLE_TAP_MS - 100);
     let due = session.tick(1080 + SHIFT_DOUBLE_TAP_MS);
     assert!(due.mode_changed && due.mode == Mode::English, "到时间切英文");
+    assert_eq!(due.commit.as_deref(), Some("nihao"));
     assert_eq!(due.wake_after_ms, 0);
-    assert!(!session.tick(5000).mode_changed, "只切一次");
-    assert!(!type_keys(&mut session, "a").handled, "英文模式字母交给应用");
-    // 再单按一下回中文，也一样等到时间
-    tap_shift(&mut session, 6000);
-    assert_eq!(session.mode(), Mode::English);
-    let back = session.tick(6080 + SHIFT_DOUBLE_TAP_MS);
-    assert!(back.mode_changed && back.mode == Mode::Chinese);
 }
 
 #[test]
 fn shift_double_tap_next_key_toggles_first() {
     use wowtype_core::session::{KeyAction, Mode};
-    // 单按以后紧接着打字：这个键照切了以后的模式处理（和以前单按立刻切一样）
+    // 单按以后紧接着打字：这个键照切了以后的模式处理，第一下不再撤
     let mut session = double_tap_session();
     tap_shift(&mut session, 1000);
     let frame = type_keys(&mut session, "a");
-    assert!(frame.mode_changed && frame.mode == Mode::English && !frame.handled, "a 在英文里交给应用");
+    assert!(frame.mode == Mode::English && !frame.handled, "a 在英文里交给应用");
     assert!(!session.tick(9000).mode_changed, "已经切过了");
-    // 外壳自己处理掉的键（OBSERVE）也一样先切，frame 里带着 mode_changed
+    let (_, again) = tap_shift(&mut session, 1250);
+    assert!(again.mode_changed && again.mode == Mode::Chinese, "中间打过字，再单按是切回中文，不是双击");
+    // 打到一半时等着的那一下，被外壳自己处理掉的键（OBSERVE）打断也先切，frame 里带着 mode_changed
     let mut session = double_tap_session();
+    type_keys(&mut session, "ni");
     tap_shift(&mut session, 1000);
     let observed = session.key(&Key { keysym: u32::from(b'1'), action: KeyAction::Observe, ..Key::default() });
     assert!(observed.mode_changed && observed.mode == Mode::English);
@@ -1917,7 +1925,7 @@ fn shift_double_tap_next_key_toggles_first() {
     tap_shift(&mut session, 1000);
     session.key(&shift(keysym::SHIFT_L, false, 1200));
     let upper = session.key(&Key { modifiers: modifier::SHIFT, ..Key::char('A') });
-    assert!(upper.mode_changed && upper.mode == Mode::English && !upper.handled);
+    assert!(upper.mode == Mode::English && !upper.handled);
     assert!(!session.key(&shift(keysym::SHIFT_L, true, 1300)).mode_changed);
     assert!(!session.tick(9000).mode_changed);
     assert_eq!(session.mode(), Mode::English);
@@ -1927,14 +1935,12 @@ fn shift_double_tap_next_key_toggles_first() {
 fn shift_double_tap_cancels_toggle() {
     use wowtype_core::session::{Mode, SHIFT_DOUBLE_TAP_MS};
     let mut session = double_tap_session();
-    let mut frames = Vec::new();
-    let (a, b) = tap_shift(&mut session, 1000);
-    frames.extend([a, b]);
-    // 第二下在第一下松开 0.2 秒后按下：双击，两下都不算
-    let (c, d) = tap_shift(&mut session, 1280);
-    frames.extend([c, d]);
-    assert!(frames.iter().all(|f| !f.mode_changed && f.mode == Mode::Chinese && !f.handled), "没有一个 frame 切了模式");
-    assert_eq!(frames[3].wake_after_ms, 0, "不用再叫 tick");
+    let (_, first) = tap_shift(&mut session, 1000);
+    assert!(first.mode_changed && first.mode == Mode::English, "第一下马上切");
+    // 第二下在第一下松开 0.2 秒后按下：双击，切回去，两下都不算
+    let (_, second) = tap_shift(&mut session, 1280);
+    assert!(second.mode_changed && second.mode == Mode::Chinese, "第二下切回来");
+    assert_eq!(second.wake_after_ms, 0, "不用再叫 tick");
     let later = session.tick(1360 + SHIFT_DOUBLE_TAP_MS * 3);
     assert!(!later.mode_changed && later.mode == Mode::Chinese, "过了时间也不切");
     assert!(type_keys(&mut session, "a").handled, "还是中文");
@@ -1958,34 +1964,40 @@ fn shift_double_tap_cancels_toggle() {
     let mut session = double_tap_session();
     tap_shift(&mut session, 1000);
     tap_shift(&mut session, 1250);
-    tap_shift(&mut session, 1500);
-    let due = session.tick(1580 + SHIFT_DOUBLE_TAP_MS);
-    assert!(due.mode_changed && due.mode == Mode::English);
+    let (_, third) = tap_shift(&mut session, 1500);
+    assert!(third.mode_changed && third.mode == Mode::English);
+    assert!(!session.tick(1580 + SHIFT_DOUBLE_TAP_MS).mode_changed);
 }
 
 #[test]
 fn shift_double_tap_slow_second_tap_toggles_again() {
     use wowtype_core::session::{Mode, SHIFT_DOUBLE_TAP_MS};
-    // 外壳的定时器按时到了：第一下在 tick 里切，过了间隔的第二下再切回来
+    // 过了间隔才来的第二下不算双击：第一下切了不撤，第二下再切回来
     let mut session = double_tap_session();
     tap_shift(&mut session, 1000);
-    assert!(session.tick(1080 + SHIFT_DOUBLE_TAP_MS).mode_changed);
     assert_eq!(session.mode(), Mode::English);
-    tap_shift(&mut session, 1080 + SHIFT_DOUBLE_TAP_MS + 50);
-    assert!(session.tick(5000).mode_changed);
-    assert_eq!(session.mode(), Mode::Chinese);
-    // 定时器没来（或者晚了）：过了间隔才按下的第二下先让第一下切，自己再等
+    let (_, second) = tap_shift(&mut session, 1080 + SHIFT_DOUBLE_TAP_MS + 50);
+    assert!(second.mode_changed && second.mode == Mode::Chinese);
+    // 打到一半、定时器没来（或者晚了）：过了间隔才按下的第二下先让第一下切（字母上屏），
+    // 这时已经没在打字了，第二下松开就切
     let mut session = double_tap_session();
+    type_keys(&mut session, "ni");
     tap_shift(&mut session, 1000);
     let late = 1080 + SHIFT_DOUBLE_TAP_MS + 1;
     let press = session.key(&shift(keysym::SHIFT_L, false, late));
     assert!(press.mode_changed && press.mode == Mode::English, "按下时第一下切");
     let release = session.key(&shift(keysym::SHIFT_L, true, late + 80));
-    assert!(!release.mode_changed && release.wake_after_ms > 0);
-    let due = session.tick(late + 80 + SHIFT_DOUBLE_TAP_MS);
-    assert!(due.mode_changed && due.mode == Mode::Chinese, "第二下也照切");
-    // 第二下按在间隔里、按太久（不算单按）：第一下照切，第二下不切
+    assert!(release.mode_changed && release.mode == Mode::Chinese && release.wake_after_ms == 0);
+    // 第二下按在间隔里、按太久（不算单按）：第一下不撤，第二下不切
     let mut session = double_tap_session();
+    tap_shift(&mut session, 1000);
+    session.key(&shift(keysym::SHIFT_L, false, 1200));
+    let held = session.key(&shift(keysym::SHIFT_L, true, 1900));
+    assert!(!held.mode_changed && held.mode == Mode::English);
+    assert!(!session.tick(9000).mode_changed);
+    // 打到一半时也一样，第二下按着时不切，等它松开
+    let mut session = double_tap_session();
+    type_keys(&mut session, "ni");
     tap_shift(&mut session, 1000);
     session.key(&shift(keysym::SHIFT_L, false, 1200));
     assert!(!session.tick(1080 + SHIFT_DOUBLE_TAP_MS + 10).mode_changed, "第二下按着时不切，等它松开");
@@ -4090,7 +4102,7 @@ fn double_tap(session: &mut Session, at: u64) -> Frame {
     tap_shift(session, at + 250).1
 }
 
-/// 在 at 单按 Shift，等过了双击间隔（tick），返回切了的那个 frame。
+/// 在 at 单按 Shift，等过了双击间隔（tick），返回那时的 frame（没在打字时松开就切了，tick 里不再切）。
 fn single_tap(session: &mut Session, at: u64) -> Frame {
     use wowtype_core::session::SHIFT_DOUBLE_TAP_MS;
     tap_shift(session, at);
@@ -4104,7 +4116,7 @@ fn one_shot_off_keeps_double_tap_doing_nothing() {
     // 关着（默认）：双击两下都不算，单按照旧 中 → 英 → 译 → 中
     let mut session = one_shot_session(t, false);
     let frame = double_tap(&mut session, 1000);
-    assert!(!frame.handled && !frame.mode_changed && frame.mode == Mode::Chinese);
+    assert_eq!(frame.mode, Mode::Chinese, "第一下切了英文，第二下切回来");
     assert!(!session.tick(9000).mode_changed);
     let modes: Vec<Mode> = (1..=3).map(|i| single_tap(&mut session, 10_000 * i).mode).collect();
     assert_eq!(modes, [Mode::English, Mode::Translate, Mode::Chinese]);
@@ -4112,7 +4124,7 @@ fn one_shot_off_keeps_double_tap_doing_nothing() {
     single_tap(&mut session, 50_000);
     single_tap(&mut session, 60_000);
     assert_eq!(session.mode(), Mode::Translate);
-    assert!(!double_tap(&mut session, 70_000).mode_changed);
+    assert_eq!(double_tap(&mut session, 70_000).mode, Mode::Translate);
     type_keys(&mut session, "nihao<sp>");
     translated(&mut session, t, "Hello");
     let frame = session.key(&Key::press(keysym::RETURN));
@@ -4121,7 +4133,7 @@ fn one_shot_off_keeps_double_tap_doing_nothing() {
     // 开着但没配好互译（没有「译」）：和关着一样，双击两下都不算
     let mut session = double_tap_session();
     session.configure(Config { shift_double_tap: true, translate_one_shot: true, ..Config::default() });
-    assert!(!double_tap(&mut session, 1000).mode_changed);
+    assert_eq!(double_tap(&mut session, 1000).mode, Mode::Chinese);
     assert!(!session.tick(9000).mode_changed);
     assert_eq!(single_tap(&mut session, 10_000).mode, Mode::English);
     assert_eq!(single_tap(&mut session, 20_000).mode, Mode::Chinese);
@@ -4145,7 +4157,7 @@ fn one_shot_double_tap_translates_once_and_returns() {
             let mut session = one_shot_session(t, true);
             session.set_mode(start);
             let (_, first) = tap_shift(&mut session, 1000);
-            assert!(!first.mode_changed && first.mode == start, "第一下先等着");
+            assert!(first.mode_changed && first.mode != start, "第一下马上切（#310），第二下撤回再进「译」");
             let (_, second) = tap_shift(&mut session, 1250);
             assert!(second.handled && second.mode_changed, "双击进「译」");
             assert_eq!(second.mode, Mode::Translate, "从{start:?}双击进「译」");
@@ -4289,7 +4301,7 @@ fn one_shot_translate_key_set_mode_and_password_field() {
     let mut session = one_shot_session(t, true);
     assert!(!session.key(&Key { hints: NO_TRANSLATE, ..Key::press(keysym::ESCAPE) }).handled);
     let frame = double_tap(&mut session, 1000);
-    assert!(!frame.mode_changed && frame.mode == Mode::Chinese);
+    assert_eq!(frame.mode, Mode::Chinese);
     assert!(!session.tick(9000).mode_changed);
 }
 
@@ -4375,4 +4387,218 @@ fn lagging_surrounding_keeps_context_and_mouse_choice() {
     type_with_prev(&mut session, "nihao", Some('1'));
     assert_eq!(choose_text(&mut session, "你好").commit.as_deref(), Some("你好"));
     assert_eq!(type_with_prev(&mut session, ".", Some('1')).commit.as_deref(), Some("。"));
+}
+
+// ---- 开发者模式的记录（core/src/devlog.rs、docs/DEVLOG.md）----
+
+fn traced(engine: &'static Engine) -> Session<'static> {
+    let mut session = with(engine);
+    session.set_trace(true);
+    session
+}
+
+#[test]
+fn trace_is_off_by_default() {
+    let mut session = with(engine());
+    assert_eq!(type_keys(&mut session, "nihao<sp>").commit.as_deref(), Some("你好"));
+    type_keys(&mut session, "ni<esc>");
+    assert!(session.take_trace().is_empty());
+}
+
+#[test]
+fn trace_records_what_was_typed_and_which_candidate_was_picked() {
+    let mut session = traced(engine());
+    type_keys(&mut session, "nihao");
+    let shown = texts(&mut session);
+    assert_eq!(type_keys(&mut session, "<sp>").commit.as_deref(), Some("你好"));
+    let events = session.take_trace();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event["e"], "commit");
+    assert_eq!(event["mode"], "zh");
+    assert_eq!(event["scheme"], "pinyin");
+    assert_eq!(event["input"], "nihao");
+    assert_eq!(event["text"], "你好");
+    assert_eq!(event["context"], "");
+    assert_eq!(event["keys"], "nihao<space>");
+    assert!(event["cfg"].is_object(), "{event}");
+    let steps = event["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0]["via"], "space");
+    assert_eq!(steps[0]["pick"], 1);
+    assert_eq!(steps[0]["rest"], "nihao");
+    assert_eq!(steps[0]["text"], "你好");
+    assert_eq!(steps[0]["pinyin"], "ni hao");
+    assert_eq!(steps[0]["kind"], "word");
+    assert_eq!(steps[0]["total"], shown.len());
+    // 候选框里那时有什么也记下来了，顺序和显示的一样
+    let cands: Vec<&str> = steps[0]["cands"].as_array().unwrap().iter().map(|c| c["t"].as_str().unwrap()).collect();
+    assert_eq!(cands, shown.iter().take(cands.len()).map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(cands[0], "你好");
+    // 取走以后就没有了
+    assert!(session.take_trace().is_empty());
+
+    // 数字键选第二个：记的是第 2 个和它的字；上文是刚才上屏的
+    type_keys(&mut session, "nihao");
+    let shown = texts(&mut session);
+    assert!(shown.len() >= 2, "{shown:?}");
+    assert_eq!(type_keys(&mut session, "2").commit.as_deref(), Some(shown[1].as_str()));
+    let events = session.take_trace();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["context"], "你好");
+    assert_eq!(events[0]["keys"], "nihao2");
+    assert_eq!(events[0]["steps"][0]["via"], "2");
+    assert_eq!(events[0]["steps"][0]["pick"], 2);
+    assert_eq!(events[0]["steps"][0]["text"], shown[1].as_str());
+}
+
+#[test]
+fn trace_keeps_every_step_of_a_sentence_picked_in_parts() {
+    let mut session = traced(engine());
+    type_keys(&mut session, "nihaozhongguo");
+    let at = texts(&mut session).iter().position(|t| t == "你好").unwrap();
+    assert_eq!(choose_text(&mut session, "你好").commit, None);
+    assert!(session.take_trace().is_empty(), "还没上屏，先攒着");
+    assert_eq!(type_keys(&mut session, "<sp>").commit.as_deref(), Some("你好中国"));
+    let events = session.take_trace();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["input"], "nihaozhongguo");
+    assert_eq!(events[0]["text"], "你好中国");
+    let steps = events[0]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["via"], "click", "鼠标点的");
+    assert_eq!(steps[0]["rest"], "nihaozhongguo");
+    assert_eq!(steps[0]["pick"], at + 1);
+    assert_eq!(steps[0]["text"], "你好");
+    assert_eq!(steps[0]["consumed"], 5);
+    assert_eq!(steps[1]["via"], "space");
+    assert_eq!(steps[1]["rest"], "zhongguo");
+    assert_eq!(steps[1]["pick"], 1);
+    assert_eq!(steps[1]["text"], "中国");
+}
+
+#[test]
+fn trace_records_raw_commits_abandons_and_backspace_after_commit() {
+    // 回车原样上屏：没选候选（pick 0），候选框里有什么照样记
+    let mut session = traced(engine());
+    assert_eq!(type_keys(&mut session, "nihao<cr>").commit.as_deref(), Some("nihao"));
+    let events = session.take_trace();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["text"], "nihao");
+    assert_eq!(events[0]["steps"][0]["via"], "enter");
+    assert_eq!(events[0]["steps"][0]["pick"], 0);
+    assert_eq!(events[0]["steps"][0]["kind"], "raw");
+    assert_eq!(events[0]["steps"][0]["cands"][0]["t"], "你好");
+
+    // Esc 放弃
+    type_keys(&mut session, "niha<esc>");
+    let events = session.take_trace();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["e"], "abandon");
+    assert_eq!(events[0]["via"], "esc");
+    assert_eq!(events[0]["input"], "niha");
+    assert_eq!(events[0]["keys"], "niha<esc>");
+
+    // 一个一个删光也算放弃
+    type_keys(&mut session, "ni<bs><bs>");
+    assert!(!session.composing());
+    let events = session.take_trace();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["e"], "abandon");
+    assert_eq!(events[0]["keys"], "ni<backspace><backspace>");
+
+    // 失去焦点：打到一半的丢了
+    type_keys(&mut session, "ni");
+    session.reset(false);
+    let events = session.take_trace();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!((&events[0]["e"], &events[0]["via"]), (&"abandon".into(), &"reset".into()));
+    // 切走输入法：原样上屏
+    type_keys(&mut session, "ni");
+    assert_eq!(session.reset(true).commit.as_deref(), Some("ni"));
+    let events = session.take_trace();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!((&events[0]["e"], &events[0]["steps"][0]["via"]), (&"commit".into(), &"reset".into()));
+
+    // 上屏以后紧接着按退格：多半是选错了
+    type_keys(&mut session, "nihao<sp><bs>");
+    let events = session.take_trace();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1]["e"], "backspace");
+    assert_eq!(events[1]["text"], "你好");
+    // 隔了别的键再按退格不算
+    type_keys(&mut session, "nihao<sp><left><bs>");
+    let events = session.take_trace();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["e"], "commit");
+}
+
+#[test]
+fn trace_times_a_composition_and_names_modified_keys() {
+    let mut session = traced(engine());
+    let mut at = 1000;
+    for c in "nihao ".chars() {
+        at += 100;
+        session.key(&Key { time_ms: at, ..Key::char(c) });
+    }
+    let events = session.take_trace();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["ms"], 500, "从第一个键到上屏");
+    // 不带时刻的键不记用时
+    type_keys(&mut session, "nihao<sp>");
+    assert!(session.take_trace()[0].get("ms").is_none());
+    // 打字途中的 Ctrl+A 这类键带上修饰键的名字
+    type_keys(&mut session, "ni");
+    session.key(&Key { modifiers: modifier::CTRL, ..Key::char('a') });
+    type_keys(&mut session, "<esc>");
+    let events = session.take_trace();
+    assert_eq!(events.last().unwrap()["keys"].as_str().map(|k| k.starts_with("ni<ctrl+a>")), Some(true), "{events:?}");
+}
+
+#[test]
+fn trace_skips_the_emoji_panel_search() {
+    // 表情面板里打的是搜索词：不当成一次输入记，关掉面板也不算放弃
+    let mut session = traced(engine());
+    session.toggle_emoji_panel();
+    type_keys(&mut session, "xiao<esc>");
+    assert!(!session.composing());
+    assert!(session.take_trace().is_empty());
+    // 关了面板以后照常记
+    type_keys(&mut session, "nihao<sp>");
+    assert_eq!(session.take_trace().len(), 1);
+}
+
+#[test]
+fn trace_stays_out_of_password_fields() {
+    use wowtype_core::session::key_hints::NO_LEARN;
+    let mut session = traced(engine());
+    let secret = |key: Key| Key { hints: NO_LEARN, ..key };
+    assert_eq!(type_keys_with(&mut session, "nihao<sp><bs>", secret).commit, None);
+    type_keys_with(&mut session, "mima<cr>", secret);
+    type_keys_with(&mut session, "ni<esc>", secret);
+    assert!(session.take_trace().is_empty());
+    // 关掉以后攒着的也丢掉
+    type_keys(&mut session, "nihao<sp>");
+    session.set_trace(false);
+    assert!(session.take_trace().is_empty());
+}
+
+#[test]
+fn toolbar_empty_page_still_swallows_keys() {
+    // #314：进了空的「常用语」页，再按数字、字母都归工具栏，不能打进应用
+    let mut session = with(engine());
+    type_keys(&mut session, "v<sp>");
+    let frame = type_keys(&mut session, "2");
+    assert!(frame.handled);
+    assert_eq!(frame.aux, "常用语：还没有，在设置的「自定义词」里添加");
+    for key in ["1", "d", "3"] {
+        let frame = type_keys(&mut session, key);
+        assert!(frame.handled, "{key} 漏给了应用");
+        assert_eq!(frame.commit, None);
+        assert!(session.open_panel().is_some());
+    }
+    // 空格：空的一页直接关上（也不打进应用）
+    let frame = type_keys(&mut session, "<sp>");
+    assert!(frame.handled);
+    assert_eq!(session.open_panel(), None);
 }
