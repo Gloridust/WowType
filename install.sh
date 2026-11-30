@@ -476,6 +476,51 @@ gnome_kimpanel() {
   warn "GNOME 下建议装扩展 Input Method Panel（${KIMPANEL_URL}），活动概览的搜索框里才能显示候选框"
 }
 
+# Detect installed browser launchers without changing their desktop files or
+# claiming that the input method works. The session type is not necessarily the
+# browser's Ozone backend, so users must verify input in each browser directly.
+report_browser_compatibility() {
+  local entry name command found=0 session=${XDG_SESSION_TYPE:-unknown}
+  local -a browsers=(
+    'Microsoft Edge:microsoft-edge:microsoft-edge-stable'
+    'Google Chrome:google-chrome:google-chrome-stable'
+    'Chromium:chromium:chromium-browser'
+    'Brave:brave-browser:brave'
+    'Firefox:firefox'
+    'VS Code:code:code-insiders'
+  )
+  local -a detected=()
+  for entry in "${browsers[@]}"; do
+    name=${entry%%:*}
+    command=${entry#*:}
+    while [[ "$command" == *:* ]]; do
+      if command -v "${command%%:*}" >/dev/null 2>&1; then
+        detected+=("$name")
+        break
+      fi
+      command=${command#*:}
+    done
+    if [[ "$command" != *:* ]] && command -v "$command" >/dev/null 2>&1; then
+      detected+=("$name")
+    fi
+  done
+
+  if ((${#detected[@]})); then
+    say "检测到浏览器/应用：$(IFS='、'; echo "${detected[*]}")"
+  else
+    say "未检测到常见浏览器命令；安装不会替你安装浏览器。"
+  fi
+  case "$session" in
+    wayland|x11) say "当前桌面会话：${session}。浏览器实际使用的 Wayland/XWayland 后端需按应用单独确认。" ;;
+    *) say "未能识别当前图形会话类型；浏览器后端尚未核验。" ;;
+  esac
+  if ((${#detected[@]})); then
+    echo "    安装器只检测到应用存在，不代表中文输入已验证。请切换到 WowType，实际输入 nihao、选择候选词并确认中文上屏。"
+    echo "    先用浏览器默认启动方式测试；仅在确认输入失败后再查对应版本的兼容方案。安装器不会修改启动参数。"
+    echo "    重启 Fcitx 5 后，需彻底退出并重新打开 Chromium/Electron 应用再测。"
+  fi
+}
+
 main() {
   local plan=0
   case "${1:-}" in
@@ -597,6 +642,7 @@ main() {
   fi
 
   gnome_kimpanel
+  report_browser_compatibility
 
   echo
   say "WowType $version 装好了"
