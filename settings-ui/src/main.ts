@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { canonicalTag, languageOptionNames, messagesFor, systemLocale } from "./locale";
+import { canonicalTag, languageEntryLabel, languageOptionNames, messagesFor, SYSTEM_DEFAULT_LABEL, systemLocale } from "./locale";
 import "./styles.css";
 
 type Settings = {
@@ -18,24 +18,94 @@ type Settings = {
 };
 type CustomWord = { code: string; word: string };
 type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;activeMs:number}>; totalChars:number; activeMs:number };
+type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | "words" | "stats";
 
 const root = document.querySelector<HTMLElement>("#app")!;
 const localeChoices: string[] = [
-  "en-US", "zh", "zh-Hans", "zh-Hant",
-  "zh-CN", "zh-TW", "zh-HK", "zh-MO", "zh-SG", "zh-MY",
-  ...(["CN", "TW", "HK", "MO", "SG", "MY"] as const).flatMap((region) => [
-    `zh-Hans-${region}`,
-    `zh-Hant-${region}`,
-  ]),
+  "en-US", "zh-Hans", "zh-Hant", "zh-CN", "zh-Hant-CN", "zh-TW", "zh-Hans-TW",
+  "zh-HK", "zh-Hans-HK", "zh-MO", "zh-Hans-MO", "zh-SG", "zh-Hant-SG", "zh-MY", "zh-Hant-MY",
 ];
-let manualLanguage = localStorage.getItem("wowtype.locale") || "system";
+const savedLanguage = localStorage.getItem("wowtype.locale") || "system";
+let manualLanguage = savedLanguage === "zh" ? "zh-Hans" : savedLanguage === "system" || localeChoices.includes(savedLanguage) ? savedLanguage : "system";
 let locale = manualLanguage === "system" ? systemLocale() : manualLanguage;
 let text = messagesFor(locale);
 let settings: Settings;
 let pending = new Set<string>();
-let currentPage: "candidates" | "input" | "emoji" | "voice" | "words" | "stats" = "candidates";
+let currentPage: SettingsPage = "candidates";
 let customWords: CustomWord[] = [];
 let statsReport: StatsReport = { enabled: false, days: [], totalChars: 0, activeMs: 0 };
+let previewPinyin = "nihao";
+let searchQuery = "";
+let wordQuery = "";
+let newWordDraft = "";
+let newCodeDraft = "";
+let wordPage = 0;
+let wordWriteQueue: Promise<void> = Promise.resolve();
+let wordWriteVersion = 0;
+let persistedWords: CustomWord[] = [];
+let saveMessage = "";
+const saveFailures = new Map<string, { value: string; reason: string }>();
+let closeGuardBusy = false;
+let allowWindowClose = false;
+const writeQueues = new Map<string, Promise<boolean>>();
+const writeVersions = new Map<string, number>();
+const persistedValues = new Map<string, string>();
+let selectSearch = "";
+let selectSearchTimer = 0;
+
+const selectProperties: Record<string, keyof Settings> = {
+  CandidateLayout: "layout", ArrowKeys: "arrowKeys", SelectKeys: "selectKeys", InputScheme: "inputScheme",
+  ShuangpinScheme: "shuangpinScheme", ShiftToggle: "shiftToggle", InitialMode: "initialMode", WindowMode: "windowMode",
+  PunctuationStyle: "punctuationStyle", EmojiKey: "emojiKey", VoiceKey: "voiceKey", VoiceSilenceTimeout: "voiceSilenceTimeout",
+};
+const booleanProperties: Record<string, keyof Settings> = {
+  PageKeysMinusEqual: "pageKeysMinusEqual", PageKeysBracket: "pageKeysBracket", PageKeysCommaPeriod: "pageKeysCommaPeriod",
+  PageKeysTab: "pageKeysTab", PickChar: "pickChar", Association: "association", ShuangpinShowKeys: "shuangpinShowKeys",
+  ShuangpinAbbrev: "shuangpinAbbrev", WubiAutoCommit: "wubiAutoCommit", WubiHint: "wubiHint", Traditional: "traditional",
+  Fuzzy: "fuzzy", TypoCorrection: "typoCorrection", RareExtChars: "rareExtChars", InlineSpaceSeparator: "inlineSpaceSeparator",
+  EmojiSuggest: "emojiSuggest", Voice: "voice", VoiceCopy: "voiceCopy", TypingStats: "typingStats",
+};
+
+const searchCatalog: Array<{ target: string; label: string; help: string; page: SettingsPage }> = [
+  { target: "SettingsTheme", label: "field.theme", help: "", page: "appearance" },
+  { target: "SettingsAccent", label: "field.accent", help: "", page: "appearance" },
+  { target: "CandidateLayout", label: "field.layout", help: "", page: "candidates" },
+  { target: "PageSize", label: "field.pageSize", help: "", page: "candidates" },
+  { target: "CandidateFontSize", label: "field.fontSize", help: "help.fontSize", page: "candidates" },
+  { target: "ArrowKeys", label: "field.arrowKeys", help: "help.arrowKeys", page: "candidates" },
+  { target: "PageKeysMinusEqual", label: "switch.minusEqual", help: "", page: "candidates" },
+  { target: "PageKeysBracket", label: "switch.brackets", help: "", page: "candidates" },
+  { target: "PageKeysCommaPeriod", label: "switch.commaPeriod", help: "", page: "candidates" },
+  { target: "PageKeysTab", label: "switch.tab", help: "", page: "candidates" },
+  { target: "SelectKeys", label: "field.selectKeys", help: "", page: "candidates" },
+  { target: "PickChar", label: "switch.pickChar", help: "", page: "candidates" },
+  { target: "Association", label: "switch.association", help: "", page: "candidates" },
+  { target: "InputScheme", label: "field.inputScheme", help: "help.inputScheme", page: "input" },
+  { target: "ShuangpinScheme", label: "field.shuangpinScheme", help: "help.shuangpinScheme", page: "input" },
+  { target: "ShuangpinShowKeys", label: "switch.shuangpinShowKeys", help: "", page: "input" },
+  { target: "ShuangpinAbbrev", label: "switch.shuangpinAbbrev", help: "", page: "input" },
+  { target: "WubiAutoCommit", label: "switch.wubiAutoCommit", help: "", page: "input" },
+  { target: "WubiHint", label: "switch.wubiHint", help: "", page: "input" },
+  { target: "ShiftToggle", label: "field.shiftToggle", help: "help.shiftToggle", page: "input" },
+  { target: "InitialMode", label: "field.initialMode", help: "", page: "input" },
+  { target: "WindowMode", label: "field.windowMode", help: "help.windowMode", page: "input" },
+  { target: "Traditional", label: "switch.traditional", help: "", page: "input" },
+  { target: "PunctuationStyle", label: "field.punctuationStyle", help: "", page: "input" },
+  ...["FuzzyZh", "FuzzyCh", "FuzzySh", "FuzzyNL", "FuzzyFH", "FuzzyRL", "FuzzyAn", "FuzzyEn", "FuzzyIn", "FuzzyIan", "FuzzyUan", "FuzzyUn", "FuzzyAnAi", "FuzzyHuangWang", "FuzzyUnIong", "FuzzyEngOng"].map((key) => ({ target: key, label: `fuzzy.${key}`, help: "", page: "input" as const })),
+  { target: "Fuzzy", label: "switch.fuzzy", help: "", page: "input" },
+  { target: "TypoCorrection", label: "switch.typoCorrection", help: "", page: "input" },
+  { target: "RareExtChars", label: "switch.rareExtChars", help: "", page: "input" },
+  { target: "InlineSpaceSeparator", label: "switch.inlineSpaceSeparator", help: "", page: "input" },
+  { target: "EmojiSuggest", label: "switch.emojiSuggest", help: "help.emojiSuggest", page: "emoji" },
+  { target: "EmojiKey", label: "field.emojiKey", help: "help.emojiKey", page: "emoji" },
+  { target: "Voice", label: "switch.voice", help: "help.voice", page: "voice" },
+  { target: "VoiceKey", label: "field.voiceKey", help: "help.voiceKey", page: "voice" },
+  { target: "VoiceCopy", label: "switch.voiceCopy", help: "help.voiceCopy", page: "voice" },
+  { target: "VoiceSilenceTimeout", label: "field.voiceSilenceTimeout", help: "help.voiceSilenceTimeout", page: "voice" },
+  { target: "CustomWords", label: "group.customWords", help: "help.customWords", page: "words" },
+  { target: "TypingStats", label: "switch.typingStats", help: "help.typingStats", page: "stats" },
+  { target: "ClearStats", label: "action.clearStats", help: "help.statsPrivacy", page: "stats" },
+];
 
 root.addEventListener("click", (event) => {
   const target = event.target as HTMLElement;
@@ -75,6 +145,21 @@ root.addEventListener("click", (event) => {
     event.preventDefault();
     return;
   }
+  const searchResult = target.closest<HTMLButtonElement>(".search-result");
+  if (searchResult) {
+    currentPage = searchResult.dataset.searchPage as SettingsPage;
+    const setting = searchResult.dataset.searchTarget!;
+    searchQuery = "";
+    render();
+    requestAnimationFrame(() => {
+      const row = root.querySelector<HTMLElement>(`[data-setting="${CSS.escape(setting)}"]`);
+      if (!row) return;
+      row.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" });
+      row.focus({ preventScroll: true });
+    });
+    event.preventDefault();
+    return;
+  }
   root.querySelectorAll<HTMLElement>(".select-control.open").forEach((item) => {
     item.classList.remove("open");
     item.querySelector(".select-trigger")?.setAttribute("aria-expanded", "false");
@@ -82,6 +167,19 @@ root.addEventListener("click", (event) => {
 });
 
 root.addEventListener("keydown", (event) => {
+  const result = (event.target as HTMLElement).closest<HTMLButtonElement>(".search-result");
+  if (result && ["ArrowDown", "ArrowUp"].includes(event.key)) {
+    const results = [...root.querySelectorAll<HTMLButtonElement>(".search-result")];
+    const index = results.indexOf(result);
+    results[(index + (event.key === "ArrowDown" ? 1 : results.length - 1)) % results.length]?.focus();
+    event.preventDefault();
+    return;
+  }
+  if (result && event.key === "Escape") {
+    root.querySelector<HTMLInputElement>("#settings-search")?.focus();
+    event.preventDefault();
+    return;
+  }
   const trigger = (event.target as HTMLElement).closest<HTMLButtonElement>(".select-trigger");
   if (trigger && ["ArrowDown", "ArrowUp"].includes(event.key)) {
     trigger.click();
@@ -94,6 +192,15 @@ root.addEventListener("keydown", (event) => {
   const options = [...wrapper.querySelectorAll<HTMLButtonElement>(".select-option")];
   const index = options.indexOf(option);
   let next = -1;
+  if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    window.clearTimeout(selectSearchTimer);
+    selectSearch = `${selectSearch}${event.key.toLocaleLowerCase(locale)}`;
+    selectSearchTimer = window.setTimeout(() => { selectSearch = ""; }, 900);
+    const match = options.find((item, itemIndex) => itemIndex !== index && (item.textContent ?? "").trim().toLocaleLowerCase(locale).startsWith(selectSearch))
+      ?? options.find((item) => (item.textContent ?? "").trim().toLocaleLowerCase(locale).startsWith(selectSearch));
+    if (match) { match.focus(); event.preventDefault(); }
+    return;
+  }
   if (event.key === "ArrowDown") next = (index + 1) % options.length;
   if (event.key === "ArrowUp") next = (index - 1 + options.length) % options.length;
   if (event.key === "Home") next = 0;
@@ -114,6 +221,13 @@ document.addEventListener("pointerdown", (event) => {
     item.classList.remove("open");
     item.querySelector(".select-trigger")?.setAttribute("aria-expanded", "false");
   });
+});
+
+document.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+    event.preventDefault();
+    root.querySelector<HTMLInputElement>("#settings-search")?.focus();
+  }
 });
 
 async function refreshMaximizeButton() {
@@ -137,29 +251,171 @@ function t(key: string): string { return text[key] ?? key; }
 function icon(name: string): string { return `<span class="icon" aria-hidden="true">${name}</span>`; }
 function escape(value: string): string { return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!); }
 
+function currentConfigValue(key: string): string | undefined {
+  if (key === "SettingsTheme") return settings.settingsTheme;
+  if (key === "SettingsAccent") return settings.settingsAccent;
+  if (key === "PageSize") return String(settings.pageSize);
+  if (key === "CandidateFontSize") return String(settings.fontSize);
+  if (key.startsWith("Fuzzy") && key !== "Fuzzy") return settings.fuzzyPairs[key] ? "True" : "False";
+  const property = selectProperties[key] ?? booleanProperties[key];
+  if (!property) return undefined;
+  const value = settings[property];
+  return typeof value === "boolean" ? value ? "True" : "False" : String(value);
+}
+
+function rememberLoadedValues() {
+  const keys = new Set([...Object.keys(selectProperties), ...Object.keys(booleanProperties), ...Object.keys(settings.fuzzyPairs), "SettingsTheme", "SettingsAccent", "PageSize", "CandidateFontSize"]);
+  for (const key of keys) {
+    const value = currentConfigValue(key);
+    if (value !== undefined) persistedValues.set(key, value);
+  }
+}
+
+function applySettingValue(key: string, value: string) {
+  if (key === "SettingsTheme") settings.settingsTheme = value;
+  else if (key === "SettingsAccent") settings.settingsAccent = value;
+  else if (key === "PageSize") settings.pageSize = Number(value);
+  else if (key === "CandidateFontSize") settings.fontSize = Number(value);
+  else if (key === "VoiceSilenceTimeout") settings.voiceSilenceTimeout = Number(value);
+  else if (key.startsWith("Fuzzy") && key !== "Fuzzy") settings.fuzzyPairs[key] = value === "True";
+  else {
+    const property = selectProperties[key] ?? booleanProperties[key];
+    if (property) (settings as unknown as Record<string, unknown>)[property] = value === "True" ? true : value === "False" ? false : value;
+  }
+  if (key === "TypingStats") statsReport.enabled = value === "True";
+  document.documentElement.dataset.theme = settings.settingsTheme.toLowerCase();
+  document.documentElement.dataset.accent = settings.settingsAccent.toLowerCase();
+  if (["InputScheme", "Fuzzy", "TypingStats"].includes(key)) render();
+  else syncSettingControl(key);
+}
+
+function syncSettingControl(key: string) {
+  const value = currentConfigValue(key);
+  if (value === undefined) return;
+  const checkbox = root.querySelector<HTMLInputElement>(`.switch[data-key="${CSS.escape(key)}"]`);
+  if (checkbox) checkbox.checked = value === "True";
+  const select = root.querySelector<HTMLSelectElement>(`select[data-key="${CSS.escape(key)}"]`)
+    ?? (key === "SettingsTheme" ? root.querySelector<HTMLSelectElement>("#theme") : key === "SettingsAccent" ? root.querySelector<HTMLSelectElement>("#accent") : null);
+  if (select) {
+    select.value = value;
+    const wrapper = select.closest<HTMLElement>(".select-control");
+    const trigger = wrapper?.querySelector<HTMLButtonElement>(".select-trigger");
+    const selectedOption = wrapper?.querySelector<HTMLButtonElement>(`.select-option[data-value="${CSS.escape(value)}"]`);
+    if (trigger && selectedOption) {
+      trigger.childNodes[0]!.textContent = selectedOption.textContent ?? "";
+      wrapper!.querySelectorAll<HTMLButtonElement>(".select-option").forEach((item) => item.setAttribute("aria-selected", String(item === selectedOption)));
+    }
+  }
+  const stepper = root.querySelector<HTMLElement>(`.stepper [data-target="${CSS.escape(key)}"]`)?.closest<HTMLElement>(".stepper");
+  if (stepper) {
+    const number = Number(value);
+    stepper.querySelector("output")!.textContent = String(number);
+    const min = key === "PageSize" ? 3 : 10;
+    const max = key === "PageSize" ? 9 : 40;
+    stepper.querySelector<HTMLButtonElement>('[data-step="-1"]')!.disabled = number <= min;
+    stepper.querySelector<HTMLButtonElement>('[data-step="1"]')!.disabled = number >= max;
+  }
+  refreshCandidatePreview();
+}
+
+function renderStatus() {
+  const node = root.querySelector<HTMLElement>("#save-status");
+  if (!node) return;
+  node.replaceChildren();
+  node.textContent = saveFailures.size ? t("status.saveFailed") : pending.size ? t("status.saving") : saveMessage;
+  if (saveFailures.size) {
+    const retry = document.createElement("button");
+    retry.className = "status-retry";
+    retry.type = "button";
+    retry.textContent = t("action.retry");
+    retry.title = saveFailures.values().next().value?.reason ?? "";
+    retry.addEventListener("click", () => {
+      const first = saveFailures.entries().next().value as [string, { value: string; reason: string }] | undefined;
+      if (!first) return;
+      const [key, { value }] = first;
+      if (key === "CustomWords") { void persistCustomWords(); return; }
+      applySettingValue(key, value);
+      void save(key, value);
+    });
+    node.append(" ", retry);
+  }
+}
+
 const options = (values: Array<[string, string]>, selected: string) => values.map(([value, label]) =>
   `<option value="${escape(value)}" ${value === selected ? "selected" : ""}>${escape(t(label))}</option>`).join("");
 
-function dropdown(id: string, key: string, label: string, values: Array<[string, string]>, selected: string, compact = false) {
+function dropdown(id: string, key: string, label: string, values: Array<[string, string]>, selected: string, compact = false, displayValue?: string) {
   const selectedLabel = values.find(([value]) => value === selected)?.[1] ?? selected;
   const accessibleLabel = t(label);
   return `<span class="select-control ${compact ? "compact-select" : ""}">
     <select ${id ? `id="${id}"` : ""} ${key ? `data-key="${key}"` : ""} tabindex="-1" aria-hidden="true">${options(values, selected)}</select>
-    <button type="button" class="select-trigger" aria-label="${escape(accessibleLabel)}" aria-haspopup="listbox" aria-expanded="false">${escape(t(selectedLabel))}${icon("expand_more")}</button>
+    <button type="button" class="select-trigger" aria-label="${escape(accessibleLabel)}" aria-haspopup="listbox" aria-expanded="false">${escape(t(displayValue ?? selectedLabel))}${icon("expand_more")}</button>
     <span class="select-menu" role="listbox" aria-label="${escape(accessibleLabel)}" hidden>${values.map(([value, optionLabel]) => `<button type="button" class="select-option" role="option" data-value="${escape(value)}" aria-selected="${value === selected}">${escape(t(optionLabel))}</button>`).join("")}</span>
   </span>`;
 }
 
 function selectRow(key: string, label: string, help: string, values: Array<[string, string]>, selected: string) {
-  return `<label class="setting-row"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap">${dropdown("", key, label, values, selected)}</span></label>`;
+  return `<label class="setting-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap">${dropdown("", key, label, values, selected)}</span></label>`;
 }
 
 function switchRow(key: string, label: string, checked: boolean, help = "") {
-  return `<label class="setting-row switch-row"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap"><input class="switch" type="checkbox" data-key="${key}" aria-label="${t(label)}" ${checked ? "checked" : ""}><span class="switch-visual" aria-hidden="true"></span></span></label>`;
+  return `<label class="setting-row switch-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap"><input class="switch" type="checkbox" data-key="${key}" aria-label="${t(label)}" ${checked ? "checked" : ""}><span class="switch-visual" aria-hidden="true"></span></span></label>`;
 }
 
 function numberRow(key: string, label: string, help: string, value: number, min: number, max: number, disabled = false) {
-  return `<div class="setting-row number-row"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap stepper"><button type="button" data-step="-1" data-target="${key}" aria-label="${t("action.decrease")}" ${disabled || value <= min ? "disabled" : ""}>${icon("remove")}</button><output aria-live="polite">${value}</output><button type="button" data-step="1" data-target="${key}" aria-label="${t("action.increase")}" ${disabled || value >= max ? "disabled" : ""}>${icon("add")}</button></span></div>`;
+  return `<div class="setting-row number-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap stepper"><button type="button" data-step="-1" data-target="${key}" aria-label="${t("action.decrease")}" ${disabled || value <= min ? "disabled" : ""}>${icon("remove")}</button><output aria-live="polite">${value}</output><button type="button" data-step="1" data-target="${key}" aria-label="${t("action.increase")}" ${disabled || value >= max ? "disabled" : ""}>${icon("add")}</button></span></div>`;
+}
+
+const previewSamples: Record<string, string[]> = {
+  nihao: ["你好", "拟好", "倪好", "你号", "尼好", "泥好", "逆好", "妮好", "溺好"],
+  women: ["我们", "我门", "窝们", "握闷"],
+  zhongguo: ["中国", "忠国"],
+  xiexie: ["谢谢", "写写", "歇歇"],
+};
+
+function previewCandidateMarkup(pinyin: string) {
+  const words = previewSamples[pinyin.trim().toLowerCase()] ?? (pinyin ? [] : previewSamples.nihao);
+  const shown = words.slice(0, settings.pageSize);
+  return shown.map((word, index) => `<span class="preview-candidate ${index === 0 ? "selected" : ""}"><kbd>${index + 1}</kbd>${escape(word)}</span>`).join("")
+    || `<span class="preview-empty">${t("preview.noCandidates")}</span>`;
+}
+
+function refreshCandidatePreview() {
+  const preview = root.querySelector<HTMLElement>(".candidate-preview");
+  if (!preview) return;
+  preview.dataset.layout = settings.layout.toLowerCase();
+  preview.style.setProperty("--preview-font-size", `${settings.fontSize}px`);
+  preview.querySelector<HTMLElement>(".preview-composition")!.textContent = previewPinyin || t("preview.placeholder");
+  preview.querySelector<HTMLElement>(".preview-candidates")!.innerHTML = previewCandidateMarkup(previewPinyin);
+}
+
+function candidatePreview() {
+  const candidates = previewCandidateMarkup(previewPinyin);
+  return `<section class="card preview-card" aria-labelledby="preview-title"><h2 id="preview-title">${icon("visibility")}<span>${t("preview.title")}</span></h2>
+    <label class="preview-input"><span>${t("preview.inputLabel")}</span><input id="preview-pinyin" type="text" value="${escape(previewPinyin)}" autocomplete="off" spellcheck="false" aria-label="${t("preview.inputLabel")}"></label>
+    <div class="candidate-preview" data-layout="${settings.layout.toLowerCase()}" style="--preview-font-size:${settings.fontSize}px" aria-live="polite"><div class="preview-composition">${escape(previewPinyin || t("preview.placeholder"))}</div><div class="preview-candidates">${candidates}</div></div>
+    <p class="preview-caption">${t("preview.caption")}</p></section>`;
+}
+
+const pageTitleKeys: Record<SettingsPage, string> = {
+  candidates: "page.candidates.title", input: "page.input.title", appearance: "page.appearance.title", emoji: "page.emoji.title",
+  voice: "page.voice.title", words: "page.words.title", stats: "page.stats.title",
+};
+
+function searchResultMarkup() {
+  const query = searchQuery.trim().toLocaleLowerCase(locale);
+  if (!query) return "";
+  const items = searchCatalog.filter(({ target, label, help, page }) => {
+    if (target === "CandidateFontSize" && !settings.fontSizeEditable) return false;
+    if ((target.startsWith("Shuangpin") || target === "ShuangpinScheme") && settings.inputScheme !== "Shuangpin") return false;
+    if (target.startsWith("Wubi") && settings.inputScheme !== "Wubi86") return false;
+    if (target.startsWith("Fuzzy") && target !== "Fuzzy" && !settings.fuzzy) return false;
+    const pageTitle = t(pageTitleKeys[page]);
+    return [t(label), help ? t(help) : "", pageTitle].join(" ").toLocaleLowerCase(locale).includes(query);
+  }).slice(0, 8);
+  return items.length
+    ? items.map(({ target, label, help, page }) => `<button type="button" class="search-result" data-search-page="${page}" data-search-target="${target}"><span>${escape(t(label))}</span><small>${escape(t(pageTitleKeys[page]))}${help ? ` · ${escape(t(help))}` : ""}</small></button>`).join("")
+    : `<p class="search-empty">${t("search.empty")}</p>`;
 }
 
 function candidatesPage() {
@@ -207,6 +463,13 @@ function inputPage() {
   </section>`;
 }
 
+function appearancePage() {
+  return `${candidatePreview()}<section class="card"><h2>${icon("palette")}<span>${t("page.appearance.title")}</span></h2>
+    ${selectRow("SettingsTheme", "field.theme", "", [["System","option.system"],["Light","option.light"],["Dark","option.dark"]], settings.settingsTheme)}
+    ${selectRow("SettingsAccent", "field.accent", "", [["Green","accent.Green"],["Blue","accent.Blue"],["Purple","accent.Purple"],["Orange","accent.Orange"],["Pink","accent.Pink"]], settings.settingsAccent)}
+  </section>`;
+}
+
 function emojiPage() {
   const shortcuts: Array<[string, string]> = [
     ["Super+period", "option.superPeriod"],
@@ -249,19 +512,24 @@ function voicePage() {
 }
 
 function wordsPage() {
-  const query = (document.querySelector<HTMLInputElement>("#word-search")?.value ?? "").trim().toLocaleLowerCase(locale);
+  const query = wordQuery.trim().toLocaleLowerCase(locale);
   const visible = [...customWords].reverse().filter(({ code, word }) =>
     !query || word.toLocaleLowerCase(locale).includes(query) || code.replaceAll(" ", "").toLocaleLowerCase(locale).includes(query.replaceAll(" ", "")));
+  const pageSize = 50;
+  const pageCount = Math.max(1, Math.ceil(visible.length / pageSize));
+  wordPage = Math.min(wordPage, pageCount - 1);
+  const pageWords = visible.slice(wordPage * pageSize, (wordPage + 1) * pageSize);
   return `<section class="card"><h2>${icon("playlist_add")}<span>${t("group.addWord")}</span></h2>
     <p class="card-intro">${t("help.customWords")}</p>
-    <div class="word-form"><label><span>${t("field.word")}</span><input id="new-word" type="text" maxlength="512" autocomplete="off"></label>
-    <label><span>${t("field.wordCode")}</span><input id="new-code" type="text" maxlength="128" autocomplete="off"></label>
+    <div class="word-form"><label><span>${t("field.word")}</span><input id="new-word" type="text" maxlength="512" autocomplete="off" value="${escape(newWordDraft)}"></label>
+    <label><span>${t("field.wordCode")}</span><input id="new-code" type="text" maxlength="128" autocomplete="off" value="${escape(newCodeDraft)}"></label>
     <button id="add-word" type="button">${icon("add")}<span>${t("action.add")}</span></button></div></section>
-    <section class="card"><div class="card-heading"><h2>${icon("menu_book")}<span>${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${t("action.import")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.export")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
-    <label class="word-search">${icon("search")}<input id="word-search" type="search" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>
-    <div class="word-list">${visible.length ? visible.slice(0, 500).map(({code, word}) =>
+  <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span>${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${t("action.import")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.export")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
+    <label class="word-search">${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>
+    <div class="word-list" id="word-list">${pageWords.length ? pageWords.map(({code, word}) =>
       `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${escape(word)}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
     ).join("") : `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`}</div>
+    ${visible.length > pageSize ? `<div class="word-pagination"><span>${t("pagination.page").replace("{current}", String(wordPage + 1)).replace("{total}", String(pageCount))}</span><button type="button" data-word-page="-1" ${wordPage === 0 ? "disabled" : ""}>${t("action.previous")}</button><button type="button" data-word-page="1" ${wordPage >= pageCount - 1 ? "disabled" : ""}>${t("action.next")}</button></div>` : ""}
     </section>`;
 }
 
@@ -279,17 +547,23 @@ function statsPage() {
     ${switchRow("TypingStats", "switch.typingStats", statsReport.enabled, "help.typingStats")}
     <div class="stats-summary"><div><span>${t("field.totalCharacters")}</span><strong>${number(statsReport.totalChars)}</strong></div><div><span>${t("field.activeTime")}</span><strong>${t("format.minutes").replace("{minutes}", number(activeMinutes))}</strong></div></div>
     <p class="card-intro">${t("help.statsPrivacy")}</p>
-    <button type="button" id="clear-stats" class="text-button" ${statsReport.days.length ? "" : "disabled"}>${icon("delete")}<span>${t("action.clearStats")}</span></button>
+    <button type="button" id="clear-stats" class="text-button" data-setting="ClearStats" ${statsReport.days.length ? "" : "disabled"}>${icon("delete")}<span>${t("action.clearStats")}</span></button>
   </section><section class="card"><h2>${icon("calendar_month")}<span>${t("group.dailyStats")}</span></h2>
     <div class="stats-days">${rows || `<p class="empty-state">${t("status.noStats")}</p>`}</div></section>`;
 }
 
 function render() {
+  const oldScrollTop = root.querySelector<HTMLElement>(".content")?.scrollTop ?? 0;
+  const oldActive = document.activeElement instanceof HTMLInputElement ? document.activeElement : null;
+  const oldActiveId = oldActive?.id;
+  const oldSelection = oldActive ? [oldActive.selectionStart, oldActive.selectionEnd] as const : null;
   text = messagesFor(locale);
   const isMac = settings.platform === "macos";
+  const languageLabel = languageEntryLabel(locale);
   const pageKeys = {
     candidates: { title: "page.candidates.title", description: "page.candidates.description" },
     input: { title: "page.input.title", description: "page.input.description" },
+    appearance: { title: "page.appearance.title", description: "page.appearance.description" },
     emoji: { title: "page.emoji.title", description: "page.emoji.description" },
     voice: { title: "page.voice.title", description: "page.voice.description" },
     words: { title: "page.words.title", description: "page.words.description" },
@@ -300,23 +574,23 @@ function render() {
     <header class="titlebar" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region><img src="/wowtype.png" alt=""><span>${t("app.name")}</span></div>
       <div class="title-actions" data-tauri-drag-region="false">
-        <div class="compact-field" title="${t("field.theme")}">${icon("contrast")}${dropdown("theme", "", "field.theme", [["System","option.system"],["Light","option.light"],["Dark","option.dark"]], settings.settingsTheme, true)}</div>
-        <div class="compact-field" title="${t("field.accent")}">${icon("palette")}${dropdown("accent", "", "field.accent", [["Green","accent.Green"],["Blue","accent.Blue"],["Purple","accent.Purple"],["Orange","accent.Orange"],["Pink","accent.Pink"]], settings.settingsAccent, true)}</div>
-        <div class="compact-field language-field" title="Language">${icon("language")}<span class="compact-label">Language</span>${dropdown("locale", "", "field.language", [["system","System Default"], ...localeChoices.map((tag) => [tag, languageOptionNames()[tag] ?? tag] as [string, string])], manualLanguage, true)}</div>
+        <div class="compact-field language-field" title="${languageLabel}">${icon("language")}<span class="compact-label">${languageLabel}</span>${dropdown("locale", "", languageLabel, [["system",SYSTEM_DEFAULT_LABEL], ...localeChoices.map((tag) => [tag, languageOptionNames()[tag] ?? tag] as [string, string])], manualLanguage, true, manualLanguage === "system" ? `${SYSTEM_DEFAULT_LABEL} · ${languageOptionNames()[locale] ?? languageOptionNames()["en-US"]}` : undefined)}</div>
         ${isMac ? "" : `<div class="window-buttons"><button data-window="minimize" aria-label="${t("window.minimize")}" title="${t("window.minimize")}">${icon("remove")}</button><button data-window="maximize" aria-label="${t("window.maximize")}" title="${t("window.maximize")}">${icon("crop_square")}</button><button data-window="close" aria-label="${t("window.close")}" title="${t("window.close")}">${icon("close")}</button></div>`}
       </div>
     </header>
     <div class="shell">
       <aside class="sidebar"><div class="sidebar-caption">${t("nav.settings")}</div>
-        <button class="nav-item ${currentPage === "candidates" ? "active" : ""}" data-page="candidates" ${currentPage === "candidates" ? 'aria-current="page"' : ""}>${icon("tune")}<span>${t("nav.candidates")}</span></button>
-        <button class="nav-item ${currentPage === "input" ? "active" : ""}" data-page="input" ${currentPage === "input" ? 'aria-current="page"' : ""}>${icon("keyboard")}<span>${t("nav.input")}</span></button>
-        <button class="nav-item ${currentPage === "emoji" ? "active" : ""}" data-page="emoji" ${currentPage === "emoji" ? 'aria-current="page"' : ""}>${icon("emoji_emotions")}<span>${t("nav.emoji")}</span></button>
-        <button class="nav-item ${currentPage === "voice" ? "active" : ""}" data-page="voice" ${currentPage === "voice" ? 'aria-current="page"' : ""}>${icon("mic")}<span>${t("nav.voice")}</span></button>
-        <button class="nav-item ${currentPage === "words" ? "active" : ""}" data-page="words" ${currentPage === "words" ? 'aria-current="page"' : ""}>${icon("menu_book")}<span>${t("nav.words")}</span></button>
-        <button class="nav-item ${currentPage === "stats" ? "active" : ""}" data-page="stats" ${currentPage === "stats" ? 'aria-current="page"' : ""}>${icon("bar_chart")}<span>${t("nav.stats")}</span></button>
+        <button class="nav-item ${currentPage === "candidates" ? "active" : ""}" data-page="candidates" title="${t("nav.candidates")}" aria-label="${t("nav.candidates")}" ${currentPage === "candidates" ? 'aria-current="page"' : ""}>${icon("tune")}<span>${t("nav.candidates")}</span></button>
+        <button class="nav-item ${currentPage === "input" ? "active" : ""}" data-page="input" title="${t("nav.input")}" aria-label="${t("nav.input")}" ${currentPage === "input" ? 'aria-current="page"' : ""}>${icon("keyboard")}<span>${t("nav.input")}</span></button>
+        <button class="nav-item ${currentPage === "appearance" ? "active" : ""}" data-page="appearance" title="${t("page.appearance.title")}" aria-label="${t("page.appearance.title")}" ${currentPage === "appearance" ? 'aria-current="page"' : ""}>${icon("palette")}<span>${t("page.appearance.title")}</span></button>
+        <button class="nav-item ${currentPage === "emoji" ? "active" : ""}" data-page="emoji" title="${t("nav.emoji")}" aria-label="${t("nav.emoji")}" ${currentPage === "emoji" ? 'aria-current="page"' : ""}>${icon("emoji_emotions")}<span>${t("nav.emoji")}</span></button>
+        <button class="nav-item ${currentPage === "voice" ? "active" : ""}" data-page="voice" title="${t("nav.voice")}" aria-label="${t("nav.voice")}" ${currentPage === "voice" ? 'aria-current="page"' : ""}>${icon("mic")}<span>${t("nav.voice")}</span></button>
+        <button class="nav-item ${currentPage === "words" ? "active" : ""}" data-page="words" title="${t("nav.words")}" aria-label="${t("nav.words")}" ${currentPage === "words" ? 'aria-current="page"' : ""}>${icon("menu_book")}<span>${t("nav.words")}</span></button>
+        <button class="nav-item ${currentPage === "stats" ? "active" : ""}" data-page="stats" title="${t("nav.stats")}" aria-label="${t("nav.stats")}" ${currentPage === "stats" ? 'aria-current="page"' : ""}>${icon("bar_chart")}<span>${t("nav.stats")}</span></button>
       </aside>
-      <main class="content"><div class="page-heading"><div><h1>${t(pageKeys.title)}</h1><p>${t(pageKeys.description)}</p></div><span id="save-status" role="status" aria-live="polite"></span></div>
-        ${currentPage === "candidates" ? candidatesPage() : currentPage === "input" ? inputPage() : currentPage === "emoji" ? emojiPage() : currentPage === "voice" ? voicePage() : currentPage === "words" ? wordsPage() : statsPage()}
+      <main class="content"><div class="global-search">${icon("search")}<input id="settings-search" type="search" value="${escape(searchQuery)}" placeholder="${t("search.placeholder")}" aria-label="${t("search.label")}" aria-controls="search-results" aria-expanded="${Boolean(searchQuery.trim())}"><kbd>${isMac ? "⌘ F" : "Ctrl F"}</kbd><div id="search-results" class="search-results" role="listbox" aria-label="${t("search.label")}" ${searchQuery.trim() ? "" : "hidden"}>${searchResultMarkup()}</div></div>
+        <div class="page-heading"><div><h1>${t(pageKeys.title)}</h1><p>${t(pageKeys.description)}</p></div><span id="save-status" role="status" aria-live="polite"></span></div>
+        ${currentPage === "candidates" ? candidatesPage() : currentPage === "input" ? inputPage() : currentPage === "appearance" ? appearancePage() : currentPage === "emoji" ? emojiPage() : currentPage === "voice" ? voicePage() : currentPage === "words" ? wordsPage() : statsPage()}
       </main>
     </div>
   </div>`;
@@ -324,47 +598,140 @@ function render() {
   document.documentElement.dataset.accent = settings.settingsAccent.toLowerCase();
   root.classList.toggle("mac-shell", isMac);
   bind();
+  const content = root.querySelector<HTMLElement>(".content");
+  if (content) content.scrollTop = oldScrollTop;
+  if (oldActiveId) {
+    const replacement = root.querySelector<HTMLInputElement>(`#${CSS.escape(oldActiveId)}`);
+    replacement?.focus({ preventScroll: true });
+    if (replacement && oldSelection?.[0] !== null && oldSelection?.[0] !== undefined) replacement.setSelectionRange(oldSelection[0], oldSelection[1] ?? oldSelection[0]);
+  }
   void refreshMaximizeButton();
+  renderStatus();
 }
 
-async function save(key: string, value: string) {
+function save(key: string, value: string, previousValue?: string) {
+  if (!persistedValues.has(key) && previousValue !== undefined) persistedValues.set(key, previousValue);
+  const version = (writeVersions.get(key) ?? 0) + 1;
+  writeVersions.set(key, version);
   pending.add(key);
-  status(t("status.saving"));
-  try {
-    await invoke("save_setting", { key, value });
-    pending.delete(key);
-    status(pending.size ? t("status.saving") : t("status.saved"));
-  } catch {
-    pending.delete(key);
-    status(t("status.saveFailed"));
-  }
+  saveMessage = "";
+  renderStatus();
+  const prior = writeQueues.get(key) ?? Promise.resolve(true);
+  const operation = prior.then(async () => {
+    try {
+      await invoke("save_setting", { key, value });
+      persistedValues.set(key, value);
+      if (writeVersions.get(key) === version) {
+        pending.delete(key);
+        saveFailures.delete(key);
+        if (!saveFailures.size) saveMessage = t("status.saved");
+      }
+      return true;
+    } catch (error) {
+      if (writeVersions.get(key) === version) {
+        pending.delete(key);
+        const lastSaved = persistedValues.get(key);
+        if (lastSaved !== undefined) applySettingValue(key, lastSaved);
+        const reason = error instanceof Error ? error.message : String(error || "");
+        saveFailures.set(key, { value, reason });
+        saveMessage = "";
+      }
+      return false;
+    }
+  });
+  writeQueues.set(key, operation);
+  void operation.then(() => {
+    if (writeQueues.get(key) === operation) writeQueues.delete(key);
+    renderStatus();
+  });
+  return operation;
 }
-function status(value: string) { const node = document.querySelector<HTMLElement>("#save-status"); if (node) node.textContent = value; }
+function status(value: string) {
+  if (saveFailures.size && value === t("status.saved")) return;
+  saveMessage = value;
+  renderStatus();
+}
+
+function confirmAction(message: string): Promise<boolean> {
+  const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  let dialog = root.querySelector<HTMLDialogElement>("#action-confirmation");
+  if (!dialog) {
+    dialog = document.createElement("dialog");
+    dialog.id = "action-confirmation";
+    dialog.className = "confirm-dialog";
+    root.append(dialog);
+  }
+  dialog.innerHTML = `<form method="dialog"><p>${escape(message)}</p><div class="confirm-actions"><button value="cancel">${escape(t("action.cancel"))}</button><button class="confirm-primary" value="confirm">${escape(t("action.confirm"))}</button></div></form>`;
+  return new Promise(resolve => {
+    dialog!.addEventListener("close", () => {
+      const confirmed = dialog!.returnValue === "confirm";
+      previous?.focus();
+      resolve(confirmed);
+    }, { once: true });
+    dialog!.showModal();
+    dialog!.querySelector<HTMLButtonElement>("button[value=cancel]")?.focus();
+  });
+}
 
 function bind() {
+  const search = root.querySelector<HTMLInputElement>("#settings-search")!;
+    search.addEventListener("input", () => {
+    searchQuery = search.value;
+    const results = root.querySelector<HTMLElement>("#search-results")!;
+    results.innerHTML = searchResultMarkup();
+    results.hidden = !searchQuery.trim();
+    search.setAttribute("aria-expanded", String(Boolean(searchQuery.trim())));
+  });
+  search.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown") {
+      root.querySelector<HTMLButtonElement>(".search-result")?.focus();
+      event.preventDefault();
+    } else if (event.key === "Enter") {
+      root.querySelector<HTMLButtonElement>(".search-result")?.click();
+      event.preventDefault();
+    } else if (event.key === "Escape") {
+      searchQuery = "";
+      search.value = "";
+      root.querySelector<HTMLElement>("#search-results")!.hidden = true;
+      search.setAttribute("aria-expanded", "false");
+    }
+  });
+  root.querySelector<HTMLInputElement>("#preview-pinyin")?.addEventListener("input", (event) => {
+    previewPinyin = (event.currentTarget as HTMLInputElement).value;
+    refreshCandidatePreview();
+  });
   root.querySelectorAll<HTMLButtonElement>("[data-page]").forEach((button) => button.addEventListener("click", () => {
-    currentPage = button.dataset.page as "candidates" | "input" | "emoji" | "voice" | "words" | "stats";
+    currentPage = button.dataset.page as SettingsPage;
+    localStorage.setItem("wowtype.settings.page", currentPage);
     render();
   }));
   root.querySelectorAll<HTMLSelectElement>("select[data-key]").forEach((element) => element.addEventListener("change", () => {
     const key = element.dataset.key!;
-    const property = ({ CandidateLayout: "layout", ArrowKeys: "arrowKeys", SelectKeys: "selectKeys", InputScheme: "inputScheme", ShuangpinScheme: "shuangpinScheme", ShiftToggle: "shiftToggle", InitialMode: "initialMode", WindowMode: "windowMode", PunctuationStyle: "punctuationStyle", EmojiKey: "emojiKey", VoiceKey: "voiceKey", VoiceSilenceTimeout: "voiceSilenceTimeout" } as Record<string, string>)[key];
-    if (key === "VoiceSilenceTimeout") settings.voiceSilenceTimeout = Number(element.value);
-    if (property) (settings as unknown as Record<string, unknown>)[property] = element.value;
-    if (key === "InputScheme") { render(); }
-    void save(key, element.value);
+    const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? "";
+    const property = selectProperties[key];
+    if (key === "SettingsTheme") settings.settingsTheme = element.value;
+    else if (key === "SettingsAccent") settings.settingsAccent = element.value;
+    else if (key === "VoiceSilenceTimeout") settings.voiceSilenceTimeout = Number(element.value);
+    else if (property) (settings as unknown as Record<string, unknown>)[property] = element.value;
+    document.documentElement.dataset.theme = settings.settingsTheme.toLowerCase();
+    document.documentElement.dataset.accent = settings.settingsAccent.toLowerCase();
+    if (key === "InputScheme") render();
+    if (key === "CandidateLayout") refreshCandidatePreview();
+    void save(key, element.value, previous);
   }));
   root.querySelectorAll<HTMLInputElement>(".switch[data-key]").forEach((element) => element.addEventListener("change", () => {
     const key = element.dataset.key!;
-    const property = ({ PageKeysMinusEqual: "pageKeysMinusEqual", PageKeysBracket: "pageKeysBracket", PageKeysCommaPeriod: "pageKeysCommaPeriod", PageKeysTab: "pageKeysTab", PickChar: "pickChar", Association: "association", ShuangpinShowKeys: "shuangpinShowKeys", ShuangpinAbbrev: "shuangpinAbbrev", WubiAutoCommit: "wubiAutoCommit", WubiHint: "wubiHint", Traditional: "traditional", Fuzzy: "fuzzy", TypoCorrection: "typoCorrection", RareExtChars: "rareExtChars", InlineSpaceSeparator: "inlineSpaceSeparator", EmojiSuggest: "emojiSuggest", Voice: "voice", VoiceCopy: "voiceCopy", TypingStats: "typingStats" } as Record<string, keyof Settings>)[key];
+    const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? "False";
+    const property = booleanProperties[key];
     if (key.startsWith("Fuzzy") && key !== "Fuzzy") settings.fuzzyPairs[key] = element.checked;
     else if (property) (settings[property] as boolean) = element.checked;
     if (key === "Fuzzy") render();
     if (key === "TypingStats") { statsReport.enabled = element.checked; render(); }
-    void save(key, element.checked ? "True" : "False");
+    void save(key, element.checked ? "True" : "False", previous);
   }));
   root.querySelectorAll<HTMLButtonElement>("[data-step]").forEach((element) => element.addEventListener("click", () => {
     const key = element.dataset.target!;
+    const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? "0";
     const property = key === "PageSize" ? "pageSize" : "fontSize";
     const next = Math.max(key === "PageSize" ? 3 : 10, Math.min(key === "PageSize" ? 9 : 40, settings[property] + Number(element.dataset.step)));
     settings[property] = next;
@@ -372,18 +739,9 @@ function bind() {
     card.querySelector("output")!.textContent = String(next);
     card.querySelector<HTMLButtonElement>('[data-step="-1"]')!.disabled = next <= (key === "PageSize" ? 3 : 10);
     card.querySelector<HTMLButtonElement>('[data-step="1"]')!.disabled = next >= (key === "PageSize" ? 9 : 40);
-    void save(key, String(next));
+    refreshCandidatePreview();
+    void save(key, String(next), previous);
   }));
-  root.querySelector<HTMLSelectElement>("#theme")!.addEventListener("change", (event) => {
-    settings.settingsTheme = (event.currentTarget as HTMLSelectElement).value;
-    document.documentElement.dataset.theme = settings.settingsTheme.toLowerCase();
-    void save("SettingsTheme", settings.settingsTheme);
-  });
-  root.querySelector<HTMLSelectElement>("#accent")!.addEventListener("change", (event) => {
-    settings.settingsAccent = (event.currentTarget as HTMLSelectElement).value;
-    document.documentElement.dataset.accent = settings.settingsAccent.toLowerCase();
-    void save("SettingsAccent", settings.settingsAccent);
-  });
   root.querySelector<HTMLSelectElement>("#locale")!.addEventListener("change", (event) => {
     manualLanguage = (event.currentTarget as HTMLSelectElement).value;
     localStorage.setItem("wowtype.locale", manualLanguage);
@@ -396,16 +754,17 @@ function bind() {
     else if (button.dataset.window === "maximize") void win.toggleMaximize().then(refreshMaximizeButton);
     else void win.close();
   }));
-  root.querySelector<HTMLInputElement>("#word-search")?.addEventListener("input", () => {
-    const search = document.querySelector<HTMLInputElement>("#word-search")!;
-    const query = search.value;
-    const position = search.selectionStart;
-    render();
-    const replacement = document.querySelector<HTMLInputElement>("#word-search")!;
-    replacement.value = query;
-    replacement.focus();
-    if (position !== null) replacement.setSelectionRange(position, position);
+  root.querySelector<HTMLInputElement>("#word-search")?.addEventListener("input", (event) => {
+    wordQuery = (event.currentTarget as HTMLInputElement).value;
+    wordPage = 0;
+    refreshWordList();
   });
+  root.querySelectorAll<HTMLButtonElement>("[data-word-page]").forEach((button) => button.addEventListener("click", () => {
+    wordPage += Number(button.dataset.wordPage);
+    refreshWordList();
+  }));
+  root.querySelector<HTMLInputElement>("#new-word")?.addEventListener("input", event => { newWordDraft = (event.currentTarget as HTMLInputElement).value; });
+  root.querySelector<HTMLInputElement>("#new-code")?.addEventListener("input", event => { newCodeDraft = (event.currentTarget as HTMLInputElement).value; });
   root.querySelector<HTMLButtonElement>("#add-word")?.addEventListener("click", () => {
     const word = document.querySelector<HTMLInputElement>("#new-word")!.value.trim();
     const code = document.querySelector<HTMLInputElement>("#new-code")!.value.trim();
@@ -415,6 +774,9 @@ function bind() {
     }
     customWords = customWords.filter((entry) => entry.word !== word);
     customWords.push({ code, word });
+    newWordDraft = ""; newCodeDraft = ""; wordPage = 0;
+    root.querySelector<HTMLInputElement>("#new-word")!.value = "";
+    root.querySelector<HTMLInputElement>("#new-code")!.value = "";
     void persistCustomWords();
   });
   root.querySelectorAll<HTMLButtonElement>("[data-remove-word]").forEach((button) => button.addEventListener("click", () => {
@@ -422,7 +784,7 @@ function bind() {
     void persistCustomWords();
   }));
   root.querySelector<HTMLButtonElement>("#clear-stats")?.addEventListener("click", async () => {
-    if (!window.confirm(t("confirm.clearStats"))) return;
+    if (!await confirmAction(t("confirm.clearStats"))) return;
     try {
       await invoke("clear_stats");
       statsReport = await invoke<StatsReport>("load_stats");
@@ -472,26 +834,96 @@ function bind() {
   });
 }
 
-async function persistCustomWords() {
-  try {
-    await invoke("save_custom_words", { words: customWords });
-    status(t("status.saved"));
-    render();
-  } catch {
-    status(t("status.saveFailed"));
+function refreshWordList() {
+  if (currentPage !== "words") return;
+  const list = root.querySelector<HTMLElement>("#word-list");
+  if (!list) return;
+  const query = wordQuery.trim().toLocaleLowerCase(locale);
+  const visible = [...customWords].reverse().filter(({ code, word }) => !query || word.toLocaleLowerCase(locale).includes(query) || code.replaceAll(" ", "").toLocaleLowerCase(locale).includes(query.replaceAll(" ", "")));
+  const pageCount = Math.max(1, Math.ceil(visible.length / 50));
+  wordPage = Math.min(wordPage, pageCount - 1);
+  list.innerHTML = visible.slice(wordPage * 50, (wordPage + 1) * 50).map(({code, word}) =>
+    `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${escape(word)}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
+  ).join("") || `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`;
+  root.querySelectorAll<HTMLButtonElement>("[data-word-page]").forEach((button) => {
+    button.disabled = button.dataset.wordPage === "-1" ? wordPage === 0 : wordPage >= pageCount - 1;
+  });
+  const pagination = root.querySelector<HTMLElement>(".word-pagination");
+  if (pagination) {
+    pagination.hidden = visible.length <= 50;
+    const label = pagination.querySelector("span");
+    if (label) label.textContent = t("pagination.page").replace("{current}", String(wordPage + 1)).replace("{total}", String(pageCount));
   }
+  root.querySelectorAll<HTMLButtonElement>("[data-remove-word]").forEach(button => button.addEventListener("click", () => {
+    customWords = customWords.filter(entry => entry.word !== button.dataset.removeWord);
+    void persistCustomWords();
+  }));
+}
+
+async function persistCustomWords() {
+  const version = ++wordWriteVersion;
+  const snapshot = structuredClone(customWords);
+  pending.add("CustomWords");
+  saveFailures.delete("CustomWords");
+  renderStatus();
+  const operation = wordWriteQueue.then(async () => {
+    try {
+      await invoke("save_custom_words", { words: snapshot });
+      persistedWords = snapshot;
+      if (version === wordWriteVersion) saveMessage = t("status.saved");
+    } catch (error) {
+      if (version === wordWriteVersion) {
+        customWords = structuredClone(persistedWords);
+        saveFailures.set("CustomWords", { value: "", reason: error instanceof Error ? error.message : String(error || "") });
+        saveMessage = "";
+        refreshWordList();
+      }
+    }
+  });
+  wordWriteQueue = operation;
+  await operation;
+  if (version === wordWriteVersion) pending.delete("CustomWords");
+  renderStatus();
+  refreshWordList();
 }
 
 async function start() {
   try {
-    [settings, customWords, statsReport] = await Promise.all([
+    const [settingsResult, wordsResult, statsResult] = await Promise.allSettled([
       invoke<Settings>("load_settings"),
       invoke<CustomWord[]>("load_custom_words"),
       invoke<StatsReport>("load_stats"),
     ]);
+    if (settingsResult.status === "fulfilled") settings = settingsResult.value;
+    else settings = await invoke<Settings>("default_settings");
+    if (wordsResult.status === "fulfilled") customWords = wordsResult.value;
+    persistedWords = structuredClone(customWords);
+    if (statsResult.status === "fulfilled") statsReport = statsResult.value;
+    rememberLoadedValues();
+    const savedPage = localStorage.getItem("wowtype.settings.page") as SettingsPage | null;
+    if (savedPage && ["candidates", "input", "appearance", "emoji", "voice", "words", "stats"].includes(savedPage)) currentPage = savedPage;
+    installCloseGuard();
     render();
   } catch {
     root.innerHTML = `<main class="startup-error"><h1>${t("status.loadFailedTitle")}</h1><p>${t("status.loadFailed")}</p></main>`;
   }
+}
+
+function installCloseGuard() {
+  void getCurrentWindow().onCloseRequested((event) => {
+    if (allowWindowClose || pending.size === 0) return;
+    event.preventDefault();
+    if (closeGuardBusy) return;
+    closeGuardBusy = true;
+    const drain = async () => {
+      while (pending.size) await Promise.all([...writeQueues.values(), wordWriteQueue]);
+      closeGuardBusy = false;
+      if (pending.size === 0) {
+        allowWindowClose = true;
+        await getCurrentWindow().close();
+      }
+    };
+    void drain();
+  });
 }
 void start();

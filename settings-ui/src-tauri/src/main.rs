@@ -446,6 +446,11 @@ fn load_settings() -> Result<CandidateSettings, String> {
 }
 
 #[tauri::command]
+fn default_settings() -> CandidateSettings {
+    CandidateSettings::default()
+}
+
+#[tauri::command]
 fn save_setting(key: String, value: String) -> Result<(), String> {
     let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
     let mut allowed = BTreeMap::new();
@@ -592,6 +597,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             load_settings,
+            default_settings,
             save_setting,
             load_custom_words,
             save_custom_words,

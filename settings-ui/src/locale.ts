@@ -10,6 +10,9 @@ import zhMY from "./locales/zh-MY.json";
 import languageNames from "./locales/language-names.json";
 
 type Messages = Record<string, string>;
+export const SYSTEM_DEFAULT_LABEL = "System default";
+const LANGUAGE_LABEL_HANS = "语言 / Language";
+const LANGUAGE_LABEL_HANT = "語言 / Language";
 const resources: Record<string, Messages> = {
   "en-US": enUS,
   "zh-Hans": zhHans,
@@ -136,4 +139,19 @@ export function systemLocale(): string {
 
 export function languageOptionNames(): Record<string, string> {
   return languageNames;
+}
+
+export function languageEntryLabel(tag: string): string {
+  const canonical = canonicalTag(tag);
+  const parsed = parsedTag(canonical);
+  const chain = normalizedChineseChain(canonical);
+  if (chain.length) {
+    const resolved = chain.find((candidate) => candidate in resources)
+      ?? `zh-${chineseScript(canonical, parsed.language, parsed.region, parsed.script)}`;
+    if (resolved.includes("-Hant")) return LANGUAGE_LABEL_HANT;
+    if (resolved === "zh-Hant") return LANGUAGE_LABEL_HANT;
+    if (/^zh-(CN|SG|MY)$/.test(resolved)) return LANGUAGE_LABEL_HANS;
+    if (/^zh-(TW|HK|MO)$/.test(resolved)) return LANGUAGE_LABEL_HANT;
+  }
+  return LANGUAGE_LABEL_HANS;
 }
