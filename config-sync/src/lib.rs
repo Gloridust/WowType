@@ -1,0 +1,675 @@
+//! Provider-independent Git backup and synchronization.
+//!
+//! The on-repository format deliberately contains no provider identity, access
+//! token, SSH key, input history, or machine-specific paths. Network access is
+//! opt-in at the application layer; [`BackupRepository`] works fully offline.
+
+use git2::{Cred, Direction, FetchOptions, PushOptions, RemoteCallbacks, Repository, Signature};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use thiserror::Error;
+use uuid::Uuid;
+
+pub mod providers;
+
+const FORMAT_VERSION: u32 = 1;
+const SNAPSHOT_PATH: &str = "wowtype-sync.json";
+const KEYRING_SERVICE: &str = "com.wowtype.git-sync";
+
+#[derive(Debug, Error)]
+pub enum SyncError {
+    #[error("Git operation failed: {0}")]
+    Git(#[from] git2::Error),
+    #[error("secure credential storage is unavailable: {0}")]
+    CredentialStore(String),
+    #[error(
+        "invalid remote URL: credentials must be stored in the operating system credential store"
+    )]
+    CredentialsInUrl,
+    #[error("unsupported sync format version {0}")]
+    UnsupportedFormat(u32),
+    #[error("remote and local histories cannot be reconciled safely: {0}")]
+    UnrelatedHistory(String),
+    #[error("data operation failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("provider operation failed: {0}")]
+    Provider(String),
+    #[error("network synchronization is turned off")]
+    NetworkSyncDisabled,
+    #[error("remote repository must be confirmed private before it can be used")]
+    PrivateRemoteNotConfirmed,
+    #[error("selected directory already contains a repository not managed by WowType")]
+    RepositoryNotDedicated,
+    #[error("sync data is invalid: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("system clock is before the Unix epoch")]
+    Clock,
+}
+
+pub type Result<T> = std::result::Result<T, SyncError>;
+
+/// Describes an account/service adapter, never the portable data format.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    Github,
+    Gitee,
+    Gitlab,
+    Gitea,
+    Forgejo,
+    Bitbucket,
+    CustomGit,
+    LocalOnly,
+}
+
+impl ProviderKind {
+    pub fn supports_api_repository_management(self) -> bool {
+        matches!(
+            self,
+            Self::Github
+                | Self::Gitee
+                | Self::Gitlab
+                | Self::Gitea
+                | Self::Forgejo
+                | Self::Bitbucket
+        )
+    }
+
+    pub fn supports_git_remote(self) -> bool {
+        self != Self::LocalOnly
+    }
+}
+
+/// Separate provider adapters own login/repository UX. All return a standard
+/// Git URL consumed by the same engine. `api_base` supports self-hosted services.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteProfile {
+    pub provider: ProviderKind,
+    pub display_name: String,
+    pub api_base: Option<String>,
+    pub remote_name: String,
+    pub remote_url: String,
+    pub private_repository: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct VersionedSetting {
+    pub value: Value,
+    pub changed_at_ms: u64,
+    pub device_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WordRecord {
+    pub code: String,
+    pub word: String,
+    pub frequency: u32,
+    pub deleted: bool,
+    pub changed_at_ms: u64,
+    pub device_id: String,
+}
+
+impl WordRecord {
+    pub fn stable_id(code: &str, word: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(code.as_bytes());
+        hash.update([0]);
+        hash.update(word.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+}
+
+/// Portable, provider-neutral state. Deliberately excludes raw input history,
+/// statistics, credentials, device paths, and platform registration settings.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SyncDocument {
+    pub format_version: u32,
+    pub settings: BTreeMap<String, VersionedSetting>,
+    pub words: BTreeMap<String, WordRecord>,
+}
+
+impl SyncDocument {
+    pub fn empty() -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            ..Self::default()
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.format_version != FORMAT_VERSION {
+            return Err(SyncError::UnsupportedFormat(self.format_version));
+        }
+        Ok(())
+    }
+
+    /// Merge each setting and each word independently, preserving unrelated
+    /// concurrent edits and deletion tombstones. Ties are deterministic.
+    pub fn merge(&self, other: &Self) -> Result<Self> {
+        self.validate()?;
+        other.validate()?;
+        let mut merged = self.clone();
+        for (key, incoming) in &other.settings {
+            if merged
+                .settings
+                .get(key)
+                .map(|current| setting_order(incoming) > setting_order(current))
+                .unwrap_or(true)
+            {
+                merged.settings.insert(key.clone(), incoming.clone());
+            }
+        }
+        for (id, incoming) in &other.words {
+            if merged
+                .words
+                .get(id)
+                .map(|current| word_order(incoming) > word_order(current))
+                .unwrap_or(true)
+            {
+                merged.words.insert(id.clone(), incoming.clone());
+            }
+        }
+        Ok(merged)
+    }
+
+    /// Compare the current local settings and dictionary with the last synced
+    /// document. Only changed fields receive a new revision, and removed words
+    /// become tombstones so another device cannot silently resurrect them.
+    pub fn reconcile_local(
+        &self,
+        settings: BTreeMap<String, Value>,
+        words: &[LocalWord],
+        device_id: &str,
+        changed_at_ms: u64,
+    ) -> Result<Self> {
+        self.validate()?;
+        let mut next = self.clone();
+        for (key, value) in settings {
+            let changed = next
+                .settings
+                .get(&key)
+                .map(|current| current.value != value)
+                .unwrap_or(true);
+            if changed {
+                next.settings.insert(
+                    key,
+                    VersionedSetting {
+                        value,
+                        changed_at_ms,
+                        device_id: device_id.to_owned(),
+                    },
+                );
+            }
+        }
+        let mut local_ids = std::collections::BTreeSet::new();
+        for word in words {
+            let id = WordRecord::stable_id(&word.code, &word.word);
+            local_ids.insert(id.clone());
+            let changed = next
+                .words
+                .get(&id)
+                .map(|current| {
+                    current.deleted
+                        || current.code != word.code
+                        || current.word != word.word
+                        || current.frequency != word.frequency
+                })
+                .unwrap_or(true);
+            if changed {
+                next.words.insert(
+                    id,
+                    WordRecord {
+                        code: word.code.clone(),
+                        word: word.word.clone(),
+                        frequency: word.frequency,
+                        deleted: false,
+                        changed_at_ms,
+                        device_id: device_id.to_owned(),
+                    },
+                );
+            }
+        }
+        for (id, existing) in next.words.iter_mut() {
+            if !existing.deleted && !local_ids.contains(id) {
+                existing.deleted = true;
+                existing.frequency = 0;
+                existing.changed_at_ms = changed_at_ms;
+                existing.device_id = device_id.to_owned();
+            }
+        }
+        Ok(next)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalWord {
+    pub code: String,
+    pub word: String,
+    pub frequency: u32,
+}
+
+impl SyncDocument {
+    pub fn active_words(&self) -> Vec<LocalWord> {
+        self.words
+            .values()
+            .filter(|word| !word.deleted)
+            .map(|word| LocalWord {
+                code: word.code.clone(),
+                word: word.word.clone(),
+                frequency: word.frequency,
+            })
+            .collect()
+    }
+}
+
+fn setting_order(value: &VersionedSetting) -> (u64, &str, String) {
+    (
+        value.changed_at_ms,
+        value.device_id.as_str(),
+        serde_json::to_string(&value.value).unwrap_or_default(),
+    )
+}
+
+fn word_order(value: &WordRecord) -> (u64, &str, bool, u32) {
+    (
+        value.changed_at_ms,
+        value.device_id.as_str(),
+        value.deleted,
+        value.frequency,
+    )
+}
+
+/// Secrets are never serialized in repo config or the sync document.
+pub struct CredentialStore;
+
+impl CredentialStore {
+    fn entry(remote_name: &str) -> Result<keyring::Entry> {
+        keyring::Entry::new(KEYRING_SERVICE, remote_name)
+            .map_err(|error| SyncError::CredentialStore(error.to_string()))
+    }
+
+    pub fn set(remote_name: &str, secret: &str) -> Result<()> {
+        Self::entry(remote_name)?
+            .set_password(secret)
+            .map_err(|error| SyncError::CredentialStore(error.to_string()))
+    }
+
+    pub fn delete(remote_name: &str) -> Result<()> {
+        match Self::entry(remote_name)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(SyncError::CredentialStore(error.to_string())),
+        }
+    }
+
+    pub(crate) fn get(remote_name: &str) -> Result<String> {
+        Self::entry(remote_name)?
+            .get_password()
+            .map_err(|error| SyncError::CredentialStore(error.to_string()))
+    }
+}
+
+/// A small embedded-libgit2 repository for local backups and remote sync.
+/// Call network methods only after the user has enabled network sync.
+pub struct BackupRepository {
+    repo: Repository,
+    root: PathBuf,
+    device_id: String,
+}
+
+impl BackupRepository {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let root = path.as_ref().to_path_buf();
+        fs::create_dir_all(&root)?;
+        let is_new = !root.join(".git").exists();
+        if is_new && fs::read_dir(&root)?.next().is_some() {
+            return Err(SyncError::RepositoryNotDedicated);
+        }
+        let repo = if is_new {
+            let mut options = git2::RepositoryInitOptions::new();
+            options.initial_head("main");
+            Repository::init_opts(&root, &options)?
+        } else {
+            Repository::open(&root).map_err(|_| SyncError::RepositoryNotDedicated)?
+        };
+        let marker = repo.path().join("wowtype-sync-owned");
+        if !is_new && !marker.is_file() {
+            return Err(SyncError::RepositoryNotDedicated);
+        }
+        if is_new {
+            fs::write(marker, "WowType managed backup repository\n")?;
+        }
+        let device_file = repo.path().join("wowtype-device-id");
+        let device_id = if device_file.exists() {
+            fs::read_to_string(&device_file)?.trim().to_owned()
+        } else {
+            let id = Uuid::new_v4().to_string();
+            fs::write(&device_file, &id)?;
+            id
+        };
+        Ok(Self {
+            repo,
+            root,
+            device_id,
+        })
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn add_remote(&self, name: &str, url: &str, private_remote_confirmed: bool) -> Result<()> {
+        if !private_remote_confirmed {
+            return Err(SyncError::PrivateRemoteNotConfirmed);
+        }
+        if !git2::Remote::is_valid_name(name) {
+            return Err(SyncError::Git(git2::Error::from_str("invalid remote name")));
+        }
+        validate_remote_url(url)?;
+        if self.repo.find_remote(name).is_ok() {
+            self.repo.remote_set_url(name, url)?;
+        } else {
+            self.repo.remote(name, url)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_remote(&self, name: &str) -> Result<()> {
+        if self.repo.find_remote(name).is_ok() {
+            self.repo.remote_delete(name)?;
+        }
+        CredentialStore::delete(name)
+    }
+
+    pub fn save_secret(&self, remote_name: &str, secret: &str) -> Result<()> {
+        CredentialStore::set(remote_name, secret)
+    }
+
+    pub fn copy_secret(&self, from_entry: &str, to_entry: &str) -> Result<()> {
+        let secret = CredentialStore::get(from_entry)?;
+        CredentialStore::set(to_entry, &secret)
+    }
+
+    pub fn snapshot(&self, mut document: SyncDocument, message: &str) -> Result<git2::Oid> {
+        document.format_version = FORMAT_VERSION;
+        document.validate()?;
+        let bytes = serde_json::to_vec_pretty(&document)?;
+        fs::write(self.root.join(SNAPSHOT_PATH), bytes)?;
+        let mut index = self.repo.index()?;
+        index.add_path(Path::new(SNAPSHOT_PATH))?;
+        index.write()?;
+        let tree_id = index.write_tree()?;
+        let tree = self.repo.find_tree(tree_id)?;
+        let signature = signature()?;
+        let parent = self
+            .repo
+            .head()
+            .ok()
+            .and_then(|head| head.target())
+            .and_then(|id| self.repo.find_commit(id).ok());
+        let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
+        Ok(self.repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            message,
+            &tree,
+            &parents,
+        )?)
+    }
+
+    pub fn latest(&self) -> Result<Option<SyncDocument>> {
+        let Some(head) = self.repo.head().ok().and_then(|head| head.target()) else {
+            return Ok(None);
+        };
+        let commit = self.repo.find_commit(head)?;
+        let tree = commit.tree()?;
+        let Ok(entry) = tree.get_path(Path::new(SNAPSHOT_PATH)) else {
+            return Ok(None);
+        };
+        let blob = self.repo.find_blob(entry.id())?;
+        let document: SyncDocument = serde_json::from_slice(blob.content())?;
+        document.validate()?;
+        Ok(Some(document))
+    }
+
+    pub fn history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
+        let mut walk = self.repo.revwalk()?;
+        walk.push_head()?;
+        walk.set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL)?;
+        let mut entries = Vec::new();
+        for oid in walk.take(limit) {
+            let commit = self.repo.find_commit(oid?)?;
+            entries.push(HistoryEntry {
+                id: commit.id().to_string(),
+                message: commit.message().unwrap_or_default().to_owned(),
+                timestamp_seconds: commit.time().seconds(),
+            });
+        }
+        Ok(entries)
+    }
+
+    pub fn restore(&self, commit_id: &str, current: SyncDocument) -> Result<git2::Oid> {
+        // Save a rollback point before restoring anything.
+        self.snapshot(current, "Before restoring backup")?;
+        let oid = git2::Oid::from_str(commit_id)?;
+        let commit = self.repo.find_commit(oid)?;
+        let tree = commit.tree()?;
+        let entry = tree
+            .get_path(Path::new(SNAPSHOT_PATH))
+            .map_err(|_| SyncError::UnrelatedHistory("backup has no WowType snapshot".into()))?;
+        let restored =
+            serde_json::from_slice::<SyncDocument>(self.repo.find_blob(entry.id())?.content())?;
+        self.snapshot(restored, "Restore backup")
+    }
+
+    /// Fetch, semantically merge independent settings/words, create a merge
+    /// commit, and push. Push/fetch errors leave the last local snapshot intact.
+    pub fn synchronize(
+        &self,
+        remote_name: &str,
+        network_sync_enabled: bool,
+    ) -> Result<Option<git2::Oid>> {
+        if !network_sync_enabled {
+            return Err(SyncError::NetworkSyncDisabled);
+        }
+        let mut remote = self.repo.find_remote(remote_name)?;
+        let connection =
+            remote.connect_auth(Direction::Fetch, Some(credentials(remote_name)), None)?;
+        let default_branch = connection
+            .default_branch()
+            .ok()
+            .and_then(|name| std::str::from_utf8(name.as_ref()).ok().map(str::to_owned))
+            .and_then(|name| name.strip_prefix("refs/heads/").map(str::to_owned));
+        drop(connection);
+        let stale_refs = self
+            .repo
+            .references_glob("refs/remotes/wowtype-sync/*")?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for mut reference in stale_refs {
+            reference.delete()?;
+        }
+        let mut fetch = FetchOptions::new();
+        fetch.remote_callbacks(credentials(remote_name));
+        remote.fetch(
+            &["+refs/heads/*:refs/remotes/wowtype-sync/*"],
+            Some(&mut fetch),
+            None,
+        )?;
+
+        let fetched_refs = self
+            .repo
+            .references_glob("refs/remotes/wowtype-sync/*")?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let fetched_branches = fetched_refs
+            .iter()
+            .filter_map(|reference| reference.name())
+            .filter_map(|name| {
+                name.strip_prefix("refs/remotes/wowtype-sync/")
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>();
+        let branch = default_branch
+            .filter(|branch| fetched_branches.contains(branch))
+            .or_else(|| fetched_branches.first().cloned())
+            .unwrap_or_else(|| "main".into());
+        let remote_has_branch = fetched_branches.contains(&branch);
+
+        let local = self.latest()?.unwrap_or_else(SyncDocument::empty);
+        let remote_ref = format!("refs/remotes/wowtype-sync/{branch}");
+        let remote_commit = if remote_has_branch {
+            self.repo
+                .find_reference(&remote_ref)
+                .ok()
+                .and_then(|reference| reference.target())
+                .and_then(|oid| self.repo.find_commit(oid).ok())
+        } else {
+            None
+        };
+        let incoming = remote_commit
+            .as_ref()
+            .and_then(|commit| commit.tree().ok())
+            .and_then(|tree| {
+                tree.get_path(Path::new(SNAPSHOT_PATH))
+                    .ok()
+                    .map(|entry| entry.id())
+            })
+            .and_then(|blob_id| self.repo.find_blob(blob_id).ok())
+            .map(|blob| serde_json::from_slice::<SyncDocument>(blob.content()))
+            .transpose()?
+            .unwrap_or_else(SyncDocument::empty);
+        let merged = local.merge(&incoming)?;
+        let oid = self.snapshot_with_parent(
+            merged,
+            "Synchronize WowType backup",
+            remote_commit.as_ref().map(|commit| commit.id()),
+        )?;
+
+        let mut push = PushOptions::new();
+        push.remote_callbacks(credentials(remote_name));
+        remote.push(&[format!("HEAD:refs/heads/{branch}")], Some(&mut push))?;
+        Ok(Some(oid))
+    }
+
+    fn snapshot_with_parent(
+        &self,
+        document: SyncDocument,
+        message: &str,
+        merge_parent: Option<git2::Oid>,
+    ) -> Result<git2::Oid> {
+        let local_parent = self
+            .repo
+            .head()
+            .ok()
+            .and_then(|head| head.target())
+            .and_then(|id| self.repo.find_commit(id).ok());
+        let remote_parent = merge_parent.and_then(|id| self.repo.find_commit(id).ok());
+        let mut parents: Vec<&git2::Commit<'_>> = local_parent.iter().collect();
+        if let Some(remote_parent) = remote_parent.as_ref() {
+            if !parents
+                .iter()
+                .any(|parent| parent.id() == remote_parent.id())
+            {
+                parents.push(remote_parent);
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&document)?;
+        fs::write(self.root.join(SNAPSHOT_PATH), bytes)?;
+        let mut index = self.repo.index()?;
+        index.add_path(Path::new(SNAPSHOT_PATH))?;
+        index.write()?;
+        let tree_id = index.write_tree()?;
+        let tree = self.repo.find_tree(tree_id)?;
+        let signature = signature()?;
+        Ok(self.repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            message,
+            &tree,
+            &parents,
+        )?)
+    }
+}
+
+fn credentials(remote_name: &str) -> RemoteCallbacks<'static> {
+    let remote_name = remote_name.to_owned();
+    let mut callbacks = RemoteCallbacks::new();
+    callbacks.credentials(move |url, username, allowed| {
+        if allowed.contains(git2::CredentialType::SSH_KEY) {
+            return Cred::ssh_key_from_agent(username.unwrap_or("git"));
+        }
+        if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT) {
+            let secret = CredentialStore::get(&remote_name)
+                .map_err(|error| git2::Error::from_str(&error.to_string()))?;
+            return Cred::userpass_plaintext(username.unwrap_or("wowtype"), &secret);
+        }
+        if allowed.contains(git2::CredentialType::DEFAULT) {
+            return Cred::default();
+        }
+        Err(git2::Error::from_str(&format!(
+            "no supported secure credentials for {url}"
+        )))
+    });
+    callbacks
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub message: String,
+    pub timestamp_seconds: i64,
+}
+
+fn signature() -> Result<Signature<'static>> {
+    Ok(Signature::now("WowType", "backup@wowtype.invalid")?)
+}
+
+fn validate_remote_url(url: &str) -> Result<()> {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            if userinfo.contains(':') || authority.matches('@').count() > 1 {
+                return Err(SyncError::CredentialsInUrl);
+            }
+        }
+        if matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+            && rest
+                .split_once('?')
+                .map(|(_, query)| {
+                    query.split('&').any(|pair| {
+                        matches!(
+                            pair.split('=')
+                                .next()
+                                .unwrap_or_default()
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "token"
+                                | "access_token"
+                                | "password"
+                                | "auth"
+                                | "authorization"
+                                | "private_token"
+                        )
+                    })
+                })
+                .unwrap_or(false)
+        {
+            return Err(SyncError::CredentialsInUrl);
+        }
+    }
+    Ok(())
+}
+
+pub fn now_ms() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .map_err(|_| SyncError::Clock)
+}
