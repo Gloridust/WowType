@@ -6,7 +6,6 @@
 #include <algorithm>
 
 #include "globals.h"
-#include "../common/look.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -25,18 +24,13 @@ struct Palette {
     D2D1_COLOR_F background, border, text, muted, highlight, highlightText;
 };
 
-Palette palette(bool dark, const std::string &accentName) {
-    Palette result{};
+Palette palette(bool dark) {
     if (dark) {
-        result = {D2D1::ColorF(0x2B2B2B), D2D1::ColorF(0x454545), D2D1::ColorF(0xF2F2F2),
-                  D2D1::ColorF(0x9A9A9A), D2D1::ColorF(0x1AB37D), D2D1::ColorF(0xFFFFFF)};
-    } else {
-        result = {D2D1::ColorF(0xFFFFFF), D2D1::ColorF(0xD0D0D0), D2D1::ColorF(0x1F1F1F),
-                  D2D1::ColorF(0x8A8A8A), D2D1::ColorF(0x0A8358), D2D1::ColorF(0xFFFFFF)};
+        return {D2D1::ColorF(0x2B2B2B), D2D1::ColorF(0x454545), D2D1::ColorF(0xF2F2F2),
+                D2D1::ColorF(0x9A9A9A), D2D1::ColorF(0x3D7EDB), D2D1::ColorF(0xFFFFFF)};
     }
-    const auto &accent = wowtype::look::accent(accentName);
-    result.highlight = D2D1::ColorF(dark ? accent.light : accent.strong);
-    return result;
+    return {D2D1::ColorF(0xFFFFFF), D2D1::ColorF(0xD0D0D0), D2D1::ColorF(0x1F1F1F),
+            D2D1::ColorF(0x8A8A8A), D2D1::ColorF(0x2F6FD6), D2D1::ColorF(0xFFFFFF)};
 }
 
 /// 系统的「应用模式」是深色时候选框也用深色。
@@ -248,13 +242,12 @@ void CandidateWindow::layout() {
     height_ = y + kPad;
 }
 
-void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, int fontSize, const std::string &accentName) {
+void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, int fontSize) {
     if (!ensureWindow()) {
         return;
     }
     page_ = page;
     fontSize_ = std::clamp(fontSize, 10, 40);
-    accentName_ = accentName;
     dark_ = systemDark();
     if (!ensureResources()) {
         return;
@@ -320,7 +313,7 @@ void CandidateWindow::paint() {
             return;
         }
     }
-    const Palette colors = palette(dark_, accentName_);
+    const Palette colors = palette(dark_);
     ComPtr<ID2D1SolidColorBrush> brush;
     target_->CreateSolidColorBrush(colors.text, brush.GetAddressOf());
     if (!brush) {
