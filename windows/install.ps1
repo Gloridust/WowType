@@ -38,8 +38,9 @@ $startMenuLink = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Progra
 
 if ($Uninstall) {
     $settings = Join-Path $Target 'wowtype-settings.exe'
+    $inputListError = $null
     if (Test-Path $settings) {
-        Invoke-InputListChange $settings '--disable-input'
+        try { Invoke-InputListChange $settings '--disable-input' } catch { $inputListError = $_ }
     }
     if (Test-Path $dll) {
         Invoke-Regsvr32 @('/u', '/s', "`"$dll`"")
@@ -50,6 +51,7 @@ if ($Uninstall) {
         try { Remove-Item -Recurse -Force $_.FullName } catch { Write-Warning "$($_.Exception.Message)（重启以后再删）" }
     }
     try { Remove-Item -Force $Target } catch {}
+    if ($inputListError) { throw $inputListError }
     Write-Host '卸载好了。用户数据留在' (Join-Path $env:LOCALAPPDATA 'WowType')
     return
 }
