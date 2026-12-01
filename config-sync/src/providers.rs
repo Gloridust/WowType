@@ -486,6 +486,19 @@ impl ProviderAdapter for ApiProvider {
                 SyncError::Provider("provider returned an invalid repository list".into())
             })?;
             for item in values {
+                let explicitly_public = item
+                    .get("private")
+                    .and_then(Value::as_bool)
+                    .or_else(|| item.get("is_private").and_then(Value::as_bool))
+                    .or_else(|| match item.get("visibility").and_then(Value::as_str) {
+                        Some("private") => Some(true),
+                        Some("public" | "internal") => Some(false),
+                        _ => None,
+                    })
+                    == Some(false);
+                if explicitly_public {
+                    continue;
+                }
                 let repo = self.repo_choice(item, git_username.as_deref())?;
                 if repo.private {
                     repositories.push(repo);
@@ -677,6 +690,35 @@ mod tests {
             assert!(requests[2].contains("page=3"));
         }
         let (base, server) = serve_pages(vec!["{}"]);
+        let provider = ApiProvider {
+            kind: ProviderKind::Github,
+            api_base: base,
+            workspace: None,
+            credentials: Arc::new(TestCredentials),
+        };
+        assert!(provider.list_repositories("test", None).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn incomplete_public_repositories_do_not_block_private_repositories() {
+        let (base, server) = serve_pages(vec![
+            r#"[{"name":"public","private":false}]"#,
+            r#"[{"name":"private","clone_url":"https://example.test/private","private":true}]"#,
+            "[]",
+        ]);
+        let provider = ApiProvider {
+            kind: ProviderKind::Github,
+            api_base: base,
+            workspace: None,
+            credentials: Arc::new(TestCredentials),
+        };
+        let repos = provider.list_repositories("test", None).unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].name, "private");
+        server.join().unwrap();
+
+        let (base, server) = serve_pages(vec![r#"[{"name":"private","private":true}]"#]);
         let provider = ApiProvider {
             kind: ProviderKind::Github,
             api_base: base,
