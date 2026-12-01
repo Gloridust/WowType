@@ -131,7 +131,7 @@ Name: "{autoprograms}\WowType 设置"; Filename: "{app}\wowtype-settings.exe"
 ; 加进当前用户的键盘列表（没有中文就连中文一起加），Win + 空格就能切到；以装的人自己的身份，不是管理员的
 Filename: "{app}\wowtype-settings.exe"; Parameters: "--enable-input"; StatusMsg: "正在把 WowType 加进键盘列表……"; Flags: runasoriginaluser waituntilterminated
 ; Windows 不允许安装程序静默替用户选定当前输入法；提供可选入口，由用户在系统设置中完成。
-Filename: "{sys}\explorer.exe"; Parameters: "ms-settings:regionlanguage"; Description: "打开 Windows 键盘设置，选择 WowType"; Flags: postinstall skipifsilent unchecked runasoriginaluser
+Filename: "{win}\explorer.exe"; Parameters: "ms-settings:regionlanguage"; Description: "打开 Windows 键盘设置，选择 WowType"; Flags: postinstall skipifsilent unchecked runasoriginaluser
 Filename: "{app}\wowtype-settings.exe"; Description: "打开 WowType 设置"; Flags: postinstall nowait skipifsilent unchecked
 
 [UninstallRun]

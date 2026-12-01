@@ -83,7 +83,7 @@ try {
             if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $expected) { throw "Checksum mismatch for $package." }
             $options = @('/NORESTART')
             if ($yes) { $options += @('/VERYSILENT', '/SUPPRESSMSGBOXES') }
-            $process = Start-Process -FilePath $setup -ArgumentList $options -Verb RunAs -Wait -PassThru
+            $process = Start-Process -FilePath $setup -ArgumentList $options -Wait -PassThru
             if ($process.ExitCode -ne 0) { throw "Installer failed with exit code $($process.ExitCode)." }
         }
     } finally {
