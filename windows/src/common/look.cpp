@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <string_view>
 
 namespace wowtype::look {
 
@@ -42,6 +43,40 @@ bool dark(const std::string &theme, bool systemDark) {
         return true;
     }
     return systemDark;
+}
+
+bool candidateDark(const std::string &mode, const std::string &fallback,
+                   const std::string &overrides, const std::string &application,
+                   std::optional<bool> applicationDark, std::optional<bool> systemDark) {
+    if (mode == "Light") return false;
+    if (mode == "Dark") return true;
+    if (mode == "Auto") {
+        auto lower = [](std::string s) {
+            for (char &c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            return s;
+        };
+        auto trim = [](std::string_view s) {
+            while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+            while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+            return s;
+        };
+        std::string_view remaining = overrides;
+        while (!remaining.empty() && !application.empty()) {
+            const auto end = remaining.find(';');
+            const auto item = remaining.substr(0, end);
+            const auto eq = item.find('=');
+            if (eq != std::string_view::npos && lower(std::string(trim(item.substr(0, eq)))) == lower(application)) {
+                const auto value = trim(item.substr(eq + 1));
+                if (value == "Light") return false;
+                if (value == "Dark") return true;
+            }
+            if (end == std::string_view::npos) break;
+            remaining.remove_prefix(end + 1);
+        }
+        if (applicationDark) return *applicationDark;
+    }
+    if (systemDark) return *systemDark;
+    return fallback == "Dark";
 }
 
 uint32_t blend(uint32_t over, uint32_t under, double alpha) {

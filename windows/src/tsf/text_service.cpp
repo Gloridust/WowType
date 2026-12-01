@@ -1030,7 +1030,7 @@ void TextService::updateWindow(TfEditCookie ec, ITfContext *context) {
             anchor_ = RECT{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
         }
     }
-    window_->show(*page_, anchor_, EngineHost::instance().config().candidateFontSize());
+    window_->show(*page_, anchor_, EngineHost::instance().config());
 }
 
 // ---------------------------------------------------------------- 组字被打断、换输入框
@@ -1121,7 +1121,7 @@ STDMETHODIMP TextService::OnSetThreadFocus() {
         noteWindow(topLevelWindow(focus.Get()), true);
     }
     if (window_ && page_ && composer_ && composer_->hasPendingText()) {
-        window_->show(*page_, anchor_, EngineHost::instance().config().candidateFontSize());
+        window_->show(*page_, anchor_, EngineHost::instance().config());
     }
     return S_OK;
 }

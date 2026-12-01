@@ -4,8 +4,10 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <iterator>
 
 #include "globals.h"
+#include "../common/look.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -34,14 +36,31 @@ Palette palette(bool dark) {
 }
 
 /// 系统的「应用模式」是深色时候选框也用深色。
-bool systemDark() {
+std::optional<bool> systemDark() {
     DWORD value = 1;
     DWORD size = sizeof value;
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                      L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS) {
-        return false;
+        return std::nullopt;
     }
+    if (value > 1) return std::nullopt;
     return value == 0;
+}
+
+// TSF 通常加载在应用进程中。无法识别进程名时不猜测应用身份。
+std::string applicationName() {
+    wchar_t path[32768];
+    const DWORD n = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    if (!n || n >= std::size(path)) return {};
+    std::wstring_view name(path, n);
+    const auto slash = name.find_last_of(L"\\/");
+    if (slash != std::wstring_view::npos) name.remove_prefix(slash + 1);
+    std::string result;
+    for (wchar_t c : name) {
+        if (c < 0x20 || c > 0x7e) return {};
+        result.push_back(static_cast<char>(c));
+    }
+    return result;
 }
 
 bool contains(const D2D1_RECT_F &r, float x, float y) { return x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
@@ -242,13 +261,15 @@ void CandidateWindow::layout() {
     height_ = y + kPad;
 }
 
-void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, int fontSize) {
+void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, const Config &config) {
     if (!ensureWindow()) {
         return;
     }
     page_ = page;
-    fontSize_ = std::clamp(fontSize, 10, 40);
-    dark_ = systemDark();
+    fontSize_ = std::clamp(config.candidateFontSize(), 10, 40);
+    // Windows 没有通用 API 能可靠读取任意宿主窗口的应用主题。
+    dark_ = look::candidateDark(config.value("CandidateTheme"), config.value("CandidateThemeFallback"),
+                                config.value("CandidateThemeApps"), applicationName(), std::nullopt, systemDark());
     if (!ensureResources()) {
         return;
     }
