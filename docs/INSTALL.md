@@ -43,6 +43,8 @@ Windows 直接运行下载的 PowerShell 脚本时可能受执行策略限制；
 ```
 
 `-Version` 选择发布版本，默认最新版；`-Yes` 接受默认选项，Windows 上使用静默安装（仍需授权管理员权限）。
+版本须填写实际发布标签（例如 `v0.3.8`）；Windows 安装器为启动安装器的用户登记输入法，
+请从要使用 WowType 的用户会话启动。旧版安装器可能不会报告登记失败，安装后请检查输入法列表并实际输入。
 也支持 `--version`、`--yes`、`--help`。`-Uninstall` / `--uninstall` 会明确报错：卸载请使用系统软件包管理器、
 macOS 设置窗口或 Windows 的「设置 → 应用」。`WOWTYPE_VERSION`、`WOWTYPE_YES` 和 `WOWTYPE_REPO` 也适用；
 Windows 入口不使用 `WOWTYPE_GITHUB_MIRROR` 或 `WOWTYPE_BASE_URL`。

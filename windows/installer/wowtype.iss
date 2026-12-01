@@ -128,8 +128,6 @@ Source: "{#SourceDir}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recur
 Name: "{autoprograms}\WowType 设置"; Filename: "{app}\wowtype-settings.exe"
 
 [Run]
-; 加进当前用户的键盘列表（没有中文就连中文一起加），Win + 空格就能切到；以装的人自己的身份，不是管理员的
-Filename: "{app}\wowtype-settings.exe"; Parameters: "--enable-input"; StatusMsg: "正在把 WowType 加进键盘列表……"; Flags: runasoriginaluser waituntilterminated
 ; Windows 不允许安装程序静默替用户选定当前输入法；提供可选入口，由用户在系统设置中完成。
 Filename: "{win}\explorer.exe"; Parameters: "ms-settings:regionlanguage"; Description: "打开 Windows 键盘设置，选择 WowType"; Flags: postinstall skipifsilent unchecked runasoriginaluser
 Filename: "{app}\wowtype-settings.exe"; Description: "打开 WowType 设置"; Flags: postinstall nowait skipifsilent unchecked
@@ -143,6 +141,9 @@ Type: files; Name: "{app}\wowtype.dll.old-*"
 Type: files; Name: "{app}\wowtype-settings.exe.old-*"
 
 [Code]
+var
+  InputRegistrationFailed: Boolean;
+
 // 正在用着输入法的应用锁着旧的 wowtype.dll：不能覆盖，但能改名。改了名，新的照样装上，
 // 这些应用重开以后用新的（和 install.ps1 一样）。
 // 开着的设置窗口（设置窗口里点「下载并安装」时它自己先退出，手动运行安装程序时可能还开着）也一样换下来。
@@ -160,10 +161,39 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
 begin
   if CurStep = ssInstall then
   begin
     MoveAside('wowtype.dll');
     MoveAside('wowtype-settings.exe');
   end;
+  if CurStep = ssPostInstall then
+  begin
+    ResultCode := -1;
+    try
+      InputRegistrationFailed := not ExecAsOriginalUser(
+        ExpandConstant('{app}\wowtype-settings.exe'), '--enable-input', '', SW_HIDE,
+        ewWaitUntilTerminated, ResultCode);
+      if ResultCode <> 0 then
+        InputRegistrationFailed := True;
+    except
+      InputRegistrationFailed := True;
+    end;
+    if InputRegistrationFailed then
+    begin
+      Log('无法将 WowType 加入安装用户的输入法列表，代码：' + IntToStr(ResultCode));
+      if not WizardSilent then
+        MsgBox('文件已安装，但无法将 WowType 加入输入法列表。请在目标用户会话中打开 WowType 设置并重试。', mbError, MB_OK);
+    end;
+  end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  if InputRegistrationFailed then
+    Result := 100
+  else
+    Result := 0;
 end;

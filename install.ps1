@@ -74,7 +74,7 @@ try {
             }
             if ($version -notmatch '^v?[a-zA-Z0-9][a-zA-Z0-9._+~^-]*$') { throw 'Invalid release version.' }
             $number = $version -replace '^v', ''
-            $tag = if ($latest) { $version } else { 'v' + $number }
+            $tag = $version
             $package = "WowType-$number-windows-x64-setup.exe"
             $base = "https://github.com/$repo/releases/download/$tag"
             $sums = Join-Path $temp 'SHA256SUMS'
@@ -93,18 +93,9 @@ try {
             $options = @('/NORESTART')
             if ($yes) { $options += @('/VERYSILENT', '/SUPPRESSMSGBOXES') }
             $process = Start-Process -FilePath $setup -ArgumentList $options -Wait -PassThru
+            if ($process.ExitCode -eq 100) { throw 'Setup installed the files, but could not register the input method for the user who started Setup. Sign in as the intended user and retry registration.' }
             if ($process.ExitCode -ne 0) { throw "Installer failed with exit code $($process.ExitCode)." }
-            $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-            try {
-                $key = $registry.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8AF92801-E722-42A0-A358-07EFD5436DF4}_is1')
-                if (-not $key) { throw 'Setup completed, but its uninstall registry entry was not found.' }
-                try { $location = $key.GetValue('InstallLocation') } finally { $key.Dispose() }
-            } finally { $registry.Dispose() }
-            if (-not $location) { throw 'Setup completed, but its installation location was not recorded.' }
-            $settings = Join-Path $location 'wowtype-settings.exe'
-            if (-not (Test-Path -LiteralPath $settings)) { throw 'Setup completed, but the input registration tool was not found.' }
-            $registration = Start-Process -FilePath $settings -ArgumentList '--enable-input' -Wait -PassThru
-            if ($registration.ExitCode -ne 0) { throw "Setup completed, but input registration failed with exit code $($registration.ExitCode)." }
+            Write-Host 'Setup completed. Verify WowType in the intended user session; older installers may not report registration failures.'
         }
     } finally {
         Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
