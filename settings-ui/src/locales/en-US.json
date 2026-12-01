@@ -11,6 +11,7 @@
   "update.open": "Open updates",
   "update.openFailed": "Could not open updates:",
   "update.saveFailed": "Retry saving failed settings first.",
+  "status.discardFailed": "Some settings could not be saved. Close and discard those changes?",
   "switch.autoSpace": "Add spaces between Chinese and Latin text or numbers",
   "help.autoSpace": "For example, 第5章 becomes 第 5 章. Requires the app to provide text around the cursor; it may not work in terminals or sensitive fields.",
   "switch.autoSpaceLetters": "Between Chinese and Latin letters",

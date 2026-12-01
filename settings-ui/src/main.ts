@@ -980,12 +980,16 @@ async function start() {
 
 function installCloseGuard() {
   void getCurrentWindow().onCloseRequested((event) => {
-    if (allowWindowClose || pending.size === 0) return;
+    if (allowWindowClose || (pending.size === 0 && saveFailures.size === 0)) return;
     event.preventDefault();
     if (closeGuardBusy) return;
     closeGuardBusy = true;
     const drain = async () => {
       while (pending.size) await Promise.all([...writeQueues.values(), wordWriteQueue]);
+      if (saveFailures.size && !(await confirmAction(t("status.discardFailed")))) {
+        closeGuardBusy = false;
+        return;
+      }
       closeGuardBusy = false;
       if (pending.size === 0) {
         allowWindowClose = true;

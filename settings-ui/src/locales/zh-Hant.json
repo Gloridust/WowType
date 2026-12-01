@@ -11,6 +11,7 @@
   "update.open": "開啟更新頁",
   "update.openFailed": "無法開啟更新頁：",
   "update.saveFailed": "請先重試儲存失敗的設定。",
+  "status.discardFailed": "有設定儲存失敗，關閉視窗會放棄這些變更。仍要關閉嗎？",
   "switch.autoSpace": "中英文之間自動加空格",
   "help.autoSpace": "例如第5章變為第 5 章。需要應用程式提供游標周圍的文字；終端機和敏感輸入框中可能不起作用。",
   "switch.autoSpaceLetters": "漢字和英文字母之間",
