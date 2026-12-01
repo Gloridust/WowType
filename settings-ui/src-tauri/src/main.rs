@@ -51,6 +51,10 @@ struct CandidateSettings {
     voice_key: String,
     voice_silence_timeout: u32,
     voice_copy: bool,
+    translate: bool,
+    translate_target: String,
+    translate_formal: bool,
+    translate_one_shot: bool,
     typing_stats: bool,
     check_update: bool,
     settings_theme: String,
@@ -108,6 +112,10 @@ impl Default for CandidateSettings {
             voice_key: "Alt_R".into(),
             voice_silence_timeout: 1500,
             voice_copy: false,
+            translate: false,
+            translate_target: "en".into(),
+            translate_formal: false,
+            translate_one_shot: false,
             typing_stats: false,
             check_update: true,
             settings_theme: "System".into(),
@@ -365,6 +373,20 @@ mod tests {
         assert!(!load_settings().unwrap().check_update);
         save_setting("CheckUpdate".into(), "True".into()).unwrap();
         assert!(load_settings().unwrap().check_update);
+        let defaults = load_settings().unwrap();
+        assert!(!defaults.translate && !defaults.translate_formal && !defaults.translate_one_shot);
+        assert_eq!(defaults.translate_target, "en");
+        for (key, value) in [("Translate", "True"), ("TranslateFormal", "True"), ("TranslateOneShot", "True"), ("TranslateTarget", "ja")] {
+            save_setting(key.into(), value.into()).unwrap();
+        }
+        let loaded = load_settings().unwrap();
+        assert!(loaded.translate && loaded.translate_formal && loaded.translate_one_shot);
+        assert_eq!(loaded.translate_target, "ja");
+        assert!(save_setting("TranslateTarget".into(), "EN".into()).is_err());
+        assert!(save_setting("TranslateFormal".into(), "invalid".into()).is_err());
+        let loaded = load_settings().unwrap();
+        assert_eq!(loaded.translate_target, "ja");
+        assert!(loaded.translate_formal);
         env::remove_var("WOWTYPE_DATA_DIR");
     }
 }
@@ -443,6 +465,7 @@ fn load_settings() -> Result<CandidateSettings, String> {
         ("InitialMode", &mut settings.initial_mode, &["Chinese", "English", "Last"][..]),
         ("WindowMode", &mut settings.window_mode, &["Same", "Chinese", "English"][..]),
         ("PunctuationStyle", &mut settings.punctuation_style, &["Fullwidth", "Halfwidth"][..]),
+        ("TranslateTarget", &mut settings.translate_target, &["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "vi", "th", "id", "ar"][..]),
     ] {
         if let Some(value) = values.get(key) {
             if allowed.contains(&value.as_str()) {
@@ -466,6 +489,9 @@ fn load_settings() -> Result<CandidateSettings, String> {
         ("EmojiSuggest", &mut settings.emoji_suggest),
         ("Voice", &mut settings.voice),
         ("VoiceCopy", &mut settings.voice_copy),
+        ("Translate", &mut settings.translate),
+        ("TranslateFormal", &mut settings.translate_formal),
+        ("TranslateOneShot", &mut settings.translate_one_shot),
         ("TypingStats", &mut settings.typing_stats),
         ("CheckUpdate", &mut settings.check_update),
     ] {
@@ -509,6 +535,7 @@ fn save_setting(key: String, value: String) -> Result<(), String> {
     allowed.insert("InitialMode", BTreeSet::from(["Chinese", "English", "Last"]));
     allowed.insert("WindowMode", BTreeSet::from(["Same", "Chinese", "English"]));
     allowed.insert("PunctuationStyle", BTreeSet::from(["Fullwidth", "Halfwidth"]));
+    allowed.insert("TranslateTarget", BTreeSet::from(["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "vi", "th", "id", "ar"]));
     let mut update = BTreeMap::new();
     if key == "EmojiKey" {
         if value.len() > 64 || !value.chars().all(|c| c.is_ascii_alphanumeric() || "_+.-".contains(c)) {
@@ -531,7 +558,7 @@ fn save_setting(key: String, value: String) -> Result<(), String> {
             | "ShuangpinShowKeys" | "ShuangpinAbbrev" | "WubiAutoCommit" | "WubiHint" | "Traditional" | "Fuzzy"
             | "FuzzyZh" | "FuzzyCh" | "FuzzySh" | "FuzzyNL" | "FuzzyFH" | "FuzzyRL" | "FuzzyAn" | "FuzzyEn"
             | "FuzzyIn" | "FuzzyIan" | "FuzzyUan" | "FuzzyUn" | "FuzzyAnAi" | "FuzzyHuangWang" | "FuzzyUnIong"
-            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "AutoSpace" | "AutoSpaceLetters" | "AutoSpaceDigits" | "EmojiSuggest" | "Voice" | "VoiceCopy" | "TypingStats" | "CheckUpdate"
+            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "AutoSpace" | "AutoSpaceLetters" | "AutoSpaceDigits" | "EmojiSuggest" | "Voice" | "VoiceCopy" | "TypingStats" | "CheckUpdate" | "Translate" | "TranslateFormal" | "TranslateOneShot"
     ) {
         if !matches!(value.as_str(), "True" | "False") {
             return Err("Invalid boolean setting".into());

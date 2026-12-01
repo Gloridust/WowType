@@ -14,12 +14,13 @@ type Settings = {
   autoSpace: boolean; autoSpaceLetters: boolean; autoSpaceDigits: boolean;
   emojiSuggest: boolean; emojiKey: string;
   voice: boolean; voiceKey: string; voiceSilenceTimeout: number; voiceCopy: boolean;
+  translate: boolean; translateTarget: string; translateFormal: boolean; translateOneShot: boolean;
   typingStats: boolean; checkUpdate: boolean;
   settingsTheme: string; settingsAccent: string; fontSizeEditable: boolean; platform: string;
 };
 type CustomWord = { code: string; word: string };
 type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;activeMs:number}>; totalChars:number; activeMs:number };
-type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | "words" | "stats";
+type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | "translate" | "words" | "stats";
 
 const root = document.querySelector<HTMLElement>("#app")!;
 const localeChoices: string[] = [
@@ -57,7 +58,7 @@ let selectSearchTimer = 0;
 const selectProperties: Record<string, keyof Settings> = {
   CandidateLayout: "layout", ArrowKeys: "arrowKeys", SelectKeys: "selectKeys", InputScheme: "inputScheme",
   ShuangpinScheme: "shuangpinScheme", ShiftToggle: "shiftToggle", InitialMode: "initialMode", WindowMode: "windowMode",
-  PunctuationStyle: "punctuationStyle", EmojiKey: "emojiKey", VoiceKey: "voiceKey", VoiceSilenceTimeout: "voiceSilenceTimeout",
+  PunctuationStyle: "punctuationStyle", EmojiKey: "emojiKey", VoiceKey: "voiceKey", VoiceSilenceTimeout: "voiceSilenceTimeout", TranslateTarget: "translateTarget",
 };
 const booleanProperties: Record<string, keyof Settings> = {
   PageKeysMinusEqual: "pageKeysMinusEqual", PageKeysBracket: "pageKeysBracket", PageKeysCommaPeriod: "pageKeysCommaPeriod",
@@ -65,7 +66,7 @@ const booleanProperties: Record<string, keyof Settings> = {
   ShuangpinAbbrev: "shuangpinAbbrev", WubiAutoCommit: "wubiAutoCommit", WubiHint: "wubiHint", Traditional: "traditional",
   Fuzzy: "fuzzy", TypoCorrection: "typoCorrection", RareExtChars: "rareExtChars", InlineSpaceSeparator: "inlineSpaceSeparator",
   AutoSpace: "autoSpace", AutoSpaceLetters: "autoSpaceLetters", AutoSpaceDigits: "autoSpaceDigits",
-  EmojiSuggest: "emojiSuggest", Voice: "voice", VoiceCopy: "voiceCopy", TypingStats: "typingStats", CheckUpdate: "checkUpdate",
+  EmojiSuggest: "emojiSuggest", Voice: "voice", VoiceCopy: "voiceCopy", TypingStats: "typingStats", CheckUpdate: "checkUpdate", Translate: "translate", TranslateFormal: "translateFormal", TranslateOneShot: "translateOneShot",
 };
 
 const searchCatalog: Array<{ target: string; label: string; help: string; page: SettingsPage }> = [
@@ -108,6 +109,10 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "VoiceKey", label: "field.voiceKey", help: "help.voiceKey", page: "voice" },
   { target: "VoiceCopy", label: "switch.voiceCopy", help: "help.voiceCopy", page: "voice" },
   { target: "VoiceSilenceTimeout", label: "field.voiceSilenceTimeout", help: "help.voiceSilenceTimeout", page: "voice" },
+  { target: "Translate", label: "switch.translate", help: "", page: "translate" },
+  { target: "TranslateTarget", label: "field.translateTarget", help: "", page: "translate" },
+  { target: "TranslateFormal", label: "switch.translateFormal", help: "", page: "translate" },
+  { target: "TranslateOneShot", label: "switch.translateOneShot", help: "help.translateOneShot", page: "translate" },
   { target: "CustomWords", label: "group.customWords", help: "help.customWords", page: "words" },
   { target: "TypingStats", label: "switch.typingStats", help: "help.typingStats", page: "stats" },
   { target: "ClearStats", label: "action.clearStats", help: "help.statsPrivacy", page: "stats" },
@@ -406,7 +411,7 @@ function candidatePreview() {
 
 const pageTitleKeys: Record<SettingsPage, string> = {
   candidates: "page.candidates.title", input: "page.input.title", appearance: "page.appearance.title", emoji: "page.emoji.title",
-  voice: "page.voice.title", words: "page.words.title", stats: "page.stats.title",
+  voice: "page.voice.title", translate: "page.translate.title", words: "page.words.title", stats: "page.stats.title",
 };
 
 function searchResultMarkup() {
@@ -523,6 +528,17 @@ function voicePage() {
   </section>`;
 }
 
+function translatePage() {
+  const names = new Intl.DisplayNames([locale], { type: "language" });
+  const languages: Array<[string, string]> = ["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "vi", "th", "id", "ar"].map((code) => [code, names.of(code) ?? code]);
+  return `<section class="card"><h2>${icon("translate")}<span>${t("page.translate.title")}</span></h2>
+    ${switchRow("Translate", "switch.translate", settings.translate)}
+    ${selectRow("TranslateTarget", "field.translateTarget", "", languages, settings.translateTarget)}
+    ${switchRow("TranslateFormal", "switch.translateFormal", settings.translateFormal)}
+    ${switchRow("TranslateOneShot", "switch.translateOneShot", settings.translateOneShot, "help.translateOneShot")}
+  </section>`;
+}
+
 function wordsPage() {
   const query = wordQuery.trim().toLocaleLowerCase(locale);
   const visible = [...customWords].reverse().filter(({ code, word }) =>
@@ -578,6 +594,7 @@ function render() {
     appearance: { title: "page.appearance.title", description: "page.appearance.description" },
     emoji: { title: "page.emoji.title", description: "page.emoji.description" },
     voice: { title: "page.voice.title", description: "page.voice.description" },
+    translate: { title: "page.translate.title", description: "page.translate.description" },
     words: { title: "page.words.title", description: "page.words.description" },
     stats: { title: "page.stats.title", description: "page.stats.description" },
   }[currentPage];
@@ -597,12 +614,13 @@ function render() {
         <button class="nav-item ${currentPage === "appearance" ? "active" : ""}" data-page="appearance" title="${t("page.appearance.title")}" aria-label="${t("page.appearance.title")}" ${currentPage === "appearance" ? 'aria-current="page"' : ""}>${icon("palette")}<span>${t("page.appearance.title")}</span></button>
         <button class="nav-item ${currentPage === "emoji" ? "active" : ""}" data-page="emoji" title="${t("nav.emoji")}" aria-label="${t("nav.emoji")}" ${currentPage === "emoji" ? 'aria-current="page"' : ""}>${icon("emoji_emotions")}<span>${t("nav.emoji")}</span></button>
         <button class="nav-item ${currentPage === "voice" ? "active" : ""}" data-page="voice" title="${t("nav.voice")}" aria-label="${t("nav.voice")}" ${currentPage === "voice" ? 'aria-current="page"' : ""}>${icon("mic")}<span>${t("nav.voice")}</span></button>
+        <button class="nav-item ${currentPage === "translate" ? "active" : ""}" data-page="translate" title="${t("page.translate.title")}" aria-label="${t("page.translate.title")}" ${currentPage === "translate" ? 'aria-current="page"' : ""}>${icon("translate")}<span>${t("page.translate.title")}</span></button>
         <button class="nav-item ${currentPage === "words" ? "active" : ""}" data-page="words" title="${t("nav.words")}" aria-label="${t("nav.words")}" ${currentPage === "words" ? 'aria-current="page"' : ""}>${icon("menu_book")}<span>${t("nav.words")}</span></button>
         <button class="nav-item ${currentPage === "stats" ? "active" : ""}" data-page="stats" title="${t("nav.stats")}" aria-label="${t("nav.stats")}" ${currentPage === "stats" ? 'aria-current="page"' : ""}>${icon("bar_chart")}<span>${t("nav.stats")}</span></button>
       </aside>
       <main class="content"><div class="global-search">${icon("search")}<input id="settings-search" type="search" value="${escape(searchQuery)}" placeholder="${t("search.placeholder")}" aria-label="${t("search.label")}" aria-controls="search-results" aria-expanded="${Boolean(searchQuery.trim())}"><kbd>${isMac ? "⌘ F" : "Ctrl F"}</kbd><div id="search-results" class="search-results" role="listbox" aria-label="${t("search.label")}" ${searchQuery.trim() ? "" : "hidden"}>${searchResultMarkup()}</div></div>
         <div class="page-heading"><div><h1>${t(pageKeys.title)}</h1><p>${t(pageKeys.description)}</p></div><span id="save-status" role="status" aria-live="polite"></span></div>
-        ${currentPage === "candidates" ? candidatesPage() : currentPage === "input" ? inputPage() : currentPage === "appearance" ? appearancePage() : currentPage === "emoji" ? emojiPage() : currentPage === "voice" ? voicePage() : currentPage === "words" ? wordsPage() : statsPage()}
+        ${currentPage === "candidates" ? candidatesPage() : currentPage === "input" ? inputPage() : currentPage === "appearance" ? appearancePage() : currentPage === "emoji" ? emojiPage() : currentPage === "voice" ? voicePage() : currentPage === "translate" ? translatePage() : currentPage === "words" ? wordsPage() : statsPage()}
       </main>
     </div>
   </div>`;
@@ -931,7 +949,7 @@ async function start() {
     if (statsResult.status === "fulfilled") statsReport = statsResult.value;
     rememberLoadedValues();
     const savedPage = localStorage.getItem("wowtype.settings.page") as SettingsPage | null;
-    if (savedPage && ["candidates", "input", "appearance", "emoji", "voice", "words", "stats"].includes(savedPage)) currentPage = savedPage;
+    if (savedPage && ["candidates", "input", "appearance", "emoji", "voice", "translate", "words", "stats"].includes(savedPage)) currentPage = savedPage;
     installCloseGuard();
     render();
   } catch {
