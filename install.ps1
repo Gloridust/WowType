@@ -93,7 +93,7 @@ try {
             $options = @('/NORESTART')
             if ($yes) { $options += @('/VERYSILENT', '/SUPPRESSMSGBOXES') }
             $process = Start-Process -FilePath $setup -ArgumentList $options -Wait -PassThru
-            if ($process.ExitCode -eq 100) { throw 'Setup installed the files, but could not register the input method for the user who started Setup. Sign in as the intended user and retry registration.' }
+            if ($process.ExitCode -eq 100) { throw 'Setup installed the files, but could not register the input method. Sign in as the intended user and rerun the installer to retry registration.' }
             if ($process.ExitCode -ne 0) { throw "Installer failed with exit code $($process.ExitCode)." }
             Write-Host 'Setup completed. Verify WowType in the intended user session; older installers may not report registration failures.'
         }

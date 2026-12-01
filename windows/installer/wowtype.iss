@@ -185,7 +185,7 @@ begin
     begin
       Log('无法将 WowType 加入安装用户的输入法列表，代码：' + IntToStr(ResultCode));
       if not WizardSilent then
-        MsgBox('文件已安装，但无法将 WowType 加入输入法列表。请在目标用户会话中打开 WowType 设置并重试。', mbError, MB_OK);
+        MsgBox('文件已安装，但无法将 WowType 加入输入法列表。请在目标用户会话中重新运行安装程序以重试登记。', mbError, MB_OK);
     end;
   end;
 end;
