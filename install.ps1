@@ -56,7 +56,8 @@ try {
             if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
                 throw 'The released Windows installer supports x64 only.'
             }
-            if (-not $version) {
+            $latest = -not $version
+            if ($latest) {
                 $request = [Net.HttpWebRequest]::Create("https://github.com/$repo/releases/latest")
                 $request.Timeout = 60000
                 $request.UserAgent = 'WowType-installer'
@@ -69,7 +70,7 @@ try {
             }
             if ($version -notmatch '^v?[a-zA-Z0-9][a-zA-Z0-9._+~^-]*$') { throw 'Invalid release version.' }
             $number = $version -replace '^v', ''
-            $tag = 'v' + $number
+            $tag = if ($latest) { $version } else { 'v' + $number }
             $package = "WowType-$number-windows-x64-setup.exe"
             $base = "https://github.com/$repo/releases/download/$tag"
             $sums = Join-Path $temp 'SHA256SUMS'
@@ -89,8 +90,14 @@ try {
             if ($yes) { $options += @('/VERYSILENT', '/SUPPRESSMSGBOXES') }
             $process = Start-Process -FilePath $setup -ArgumentList $options -Wait -PassThru
             if ($process.ExitCode -ne 0) { throw "Installer failed with exit code $($process.ExitCode)." }
-            $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
-            $settings = Join-Path $programFiles 'WowType\wowtype-settings.exe'
+            $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+            try {
+                $key = $registry.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8AF92801-E722-42A0-A358-07EFD5436DF4}_is1')
+                if (-not $key) { throw 'Setup completed, but its uninstall registry entry was not found.' }
+                try { $location = $key.GetValue('InstallLocation') } finally { $key.Dispose() }
+            } finally { $registry.Dispose() }
+            if (-not $location) { throw 'Setup completed, but its installation location was not recorded.' }
+            $settings = Join-Path $location 'wowtype-settings.exe'
             if (-not (Test-Path -LiteralPath $settings)) { throw 'Setup completed, but the input registration tool was not found.' }
             $registration = Start-Process -FilePath $settings -ArgumentList '--enable-input' -Wait -PassThru
             if ($registration.ExitCode -ne 0) { throw "Setup completed, but input registration failed with exit code $($registration.ExitCode)." }
