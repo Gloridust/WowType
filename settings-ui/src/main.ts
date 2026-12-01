@@ -45,6 +45,7 @@ let wordPage = 0;
 let wordWriteQueue: Promise<void> = Promise.resolve();
 let wordWriteVersion = 0;
 let persistedWords: CustomWord[] = [];
+let failedWords: CustomWord[] | null = null;
 let saveMessage = "";
 const saveFailures = new Map<string, { value: string; reason: string }>();
 let closeGuardBusy = false;
@@ -346,7 +347,11 @@ function renderStatus() {
       const first = saveFailures.entries().next().value as [string, { value: string; reason: string }] | undefined;
       if (!first) return;
       const [key, { value }] = first;
-      if (key === "CustomWords") { void persistCustomWords(); return; }
+      if (key === "CustomWords" && failedWords) {
+        customWords = structuredClone(failedWords);
+        void persistCustomWords();
+        return;
+      }
       applySettingValue(key, value);
       void save(key, value);
     });
@@ -932,6 +937,7 @@ function refreshWordList() {
 async function persistCustomWords() {
   const version = ++wordWriteVersion;
   const snapshot = structuredClone(customWords);
+  failedWords = null;
   pending.add("CustomWords");
   saveFailures.delete("CustomWords");
   renderStatus();
@@ -942,6 +948,7 @@ async function persistCustomWords() {
       if (version === wordWriteVersion) saveMessage = t("status.saved");
     } catch (error) {
       if (version === wordWriteVersion) {
+        failedWords = snapshot;
         customWords = structuredClone(persistedWords);
         saveFailures.set("CustomWords", { value: "", reason: error instanceof Error ? error.message : String(error || "") });
         saveMessage = "";
