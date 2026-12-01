@@ -57,6 +57,7 @@ struct CandidateSettings {
     translate_one_shot: bool,
     typing_stats: bool,
     check_update: bool,
+    beta_updates: bool,
     settings_theme: String,
     settings_accent: String,
     font_size_editable: bool,
@@ -118,6 +119,7 @@ impl Default for CandidateSettings {
             translate_one_shot: false,
             typing_stats: false,
             check_update: true,
+            beta_updates: false,
             settings_theme: "System".into(),
             settings_accent: "Green".into(),
             font_size_editable: cfg!(any(target_os = "windows", target_os = "macos")),
@@ -367,6 +369,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         env::set_var("WOWTYPE_DATA_DIR", dir.path());
         assert!(load_settings().unwrap().check_update);
+        assert!(!load_settings().unwrap().beta_updates);
+        save_setting("BetaUpdates".into(), "True".into()).unwrap();
+        assert!(load_settings().unwrap().beta_updates);
+        assert!(save_setting("BetaUpdates".into(), "invalid".into()).is_err());
+        save_setting("BetaUpdates".into(), "False".into()).unwrap();
+        assert!(!load_settings().unwrap().beta_updates);
         save_setting("CheckUpdate".into(), "False".into()).unwrap();
         assert!(!load_settings().unwrap().check_update);
         assert!(save_setting("CheckUpdate".into(), "invalid".into()).is_err());
@@ -494,6 +502,7 @@ fn load_settings() -> Result<CandidateSettings, String> {
         ("TranslateOneShot", &mut settings.translate_one_shot),
         ("TypingStats", &mut settings.typing_stats),
         ("CheckUpdate", &mut settings.check_update),
+        ("BetaUpdates", &mut settings.beta_updates),
     ] {
         if let Some(value) = values.get(key) {
             match value.as_str() {
@@ -558,7 +567,7 @@ fn save_setting(key: String, value: String) -> Result<(), String> {
             | "ShuangpinShowKeys" | "ShuangpinAbbrev" | "WubiAutoCommit" | "WubiHint" | "Traditional" | "Fuzzy"
             | "FuzzyZh" | "FuzzyCh" | "FuzzySh" | "FuzzyNL" | "FuzzyFH" | "FuzzyRL" | "FuzzyAn" | "FuzzyEn"
             | "FuzzyIn" | "FuzzyIan" | "FuzzyUan" | "FuzzyUn" | "FuzzyAnAi" | "FuzzyHuangWang" | "FuzzyUnIong"
-            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "AutoSpace" | "AutoSpaceLetters" | "AutoSpaceDigits" | "EmojiSuggest" | "Voice" | "VoiceCopy" | "TypingStats" | "CheckUpdate" | "Translate" | "TranslateFormal" | "TranslateOneShot"
+            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "AutoSpace" | "AutoSpaceLetters" | "AutoSpaceDigits" | "EmojiSuggest" | "Voice" | "VoiceCopy" | "TypingStats" | "CheckUpdate" | "BetaUpdates" | "Translate" | "TranslateFormal" | "TranslateOneShot"
     ) {
         if !matches!(value.as_str(), "True" | "False") {
             return Err("Invalid boolean setting".into());
@@ -664,6 +673,23 @@ fn platform_name() -> &'static str {
     env::consts::OS
 }
 
+#[tauri::command]
+fn open_legacy_update() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("/usr/bin/wowtype-config")
+            .args(["--page", "update"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("Unsupported platform".into())
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -680,6 +706,7 @@ fn main() {
             save_custom_words,
             load_stats,
             clear_stats,
+            open_legacy_update,
             platform_name
         ])
         .run(tauri::generate_context!())

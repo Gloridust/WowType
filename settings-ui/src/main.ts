@@ -15,7 +15,7 @@ type Settings = {
   emojiSuggest: boolean; emojiKey: string;
   voice: boolean; voiceKey: string; voiceSilenceTimeout: number; voiceCopy: boolean;
   translate: boolean; translateTarget: string; translateFormal: boolean; translateOneShot: boolean;
-  typingStats: boolean; checkUpdate: boolean;
+  typingStats: boolean; checkUpdate: boolean; betaUpdates: boolean;
   settingsTheme: string; settingsAccent: string; fontSizeEditable: boolean; platform: string;
 };
 type CustomWord = { code: string; word: string };
@@ -66,13 +66,14 @@ const booleanProperties: Record<string, keyof Settings> = {
   ShuangpinAbbrev: "shuangpinAbbrev", WubiAutoCommit: "wubiAutoCommit", WubiHint: "wubiHint", Traditional: "traditional",
   Fuzzy: "fuzzy", TypoCorrection: "typoCorrection", RareExtChars: "rareExtChars", InlineSpaceSeparator: "inlineSpaceSeparator",
   AutoSpace: "autoSpace", AutoSpaceLetters: "autoSpaceLetters", AutoSpaceDigits: "autoSpaceDigits",
-  EmojiSuggest: "emojiSuggest", Voice: "voice", VoiceCopy: "voiceCopy", TypingStats: "typingStats", CheckUpdate: "checkUpdate", Translate: "translate", TranslateFormal: "translateFormal", TranslateOneShot: "translateOneShot",
+  EmojiSuggest: "emojiSuggest", Voice: "voice", VoiceCopy: "voiceCopy", TypingStats: "typingStats", CheckUpdate: "checkUpdate", BetaUpdates: "betaUpdates", Translate: "translate", TranslateFormal: "translateFormal", TranslateOneShot: "translateOneShot",
 };
 
 const searchCatalog: Array<{ target: string; label: string; help: string; page: SettingsPage }> = [
   { target: "SettingsTheme", label: "field.theme", help: "", page: "appearance" },
   { target: "SettingsAccent", label: "field.accent", help: "", page: "appearance" },
   { target: "CheckUpdate", label: "switch.checkUpdate", help: "help.checkUpdate", page: "appearance" },
+  { target: "BetaUpdates", label: "switch.betaUpdates", help: "help.betaUpdates", page: "appearance" },
   { target: "CandidateLayout", label: "field.layout", help: "", page: "candidates" },
   { target: "PageSize", label: "field.pageSize", help: "", page: "candidates" },
   { target: "CandidateFontSize", label: "field.fontSize", help: "help.fontSize", page: "candidates" },
@@ -484,6 +485,8 @@ function appearancePage() {
     ${selectRow("SettingsAccent", "field.accent", "", [["Green","accent.Green"],["Blue","accent.Blue"],["Purple","accent.Purple"],["Orange","accent.Orange"],["Pink","accent.Pink"]], settings.settingsAccent)}
   </section><section class="card"><h2>${icon("update")}<span>${t("group.updates")}</span></h2>
     ${switchRow("CheckUpdate", "switch.checkUpdate", settings.checkUpdate, "help.checkUpdate")}
+    ${switchRow("BetaUpdates", "switch.betaUpdates", settings.betaUpdates, "help.betaUpdates")}
+    ${settings.platform === "linux" ? `<div class="setting-row"><span class="row-copy"><span class="row-title">${t("update.manage")}</span><span class="row-help">${t("update.legacyHelp")}</span></span><span class="word-actions"><button type="button" id="open-legacy-update">${icon("open_in_new")}${t("update.open")}</button></span></div><p id="update-error" role="alert" hidden></p>` : ""}
   </section>`;
 }
 
@@ -735,6 +738,18 @@ function bind() {
     localStorage.setItem("wowtype.settings.page", currentPage);
     render();
   }));
+  root.querySelector<HTMLButtonElement>("#open-legacy-update")?.addEventListener("click", async () => {
+    const error = root.querySelector<HTMLElement>("#update-error")!;
+    try {
+      while (pending.size) await Promise.all([...writeQueues.values(), wordWriteQueue]);
+      if (saveFailures.size) throw new Error(t("update.saveFailed"));
+      await invoke("open_legacy_update");
+      error.hidden = true;
+    } catch (reason) {
+      error.textContent = `${t("update.openFailed")} ${String(reason)}`;
+      error.hidden = false;
+    }
+  });
   root.querySelectorAll<HTMLSelectElement>("select[data-key]").forEach((element) => element.addEventListener("change", () => {
     const key = element.dataset.key!;
     const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? "";
