@@ -217,9 +217,20 @@ impl ApiProvider {
         ) {
             return None;
         }
+        let api_base = api_base.into();
+        let parsed = Url::parse(&api_base).ok()?;
+        if parsed.scheme() != "https"
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return None;
+        }
         Some(Self {
             kind,
-            api_base: api_base.into().trim_end_matches('/').to_owned(),
+            api_base: api_base.trim_end_matches('/').to_owned(),
             workspace: None,
             credentials,
         })
@@ -241,6 +252,7 @@ impl ApiProvider {
         let token = self.credentials.get(credential_entry)?;
         let client = Client::builder()
             .user_agent("WowType/0.1 config-sync")
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| {
@@ -530,5 +542,31 @@ impl ProviderAdapter for ApiProvider {
             ));
         }
         Ok(repository)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_hosted_api_requires_https_without_url_credentials() {
+        let credentials = default_credential_provider();
+        for url in [
+            "http://example.test/api",
+            "https://user:password@example.test/api",
+            "https://example.test/api?token=value",
+            "https://example.test/api#fragment",
+        ] {
+            assert!(
+                ApiProvider::self_hosted(ProviderKind::Gitlab, url, credentials.clone()).is_none()
+            );
+        }
+        assert!(ApiProvider::self_hosted(
+            ProviderKind::Gitlab,
+            "https://example.test/api/v4",
+            credentials
+        )
+        .is_some());
     }
 }

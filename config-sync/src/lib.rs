@@ -374,7 +374,7 @@ impl GitAuthenticator for NativeGitAuthenticator {
     fn credential(
         &self,
         remote_name: &str,
-        _url: &str,
+        url: &str,
         username: Option<&str>,
         allowed: git2::CredentialType,
         secrets: &dyn CredentialProvider,
@@ -387,6 +387,11 @@ impl GitAuthenticator for NativeGitAuthenticator {
             });
         }
         if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT) {
+            if !url.to_ascii_lowercase().starts_with("https://") {
+                return Err(git2::Error::from_str(
+                    "Refusing to send credentials over an insecure Git transport.",
+                ));
+            }
             let secret = secrets
                 .get(remote_name)
                 .map_err(|error| git2::Error::from_str(&error.to_string()))?;
@@ -640,35 +645,37 @@ impl BackupRepository {
                     .map(str::to_owned)
             })
             .collect::<Vec<_>>();
-        let branch = default_branch
-            .filter(|branch| fetched_branches.contains(branch))
-            .or_else(|| fetched_branches.first().cloned())
-            .unwrap_or_else(|| "main".into());
+        let branch = match default_branch.filter(|branch| fetched_branches.contains(branch)) {
+            Some(branch) => branch,
+            None if fetched_branches.is_empty() => "main".into(),
+            None => {
+                return Err(SyncError::UnrelatedHistory(
+                    "remote default branch could not be determined".into(),
+                ))
+            }
+        };
         let remote_has_branch = fetched_branches.contains(&branch);
 
         let local = self.latest()?.unwrap_or_else(SyncDocument::empty);
         let remote_ref = format!("refs/remotes/wowtype-sync/{branch}");
         let remote_commit = if remote_has_branch {
-            self.repo
-                .find_reference(&remote_ref)
-                .ok()
-                .and_then(|reference| reference.target())
-                .and_then(|oid| self.repo.find_commit(oid).ok())
+            let reference = self.repo.find_reference(&remote_ref)?;
+            let oid = reference
+                .target()
+                .ok_or_else(|| SyncError::UnrelatedHistory("remote branch has no commit".into()))?;
+            Some(self.repo.find_commit(oid)?)
         } else {
             None
         };
-        let incoming = remote_commit
-            .as_ref()
-            .and_then(|commit| commit.tree().ok())
-            .and_then(|tree| {
-                tree.get_path(Path::new(SNAPSHOT_PATH))
-                    .ok()
-                    .map(|entry| entry.id())
-            })
-            .and_then(|blob_id| self.repo.find_blob(blob_id).ok())
-            .map(|blob| serde_json::from_slice::<SyncDocument>(blob.content()))
-            .transpose()?
-            .unwrap_or_else(SyncDocument::empty);
+        let incoming = if let Some(commit) = remote_commit.as_ref() {
+            let tree = commit.tree()?;
+            let entry = tree.get_path(Path::new(SNAPSHOT_PATH)).map_err(|_| {
+                SyncError::UnrelatedHistory("remote branch has no WowType snapshot".into())
+            })?;
+            serde_json::from_slice::<SyncDocument>(self.repo.find_blob(entry.id())?.content())?
+        } else {
+            SyncDocument::empty()
+        };
         let merged = local.merge(&incoming)?;
         let oid = self.snapshot_with_parent(
             merged,
@@ -728,6 +735,11 @@ impl BackupRepository {
         let git_authenticator = Arc::clone(&self.git_authenticator);
         let mut callbacks = RemoteCallbacks::new();
         callbacks.credentials(move |url, username, allowed| {
+            if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT)
+                && url.to_ascii_lowercase().starts_with("http://")
+            {
+                return Err(git2::Error::from_str("Refusing credentials over HTTP."));
+            }
             git_authenticator.credential(
                 &remote_name,
                 url,
@@ -735,6 +747,10 @@ impl BackupRepository {
                 allowed,
                 credential_provider.as_ref(),
             )
+        });
+        callbacks.push_update_reference(|_, status| match status {
+            Some(_) => Err(git2::Error::from_str("remote rejected the push")),
+            None => Ok(()),
         });
         callbacks
     }
@@ -792,4 +808,47 @@ pub fn now_ms() -> Result<u64> {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .map_err(|_| SyncError::Clock)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("wowtype-sync-test-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn remote_without_snapshot_does_not_change_local_or_remote_head() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let local_head = backup.snapshot(SyncDocument::empty(), "local").unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        let tree_id = remote.treebuilder(None).unwrap().write().unwrap();
+        let tree = remote.find_tree(tree_id).unwrap();
+        let sig = signature().unwrap();
+        let remote_head = remote
+            .commit(Some("refs/heads/main"), &sig, &sig, "other", &tree, &[])
+            .unwrap();
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        assert!(matches!(
+            backup.synchronize("origin", true),
+            Err(SyncError::UnrelatedHistory(_))
+        ));
+        assert_eq!(backup.repo.head().unwrap().target(), Some(local_head));
+        assert_eq!(remote.head().unwrap().target(), Some(remote_head));
+    }
 }
