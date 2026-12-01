@@ -51,7 +51,7 @@ if ($Uninstall) {
         if ($inputListError -and $_.Name -in @('wowtype-settings.exe', 'install.ps1')) { return }
         try { Remove-Item -Recurse -Force $_.FullName } catch { Write-Warning "$($_.Exception.Message)（重启以后再删）" }
     }
-    try { Remove-Item -Force $Target } catch {}
+    if (-not $inputListError) { try { Remove-Item -Force $Target } catch {} }
     if ($inputListError) { throw "卸载输入法列表失败，重试所需文件保留在 $Target：$inputListError" }
     Write-Host '卸载好了。用户数据留在' (Join-Path $env:LOCALAPPDATA 'WowType')
     return
