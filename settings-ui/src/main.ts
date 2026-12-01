@@ -392,7 +392,8 @@ const previewSamples: Record<string, string[]> = {
 };
 
 function previewCandidateMarkup(pinyin: string) {
-  const words = previewSamples[pinyin.trim().toLowerCase()] ?? (pinyin ? [] : previewSamples.nihao);
+  const key = pinyin.trim().toLowerCase();
+  const words = Object.hasOwn(previewSamples, key) ? previewSamples[key]! : (pinyin ? [] : previewSamples.nihao);
   const shown = words.slice(0, settings.pageSize);
   return shown.map((word, index) => `<span class="preview-candidate ${index === 0 ? "selected" : ""}"><kbd>${index + 1}</kbd>${escape(word)}</span>`).join("")
     || `<span class="preview-empty">${t("preview.noCandidates")}</span>`;
@@ -578,7 +579,9 @@ function statsPage() {
   const activeMinutes = Math.floor(statsReport.activeMs / 60_000);
   const maxChars = Math.max(1, ...statsReport.days.map((day) => day.chars));
   const rows = statsReport.days.map(({date, chars, activeMs}) => {
-    const day = new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(new Date(date + "T12:00:00"));
+    const parsed = new Date(date + "T12:00:00");
+    if (Number.isNaN(parsed.getTime())) return "";
+    const day = new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(parsed);
     const minutes = Math.floor(activeMs / 60_000);
     const width = Math.round(chars / maxChars * 100);
     return `<div class="stats-day"><span>${escape(day)}</span><div class="stats-bar"><i style="width:${width}%"></i></div><strong>${number(chars)}</strong><span class="row-help">${t("label.activeMinutes").replace("{minutes}", number(minutes))}</span></div>`;
