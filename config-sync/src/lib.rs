@@ -631,7 +631,7 @@ impl BackupRepository {
 
     pub fn restore(&self, commit_id: &str, current: SyncDocument) -> Result<git2::Oid> {
         // Save a rollback point before restoring anything.
-        self.snapshot(current, "Before restoring backup")?;
+        self.snapshot(current.clone(), "Before restoring backup")?;
         let oid = git2::Oid::from_str(commit_id)?;
         let commit = self.repo.find_commit(oid)?;
         let tree = commit.tree()?;
@@ -640,7 +640,33 @@ impl BackupRepository {
             .map_err(|_| SyncError::UnrelatedHistory("backup has no WowType snapshot".into()))?;
         let restored =
             serde_json::from_slice::<SyncDocument>(self.repo.find_blob(entry.id())?.content())?;
-        self.snapshot(restored, "Restore backup")
+        restored.validate()?;
+        let max_revision = current
+            .settings
+            .values()
+            .chain(restored.settings.values())
+            .map(|entry| entry.changed_at_ms)
+            .chain(
+                current
+                    .words
+                    .values()
+                    .chain(restored.words.values())
+                    .map(|entry| entry.changed_at_ms),
+            )
+            .max()
+            .unwrap_or_default();
+        let revision = max_revision
+            .checked_add(1)
+            .ok_or_else(|| SyncError::UnrelatedHistory("sync revision exhausted".into()))?
+            .max(now_ms()?);
+        let words = restored.active_words();
+        let settings = restored
+            .settings
+            .into_iter()
+            .map(|(key, entry)| (key, entry.value))
+            .collect();
+        let next = current.reconcile_local(settings, &words, &self.device_id, revision)?;
+        self.snapshot(next, "Restore backup")
     }
 
     /// Fetch, semantically merge independent settings/words, create a merge
@@ -998,6 +1024,47 @@ mod tests {
         assert!(repo
             .add_remote("origin", "ssh://git@example.com/repo", true)
             .is_ok());
+    }
+
+    #[test]
+    fn restore_creates_new_revisions_and_word_tombstones() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("repo")).unwrap();
+        let mut old = SyncDocument::empty();
+        old.settings.insert(
+            "theme".into(),
+            VersionedSetting {
+                value: "old".into(),
+                changed_at_ms: 10,
+                device_id: "old".into(),
+            },
+        );
+        let old_id = backup.snapshot(old, "old").unwrap();
+        let mut current = SyncDocument::empty();
+        current.settings.insert(
+            "theme".into(),
+            VersionedSetting {
+                value: "new".into(),
+                changed_at_ms: 100,
+                device_id: "remote".into(),
+            },
+        );
+        let word = LocalWord {
+            code: "ni".into(),
+            word: "你".into(),
+            frequency: 1,
+        };
+        current = current
+            .reconcile_local(BTreeMap::new(), &[word.clone()], "remote", 100)
+            .unwrap();
+        backup
+            .restore(&old_id.to_string(), current.clone())
+            .unwrap();
+        let restored = backup.latest().unwrap().unwrap();
+        let merged = restored.merge(&current).unwrap();
+        assert_eq!(merged.settings["theme"].value, "old");
+        assert!(merged.settings["theme"].changed_at_ms > 100);
+        assert!(merged.words[&WordRecord::stable_id(&word.code, &word.word)].deleted);
     }
 
     #[test]
