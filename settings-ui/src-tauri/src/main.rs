@@ -165,21 +165,25 @@ fn custom_words_path() -> Result<PathBuf, String> {
     if let Some(path) = env::var_os("WOWTYPE_CUSTOM") {
         return Ok(PathBuf::from(path));
     }
+    Ok(data_dir()?.join("custom.tsv"))
+}
+
+fn data_dir() -> Result<PathBuf, String> {
     if let Some(dir) = env::var_os("WOWTYPE_DATA_DIR") {
-        return Ok(PathBuf::from(dir).join("custom.tsv"));
+        return Ok(PathBuf::from(dir));
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        let root = env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?;
-        return Ok(PathBuf::from(root).join("WowType").join("custom.tsv"));
+        let config = config_path()?;
+        return config.parent().map(Path::to_path_buf).ok_or("Data directory is unavailable".into());
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let root = env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
             .ok_or("No data directory is available")?;
-        return Ok(root.join("wowtype").join("custom.tsv"));
+        return Ok(root.join("wowtype"));
     }
 }
 
@@ -201,9 +205,8 @@ struct StatsReport {
 }
 
 fn stats_paths() -> Result<(PathBuf, PathBuf), String> {
-    let data = custom_words_path()?;
-    let parent = data.parent().ok_or("Data directory is unavailable")?;
-    Ok((parent.join("stats.json"), parent.join("stats.clear")))
+    let data = data_dir()?;
+    Ok((data.join("stats.json"), data.join("stats.clear")))
 }
 
 fn read_clear_count(path: &Path) -> u64 {
@@ -368,6 +371,11 @@ mod tests {
     fn check_update_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         env::set_var("WOWTYPE_DATA_DIR", dir.path());
+        let custom = dir.path().join("external").join("words.tsv");
+        env::set_var("WOWTYPE_CUSTOM", &custom);
+        assert_eq!(custom_words_path().unwrap(), custom);
+        assert_eq!(stats_paths().unwrap(), (dir.path().join("stats.json"), dir.path().join("stats.clear")));
+        env::remove_var("WOWTYPE_CUSTOM");
         assert!(load_settings().unwrap().check_update);
         assert!(!load_settings().unwrap().beta_updates);
         save_setting("BetaUpdates".into(), "True".into()).unwrap();
