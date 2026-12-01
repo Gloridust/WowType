@@ -5,6 +5,7 @@ use crate::{default_credential_provider, CredentialProvider, ProviderKind, Resul
 use reqwest::{blocking::Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -388,6 +389,24 @@ impl ApiProvider {
             .or_else(|| self.workspace.clone())
     }
 
+    fn pagination_url(initial: &Url, next: &str) -> Result<Url> {
+        let url = initial.join(next).map_err(|_| {
+            SyncError::Provider("provider returned an invalid pagination link".into())
+        })?;
+        if url.scheme() != "https"
+            || url.origin() != initial.origin()
+            || url.path() != initial.path()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(SyncError::Provider(
+                "provider returned an unsafe pagination link".into(),
+            ));
+        }
+        Ok(url)
+    }
+
     fn git_clone_url(&self, url: &str, account_username: Option<&str>) -> String {
         let username = match self.kind {
             ProviderKind::Github => "x-access-token",
@@ -441,8 +460,8 @@ impl ProviderAdapter for ApiProvider {
                 "/projects?membership=true&visibility=private&per_page=100".into()
             }
             ProviderKind::Gitea | ProviderKind::Forgejo => match self.namespace(namespace) {
-                Some(owner) => format!("/orgs/{owner}/repos"),
-                None => "/user/repos".into(),
+                Some(owner) => format!("/orgs/{owner}/repos?limit=100"),
+                None => "/user/repos?limit=100".into(),
             },
             ProviderKind::Bitbucket => {
                 let workspace = self.namespace(namespace).ok_or_else(|| {
@@ -456,18 +475,54 @@ impl ProviderAdapter for ApiProvider {
                 ))
             }
         };
-        let value = self.send_json(client.get(format!("{}{path}", self.api_base)), &token)?;
+        let initial_url = Url::parse(&format!("{}{path}", self.api_base))
+            .map_err(|_| SyncError::Provider("invalid provider API address".into()))?;
         let git_username = self.git_username(&client, &token)?;
-        let values = value
-            .as_array()
-            .or_else(|| value.get("values").and_then(Value::as_array))
-            .cloned()
-            .unwrap_or_default();
-        Ok(values
-            .iter()
-            .filter_map(|item| self.repo_choice(item, git_username.as_deref()).ok())
-            .filter(|repo| repo.private)
-            .collect())
+        let mut url = initial_url.clone();
+        let mut seen = HashSet::new();
+        let mut repositories = Vec::new();
+        for page in 1..=1000 {
+            if !seen.insert(url.clone()) {
+                return Err(SyncError::Provider("provider pagination loop".into()));
+            }
+            let value = self.send_json(client.get(url.clone()), &token)?;
+            let values = if self.kind == ProviderKind::Bitbucket {
+                value.get("values").and_then(Value::as_array)
+            } else {
+                value.as_array()
+            }
+            .ok_or_else(|| {
+                SyncError::Provider("provider returned an invalid repository list".into())
+            })?;
+            for item in values {
+                let repo = self.repo_choice(item, git_username.as_deref())?;
+                if repo.private {
+                    repositories.push(repo);
+                }
+            }
+            if self.kind == ProviderKind::Bitbucket {
+                match value.get("next") {
+                    None => return Ok(repositories),
+                    Some(Value::String(next)) => {
+                        url = Self::pagination_url(&initial_url, next)?;
+                    }
+                    _ => {
+                        return Err(SyncError::Provider(
+                            "provider returned an invalid pagination link".into(),
+                        ))
+                    }
+                }
+            } else if values.is_empty() {
+                return Ok(repositories);
+            } else {
+                url = initial_url.clone();
+                url.query_pairs_mut()
+                    .append_pair("page", &(page + 1).to_string());
+            }
+        }
+        Err(SyncError::Provider(
+            "provider pagination limit exceeded".into(),
+        ))
     }
 
     fn create_private_repository(
@@ -548,6 +603,109 @@ impl ProviderAdapter for ApiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[derive(Debug)]
+    struct TestCredentials;
+
+    impl CredentialProvider for TestCredentials {
+        fn get(&self, _: &str) -> Result<String> {
+            Ok("test-token".into())
+        }
+        fn set(&self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn delete(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    fn serve_pages(pages: Vec<&'static str>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for body in pages {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0; 8192];
+                let n = stream.read(&mut buf).unwrap();
+                requests.push(
+                    String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                );
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+            requests
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn numbered_pages_are_collected_and_malformed_responses_fail() {
+        for kind in [
+            ProviderKind::Github,
+            ProviderKind::Gitlab,
+            ProviderKind::Gitea,
+            ProviderKind::Forgejo,
+        ] {
+            let (base, server) = serve_pages(vec![
+                r#"[{"name":"one","clone_url":"https://example.test/one","private":true}]"#,
+                r#"[{"name":"two","clone_url":"https://example.test/two","private":true}]"#,
+                "[]",
+            ]);
+            let provider = ApiProvider {
+                kind,
+                api_base: base,
+                workspace: None,
+                credentials: Arc::new(TestCredentials),
+            };
+            let repos = provider.list_repositories("test", None).unwrap();
+            assert_eq!(
+                repos
+                    .iter()
+                    .map(|repo| repo.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["one", "two"]
+            );
+            let requests = server.join().unwrap();
+            assert!(requests[1].contains("page=2"));
+            assert!(requests[2].contains("page=3"));
+        }
+        let (base, server) = serve_pages(vec!["{}"]);
+        let provider = ApiProvider {
+            kind: ProviderKind::Github,
+            api_base: base,
+            workspace: None,
+            credentials: Arc::new(TestCredentials),
+        };
+        assert!(provider.list_repositories("test", None).is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pagination_links_stay_on_the_repository_endpoint() {
+        let initial =
+            Url::parse("https://api.bitbucket.org/2.0/repositories/team?pagelen=100").unwrap();
+        assert_eq!(
+            ApiProvider::pagination_url(&initial, "?page=2")
+                .unwrap()
+                .query(),
+            Some("page=2")
+        );
+        for next in [
+            "https://evil.test/2.0/repositories/team?page=2",
+            "http://api.bitbucket.org/2.0/repositories/team",
+            "https://user@api.bitbucket.org/2.0/repositories/team",
+            "/2.0/user",
+            "?page=2#fragment",
+        ] {
+            assert!(ApiProvider::pagination_url(&initial, next).is_err());
+        }
+    }
 
     #[test]
     fn self_hosted_api_requires_https_without_url_credentials() {
