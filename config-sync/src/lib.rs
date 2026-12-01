@@ -911,7 +911,7 @@ impl BackupRepository {
             git_authenticator.credential(
                 &remote_name,
                 url,
-                git_username.as_deref().or(username),
+                authentication_username(url, git_username.as_deref(), username),
                 allowed,
                 &credential_provider,
             )
@@ -921,6 +921,18 @@ impl BackupRepository {
             None => Ok(()),
         });
         callbacks
+    }
+}
+
+fn authentication_username<'a>(
+    url: &str,
+    configured: Option<&'a str>,
+    supplied: Option<&'a str>,
+) -> Option<&'a str> {
+    if url.to_ascii_lowercase().starts_with("https://") {
+        configured.or(supplied)
+    } else {
+        supplied
     }
 }
 
@@ -994,6 +1006,18 @@ pub fn now_ms() -> Result<u64> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn configured_https_username_does_not_override_ssh_username() {
+        assert_eq!(
+            authentication_username("ssh://git@example.com/repo", Some("oauth2"), Some("git")),
+            Some("git")
+        );
+        assert_eq!(
+            authentication_username("https://example.com/repo", Some("oauth2"), Some("git")),
+            Some("oauth2")
+        );
+    }
 
     #[derive(Debug, Default)]
     struct MemoryCredentials(Mutex<BTreeMap<String, String>>);
