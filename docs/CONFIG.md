@@ -309,7 +309,7 @@ Lexicon=
 ### Windows
 
 Windows 版还在第一阶段（[WINDOWS.md](WINDOWS.md)）：设置在 `%LOCALAPPDATA%\WowType\wowtype.conf`，**键名、取值、默认值和上面一样**，
-`EmojiKey` 的默认值和 macOS 一样是 `Control+period`，也认 `CandidateFontSize`。候选窗主题可在设置文件中配置：`CandidateTheme=Auto`（默认，先查应用覆盖，应用外观未知时跟随系统）、`System`（只跟随系统）、`Light` 或 `Dark`（强制）。`CandidateThemeFallback=Light`（默认）或 `Dark` 用于系统外观无法读取时。`CandidateThemeApps=code.exe=Dark;notepad.exe=Light` 为 Auto 模式按 ASCII 可执行文件名设置覆盖，不区分文件名大小写；同名程序共用覆盖，无法识别进程名时不应用覆盖。Windows 无通用可靠方式读取任意宿主应用实际主题，故应用外观按未知处理；TSF 运行在代理进程时识别的是该进程而非目标程序。这些选项只控制 WowType 候选窗，不更改宿主或系统主题。开始菜单的「WowType 设置」（或任务栏上「中」按钮右键 →「WowType 设置…」）打开设置窗口，
+`EmojiKey` 的默认值和 macOS 一样是 `Control+period`，也认 `CandidateFontSize`。候选窗主题可在设置文件中配置：`CandidateTheme=Auto`（默认，先查应用覆盖，应用外观未知时跟随系统）、`System`（只跟随系统）、`Light` 或 `Dark`（强制）。`CandidateThemeFallback=Light`（默认）或 `Dark` 用于系统外观无法读取时。`CandidateThemeApps=C:\应用\程序.exe=Dark;C:\其他\程序.exe=Light` 为 Auto 模式按完整可执行文件路径设置覆盖，文件用 UTF-8 编码；ASCII 字母不区分大小写，其他字符须完全一致，路径不能含分号或等号。输入上下文未能提供当前焦点视图窗口、视图进程不同于前台进程或无法查询进程时不应用覆盖；代理窗口仍可能隐藏真实目标应用。Windows 无通用可靠方式读取任意宿主应用实际主题，故应用外观按未知处理。这些选项只控制 WowType 候选窗，不更改宿主或系统主题。开始菜单的「WowType 设置」（或任务栏上「中」按钮右键 →「WowType 设置…」）打开设置窗口，
 和 macOS 一样只写改过的键，注释、不认识的键原样留着；也可以右键 →「打开设置文件」用记事本改。存了以后下一次按键生效。检查更新（`CheckUpdate`、`BetaUpdates`）和 macOS 一样，有新版时任务栏「中」按钮的右键菜单里多一项；打字统计（`TypingStats`）记在同一个目录的 `stats.json`，设置窗口「统计」页看（柱状图、键盘热力图）；
 语音输入（`Voice*`）和另两端一样，模型要自己放进同一个目录的 `wtlocal\`（还没有下载按钮）。
 

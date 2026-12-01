@@ -37,6 +37,41 @@ HWND topLevelWindow(ITfDocumentMgr *focus) {
     return window ? GetAncestor(window, GA_ROOT) : nullptr;
 }
 
+// 只信当前焦点文档的视图窗口，不用当前进程、前台窗口或上一次身份猜测。
+std::string focusedApplication(ITfThreadMgr *threadMgr, ITfContext *context) {
+    ComPtr<ITfDocumentMgr> document;
+    ComPtr<ITfContext> focused;
+    ComPtr<ITfContextView> view;
+    HWND window = nullptr;
+    if (!threadMgr || !context || FAILED(threadMgr->GetFocus(&document)) || !document ||
+        FAILED(document->GetTop(&focused)) || focused.Get() != context ||
+        FAILED(context->GetActiveView(&view)) || !view || FAILED(view->GetWnd(&window)) || !window) return {};
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(window, &pid) || !pid) return {};
+    DWORD foregroundPid = 0;
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground || !GetWindowThreadProcessId(foreground, &foregroundPid) || foregroundPid != pid) return {};
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return {};
+    wchar_t path[32768];
+    DWORD length = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
+    const BOOL ok = QueryFullProcessImageNameW(process, 0, path, &length);
+    CloseHandle(process);
+    if (!ok || !length) return {};
+    DWORD currentPid = 0;
+    if (!GetWindowThreadProcessId(window, &currentPid) || currentPid != pid) return {};
+    ComPtr<ITfDocumentMgr> currentDocument;
+    ComPtr<ITfContext> currentFocus;
+    if (FAILED(threadMgr->GetFocus(&currentDocument)) || !currentDocument ||
+        FAILED(currentDocument->GetTop(&currentFocus)) || currentFocus.Get() != context ||
+        GetForegroundWindow() != foreground) return {};
+    const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, static_cast<int>(length), nullptr, 0, nullptr, nullptr);
+    if (!bytes) return {};
+    std::string result(static_cast<size_t>(bytes), '\0');
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, static_cast<int>(length), result.data(), bytes, nullptr, nullptr)) return {};
+    return result;
+}
+
 constexpr UINT_PTR kTranslateTimer = 1;
 constexpr UINT_PTR kModeHintTimer = 2;
 constexpr UINT_PTR kVoiceTimer = 3;
@@ -1030,7 +1065,7 @@ void TextService::updateWindow(TfEditCookie ec, ITfContext *context) {
             anchor_ = RECT{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
         }
     }
-    window_->show(*page_, anchor_, EngineHost::instance().config());
+    window_->show(*page_, anchor_, EngineHost::instance().config(), focusedApplication(threadMgr_.Get(), context));
 }
 
 // ---------------------------------------------------------------- 组字被打断、换输入框
@@ -1121,7 +1156,7 @@ STDMETHODIMP TextService::OnSetThreadFocus() {
         noteWindow(topLevelWindow(focus.Get()), true);
     }
     if (window_ && page_ && composer_ && composer_->hasPendingText()) {
-        window_->show(*page_, anchor_, EngineHost::instance().config());
+        window_->show(*page_, anchor_, EngineHost::instance().config(), focusedApplication(threadMgr_.Get(), currentContext()));
     }
     return S_OK;
 }

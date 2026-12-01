@@ -36,7 +36,7 @@ public:
     std::function<void(UINT_PTR id)> onTimer;
 
     /// 画 page，放在 anchor（屏幕坐标里编辑区或光标的框）下面；放不下就放上面。
-    void show(const CandidatePage &page, const RECT &anchor, const Config &config);
+    void show(const CandidatePage &page, const RECT &anchor, const Config &config, const std::string &application);
     void hide();
     bool visible() const { return hwnd_ && IsWindowVisible(hwnd_); }
 

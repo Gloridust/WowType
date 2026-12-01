@@ -290,15 +290,16 @@ int main(int argc, char **argv) {
 
     // ---------------------------------------------------------------- 设置窗口的主题和强调色（和 Linux、macOS 一样）
     {
-        const auto c = Config::parse("CandidateTheme=Auto\nCandidateThemeFallback=Dark\nCandidateThemeApps=code.exe=Light\n");
+        const auto c = Config::parse("CandidateTheme=Auto\nCandidateThemeFallback=Dark\nCandidateThemeApps=C:\\应用\\code.exe=Light\n");
         const auto resolve = [&](const char *mode, const char *app, std::optional<bool> appDark, std::optional<bool> sysDark) {
             return look::candidateDark(mode, c.value("CandidateThemeFallback"), c.value("CandidateThemeApps"), app, appDark, sysDark);
         };
-        check(!resolve("Auto", "CODE.EXE", true, true), "应用覆盖优先且不区分 ASCII 大小写");
+        check(!resolve("Auto", "c:\\应用\\CODE.EXE", true, true), "非 ASCII 路径的应用覆盖优先且 ASCII 不区分大小写");
+        check(resolve("Auto", "D:\\其他\\code.exe", std::nullopt, true), "同名程序不同路径不串用覆盖");
         check(resolve("Auto", "other.exe", std::nullopt, true), "应用未知时跟随系统");
         check(resolve("Auto", "", std::nullopt, std::nullopt), "系统未知时使用深色回退");
-        check(resolve("System", "code.exe", false, true), "系统模式忽略应用覆盖");
-        check(!resolve("Light", "other.exe", true, true) && resolve("Dark", "code.exe", false, false), "强制主题优先");
+        check(resolve("System", "C:\\应用\\code.exe", false, true), "系统模式忽略应用覆盖");
+        check(!resolve("Light", "other.exe", true, true) && resolve("Dark", "C:\\应用\\code.exe", false, false), "强制主题优先");
         check(!look::candidateDark("Auto", "Light", "bad;code.exe=invalid", "code.exe", std::nullopt, std::nullopt), "非法覆盖不会替代回退");
     }
     {

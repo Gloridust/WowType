@@ -68,7 +68,7 @@
     {"key": "CandidateThemeFallback", "type": "enum", "default": "Light", "values": ["Light", "Dark"],
      "platforms": ["windows"], "note": "系统主题也未知时的候选窗颜色。"},
     {"key": "CandidateThemeApps", "type": "string", "default": "",
-     "platforms": ["windows"], "note": "Auto 模式下按 ASCII 可执行文件名覆盖，用分号分隔，例如 notepad.exe=Dark;code.exe=Light。"},
+     "platforms": ["windows"], "note": "Auto 模式下按焦点视图所属进程的完整可执行文件路径覆盖，用分号分隔，路径不含分号或等号。"},
     {"key": "PageKeysMinusEqual", "type": "bool", "default": true,
      "platforms": ["fcitx5", "settings", "macos", "windows"], "note": "翻页键 - ="},
     {"key": "PageKeysBracket", "type": "bool", "default": false,
