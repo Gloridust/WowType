@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepositoryChoice {
@@ -352,11 +352,20 @@ impl ApiProvider {
         })
     }
 
-    fn git_username(&self, client: &Client, token: &str) -> Result<Option<String>> {
+    fn git_username(
+        &self,
+        client: &Client,
+        token: &str,
+        deadline: Option<Instant>,
+    ) -> Result<Option<String>> {
         if self.kind != ProviderKind::Gitee {
             return Ok(None);
         }
-        let account = self.send_json(client.get(format!("{}/user", self.api_base)), token)?;
+        let mut request = client.get(format!("{}/user", self.api_base));
+        if let Some(deadline) = deadline {
+            request = request.timeout(Self::remaining(deadline)?);
+        }
+        let account = self.send_json(request, token)?;
         account
             .get("login")
             .and_then(Value::as_str)
@@ -424,19 +433,21 @@ impl ApiProvider {
     }
 }
 
-impl ProviderAdapter for ApiProvider {
-    fn kind(&self) -> ProviderKind {
-        self.kind
-    }
-    fn api_base(&self) -> &str {
-        &self.api_base
+impl ApiProvider {
+    fn remaining(deadline: Instant) -> Result<Duration> {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| SyncError::Provider("provider repository listing timed out".into()))
     }
 
-    fn list_repositories(
+    fn list_repositories_with_timeout(
         &self,
         credential_entry: &str,
         namespace: Option<&str>,
+        timeout: Duration,
     ) -> Result<Vec<RepositoryChoice>> {
+        let deadline = Instant::now() + timeout;
         let (client, token) = self.client(credential_entry)?;
         let path = match self.kind {
             ProviderKind::Github => match self.namespace(namespace) {
@@ -468,7 +479,7 @@ impl ProviderAdapter for ApiProvider {
         };
         let initial_url = Url::parse(&format!("{}{path}", self.api_base))
             .map_err(|_| SyncError::Provider("invalid provider API address".into()))?;
-        let git_username = self.git_username(&client, &token)?;
+        let git_username = self.git_username(&client, &token, Some(deadline))?;
         let mut url = initial_url.clone();
         let mut seen = HashSet::new();
         let mut repositories = Vec::new();
@@ -476,7 +487,10 @@ impl ProviderAdapter for ApiProvider {
             if !seen.insert(url.clone()) {
                 return Err(SyncError::Provider("provider pagination loop".into()));
             }
-            let value = self.send_json(client.get(url.clone()), &token)?;
+            let value = self.send_json(
+                client.get(url.clone()).timeout(Self::remaining(deadline)?),
+                &token,
+            )?;
             let values = if self.kind == ProviderKind::Bitbucket {
                 value.get("values").and_then(Value::as_array)
             } else {
@@ -527,6 +541,23 @@ impl ProviderAdapter for ApiProvider {
         Err(SyncError::Provider(
             "provider pagination limit exceeded".into(),
         ))
+    }
+}
+
+impl ProviderAdapter for ApiProvider {
+    fn kind(&self) -> ProviderKind {
+        self.kind
+    }
+    fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
+    fn list_repositories(
+        &self,
+        credential_entry: &str,
+        namespace: Option<&str>,
+    ) -> Result<Vec<RepositoryChoice>> {
+        self.list_repositories_with_timeout(credential_entry, namespace, Duration::from_secs(30))
     }
 
     fn create_private_repository(
@@ -593,7 +624,7 @@ impl ProviderAdapter for ApiProvider {
             client.post(format!("{}{path}", self.api_base)).json(&body),
             &token,
         )?;
-        let git_username = self.git_username(&client, &token)?;
+        let git_username = self.git_username(&client, &token, None)?;
         let repository = self.repo_choice(&created, git_username.as_deref())?;
         if !repository.private {
             return Err(SyncError::Provider(
@@ -727,6 +758,49 @@ mod tests {
         };
         assert!(provider.list_repositories("test", None).is_err());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn repository_listing_deadline_includes_account_and_pages() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut served = 0;
+            for body in [r#"{"login":"user"}"#, "[]"] {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(1))
+                        }
+                        _ => return served,
+                    }
+                };
+                let mut buffer = [0; 8192];
+                let _ = stream.read(&mut buffer);
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                served += 1;
+            }
+            served
+        });
+        let provider = ApiProvider {
+            kind: ProviderKind::Gitee,
+            api_base: base,
+            workspace: None,
+            credentials: Arc::new(TestCredentials),
+        };
+        let started = Instant::now();
+        assert!(provider
+            .list_repositories_with_timeout("test", None, Duration::from_millis(170))
+            .is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(server.join().unwrap(), 2);
     }
 
     #[test]
