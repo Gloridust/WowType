@@ -701,17 +701,14 @@ function status(value: string) {
 
 function confirmAction(message: string): Promise<boolean> {
   const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  let dialog = root.querySelector<HTMLDialogElement>("#action-confirmation");
-  if (!dialog) {
-    dialog = document.createElement("dialog");
-    dialog.id = "action-confirmation";
-    dialog.className = "confirm-dialog";
-    root.append(dialog);
-  }
+  const dialog = document.createElement("dialog");
+  dialog.className = "confirm-dialog";
+  document.body.append(dialog);
   dialog.innerHTML = `<form method="dialog"><p>${escape(message)}</p><div class="confirm-actions"><button value="cancel">${escape(t("action.cancel"))}</button><button class="confirm-primary" value="confirm">${escape(t("action.confirm"))}</button></div></form>`;
   return new Promise(resolve => {
     dialog!.addEventListener("close", () => {
       const confirmed = dialog!.returnValue === "confirm";
+      dialog.remove();
       previous?.focus();
       resolve(confirmed);
     }, { once: true });
