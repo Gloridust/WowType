@@ -760,6 +760,13 @@ impl BackupRepository {
             SyncDocument::empty()
         };
         let merged = local.merge(&incoming)?;
+        if let Some(commit) = remote_commit.as_ref() {
+            if merged == local
+                && self.repo.head().ok().and_then(|head| head.target()) == Some(commit.id())
+            {
+                return Ok(Some(commit.id()));
+            }
+        }
         let oid = self.snapshot_with_parent(
             merged,
             "Synchronize WowType backup",
@@ -1065,6 +1072,23 @@ mod tests {
         assert_eq!(merged.settings["theme"].value, "old");
         assert!(merged.settings["theme"].changed_at_ms > 100);
         assert!(merged.words[&WordRecord::stable_id(&word.code, &word.word)].deleted);
+    }
+
+    #[test]
+    fn synchronized_unchanged_head_does_not_create_another_commit() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        backup.snapshot(SyncDocument::empty(), "local").unwrap();
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        let first = backup.synchronize("origin", true).unwrap().unwrap();
+        let second = backup.synchronize("origin", true).unwrap().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(backup.repo.head().unwrap().target(), Some(first));
+        assert_eq!(remote.head().unwrap().target(), Some(first));
     }
 
     #[test]
