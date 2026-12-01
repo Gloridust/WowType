@@ -52,6 +52,7 @@ struct CandidateSettings {
     voice_silence_timeout: u32,
     voice_copy: bool,
     typing_stats: bool,
+    check_update: bool,
     settings_theme: String,
     settings_accent: String,
     font_size_editable: bool,
@@ -108,6 +109,7 @@ impl Default for CandidateSettings {
             voice_silence_timeout: 1500,
             voice_copy: false,
             typing_stats: false,
+            check_update: true,
             settings_theme: "System".into(),
             settings_accent: "Green".into(),
             font_size_editable: cfg!(any(target_os = "windows", target_os = "macos")),
@@ -351,6 +353,20 @@ mod tests {
         assert_eq!(values.get("Existing").map(String::as_str), Some("False"));
         assert!(fs::read_to_string(path).unwrap().contains("[Section]\nAutoSpace=False"));
     }
+
+    #[test]
+    fn check_update_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        env::set_var("WOWTYPE_DATA_DIR", dir.path());
+        assert!(load_settings().unwrap().check_update);
+        save_setting("CheckUpdate".into(), "False".into()).unwrap();
+        assert!(!load_settings().unwrap().check_update);
+        assert!(save_setting("CheckUpdate".into(), "invalid".into()).is_err());
+        assert!(!load_settings().unwrap().check_update);
+        save_setting("CheckUpdate".into(), "True".into()).unwrap();
+        assert!(load_settings().unwrap().check_update);
+        env::remove_var("WOWTYPE_DATA_DIR");
+    }
 }
 
 #[tauri::command]
@@ -451,6 +467,7 @@ fn load_settings() -> Result<CandidateSettings, String> {
         ("Voice", &mut settings.voice),
         ("VoiceCopy", &mut settings.voice_copy),
         ("TypingStats", &mut settings.typing_stats),
+        ("CheckUpdate", &mut settings.check_update),
     ] {
         if let Some(value) = values.get(key) {
             match value.as_str() {
@@ -514,7 +531,7 @@ fn save_setting(key: String, value: String) -> Result<(), String> {
             | "ShuangpinShowKeys" | "ShuangpinAbbrev" | "WubiAutoCommit" | "WubiHint" | "Traditional" | "Fuzzy"
             | "FuzzyZh" | "FuzzyCh" | "FuzzySh" | "FuzzyNL" | "FuzzyFH" | "FuzzyRL" | "FuzzyAn" | "FuzzyEn"
             | "FuzzyIn" | "FuzzyIan" | "FuzzyUan" | "FuzzyUn" | "FuzzyAnAi" | "FuzzyHuangWang" | "FuzzyUnIong"
-            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "AutoSpace" | "AutoSpaceLetters" | "AutoSpaceDigits" | "EmojiSuggest" | "Voice" | "VoiceCopy" | "TypingStats"
+            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "AutoSpace" | "AutoSpaceLetters" | "AutoSpaceDigits" | "EmojiSuggest" | "Voice" | "VoiceCopy" | "TypingStats" | "CheckUpdate"
     ) {
         if !matches!(value.as_str(), "True" | "False") {
             return Err("Invalid boolean setting".into());

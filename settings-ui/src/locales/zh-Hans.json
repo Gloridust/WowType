@@ -1,5 +1,8 @@
 {
   "app.name": "WowType",
+  "group.updates": "更新",
+  "switch.checkUpdate": "自动检查更新",
+  "help.checkUpdate": "有新版本时提醒我。",
   "switch.autoSpace": "中英文之间自动加空格",
   "help.autoSpace": "例如第5章变为第 5 章。需要应用提供光标周围的文字；终端和敏感输入框中可能不起作用。",
   "switch.autoSpaceLetters": "汉字和英文字母之间",

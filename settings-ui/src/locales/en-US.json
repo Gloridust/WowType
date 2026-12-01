@@ -1,5 +1,8 @@
 {
   "app.name": "WowType",
+  "group.updates": "Updates",
+  "switch.checkUpdate": "Check for updates automatically",
+  "help.checkUpdate": "Notify me when a new version is available.",
   "switch.autoSpace": "Add spaces between Chinese and Latin text or numbers",
   "help.autoSpace": "For example, 第5章 becomes 第 5 章. Requires the app to provide text around the cursor; it may not work in terminals or sensitive fields.",
   "switch.autoSpaceLetters": "Between Chinese and Latin letters",

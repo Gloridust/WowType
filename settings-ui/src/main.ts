@@ -14,7 +14,7 @@ type Settings = {
   autoSpace: boolean; autoSpaceLetters: boolean; autoSpaceDigits: boolean;
   emojiSuggest: boolean; emojiKey: string;
   voice: boolean; voiceKey: string; voiceSilenceTimeout: number; voiceCopy: boolean;
-  typingStats: boolean;
+  typingStats: boolean; checkUpdate: boolean;
   settingsTheme: string; settingsAccent: string; fontSizeEditable: boolean; platform: string;
 };
 type CustomWord = { code: string; word: string };
@@ -65,12 +65,13 @@ const booleanProperties: Record<string, keyof Settings> = {
   ShuangpinAbbrev: "shuangpinAbbrev", WubiAutoCommit: "wubiAutoCommit", WubiHint: "wubiHint", Traditional: "traditional",
   Fuzzy: "fuzzy", TypoCorrection: "typoCorrection", RareExtChars: "rareExtChars", InlineSpaceSeparator: "inlineSpaceSeparator",
   AutoSpace: "autoSpace", AutoSpaceLetters: "autoSpaceLetters", AutoSpaceDigits: "autoSpaceDigits",
-  EmojiSuggest: "emojiSuggest", Voice: "voice", VoiceCopy: "voiceCopy", TypingStats: "typingStats",
+  EmojiSuggest: "emojiSuggest", Voice: "voice", VoiceCopy: "voiceCopy", TypingStats: "typingStats", CheckUpdate: "checkUpdate",
 };
 
 const searchCatalog: Array<{ target: string; label: string; help: string; page: SettingsPage }> = [
   { target: "SettingsTheme", label: "field.theme", help: "", page: "appearance" },
   { target: "SettingsAccent", label: "field.accent", help: "", page: "appearance" },
+  { target: "CheckUpdate", label: "switch.checkUpdate", help: "help.checkUpdate", page: "appearance" },
   { target: "CandidateLayout", label: "field.layout", help: "", page: "candidates" },
   { target: "PageSize", label: "field.pageSize", help: "", page: "candidates" },
   { target: "CandidateFontSize", label: "field.fontSize", help: "help.fontSize", page: "candidates" },
@@ -476,6 +477,8 @@ function appearancePage() {
   return `${candidatePreview()}<section class="card"><h2>${icon("palette")}<span>${t("page.appearance.title")}</span></h2>
     ${selectRow("SettingsTheme", "field.theme", "", [["System","option.system"],["Light","option.light"],["Dark","option.dark"]], settings.settingsTheme)}
     ${selectRow("SettingsAccent", "field.accent", "", [["Green","accent.Green"],["Blue","accent.Blue"],["Purple","accent.Purple"],["Orange","accent.Orange"],["Pink","accent.Pink"]], settings.settingsAccent)}
+  </section><section class="card"><h2>${icon("update")}<span>${t("group.updates")}</span></h2>
+    ${switchRow("CheckUpdate", "switch.checkUpdate", settings.checkUpdate, "help.checkUpdate")}
   </section>`;
 }
 
