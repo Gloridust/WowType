@@ -13,6 +13,7 @@ use std::time::Duration;
 pub struct RepositoryChoice {
     pub name: String,
     pub clone_url: String,
+    pub git_username: Option<String>,
     pub private: bool,
 }
 
@@ -345,7 +346,8 @@ impl ApiProvider {
         }
         Ok(RepositoryChoice {
             name,
-            clone_url: self.git_clone_url(&clone_url, username),
+            clone_url,
+            git_username: self.git_clone_username(username),
             private,
         })
     }
@@ -407,29 +409,18 @@ impl ApiProvider {
         Ok(url)
     }
 
-    fn git_clone_url(&self, url: &str, account_username: Option<&str>) -> String {
-        let username = match self.kind {
-            ProviderKind::Github => "x-access-token",
-            ProviderKind::Gitee => account_username.unwrap_or("oauth2"),
-            ProviderKind::Gitlab => "oauth2",
-            ProviderKind::Gitea | ProviderKind::Forgejo => "token",
-            ProviderKind::Bitbucket => "x-token-auth",
-            _ => return url.to_owned(),
-        };
-        if let Some(host_and_path) = url.strip_prefix("https://") {
-            if host_and_path
-                .split('/')
-                .next()
-                .unwrap_or_default()
-                .contains('@')
-            {
-                url.to_owned()
-            } else {
-                format!("https://{username}@{host_and_path}")
+    fn git_clone_username(&self, account_username: Option<&str>) -> Option<String> {
+        Some(
+            match self.kind {
+                ProviderKind::Github => "x-access-token",
+                ProviderKind::Gitee => account_username.unwrap_or("oauth2"),
+                ProviderKind::Gitlab => "oauth2",
+                ProviderKind::Gitea | ProviderKind::Forgejo => "token",
+                ProviderKind::Bitbucket => "x-token-auth",
+                _ => return None,
             }
-        } else {
-            url.to_owned()
-        }
+            .to_owned(),
+        )
     }
 }
 
@@ -605,6 +596,16 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn provider_keeps_username_separate_from_clone_url() {
+        let provider =
+            ApiProvider::hosted(ProviderKind::Github, Arc::new(TestCredentials)).unwrap();
+        let item = serde_json::json!({"name":"repo", "clone_url":"https://example.test/repo", "private":true});
+        let choice = provider.repo_choice(&item, None).unwrap();
+        assert_eq!(choice.clone_url, "https://example.test/repo");
+        assert_eq!(choice.git_username.as_deref(), Some("x-access-token"));
+    }
 
     #[derive(Debug)]
     struct TestCredentials;

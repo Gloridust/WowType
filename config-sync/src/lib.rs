@@ -529,7 +529,15 @@ impl BackupRepository {
             return Err(SyncError::Git(git2::Error::from_str("invalid remote name")));
         }
         validate_remote_url(url)?;
-        if self.repo.find_remote(name).is_ok() {
+        if let Ok(remote) = self.repo.find_remote(name) {
+            if remote.url() != Some(url) {
+                let mut config = self.repo.config()?;
+                match config.remove(&format!("remote.{name}.wowtypeUsername")) {
+                    Ok(()) => {}
+                    Err(error) if error.code() == git2::ErrorCode::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             self.repo.remote_set_url(name, url)?;
         } else {
             self.repo.remote(name, url)?;
@@ -537,11 +545,25 @@ impl BackupRepository {
         Ok(())
     }
 
+    /// 设置服务商提供的非秘密 Git 用户名；令牌必须另存于凭据提供器。
+    pub fn set_remote_username(&self, name: &str, username: &str) -> Result<()> {
+        self.repo.find_remote(name)?;
+        if username.is_empty() || username.len() > 255 || username.chars().any(char::is_control) {
+            return Err(SyncError::Git(git2::Error::from_str(
+                "invalid Git username",
+            )));
+        }
+        self.repo
+            .config()?
+            .set_str(&format!("remote.{name}.wowtypeUsername"), username)?;
+        Ok(())
+    }
+
     pub fn remove_remote(&self, name: &str) -> Result<()> {
         if self.repo.find_remote(name).is_ok() {
             let entry = self.credential_entry(name)?;
+            self.credential_provider.delete(&entry)?;
             self.repo.remote_delete(name)?;
-            return self.credential_provider.delete(&entry);
         }
         Ok(())
     }
@@ -686,9 +708,19 @@ impl BackupRepository {
             .to_owned();
         validate_remote_url(&expected_url)?;
         let credential_entry = self.credential_entry(remote_name)?;
+        let git_username = self
+            .repo
+            .config()?
+            .get_string(&format!("remote.{remote_name}.wowtypeUsername"))
+            .ok();
         let connection = remote.connect_auth(
             Direction::Fetch,
-            Some(self.remote_callbacks(remote_name, &credential_entry, &expected_url)),
+            Some(self.remote_callbacks(
+                remote_name,
+                &credential_entry,
+                &expected_url,
+                git_username.as_deref(),
+            )),
             None,
         )?;
         let default_branch = connection
@@ -709,6 +741,7 @@ impl BackupRepository {
             remote_name,
             &credential_entry,
             &expected_url,
+            git_username.as_deref(),
         ));
         remote.fetch(
             &["+refs/heads/*:refs/remotes/wowtype-sync/*"],
@@ -774,7 +807,12 @@ impl BackupRepository {
         )?;
 
         let mut push = PushOptions::new();
-        push.remote_callbacks(self.remote_callbacks(remote_name, &credential_entry, &expected_url));
+        push.remote_callbacks(self.remote_callbacks(
+            remote_name,
+            &credential_entry,
+            &expected_url,
+            git_username.as_deref(),
+        ));
         remote.push(&[format!("HEAD:refs/heads/{branch}")], Some(&mut push))?;
         Ok(Some(oid))
     }
@@ -824,9 +862,11 @@ impl BackupRepository {
         remote_name: &str,
         credential_entry: &str,
         expected_url: &str,
+        git_username: Option<&str>,
     ) -> RemoteCallbacks<'static> {
         let remote_name = remote_name.to_owned();
         let expected_url = expected_url.to_owned();
+        let git_username = git_username.map(str::to_owned);
         let credential_provider = ScopedCredentials {
             provider: Arc::clone(&self.credential_provider),
             remote_name: remote_name.clone(),
@@ -847,7 +887,13 @@ impl BackupRepository {
             {
                 return Err(git2::Error::from_str("Refusing credentials over HTTP."));
             }
-            git_authenticator.credential(&remote_name, url, username, allowed, &credential_provider)
+            git_authenticator.credential(
+                &remote_name,
+                url,
+                git_username.as_deref().or(username),
+                allowed,
+                &credential_provider,
+            )
         });
         callbacks.push_update_reference(|_, status| match status {
             Some(_) => Err(git2::Error::from_str("remote rejected the push")),
@@ -949,6 +995,20 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct FailingDelete;
+    impl CredentialProvider for FailingDelete {
+        fn get(&self, _: &str) -> Result<String> {
+            Err(SyncError::CredentialStore("unavailable".into()))
+        }
+        fn set(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<()> {
+            Err(SyncError::CredentialStore("unavailable".into()))
+        }
+    }
+
     struct TestDir(PathBuf);
     impl TestDir {
         fn new() -> Self {
@@ -961,6 +1021,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn failed_credential_deletion_keeps_remote_for_retry() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open_with_adapters(
+            dir.0.join("repo"),
+            Arc::new(FailingDelete),
+            default_git_authenticator(),
+        )
+        .unwrap();
+        backup
+            .add_remote("origin", "https://example.com/repo", true)
+            .unwrap();
+        assert!(backup.remove_remote("origin").is_err());
+        assert!(backup.repo.find_remote("origin").is_ok());
+        assert!(backup.remove_remote("origin").is_err());
     }
 
     #[test]
@@ -981,6 +1058,15 @@ mod tests {
         .unwrap();
         a.add_remote("origin", "https://example.com/a.git", true)
             .unwrap();
+        a.set_remote_username("origin", "oauth2").unwrap();
+        assert_eq!(
+            a.repo
+                .config()
+                .unwrap()
+                .get_string("remote.origin.wowtypeUsername")
+                .unwrap(),
+            "oauth2"
+        );
         b.add_remote("origin", "https://example.com/a.git", true)
             .unwrap();
         a.save_secret("origin", "secret-a").unwrap();
@@ -994,6 +1080,12 @@ mod tests {
         assert!(secrets.get(&b.credential_entry("origin").unwrap()).is_err());
         a.add_remote("origin", "https://example.com/b.git", true)
             .unwrap();
+        assert!(a
+            .repo
+            .config()
+            .unwrap()
+            .get_string("remote.origin.wowtypeUsername")
+            .is_err());
         assert!(secrets.get(&a.credential_entry("origin").unwrap()).is_err());
         assert!(same_https_target(
             "https://example.com/a.git",
