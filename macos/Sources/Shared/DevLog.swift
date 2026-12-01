@@ -41,14 +41,22 @@ public enum DevLog {
 
     /// 有多少条（一行一条）、一共多大。
     public static func summary(_ path: String) -> (count: Int, bytes: Int) {
+        summaryWithCompleteness(path).result
+    }
+
+    private static func summaryWithCompleteness(_ path: String) -> (result: (count: Int, bytes: Int), complete: Bool) {
         var count = 0
         var bytes = 0
+        var complete = true
         for file in files(path) {
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: file)) else { continue }
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: file)) else {
+                complete = false
+                continue
+            }
             bytes += data.count
             count += data.reduce(0) { $1 == 0x0a ? $0 + 1 : $0 }
         }
-        return (count, bytes)
+        return ((count, bytes), complete)
     }
 
     /// 文件未变化时复用统计；读取期间文件变化则不缓存结果。
@@ -80,9 +88,9 @@ public enum DevLog {
         public mutating func summary(_ path: String) -> (count: Int, bytes: Int) {
             let before = signature(path)
             if let before, cachedPath == path, before == signatures { return cached }
-            let result = DevLog.summary(path)
+            let (result, complete) = DevLog.summaryWithCompleteness(path)
             let after = signature(path)
-            if let before, let after, before == after {
+            if complete, let before, let after, before == after {
                 signatures = after
                 cachedPath = path
                 cached = result
