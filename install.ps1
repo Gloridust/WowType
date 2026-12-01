@@ -38,6 +38,10 @@ try {
         if (-not $windows) {
             $script = $env:WOWTYPE_INSTALL_SH
             if (-not $script) {
+                $localScript = Join-Path $PSScriptRoot 'install.sh'
+                if (Test-Path -LiteralPath $localScript -PathType Leaf) { $script = $localScript }
+            }
+            if (-not $script) {
                 $script = Join-Path $temp 'install.sh'
                 Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/$repo/main/install.sh" -OutFile $script -TimeoutSec 60
             }
