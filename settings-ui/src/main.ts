@@ -11,6 +11,7 @@ type Settings = {
   wubiAutoCommit: boolean; wubiHint: boolean; shiftToggle: string; initialMode: string; windowMode: string;
   traditional: boolean; punctuationStyle: string; fuzzy: boolean; fuzzyPairs: Record<string, boolean>;
   typoCorrection: boolean; rareExtChars: boolean; inlineSpaceSeparator: boolean;
+  autoSpace: boolean; autoSpaceLetters: boolean; autoSpaceDigits: boolean;
   emojiSuggest: boolean; emojiKey: string;
   voice: boolean; voiceKey: string; voiceSilenceTimeout: number; voiceCopy: boolean;
   typingStats: boolean;
@@ -63,6 +64,7 @@ const booleanProperties: Record<string, keyof Settings> = {
   PageKeysTab: "pageKeysTab", PickChar: "pickChar", Association: "association", ShuangpinShowKeys: "shuangpinShowKeys",
   ShuangpinAbbrev: "shuangpinAbbrev", WubiAutoCommit: "wubiAutoCommit", WubiHint: "wubiHint", Traditional: "traditional",
   Fuzzy: "fuzzy", TypoCorrection: "typoCorrection", RareExtChars: "rareExtChars", InlineSpaceSeparator: "inlineSpaceSeparator",
+  AutoSpace: "autoSpace", AutoSpaceLetters: "autoSpaceLetters", AutoSpaceDigits: "autoSpaceDigits",
   EmojiSuggest: "emojiSuggest", Voice: "voice", VoiceCopy: "voiceCopy", TypingStats: "typingStats",
 };
 
@@ -96,6 +98,9 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "TypoCorrection", label: "switch.typoCorrection", help: "", page: "input" },
   { target: "RareExtChars", label: "switch.rareExtChars", help: "", page: "input" },
   { target: "InlineSpaceSeparator", label: "switch.inlineSpaceSeparator", help: "", page: "input" },
+  { target: "AutoSpace", label: "switch.autoSpace", help: "help.autoSpace", page: "input" },
+  { target: "AutoSpaceLetters", label: "switch.autoSpaceLetters", help: "", page: "input" },
+  { target: "AutoSpaceDigits", label: "switch.autoSpaceDigits", help: "", page: "input" },
   { target: "EmojiSuggest", label: "switch.emojiSuggest", help: "help.emojiSuggest", page: "emoji" },
   { target: "EmojiKey", label: "field.emojiKey", help: "help.emojiKey", page: "emoji" },
   { target: "Voice", label: "switch.voice", help: "help.voice", page: "voice" },
@@ -461,6 +466,9 @@ function inputPage() {
   <section class="card"><h2>${icon("more_horiz")}<span>${t("group.advancedInput")}</span></h2>
     ${switchRow("RareExtChars","switch.rareExtChars",settings.rareExtChars)}
     ${switchRow("InlineSpaceSeparator","switch.inlineSpaceSeparator",settings.inlineSpaceSeparator)}
+    ${switchRow("AutoSpace","switch.autoSpace",settings.autoSpace,"help.autoSpace")}
+    ${switchRow("AutoSpaceLetters","switch.autoSpaceLetters",settings.autoSpaceLetters)}
+    ${switchRow("AutoSpaceDigits","switch.autoSpaceDigits",settings.autoSpaceDigits)}
   </section>`;
 }
 

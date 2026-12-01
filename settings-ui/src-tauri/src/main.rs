@@ -42,6 +42,9 @@ struct CandidateSettings {
     typo_correction: bool,
     rare_ext_chars: bool,
     inline_space_separator: bool,
+    auto_space: bool,
+    auto_space_letters: bool,
+    auto_space_digits: bool,
     emoji_suggest: bool,
     emoji_key: String,
     voice: bool,
@@ -91,6 +94,9 @@ impl Default for CandidateSettings {
             typo_correction: true,
             rare_ext_chars: false,
             inline_space_separator: false,
+            auto_space: false,
+            auto_space_letters: true,
+            auto_space_digits: true,
             emoji_suggest: true,
             emoji_key: if cfg!(any(target_os = "macos", target_os = "windows")) {
                 "Control+period".into()
@@ -329,6 +335,24 @@ fn read_top_level(path: &Path) -> Result<BTreeMap<String, String>, String> {
     Ok(result)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_missing_keys_before_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wowtype.conf");
+        fs::write(&path, "Existing=True\n[Section]\nAutoSpace=False\n").unwrap();
+        let updates = BTreeMap::from([("AutoSpace".to_owned(), "True".to_owned()), ("Existing".to_owned(), "False".to_owned())]);
+        write_updates(&path, &updates).unwrap();
+        let values = read_top_level(&path).unwrap();
+        assert_eq!(values.get("AutoSpace").map(String::as_str), Some("True"));
+        assert_eq!(values.get("Existing").map(String::as_str), Some("False"));
+        assert!(fs::read_to_string(path).unwrap().contains("[Section]\nAutoSpace=False"));
+    }
+}
+
 #[tauri::command]
 fn load_settings() -> Result<CandidateSettings, String> {
     let path = config_path()?;
@@ -420,6 +444,9 @@ fn load_settings() -> Result<CandidateSettings, String> {
         ("TypoCorrection", &mut settings.typo_correction),
         ("RareExtChars", &mut settings.rare_ext_chars),
         ("InlineSpaceSeparator", &mut settings.inline_space_separator),
+        ("AutoSpace", &mut settings.auto_space),
+        ("AutoSpaceLetters", &mut settings.auto_space_letters),
+        ("AutoSpaceDigits", &mut settings.auto_space_digits),
         ("EmojiSuggest", &mut settings.emoji_suggest),
         ("Voice", &mut settings.voice),
         ("VoiceCopy", &mut settings.voice_copy),
@@ -487,7 +514,7 @@ fn save_setting(key: String, value: String) -> Result<(), String> {
             | "ShuangpinShowKeys" | "ShuangpinAbbrev" | "WubiAutoCommit" | "WubiHint" | "Traditional" | "Fuzzy"
             | "FuzzyZh" | "FuzzyCh" | "FuzzySh" | "FuzzyNL" | "FuzzyFH" | "FuzzyRL" | "FuzzyAn" | "FuzzyEn"
             | "FuzzyIn" | "FuzzyIan" | "FuzzyUan" | "FuzzyUn" | "FuzzyAnAi" | "FuzzyHuangWang" | "FuzzyUnIong"
-            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "EmojiSuggest" | "Voice" | "VoiceCopy" | "TypingStats"
+            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "AutoSpace" | "AutoSpaceLetters" | "AutoSpaceDigits" | "EmojiSuggest" | "Voice" | "VoiceCopy" | "TypingStats"
     ) {
         if !matches!(value.as_str(), "True" | "False") {
             return Err("Invalid boolean setting".into());
@@ -530,7 +557,13 @@ fn write_updates(path: &Path, updates: &BTreeMap<String, String>) -> Result<(), 
     let mut written = BTreeSet::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        if !in_section && trimmed.starts_with('[') && trimmed.ends_with(']') {
+            for (key, value) in updates {
+                if !written.contains(key) {
+                    output.push(format!("{key}={value}"));
+                    written.insert(key.to_owned());
+                }
+            }
             in_section = true;
         }
         if !in_section {

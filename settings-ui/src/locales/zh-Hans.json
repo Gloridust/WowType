@@ -1,5 +1,9 @@
 {
   "app.name": "WowType",
+  "switch.autoSpace": "中英文之间自动加空格",
+  "help.autoSpace": "例如第5章变为第 5 章。需要应用提供光标周围的文字；终端和敏感输入框中可能不起作用。",
+  "switch.autoSpaceLetters": "汉字和英文字母之间",
+  "switch.autoSpaceDigits": "汉字和数字之间",
   "nav.candidates": "候选词",
   "page.candidates.title": "候选词",
   "page.candidates.description": "设置候选词的排列方式和选择操作。",

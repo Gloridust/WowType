@@ -1,5 +1,9 @@
 {
   "app.name": "WowType",
+  "switch.autoSpace": "Add spaces between Chinese and Latin text or numbers",
+  "help.autoSpace": "For example, 第5章 becomes 第 5 章. Requires the app to provide text around the cursor; it may not work in terminals or sensitive fields.",
+  "switch.autoSpaceLetters": "Between Chinese and Latin letters",
+  "switch.autoSpaceDigits": "Between Chinese and numbers",
   "nav.candidates": "Candidates",
   "page.candidates.title": "Candidates",
   "page.candidates.description": "Choose how candidates are arranged and selected.",
