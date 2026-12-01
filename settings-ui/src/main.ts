@@ -888,8 +888,9 @@ function bind() {
         status(t("status.importEmpty"));
         return;
       }
-      for (const row of rows) customWords = customWords.filter((entry) => entry.word !== row.word);
-      customWords.push(...rows);
+      const imported = new Map(rows.map((row) => [row.word, row]));
+      customWords = customWords.filter((entry) => !imported.has(entry.word));
+      customWords.push(...imported.values());
       await persistCustomWords();
     } catch {
       status(t("status.importFailed"));
