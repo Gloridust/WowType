@@ -27,8 +27,6 @@ try {
     }
     if ($uninstall) { throw 'Uninstall is not supported by this entry point. Use the installed application or system package manager.' }
     if ($version -and $version -notmatch '^v?[a-zA-Z0-9][a-zA-Z0-9._+~^-]*$') { throw 'Invalid release version.' }
-    if ($version) { $env:WOWTYPE_VERSION = $version }
-    if ($yes) { $env:WOWTYPE_YES = '1' }
     $repo = if ($env:WOWTYPE_REPO) { $env:WOWTYPE_REPO } else { 'Gloridust/WowType' }
     if ($repo -notmatch '^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$') { throw 'Invalid WOWTYPE_REPO.' }
 
@@ -41,17 +39,33 @@ try {
             $script = Join-Path $PSScriptRoot 'install.sh'
             if (-not (Test-Path -LiteralPath $script)) {
                 $script = Join-Path $temp 'install.sh'
-                Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/$repo/main/install.sh" -OutFile $script
+                Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/$repo/main/install.sh" -OutFile $script -TimeoutSec 60
             }
-            & bash $script
-            if ($LASTEXITCODE -ne 0) { throw "install.sh failed with exit code $LASTEXITCODE." }
+            $oldVersion = $env:WOWTYPE_VERSION
+            $oldYes = $env:WOWTYPE_YES
+            try {
+                if ($version) { $env:WOWTYPE_VERSION = $version }
+                if ($yes) { $env:WOWTYPE_YES = '1' }
+                & bash $script
+                if ($LASTEXITCODE -ne 0) { throw "install.sh failed with exit code $LASTEXITCODE." }
+            } finally {
+                $env:WOWTYPE_VERSION = $oldVersion
+                $env:WOWTYPE_YES = $oldYes
+            }
         } else {
             if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
                 throw 'The released Windows installer supports x64 only.'
             }
             if (-not $version) {
-                $release = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ 'User-Agent' = 'WowType-installer' }
-                $version = $release.tag_name
+                $request = [Net.HttpWebRequest]::Create("https://github.com/$repo/releases/latest")
+                $request.Timeout = 60000
+                $request.UserAgent = 'WowType-installer'
+                $response = $request.GetResponse()
+                try {
+                    $path = $response.ResponseUri.AbsolutePath
+                    if ($path -notmatch '/releases/tag/([^/]+)$') { throw 'Could not determine the latest release.' }
+                    $version = $Matches[1]
+                } finally { $response.Close() }
             }
             if ($version -notmatch '^v?[a-zA-Z0-9][a-zA-Z0-9._+~^-]*$') { throw 'Invalid release version.' }
             $number = $version -replace '^v', ''
@@ -60,12 +74,12 @@ try {
             $base = "https://github.com/$repo/releases/download/$tag"
             $sums = Join-Path $temp 'SHA256SUMS'
             $setup = Join-Path $temp $package
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums -TimeoutSec 60
             $pattern = '^([a-fA-F0-9]{64})\s+\*?' + [regex]::Escape($package) + '$'
             $matches = @(Get-Content -LiteralPath $sums | Where-Object { $_ -match $pattern })
             if ($matches.Count -ne 1) { throw "Missing or duplicate checksum for $package." }
             $expected = ([regex]::Match($matches[0], $pattern)).Groups[1].Value
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/$package" -OutFile $setup
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/$package" -OutFile $setup -TimeoutSec 600
             if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $expected) { throw "Checksum mismatch for $package." }
             $options = @('/NORESTART')
             if ($yes) { $options += @('/VERYSILENT', '/SUPPRESSMSGBOXES') }
