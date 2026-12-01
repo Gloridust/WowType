@@ -45,13 +45,13 @@ if ($Uninstall) {
     if (Test-Path $dll) {
         Invoke-Regsvr32 @('/u', '/s', "`"$dll`"")
     }
+    if ($inputListError) { throw $inputListError }
     Remove-Item -Force $startMenuLink -ErrorAction SilentlyContinue
     # 正在用着的 DLL 删不掉：留给重启以后
     Get-ChildItem -Path $Target -ErrorAction SilentlyContinue | ForEach-Object {
         try { Remove-Item -Recurse -Force $_.FullName } catch { Write-Warning "$($_.Exception.Message)（重启以后再删）" }
     }
     try { Remove-Item -Force $Target } catch {}
-    if ($inputListError) { throw $inputListError }
     Write-Host '卸载好了。用户数据留在' (Join-Path $env:LOCALAPPDATA 'WowType')
     return
 }
