@@ -296,6 +296,36 @@ pub trait CredentialProvider: Send + Sync + std::fmt::Debug {
     fn delete(&self, entry: &str) -> Result<()>;
 }
 
+#[derive(Debug)]
+struct ScopedCredentials {
+    provider: Arc<dyn CredentialProvider>,
+    remote_name: String,
+    entry: String,
+}
+
+impl ScopedCredentials {
+    fn entry_for(&self, name: &str) -> Result<&str> {
+        if name != self.remote_name {
+            return Err(SyncError::CredentialStore(
+                "credential entry is outside the configured remote".into(),
+            ));
+        }
+        Ok(&self.entry)
+    }
+}
+
+impl CredentialProvider for ScopedCredentials {
+    fn get(&self, name: &str) -> Result<String> {
+        self.provider.get(self.entry_for(name)?)
+    }
+    fn set(&self, name: &str, secret: &str) -> Result<()> {
+        self.provider.set(self.entry_for(name)?, secret)
+    }
+    fn delete(&self, name: &str) -> Result<()> {
+        self.provider.delete(self.entry_for(name)?)
+    }
+}
+
 /// Host operating-system credential storage. This implementation is behind the
 /// `native-credentials` feature; mobile hosts can inject their own provider.
 #[derive(Debug, Default)]
@@ -509,18 +539,35 @@ impl BackupRepository {
 
     pub fn remove_remote(&self, name: &str) -> Result<()> {
         if self.repo.find_remote(name).is_ok() {
+            let entry = self.credential_entry(name)?;
             self.repo.remote_delete(name)?;
+            return self.credential_provider.delete(&entry);
         }
-        self.credential_provider.delete(name)
+        Ok(())
     }
 
     pub fn save_secret(&self, remote_name: &str, secret: &str) -> Result<()> {
-        self.credential_provider.set(remote_name, secret)
+        self.credential_provider
+            .set(&self.credential_entry(remote_name)?, secret)
     }
 
     pub fn copy_secret(&self, from_entry: &str, to_entry: &str) -> Result<()> {
         let secret = self.credential_provider.get(from_entry)?;
-        self.credential_provider.set(to_entry, &secret)
+        self.credential_provider
+            .set(&self.credential_entry(to_entry)?, &secret)
+    }
+
+    fn credential_entry(&self, remote_name: &str) -> Result<String> {
+        let remote = self.repo.find_remote(remote_name)?;
+        let url = remote
+            .url()
+            .ok_or_else(|| git2::Error::from_str("remote URL is not valid UTF-8"))?;
+        let mut hash = Sha256::new();
+        for part in [&self.device_id, remote_name, url] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        Ok(format!("git-{:x}", hash.finalize()))
     }
 
     pub fn snapshot(&self, mut document: SyncDocument, message: &str) -> Result<git2::Oid> {
@@ -607,9 +654,15 @@ impl BackupRepository {
             return Err(SyncError::NetworkSyncDisabled);
         }
         let mut remote = self.repo.find_remote(remote_name)?;
+        let expected_url = remote
+            .url()
+            .ok_or_else(|| git2::Error::from_str("remote URL is not valid UTF-8"))?
+            .to_owned();
+        validate_remote_url(&expected_url)?;
+        let credential_entry = self.credential_entry(remote_name)?;
         let connection = remote.connect_auth(
             Direction::Fetch,
-            Some(self.remote_callbacks(remote_name)),
+            Some(self.remote_callbacks(remote_name, &credential_entry, &expected_url)),
             None,
         )?;
         let default_branch = connection
@@ -626,7 +679,11 @@ impl BackupRepository {
             reference.delete()?;
         }
         let mut fetch = FetchOptions::new();
-        fetch.remote_callbacks(self.remote_callbacks(remote_name));
+        fetch.remote_callbacks(self.remote_callbacks(
+            remote_name,
+            &credential_entry,
+            &expected_url,
+        ));
         remote.fetch(
             &["+refs/heads/*:refs/remotes/wowtype-sync/*"],
             Some(&mut fetch),
@@ -684,7 +741,7 @@ impl BackupRepository {
         )?;
 
         let mut push = PushOptions::new();
-        push.remote_callbacks(self.remote_callbacks(remote_name));
+        push.remote_callbacks(self.remote_callbacks(remote_name, &credential_entry, &expected_url));
         remote.push(&[format!("HEAD:refs/heads/{branch}")], Some(&mut push))?;
         Ok(Some(oid))
     }
@@ -729,24 +786,35 @@ impl BackupRepository {
         )?)
     }
 
-    fn remote_callbacks(&self, remote_name: &str) -> RemoteCallbacks<'static> {
+    fn remote_callbacks(
+        &self,
+        remote_name: &str,
+        credential_entry: &str,
+        expected_url: &str,
+    ) -> RemoteCallbacks<'static> {
         let remote_name = remote_name.to_owned();
-        let credential_provider = Arc::clone(&self.credential_provider);
+        let expected_url = expected_url.to_owned();
+        let credential_provider = ScopedCredentials {
+            provider: Arc::clone(&self.credential_provider),
+            remote_name: remote_name.clone(),
+            entry: credential_entry.to_owned(),
+        };
         let git_authenticator = Arc::clone(&self.git_authenticator);
         let mut callbacks = RemoteCallbacks::new();
         callbacks.credentials(move |url, username, allowed| {
+            if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT)
+                && !same_https_target(&expected_url, url)
+            {
+                return Err(git2::Error::from_str(
+                    "Refusing credentials for a different Git remote.",
+                ));
+            }
             if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT)
                 && url.to_ascii_lowercase().starts_with("http://")
             {
                 return Err(git2::Error::from_str("Refusing credentials over HTTP."));
             }
-            git_authenticator.credential(
-                &remote_name,
-                url,
-                username,
-                allowed,
-                credential_provider.as_ref(),
-            )
+            git_authenticator.credential(&remote_name, url, username, allowed, &credential_provider)
         });
         callbacks.push_update_reference(|_, status| match status {
             Some(_) => Err(git2::Error::from_str("remote rejected the push")),
@@ -771,7 +839,10 @@ fn validate_remote_url(url: &str) -> Result<()> {
     if let Some((scheme, rest)) = url.split_once("://") {
         let authority = rest.split('/').next().unwrap_or_default();
         if let Some((userinfo, _)) = authority.rsplit_once('@') {
-            if userinfo.contains(':') || authority.matches('@').count() > 1 {
+            if matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+                || userinfo.contains(':')
+                || authority.matches('@').count() > 1
+            {
                 return Err(SyncError::CredentialsInUrl);
             }
         }
@@ -803,6 +874,15 @@ fn validate_remote_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+fn same_https_target(expected: &str, actual: &str) -> bool {
+    match (reqwest::Url::parse(expected), reqwest::Url::parse(actual)) {
+        (Ok(expected), Ok(actual)) => {
+            expected.scheme() == "https" && actual.scheme() == "https" && expected == actual
+        }
+        _ => false,
+    }
+}
+
 pub fn now_ms() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -813,6 +893,28 @@ pub fn now_ms() -> Result<u64> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct MemoryCredentials(Mutex<BTreeMap<String, String>>);
+    impl CredentialProvider for MemoryCredentials {
+        fn get(&self, entry: &str) -> Result<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(entry)
+                .cloned()
+                .ok_or_else(|| SyncError::CredentialStore("missing".into()))
+        }
+        fn set(&self, entry: &str, secret: &str) -> Result<()> {
+            self.0.lock().unwrap().insert(entry.into(), secret.into());
+            Ok(())
+        }
+        fn delete(&self, entry: &str) -> Result<()> {
+            self.0.lock().unwrap().remove(entry);
+            Ok(())
+        }
+    }
 
     struct TestDir(PathBuf);
     impl TestDir {
@@ -826,6 +928,76 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn credentials_are_bound_to_repository_and_remote_url() {
+        let dir = TestDir::new();
+        let secrets = Arc::new(MemoryCredentials::default());
+        let a = BackupRepository::open_with_adapters(
+            dir.0.join("a"),
+            secrets.clone(),
+            default_git_authenticator(),
+        )
+        .unwrap();
+        let b = BackupRepository::open_with_adapters(
+            dir.0.join("b"),
+            secrets.clone(),
+            default_git_authenticator(),
+        )
+        .unwrap();
+        a.add_remote("origin", "https://example.com/a.git", true)
+            .unwrap();
+        b.add_remote("origin", "https://example.com/a.git", true)
+            .unwrap();
+        a.save_secret("origin", "secret-a").unwrap();
+        let scoped = ScopedCredentials {
+            provider: secrets.clone(),
+            remote_name: "origin".into(),
+            entry: a.credential_entry("origin").unwrap(),
+        };
+        assert_eq!(scoped.get("origin").unwrap(), "secret-a");
+        assert!(scoped.get("other").is_err());
+        assert!(secrets.get(&b.credential_entry("origin").unwrap()).is_err());
+        a.add_remote("origin", "https://example.com/b.git", true)
+            .unwrap();
+        assert!(secrets.get(&a.credential_entry("origin").unwrap()).is_err());
+        assert!(same_https_target(
+            "https://example.com/a.git",
+            "https://example.com/a.git"
+        ));
+        assert!(!same_https_target(
+            "https://example.com/a.git",
+            "https://evil.example/a.git"
+        ));
+        assert!(!same_https_target(
+            "https://example.com/a.git",
+            "https://example.com/b.git"
+        ));
+        assert!(!same_https_target(
+            "https://example.com/a.git",
+            "http://example.com/a.git"
+        ));
+    }
+
+    #[test]
+    fn https_userinfo_is_not_written_to_git_config() {
+        let dir = TestDir::new();
+        let repo = BackupRepository::open(dir.0.join("repo")).unwrap();
+        for url in [
+            "https://token@example.com/repo",
+            "https://user:secret@example.com/repo",
+            "https://tok%65n@example.com/repo",
+        ] {
+            assert!(matches!(
+                repo.add_remote("origin", url, true),
+                Err(SyncError::CredentialsInUrl)
+            ));
+        }
+        assert!(repo.repo.find_remote("origin").is_err());
+        assert!(repo
+            .add_remote("origin", "ssh://git@example.com/repo", true)
+            .is_ok());
     }
 
     #[test]
