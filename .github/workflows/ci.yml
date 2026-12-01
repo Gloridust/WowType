@@ -180,6 +180,20 @@ jobs:
         run: |
           if [ "${GITHUB_REF_TYPE}" = tag ]; then export WOWTYPE_VERSION=${GITHUB_REF_NAME#v}; fi
           windows/package.sh dist/data build/windows/Release/wowtype.dll dist/windows
+      - name: 安装脚本检查输入源操作失败
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'windows/install.ps1').Path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw "安装脚本语法错误：$errors" }
+          $fn = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-InputListChange' }, $true)
+          if ($null -eq $fn) { throw '找不到输入源操作函数' }
+          Invoke-Expression $fn.Extent.Text
+          Invoke-InputListChange $env:ComSpec '/c exit 0'
+          $failed = $false
+          try { Invoke-InputListChange $env:ComSpec '/c exit 1' } catch { $failed = $true }
+          if (-not $failed) { throw '输入源操作失败时没有报告错误' }
       - name: 用安装脚本装一遍、建一个文本服务对象、再卸载
         shell: pwsh
         run: |

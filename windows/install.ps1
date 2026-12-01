@@ -28,13 +28,18 @@ function Invoke-Regsvr32([string[]]$arguments) {
     if ($p.ExitCode -ne 0) { throw "regsvr32 $($arguments -join ' ') 失败：$($p.ExitCode)" }
 }
 
+function Invoke-InputListChange([string]$settings, [string]$argument) {
+    $p = Start-Process -FilePath $settings -ArgumentList $argument -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "输入法列表操作 $argument 失败：$($p.ExitCode)" }
+}
+
 $dll = Join-Path $Target 'wowtype.dll'
 $startMenuLink = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WowType 设置.lnk'
 
 if ($Uninstall) {
     $settings = Join-Path $Target 'wowtype-settings.exe'
     if (Test-Path $settings) {
-        Start-Process $settings -ArgumentList '--disable-input' -Wait
+        Invoke-InputListChange $settings '--disable-input'
     }
     if (Test-Path $dll) {
         Invoke-Regsvr32 @('/u', '/s', "`"$dll`"")
@@ -72,7 +77,7 @@ Invoke-Regsvr32 @('/s', "`"$dll`"")
 # 加进当前用户的键盘列表（和安装程序一样）
 $settings = Join-Path $Target 'wowtype-settings.exe'
 if (Test-Path $settings) {
-    Start-Process $settings -ArgumentList '--enable-input' -Wait
+    Invoke-InputListChange $settings '--enable-input'
 }
 # 开始菜单里放一个「WowType 设置」
 $settings = Join-Path $Target 'wowtype-settings.exe'
