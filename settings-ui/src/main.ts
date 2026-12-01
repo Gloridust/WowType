@@ -20,7 +20,7 @@ type Settings = {
 };
 type CustomWord = { code: string; word: string };
 type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;activeMs:number}>; totalChars:number; activeMs:number };
-type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | "translate" | "words" | "stats";
+type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | "translate" | "words" | "stats" | "update";
 
 const root = document.querySelector<HTMLElement>("#app")!;
 const localeChoices: string[] = [
@@ -72,8 +72,8 @@ const booleanProperties: Record<string, keyof Settings> = {
 const searchCatalog: Array<{ target: string; label: string; help: string; page: SettingsPage }> = [
   { target: "SettingsTheme", label: "field.theme", help: "", page: "appearance" },
   { target: "SettingsAccent", label: "field.accent", help: "", page: "appearance" },
-  { target: "CheckUpdate", label: "switch.checkUpdate", help: "help.checkUpdate", page: "appearance" },
-  { target: "BetaUpdates", label: "switch.betaUpdates", help: "help.betaUpdates", page: "appearance" },
+  { target: "CheckUpdate", label: "switch.checkUpdate", help: "help.checkUpdate", page: "update" },
+  { target: "BetaUpdates", label: "switch.betaUpdates", help: "help.betaUpdates", page: "update" },
   { target: "CandidateLayout", label: "field.layout", help: "", page: "candidates" },
   { target: "PageSize", label: "field.pageSize", help: "", page: "candidates" },
   { target: "CandidateFontSize", label: "field.fontSize", help: "help.fontSize", page: "candidates" },
@@ -412,7 +412,7 @@ function candidatePreview() {
 
 const pageTitleKeys: Record<SettingsPage, string> = {
   candidates: "page.candidates.title", input: "page.input.title", appearance: "page.appearance.title", emoji: "page.emoji.title",
-  voice: "page.voice.title", translate: "page.translate.title", words: "page.words.title", stats: "page.stats.title",
+  voice: "page.voice.title", translate: "page.translate.title", words: "page.words.title", stats: "page.stats.title", update: "group.updates",
 };
 
 function searchResultMarkup() {
@@ -483,7 +483,11 @@ function appearancePage() {
   return `${candidatePreview()}<section class="card"><h2>${icon("palette")}<span>${t("page.appearance.title")}</span></h2>
     ${selectRow("SettingsTheme", "field.theme", "", [["System","option.system"],["Light","option.light"],["Dark","option.dark"]], settings.settingsTheme)}
     ${selectRow("SettingsAccent", "field.accent", "", [["Green","accent.Green"],["Blue","accent.Blue"],["Purple","accent.Purple"],["Orange","accent.Orange"],["Pink","accent.Pink"]], settings.settingsAccent)}
-  </section><section class="card"><h2>${icon("update")}<span>${t("group.updates")}</span></h2>
+  </section>`;
+}
+
+function updatePage() {
+  return `<section class="card"><h2>${icon("update")}<span>${t("group.updates")}</span></h2>
     ${switchRow("CheckUpdate", "switch.checkUpdate", settings.checkUpdate, "help.checkUpdate")}
     ${switchRow("BetaUpdates", "switch.betaUpdates", settings.betaUpdates, "help.betaUpdates")}
     ${settings.platform === "linux" ? `<div class="setting-row"><span class="row-copy"><span class="row-title">${t("update.manage")}</span><span class="row-help">${t("update.legacyHelp")}</span></span><span class="word-actions"><button type="button" id="open-legacy-update">${icon("open_in_new")}${t("update.open")}</button></span></div><p id="update-error" role="alert" hidden></p>` : ""}
@@ -600,6 +604,7 @@ function render() {
     translate: { title: "page.translate.title", description: "page.translate.description" },
     words: { title: "page.words.title", description: "page.words.description" },
     stats: { title: "page.stats.title", description: "page.stats.description" },
+    update: { title: "group.updates", description: "page.update.description" },
   }[currentPage];
   document.documentElement.lang = canonicalTag(locale);
   root.innerHTML = `<div class="window">
@@ -620,10 +625,11 @@ function render() {
         <button class="nav-item ${currentPage === "translate" ? "active" : ""}" data-page="translate" title="${t("page.translate.title")}" aria-label="${t("page.translate.title")}" ${currentPage === "translate" ? 'aria-current="page"' : ""}>${icon("translate")}<span>${t("page.translate.title")}</span></button>
         <button class="nav-item ${currentPage === "words" ? "active" : ""}" data-page="words" title="${t("nav.words")}" aria-label="${t("nav.words")}" ${currentPage === "words" ? 'aria-current="page"' : ""}>${icon("menu_book")}<span>${t("nav.words")}</span></button>
         <button class="nav-item ${currentPage === "stats" ? "active" : ""}" data-page="stats" title="${t("nav.stats")}" aria-label="${t("nav.stats")}" ${currentPage === "stats" ? 'aria-current="page"' : ""}>${icon("bar_chart")}<span>${t("nav.stats")}</span></button>
+        <button class="nav-item ${currentPage === "update" ? "active" : ""}" data-page="update" title="${t("group.updates")}" aria-label="${t("group.updates")}" ${currentPage === "update" ? 'aria-current="page"' : ""}>${icon("update")}<span>${t("group.updates")}</span></button>
       </aside>
       <main class="content"><div class="global-search">${icon("search")}<input id="settings-search" type="search" value="${escape(searchQuery)}" placeholder="${t("search.placeholder")}" aria-label="${t("search.label")}" aria-controls="search-results" aria-expanded="${Boolean(searchQuery.trim())}"><kbd>${isMac ? "⌘ F" : "Ctrl F"}</kbd><div id="search-results" class="search-results" role="listbox" aria-label="${t("search.label")}" ${searchQuery.trim() ? "" : "hidden"}>${searchResultMarkup()}</div></div>
         <div class="page-heading"><div><h1>${t(pageKeys.title)}</h1><p>${t(pageKeys.description)}</p></div><span id="save-status" role="status" aria-live="polite"></span></div>
-        ${currentPage === "candidates" ? candidatesPage() : currentPage === "input" ? inputPage() : currentPage === "appearance" ? appearancePage() : currentPage === "emoji" ? emojiPage() : currentPage === "voice" ? voicePage() : currentPage === "translate" ? translatePage() : currentPage === "words" ? wordsPage() : statsPage()}
+        ${currentPage === "candidates" ? candidatesPage() : currentPage === "input" ? inputPage() : currentPage === "appearance" ? appearancePage() : currentPage === "emoji" ? emojiPage() : currentPage === "voice" ? voicePage() : currentPage === "translate" ? translatePage() : currentPage === "words" ? wordsPage() : currentPage === "stats" ? statsPage() : updatePage()}
       </main>
     </div>
   </div>`;
@@ -964,7 +970,7 @@ async function start() {
     if (statsResult.status === "fulfilled") statsReport = statsResult.value;
     rememberLoadedValues();
     const savedPage = localStorage.getItem("wowtype.settings.page") as SettingsPage | null;
-    if (savedPage && ["candidates", "input", "appearance", "emoji", "voice", "translate", "words", "stats"].includes(savedPage)) currentPage = savedPage;
+    if (savedPage && ["candidates", "input", "appearance", "emoji", "voice", "translate", "words", "stats", "update"].includes(savedPage)) currentPage = savedPage;
     installCloseGuard();
     render();
   } catch {

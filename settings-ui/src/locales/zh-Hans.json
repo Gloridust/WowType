@@ -1,6 +1,7 @@
 {
   "app.name": "WowType",
   "group.updates": "更新",
+  "page.update.description": "管理更新检查和预发布版本。",
   "switch.checkUpdate": "自动检查更新",
   "help.checkUpdate": "有新版本时提醒我。",
   "switch.betaUpdates": "Beta 计划",

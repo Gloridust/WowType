@@ -1,6 +1,7 @@
 {
   "app.name": "WowType",
   "group.updates": "Updates",
+  "page.update.description": "Manage update checks and prereleases.",
   "switch.checkUpdate": "Check for updates automatically",
   "help.checkUpdate": "Notify me when a new version is available.",
   "switch.betaUpdates": "Beta program",
