@@ -51,6 +51,49 @@ public enum DevLog {
         return (count, bytes)
     }
 
+    /// 文件未变化时复用统计；读取期间文件变化则不缓存结果。
+    public struct SummaryCache {
+        private struct Signature: Equatable {
+            let path: String
+            let size: UInt64
+            let modified: Date
+            let inode: UInt64
+        }
+        private var signatures: [Signature]?
+        private var cachedPath: String?
+        private var cached = (count: 0, bytes: 0)
+
+        public init() {}
+
+        private func signature(_ path: String) -> [Signature]? {
+            var result: [Signature] = []
+            for file in DevLog.files(path) {
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: file),
+                      let size = attrs[.size] as? NSNumber,
+                      let modified = attrs[.modificationDate] as? Date,
+                      let inode = attrs[.systemFileNumber] as? NSNumber else { return nil }
+                result.append(Signature(path: file, size: size.uint64Value, modified: modified, inode: inode.uint64Value))
+            }
+            return result
+        }
+
+        public mutating func summary(_ path: String) -> (count: Int, bytes: Int) {
+            let before = signature(path)
+            if let before, cachedPath == path, before == signatures { return cached }
+            let result = DevLog.summary(path)
+            let after = signature(path)
+            if let before, let after, before == after {
+                signatures = after
+                cachedPath = path
+                cached = result
+            } else {
+                signatures = nil
+                cachedPath = nil
+            }
+            return result
+        }
+    }
+
     /// 清空：删掉记录和换下来的旧文件（核心的 devlog::clear）。输入法开着关着都行。
     public static func clear(path: String) -> Bool {
         wowtype_devlog_clear(path) == 0
@@ -76,7 +119,11 @@ public enum DevLog {
 
     /// 「打字记录」那一行的副标题。
     public static func statusText(path: String, enabled: Bool) -> String {
-        let (count, bytes) = summary(path)
+        statusText(summary: summary(path), enabled: enabled)
+    }
+
+    public static func statusText(summary: (count: Int, bytes: Int), enabled: Bool) -> String {
+        let (count, bytes) = summary
         if count > 0 {
             return "\(count) 条，\(sizeText(bytes))" + (enabled ? "" : "（开发者模式关着，不再记新的）")
         }

@@ -2954,12 +2954,15 @@ func checkDevLog() {
     got = lines()
     check(got.count == 2 && got[1].contains("\"e\":\"backspace\""), "开发者模式：上屏后紧接着退格记一行")
     check(DevLog.summary(path).count == 2 && DevLog.files(path) == [path], "打字记录有两条")
+    var cache = DevLog.SummaryCache()
+    check(cache.summary(path).count == 2 && cache.summary(path).count == 2, "打字记录统计缓存")
     check(DevLog.statusText(path: path, enabled: true).hasPrefix("2 条，")
           && DevLog.statusText(path: path, enabled: false).hasSuffix("（开发者模式关着，不再记新的）"),
           "打字记录的状态：有记录", DevLog.statusText(path: path, enabled: true))
 
     // 导出：旧的（.1）在前合成一个，只有自己能读
     writeFile(path + ".1", "{\"e\":\"commit\",\"text\":\"旧\"}\n")
+    check(cache.summary(path).count == 3, "日志轮转后更新统计缓存")
     let out = dir + "/out.jsonl"
     let exported = (try? DevLog.export(from: path, to: out)) ?? -1
     var info = stat()
@@ -2970,6 +2973,7 @@ func checkDevLog() {
     type(c, "nihao ")
     check(lines().count == 2, "开发者模式关掉以后不再记")
     check(DevLog.clear(path: path) && DevLog.files(path).isEmpty && DevLog.summary(path).count == 0, "清空打字记录")
+    check(cache.summary(path).count == 0, "清空后更新统计缓存")
     DevLog.setApp("")
     unlink(out)
     rmdir(dir)

@@ -660,6 +660,7 @@ private struct DeveloperGroup: View {
     @State private var status = ""
     @State private var hasRecords = false
     @State private var hasFiles = false
+    @State private var logSummaryCache = DevLog.SummaryCache()
     private let tick = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
     private var path: String {
@@ -707,8 +708,9 @@ private struct DeveloperGroup: View {
     }
 
     private func reload() {
-        status = DevLog.statusText(path: path, enabled: model.config.developerMode)
-        hasRecords = DevLog.summary(path).count > 0
+        let summary = logSummaryCache.summary(path)
+        status = DevLog.statusText(summary: summary, enabled: model.config.developerMode)
+        hasRecords = summary.count > 0
         hasFiles = !DevLog.files(path).isEmpty
     }
 
