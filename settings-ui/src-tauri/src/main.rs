@@ -272,6 +272,8 @@ fn clear_stats() -> Result<(), String> {
 struct CustomWord {
     code: String,
     word: String,
+    #[serde(default)]
+    frequency: Option<String>,
 }
 
 #[tauri::command]
@@ -284,9 +286,12 @@ fn load_custom_words() -> Result<Vec<CustomWord>, String> {
     };
     Ok(raw.lines().filter_map(|line| {
         if line.is_empty() || line.starts_with('#') { return None; }
-        let (code, word) = line.split_once('\t')?;
+        let mut fields = line.splitn(3, '\t');
+        let code = fields.next()?;
+        let word = fields.next()?;
+        let frequency = fields.next().map(str::to_owned);
         if code.trim().is_empty() || word.trim().is_empty() { return None; }
-        Some(CustomWord { code: code.trim().to_owned(), word: word.trim().to_owned() })
+        Some(CustomWord { code: code.trim().to_owned(), word: word.trim().to_owned(), frequency })
     }).collect())
 }
 
@@ -313,6 +318,13 @@ fn save_custom_words(words: Vec<CustomWord>) -> Result<(), String> {
         output.push_str(&code);
         output.push('\t');
         output.push_str(word);
+        if let Some(frequency) = item.frequency {
+            if frequency.len() > 128 || frequency.chars().any(|ch| matches!(ch, '\t' | '\n' | '\r')) {
+                return Err("Invalid custom word frequency".into());
+            }
+            output.push('\t');
+            output.push_str(&frequency);
+        }
         output.push('\n');
     }
     let path = custom_words_path()?;
@@ -374,6 +386,14 @@ mod tests {
         let custom = dir.path().join("external").join("words.tsv");
         env::set_var("WOWTYPE_CUSTOM", &custom);
         assert_eq!(custom_words_path().unwrap(), custom);
+        fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        fs::write(&custom, "ni hao\t你好\t0.4\nshi jie\t世界\t40\n").unwrap();
+        let words = load_custom_words().unwrap();
+        assert_eq!(words[0].frequency.as_deref(), Some("0.4"));
+        save_custom_words(words).unwrap();
+        let saved = fs::read_to_string(&custom).unwrap();
+        assert!(saved.contains("ni hao\t你好\t0.4\n"));
+        assert!(saved.contains("shi jie\t世界\t40\n"));
         assert_eq!(stats_paths().unwrap(), (dir.path().join("stats.json"), dir.path().join("stats.clear")));
         env::remove_var("WOWTYPE_CUSTOM");
         assert!(load_settings().unwrap().check_update);

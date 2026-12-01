@@ -18,7 +18,7 @@ type Settings = {
   typingStats: boolean; checkUpdate: boolean; betaUpdates: boolean;
   settingsTheme: string; settingsAccent: string; fontSizeEditable: boolean; platform: string;
 };
-type CustomWord = { code: string; word: string };
+type CustomWord = { code: string; word: string; frequency?: string | null };
 type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;activeMs:number}>; totalChars:number; activeMs:number };
 type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | "translate" | "words" | "stats" | "update";
 
@@ -875,11 +875,12 @@ function bind() {
     try {
       const rows = (await file.text()).replace(/^\uFEFF/, "").split(/\r?\n/).flatMap((line) => {
         if (!line.trim() || line.startsWith("#")) return [];
-        const separator = line.indexOf("\t");
-        if (separator < 1) return [];
-        const code = line.slice(0, separator).trim();
-        const word = line.slice(separator + 1).trim();
-        return code && word && !/[\t\r\n]/.test(word) ? [{ code, word }] : [];
+        const fields = line.split("\t");
+        if (fields.length < 2 || fields.length > 3) return [];
+        const [rawCode, rawWord, frequency] = fields;
+        const code = rawCode.trim();
+        const word = rawWord.trim();
+        return code && word ? [{ code, word, frequency }] : [];
       });
       if (!rows.length) {
         status(t("status.importEmpty"));
@@ -896,7 +897,7 @@ function bind() {
     }
   });
   root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => {
-    const contents = ["# WowType custom words: code<TAB>word", ...customWords.map(({code, word}) => code + "\t" + word)].join("\n") + "\n";
+    const contents = ["# WowType custom words: code<TAB>word[<TAB>frequency]", ...customWords.map(({code, word, frequency}) => code + "\t" + word + (frequency == null ? "" : "\t" + frequency))].join("\n") + "\n";
     const url = URL.createObjectURL(new Blob([contents], { type: "text/tab-separated-values;charset=utf-8" }));
     const link = document.createElement("a");
     link.href = url;
