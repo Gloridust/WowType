@@ -5482,9 +5482,9 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.nav_rows = {}
         for name, title, icon, build in pages:
             self.building_title = title
-            page = build()
-            self.align_settings_controls(page)
-            self.stack.add_titled(page, name, title)
+            page_widget = build()
+            self.align_settings_controls(page_widget)
+            self.stack.add_titled(page_widget, name, title)
             box = Gtk.Box(spacing=12)
             box.append(Gtk.Image(icon_name=icon))
             box.append(Gtk.Label(label=title, xalign=0))
@@ -5575,7 +5575,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         if isinstance(widget, Adw.PreferencesGroup):
             widget.set_margin_top(6)
             widget.set_margin_bottom(6)
-        if isinstance(widget, Adw.SpinRow):
+        if hasattr(Adw, "SpinRow") and isinstance(widget, Adw.SpinRow):
             # SpinRow 默认不扩展。让原生行与标题容器填满整行，数字控件才会落在最右侧。
             widget.set_hexpand(True)
             header = widget.get_first_child()
