@@ -31,8 +31,8 @@ openSUSE Leap、RHEL / Rocky / AlmaLinux 也需要先核对 Fcitx 5 和 libadwai
 ## 一键安装与升级
 
 也可以下载仓库根目录的 `install.ps1`，在 PowerShell 7 中运行；Windows PowerShell 5.1 也可运行，
-Windows CMD 可通过同目录的 `install.cmd` 调用。Linux 和 macOS 需要 Bash；脚本优先使用同目录的
-`install.sh`，没有时从所选仓库的 main 下载。Windows 下载并校验 x64 Inno Setup 安装程序，运行时请求管理员权限。
+Windows CMD 可通过同目录的 `install.cmd` 调用。Linux 和 macOS 需要 Bash；脚本从所选仓库的 main 下载
+`install.sh`，也可用 `WOWTYPE_INSTALL_SH` 显式指定可信的本地脚本。Windows 下载并校验 x64 Inno Setup 安装程序，运行时请求管理员权限。
 Windows 直接运行下载的 PowerShell 脚本时可能受执行策略限制；可使用 `install.cmd`，或在策略允许时运行
 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Help`。
 

@@ -36,8 +36,8 @@ try {
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         if (-not $windows) {
-            $script = Join-Path $PSScriptRoot 'install.sh'
-            if (-not (Test-Path -LiteralPath $script)) {
+            $script = $env:WOWTYPE_INSTALL_SH
+            if (-not $script) {
                 $script = Join-Path $temp 'install.sh'
                 Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/$repo/main/install.sh" -OutFile $script -TimeoutSec 60
             }
@@ -79,12 +79,21 @@ try {
             $matches = @(Get-Content -LiteralPath $sums | Where-Object { $_ -match $pattern })
             if ($matches.Count -ne 1) { throw "Missing or duplicate checksum for $package." }
             $expected = ([regex]::Match($matches[0], $pattern)).Groups[1].Value
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/$package" -OutFile $setup -TimeoutSec 600
+            $oldProgress = $ProgressPreference
+            try {
+                $ProgressPreference = 'SilentlyContinue'
+                Invoke-WebRequest -UseBasicParsing -Uri "$base/$package" -OutFile $setup -TimeoutSec 600
+            } finally { $ProgressPreference = $oldProgress }
             if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $expected) { throw "Checksum mismatch for $package." }
             $options = @('/NORESTART')
             if ($yes) { $options += @('/VERYSILENT', '/SUPPRESSMSGBOXES') }
             $process = Start-Process -FilePath $setup -ArgumentList $options -Wait -PassThru
             if ($process.ExitCode -ne 0) { throw "Installer failed with exit code $($process.ExitCode)." }
+            $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+            $settings = Join-Path $programFiles 'WowType\wowtype-settings.exe'
+            if (-not (Test-Path -LiteralPath $settings)) { throw 'Setup completed, but the input registration tool was not found.' }
+            $registration = Start-Process -FilePath $settings -ArgumentList '--enable-input' -Wait -PassThru
+            if ($registration.ExitCode -ne 0) { throw "Setup completed, but input registration failed with exit code $($registration.ExitCode)." }
         }
     } finally {
         Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
