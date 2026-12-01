@@ -44,8 +44,6 @@ let newCodeDraft = "";
 let wordPage = 0;
 let wordWriteQueue: Promise<void> = Promise.resolve();
 let wordWriteVersion = 0;
-let persistedWords: CustomWord[] = [];
-let failedWords: CustomWord[] | null = null;
 let saveMessage = "";
 const saveFailures = new Map<string, { value: string; reason: string }>();
 let closeGuardBusy = false;
@@ -347,8 +345,7 @@ function renderStatus() {
       const first = saveFailures.entries().next().value as [string, { value: string; reason: string }] | undefined;
       if (!first) return;
       const [key, { value }] = first;
-      if (key === "CustomWords" && failedWords) {
-        customWords = structuredClone(failedWords);
+      if (key === "CustomWords") {
         void persistCustomWords();
         return;
       }
@@ -938,19 +935,16 @@ function refreshWordList() {
 async function persistCustomWords() {
   const version = ++wordWriteVersion;
   const snapshot = structuredClone(customWords);
-  failedWords = null;
   pending.add("CustomWords");
   saveFailures.delete("CustomWords");
   renderStatus();
+  refreshWordList();
   const operation = wordWriteQueue.then(async () => {
     try {
       await invoke("save_custom_words", { words: snapshot });
-      persistedWords = snapshot;
       if (version === wordWriteVersion) saveMessage = t("status.saved");
     } catch (error) {
       if (version === wordWriteVersion) {
-        failedWords = snapshot;
-        customWords = structuredClone(persistedWords);
         saveFailures.set("CustomWords", { value: "", reason: error instanceof Error ? error.message : String(error || "") });
         saveMessage = "";
         refreshWordList();
@@ -974,7 +968,6 @@ async function start() {
     if (settingsResult.status === "fulfilled") settings = settingsResult.value;
     else settings = await invoke<Settings>("default_settings");
     if (wordsResult.status === "fulfilled") customWords = wordsResult.value;
-    persistedWords = structuredClone(customWords);
     if (statsResult.status === "fulfilled") statsReport = statsResult.value;
     rememberLoadedValues();
     const savedPage = localStorage.getItem("wowtype.settings.page") as SettingsPage | null;
