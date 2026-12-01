@@ -35,7 +35,7 @@ Palette palette(bool dark, const std::string &accentName) {
                   D2D1::ColorF(0x8A8A8A), D2D1::ColorF(0x0A8358), D2D1::ColorF(0xFFFFFF)};
     }
     const auto &accent = wowtype::look::accent(accentName);
-    result.highlight = D2D1::ColorF(dark ? accent.light : accent.strong);
+    result.highlight = D2D1::ColorF(accent.strong);
     return result;
 }
 

@@ -435,8 +435,11 @@ private func panelDrawingTests() {
                                                               dy: CandidateLayout.inset.height - 0.5).contains($0.frame) }
             && (layout.auxFrame.map { bounds.contains($0) } ?? true)
         check(inside, "\(name)：候选、提示都在框里", "\(layout.size) \(layout.cells.map(\.frame))")
-        for (appearance, green) in [(NSAppearance.Name.aqua, CandidateTheme.light.highlight),
-                                    (.darkAqua, CandidateTheme.dark.highlight)] {
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            let strong = WowtypeConfig.accentPresets[0].strong
+            let green = NSColor(srgbRed: CGFloat(strong >> 16 & 0xFF) / 255,
+                                green: CGFloat(strong >> 8 & 0xFF) / 255,
+                                blue: CGFloat(strong & 0xFF) / 255, alpha: 1)
             let view = CandidateView(frame: bounds)
             view.appearance = NSAppearance(named: appearance)
             view.layout = layout

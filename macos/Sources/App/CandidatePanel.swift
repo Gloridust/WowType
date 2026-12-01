@@ -32,7 +32,7 @@ struct CandidateTheme {
     static func matching(_ appearance: NSAppearance, accent: WowtypeConfig.AccentPreset) -> CandidateTheme {
         let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         var theme = isDark ? dark : light
-        theme.highlight = .rgb(isDark ? accent.light : accent.strong)
+        theme.highlight = .rgb(accent.strong)
         theme.arrow = .rgb(isDark ? accent.light : accent.strong)
         theme.row = .rgb(accent.color, alpha: isDark ? 0.2 : 0.12)
         return theme
