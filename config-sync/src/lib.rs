@@ -813,7 +813,30 @@ impl BackupRepository {
             &expected_url,
             git_username.as_deref(),
         ));
-        remote.push(&[format!("HEAD:refs/heads/{branch}")], Some(&mut push))?;
+        remote.push(&[format!("{oid}:refs/heads/{branch}")], Some(&mut push))?;
+        let head = self.repo.find_reference("HEAD")?;
+        let target = head.symbolic_target().unwrap_or("HEAD");
+        match head.resolve().ok().and_then(|reference| reference.target()) {
+            Some(previous) => {
+                self.repo.reference_matching(
+                    target,
+                    oid,
+                    true,
+                    previous,
+                    "Synchronize WowType backup",
+                )?;
+            }
+            None => {
+                self.repo
+                    .reference(target, oid, false, "Synchronize WowType backup")?;
+            }
+        }
+        let commit = self.repo.find_commit(oid)?;
+        let tree = commit.tree()?;
+        self.repo.checkout_tree(
+            tree.as_object(),
+            Some(git2::build::CheckoutBuilder::new().force()),
+        )?;
         Ok(Some(oid))
     }
 
@@ -840,21 +863,19 @@ impl BackupRepository {
             }
         }
         let bytes = serde_json::to_vec_pretty(&document)?;
-        fs::write(self.root.join(SNAPSHOT_PATH), bytes)?;
-        let mut index = self.repo.index()?;
-        index.add_path(Path::new(SNAPSHOT_PATH))?;
-        index.write()?;
-        let tree_id = index.write_tree()?;
+        let blob_id = self.repo.blob(&bytes)?;
+        let base = local_parent
+            .as_ref()
+            .map(|commit| commit.tree())
+            .transpose()?;
+        let mut builder = self.repo.treebuilder(base.as_ref())?;
+        builder.insert(SNAPSHOT_PATH, blob_id, 0o100644)?;
+        let tree_id = builder.write()?;
         let tree = self.repo.find_tree(tree_id)?;
         let signature = signature()?;
-        Ok(self.repo.commit(
-            Some("HEAD"),
-            &signature,
-            &signature,
-            message,
-            &tree,
-            &parents,
-        )?)
+        Ok(self
+            .repo
+            .commit(None, &signature, &signature, message, &tree, &parents)?)
     }
 
     fn remote_callbacks(
@@ -1181,6 +1202,28 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(backup.repo.head().unwrap().target(), Some(first));
         assert_eq!(remote.head().unwrap().target(), Some(first));
+    }
+
+    #[test]
+    fn rejected_push_preserves_local_snapshot_and_head() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        let original = SyncDocument::empty();
+        let head = backup.snapshot(original.clone(), "local").unwrap();
+        let snapshot = fs::read(backup.root.join(SNAPSHOT_PATH)).unwrap();
+        let lock = remote.path().join("refs/heads/main.lock");
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        fs::write(lock, "locked").unwrap();
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        assert!(backup.synchronize("origin", true).is_err());
+        assert_eq!(backup.repo.head().unwrap().target(), Some(head));
+        assert_eq!(backup.latest().unwrap(), Some(original));
+        assert_eq!(fs::read(backup.root.join(SNAPSHOT_PATH)).unwrap(), snapshot);
+        assert!(remote.head().is_err());
     }
 
     #[test]
