@@ -118,13 +118,45 @@ case "$name" in
     if [[ -n "${FIXTURE_STAT_MISSING_PATH:-}" && "$path" == "$FIXTURE_STAT_MISSING_PATH" ]]; then
       echo "stat: cannot stat '$path': No such file or directory" >&2; exit 1
     fi
+    if [[ -n "${FIXTURE_SYSROOT:-}" && "$path" == /usr/* ]]; then
+      args=("$@")
+      args[${#args[@]}-1]="$FIXTURE_SYSROOT$path"
+      exec /usr/bin/stat "${args[@]}"
+    fi
     exec /usr/bin/stat "$@"
     ;;
   rm|rmdir)
     printf '%s' "$name" >> "$FIXTURE_LOG"
     printf ' %q' "$@" >> "$FIXTURE_LOG"
     printf '\n' >> "$FIXTURE_LOG"
-    exec "/usr/bin/$name" "$@"
+    args=()
+    for path in "$@"; do
+      case "$path" in
+        --|-*) args+=("$path") ;;
+        "$FIXTURE_STATE"/*) args+=("$path") ;;
+        /usr/*)
+          [[ -n "${FIXTURE_SYSROOT:-}" ]] || { echo "refusing to delete outside test fixture: $path" >&2; exit 1; }
+          args+=("$FIXTURE_SYSROOT$path")
+          ;;
+        /var/lib/wowtype)
+          [[ "$name" == rmdir ]] || { echo "refusing to delete outside test fixture: $path" >&2; exit 1; }
+          [[ -n "${FIXTURE_SYSROOT:-}" ]] || exit 1
+          args+=("$FIXTURE_SYSROOT$path")
+          ;;
+        *) echo "refusing to delete outside test fixture: $path" >&2; exit 1 ;;
+      esac
+    done
+    exec "/usr/bin/$name" "${args[@]}"
+    ;;
+  unshare)
+    [[ "${1:-}" == --net && "${2:-}" == -- ]] || { echo 'offline transaction did not use a network namespace' >&2; exit 1; }
+    printf 'unshare %s\n' "$*" >> "$FIXTURE_LOG"
+    if [[ "${FIXTURE_UNSHARE_FAIL:-}" == 1 ]]; then
+      echo 'unshare: operation not permitted' >&2
+      exit 1
+    fi
+    shift 2
+    exec "$@"
     ;;
   pacman)
     if [[ "${1:-}" == -Qq ]]; then [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]]; else
@@ -175,7 +207,7 @@ case "$name" in
 esac
 MOCK
 chmod +x "$work/bin/mock"
-for name in sudo curl apt-get pacman dnf zypper cargo cmake pgrep shasum im-config wowtype-config installer gnome-extensions apt-cache gsettings dpkg-query rpm stat rm rmdir; do
+for name in sudo curl apt-get pacman dnf zypper cargo cmake pgrep shasum im-config wowtype-config installer gnome-extensions apt-cache gsettings dpkg-query rpm stat rm rmdir unshare; do
   ln -s mock "$work/bin/$name"
 done
 
@@ -190,6 +222,12 @@ test_mirror=
 count=0
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 pass() { count=$((count + 1)); printf 'ok %s - %s\n' "$count" "$*"; }
+if env PATH="$work/bin:$PATH" FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work" \
+  "$work/bin/rm" -f -- /usr/local/bin/wowtype-test-guard > "$work/output" 2>&1; then
+  fail 'test rm wrapper allowed deletion outside its fixture'
+fi
+grep -Fq 'refusing to delete outside test fixture' "$work/output" || fail 'test rm wrapper did not explain blocked host deletion'
+pass 'installer test delete shim refuses paths outside its fixture'
 # macOS 自带的 bash 3.2 在 UTF-8 下把变量名后面紧跟的全角字符（比如全角括号）当成变量名的一部分（set -u 时直接报
 # unbound variable）。变量后面紧跟非 ASCII 字符的一律要写成 ${version}。CI 的 bash 5 复现不了，只能这样查。
 bad=$(cd "$root" && git ls-files -z '*.sh' macos/pkg/scripts | xargs -0 perl -ne 'print "$ARGV:$.: $_" if /\$[A-Za-z_]\w*[^\x00-\x7f]/; close ARGV if eof' || true)
@@ -199,9 +237,9 @@ $bad"
 run() {
   local -a session=()
   if [[ "${test_session:-}" == 1 ]]; then session=(setsid --wait); fi
-  "${session[@]}" env -u SUDO_USER PATH="$work/bin:$PATH" \
-    FIXTURE_LOG="$work/commands" FIXTURE_FETCH_LOG="$work/fetches" FIXTURE_STATE="$work" \
-    WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_ARCH="$test_arch" \
+  "${session[@]}" env -u SUDO_USER TMPDIR="$work" PATH="$work/bin:$PATH" \
+    FIXTURE_LOG="$work/commands" FIXTURE_FETCH_LOG="$work/fetches" FIXTURE_STATE="$work" FIXTURE_SYSROOT="$work/sysroot" \
+    WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_LSB_RELEASE="$work/lsb-release" WOWTYPE_ARCH="$test_arch" \
     WOWTYPE_VERSION="$test_version" WOWTYPE_REPO=Gloridust/WowType \
     WOWTYPE_BASE_URL="$test_base" WOWTYPE_SOURCE_URL="$test_source" WOWTYPE_YES=1 \
     WOWTYPE_OFFLINE_DIR="$test_offline_dir" \
@@ -265,11 +303,12 @@ while True:
 if status is None:
     _, status = os.waitpid(pid, 0)
 sys.exit(os.waitstatus_to_exitcode(status))' "${test_tty_input:-y}" "${test_tty_timeout:-10}" \
-    env -u SUDO_USER PATH="$work/bin:$PATH" \
+    env -u SUDO_USER TMPDIR="$work" PATH="$work/bin:$PATH" \
     FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work" \
+    FIXTURE_SYSROOT="$work/sysroot" \
     FIXTURE_REQUIRE_TRANSACTION_CONFIRMATION="${test_require_transaction_confirmation:-}" \
   FIXTURE_TRANSACTION_READY_FILE="${test_transaction_ready_file:-}" \
-    WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_ARCH="$test_arch" \
+    WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_LSB_RELEASE="$work/lsb-release" WOWTYPE_ARCH="$test_arch" \
     WOWTYPE_REPO=Gloridust/WowType WOWTYPE_YES="${test_yes:-}" HOME="$work/home" \
     bash "$root/install.sh" "$@"
 }
@@ -294,8 +333,10 @@ reset() {
   test_offline_dir=
   unset FIXTURE_SETUP_EXIT FIXTURE_EXTENSIONS FIXTURE_ENABLED FIXTURE_KIMPANEL FIXTURE_ENABLE_EXIT FIXTURE_GSETTINGS
   unset FIXTURE_DIRECT_DOWN FIXTURE_MIRROR_FOLLOWS
+  unset FIXTURE_UNSHARE_FAIL
   unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE FIXTURE_OLD_MANIFEST FIXTURE_CAPTURE_MANIFEST
   rm -f "$work/removed" "$work/transaction-ready" "$work/rpm-queries"
+  : > "$work/lsb-release"
   printf '%s\n' "$1" > "$work/os-release"
 }
 asset() {
@@ -327,10 +368,12 @@ reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
 missing_source_path=/usr/share/wowtype/test-retry-missing
 unowned_source_path=/usr/local/share/wowtype-test/unowned-file
 rpm_source_path=/usr/local/share/wowtype-test/system-file
+mkdir -p "$work/sysroot/usr/local/share/wowtype-test"
+printf 'source install file\n' > "$work/sysroot$unowned_source_path"
+printf 'rpm owned file\n' > "$work/sysroot$rpm_source_path"
 printf '%s\n' "$missing_source_path" "$unowned_source_path" "$rpm_source_path" > "$work/partial-uninstall-manifest"
 (
-  export PATH="$work/bin:$PATH" FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work"
-  export FIXTURE_ROOT_EXISTS_PATHS="$unowned_source_path $rpm_source_path"
+  export PATH="$work/bin:$PATH" FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work" FIXTURE_SYSROOT="$work/sysroot"
   export FIXTURE_STAT_MISSING_PATH="$missing_source_path"
   export FIXTURE_SUDO_LOG="$work/source-uninstall-sudo.log"
   export FIXTURE_RPM_UNOWNED_PATH="$unowned_source_path" FIXTURE_RPM_OWNED_PATH="$rpm_source_path"
@@ -343,6 +386,9 @@ grep -Fq "rm -f -- $unowned_source_path" "$work/commands" || fail 'retry did not
 if grep -Fq "rm -f -- $missing_source_path" "$work/commands"; then fail 'retry attempted to delete an already missing file'; fi
 if grep -Fq "rm -f -- $rpm_source_path" "$work/commands"; then fail 'retry attempted to delete an RPM-owned file'; fi
 grep -Fxq "$rpm_source_path" "$work/rpm-queries" || fail 'retry did not check RPM ownership for the fixture package path'
+[[ ! -e "$work/sysroot$unowned_source_path" ]] || fail 'retry did not remove the fixture source file'
+[[ -e "$work/sysroot$rpm_source_path" ]] || fail 'retry removed the fixture RPM-owned file'
+[[ ! -e "$work/sysroot$missing_source_path" ]] || fail 'missing fixture path unexpectedly exists'
 pass 'openSUSE source uninstall retry skips missing paths and preserves RPM-owned files'
 [[ $(wc -l < "$work/source-uninstall-sudo.log") -eq 1 ]] || fail 'source uninstall did not use one sudo transaction'
 pass 'openSUSE source uninstall checks and removes the manifest in one sudo transaction'
@@ -384,21 +430,42 @@ pass 'openSUSE source uninstall preserves the manifest when sudo path inspection
 plan $'ID=ubuntu\nVERSION_ID="22.04"' wowtype_0.3.8_ubuntu22.04_amd64.deb apt-get 'Ubuntu 22.04'
 plan $'ID=linuxmint\nVERSION_ID="21.3"\nID_LIKE="ubuntu debian"\nUBUNTU_CODENAME=jammy' ubuntu22.04 apt-get 'Linux Mint 21 uses Ubuntu 22.04 base'
 plan $'ID=ubuntu\nVERSION_ID="24.04"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-get 'Ubuntu 24.04'
+plan $'ID=ubuntu\nVERSION_ID="24.04"\nNAME="Ubuntu (generic)"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-get 'Ubuntu display names may contain punctuation'
+plan $'ID=ubuntu\nVERSION_ID="24.04"\nNAME="Ubuntu（桌面版）"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-get 'Ubuntu display names may use localized punctuation'
 plan $'ID=deepin\nVERSION_ID="25"\nVERSION_CODENAME=crimson' wowtype_0.3.8_deepin25_amd64.deb apt-get 'deepin 25'
 plan $'ID=deepin\nVERSION_ID="25.0.9"' wowtype_0.3.8_deepin25_amd64.deb apt-get 'deepin 25 point release'
 plan $'ID=deepin\nVERSION_ID="23"\nVERSION_CODENAME=beige' wowtype_0.3.8_deepin23_amd64.deb apt-get 'deepin 23'
 plan $'ID=uos\nVERSION_ID="25"' wowtype_0.3.8_uos25_amd64.deb apt-get 'UOS V25 uses an exact offline DEB target'
 plan $'ID=kylin\nVERSION_ID="V11"' wowtype_0.3.8_kylin11_amd64.deb apt-get 'Kylin Desktop V11 selects its own offline package target'
-plan $'ID=ubuntu\nVERSION_ID="24.04"\nNAME="Ubuntu Kylin"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-get 'Ubuntu Kylin name is detected without blocking regular Ubuntu'
+plan $'ID=ubuntu\nVERSION_ID="24.04"\nNAME="Ubuntu"\nPRETTY_NAME="Ubuntu Kylin 24.04"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-get 'Ubuntu Kylin PRETTY_NAME is detected with a generic NAME'
+reset $'ID=ubuntu\nVERSION_ID="24.04"\nNAME="Ubuntu"\nPRETTY_NAME="Ubuntu 24.04"'
+printf 'DISTRIB_ID=UbuntuKylin\nDISTRIB_DESCRIPTION="Ubuntu Kylin 24.04"\n' > "$work/lsb-release"
+result=$(run --print-plan) || fail "Ubuntu Kylin local marker plan failed: $(cat "$work/output")"
+[[ "$result" == *'网络策略：强制离线'* ]] || fail "Ubuntu Kylin local marker did not enable offline mode: $result"
+[[ ! -s "$work/commands" && ! -s "$work/fetches" ]] || fail 'Ubuntu Kylin plan accessed the network or package manager'
+pass 'Ubuntu Kylin LSB marker enables offline mode when os-release NAME is generic'
+plan $'ID=ubuntu\nVERSION_ID="24.04"\nNAME="Ubuntu"\nPRETTY_NAME="Ubuntu 24.04"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-get 'generic Ubuntu remains online-compatible'
 rejected $'ID=uos\nVERSION_ID="20"' '尚未验证' 'UOS 20 remains outside the V25 offline target'
 reset $'ID=uos\nVERSION_ID="25"'
 asset wowtype_0.3.8_uos25_amd64.deb
+asset wowtype-data-rime-ice_0.3.3_all.deb
 test_offline_dir="$work/assets"
 run > "$work/output" 2>&1 || fail "UOS offline install: $(cat "$work/output")"
+assert_log 'wowtype-data-rime-ice_0.3.3_all.deb'
 assert_log 'apt-get --no-download install -y'
 assert_log 'wowtype_0.3.8_uos25_amd64.deb'
+assert_log 'unshare --net -- env DEBIAN_FRONTEND=noninteractive apt-get --no-download install -y'
 if grep -Eq '^(curl|wget) |apt-get update|https?://' "$work/commands" "$work/fetches"; then fail '国产系统离线安装触发了网络操作'; fi
 pass 'UOS V25 installs a checksummed local DEB without refreshing or downloading dependencies'
+reset $'ID=uos\nVERSION_ID="25"'
+asset wowtype_0.3.8_uos25_amd64.deb
+test_offline_dir="$work/assets"
+export FIXTURE_UNSHARE_FAIL=1
+if run > "$work/output" 2>&1; then fail 'offline install continued without network namespace isolation'; fi
+unset FIXTURE_UNSHARE_FAIL
+if grep -Eq '^apt-get ' "$work/commands"; then fail 'offline package manager ran after namespace creation failed'; fi
+grep -Fq 'operation not permitted' "$work/output" || fail 'network namespace failure reason was hidden'
+pass 'offline install stops when network namespace creation is denied'
 reset $'ID=uos\nVERSION_ID="25"'
 if run > "$work/output" 2>&1; then fail 'UOS install without offline media proceeded'; fi
 grep -Fq '强制离线' "$work/output" || fail "缺少离线安装提示：$(cat "$work/output")"

@@ -173,16 +173,19 @@ read_os_release() {
     [[ -z "${WOWTYPE_OS_RELEASE:-}" ]] && release=/usr/lib/os-release
     [[ -r "$release" ]] || die "找不到 os-release，无法选择安装包"
   }
-  ID= ID_LIKE= VERSION_ID= VERSION_CODENAME= UBUNTU_CODENAME= DEBIAN_CODENAME= VARIANT_ID= NAME=
+  ID= ID_LIKE= VERSION_ID= VERSION_CODENAME= UBUNTU_CODENAME= DEBIAN_CODENAME= VARIANT_ID= NAME= PRETTY_NAME=
   while IFS='=' read -r key value || [[ -n "$key" ]]; do
     case "$key" in
-      ID|ID_LIKE|VERSION_ID|VERSION_CODENAME|UBUNTU_CODENAME|DEBIAN_CODENAME|VARIANT_ID|NAME)
+      ID|ID_LIKE|VERSION_ID|VERSION_CODENAME|UBUNTU_CODENAME|DEBIAN_CODENAME|VARIANT_ID|NAME|PRETTY_NAME)
         case "$value" in
           \"*\") value=${value:1:${#value}-2} ;;
           \'*\') value=${value:1:${#value}-2} ;;
         esac
-        [[ "$value" =~ ^[a-zA-Z0-9._[:space:]-]*$ ]] ||
-          die "os-release 的 $key 字段格式无效"
+        if [[ "$key" == NAME || "$key" == PRETTY_NAME ]]; then
+          ((${#value} <= 256)) || die "os-release 的 $key 字段过长"
+        else
+          [[ "$value" =~ ^[a-zA-Z0-9._[:space:]-]*$ ]] || die "os-release 的 $key 字段格式无效"
+        fi
         printf -v "$key" '%s' "$value"
         ;;
     esac
@@ -195,9 +198,34 @@ is_offline_distribution() {
     uos|uniontech|uniontechos|deepin|kylin|kylin-desktop|openkylin|ubuntukylin|ubuntu-kylin)
       return 0 ;;
     ubuntu)
-      [[ "${NAME,,}" == "ubuntu kylin"* ]] ;;
+      is_ubuntu_kylin ;;
     *) return 1 ;;
   esac
+}
+
+is_ubuntu_kylin() {
+  [[ "$ID" == ubuntukylin || "$ID" == ubuntu-kylin ]] && return 0
+  [[ "$ID" == ubuntu ]] || return 1
+  [[ "${NAME,,}" == "ubuntu kylin"* || "${PRETTY_NAME,,}" == "ubuntu kylin"* ]] && return 0
+
+  # Ubuntu Kylin may keep the Ubuntu os-release ID and NAME. Read its local
+  # LSB description as an additional explicit distribution marker; never infer
+  # it from locale, desktop environment, or the generic Ubuntu base.
+  local release=${WOWTYPE_LSB_RELEASE:-/etc/lsb-release} key value distrib_id= distrib_description=
+  [[ -r "$release" ]] || return 1
+  while IFS='=' read -r key value || [[ -n "$key" ]]; do
+    case "$key" in
+      DISTRIB_ID|DISTRIB_DESCRIPTION)
+        case "$value" in
+          \"*\") value=${value:1:${#value}-2} ;;
+          \'*\') value=${value:1:${#value}-2} ;;
+        esac
+        [[ "$value" =~ ^[[:print:][:space:]]*$ ]] || continue
+        if [[ "$key" == DISTRIB_ID ]]; then distrib_id=${value,,}; else distrib_description=${value,,}; fi
+        ;;
+    esac
+  done < "$release"
+  [[ "$distrib_id" == ubuntukylin || "$distrib_id" == ubuntu-kylin || "$distrib_description" == *"ubuntu kylin"* ]]
 }
 
 source_install() {
@@ -359,7 +387,7 @@ uninstall_linux() {
     if [[ -r /dev/tty ]] && { true </dev/tty; } 2>/dev/null; then
       read -r -p "只卸载 WowType 程序或源码安装文件，保留设置、词库和其他输入法配置？ [y/N] " answer </dev/tty || answer=""
     fi
-    [[ "$answer" =~ ^[Yy是] ]] || die "已取消卸载；没有修改软件包或用户数据。需要非交互执行时加 --yes"
+    [[ "$answer" =~ ^[Yy是] ]] || die "已取消卸载；没有修改软件包或用户数据。--yes 只跳过脚本确认；包卸载仍需在控制终端确认完整事务。"
   fi
 
   if (( source_install )); then
@@ -431,7 +459,7 @@ select_platform() {
     [[ -x "$(command -v apt-get 2>/dev/null || true)" ]] || source_install "openKylin 缺少 apt-get，无法使用 deb 离线包"
     distro="openkylin${VERSION_ID}"; manager=apt-get; return
   fi
-  if [[ "$ID" == ubuntukylin || "$ID" == ubuntu-kylin || ( "$ID" == ubuntu && "${NAME,,}" == "ubuntu kylin"* ) ]]; then
+  if is_ubuntu_kylin; then
     case "$VERSION_ID" in
       22.04|24.04|26.04) distro="ubuntu$VERSION_ID"; manager=apt-get; return ;;
       *) source_install "Ubuntu Kylin ${VERSION_ID:-$VERSION_CODENAME} 没有对应的受支持离线包" ;;
@@ -556,13 +584,14 @@ install_packages() {
   local -a paths=("${files[@]/#/$tmp/}") yes=()
   [[ -n "${WOWTYPE_YES:-}" ]] && yes=(--noconfirm)
   if ((offline_required)); then
+    command -v unshare >/dev/null || die "国产系统离线安装需要 unshare 提供网络隔离；请先准备该系统组件后重试"
     case "$manager" in
       apt-get)
-        from_tty "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get --no-download install -y "${paths[@]}" ;;
+        from_tty "${SUDO[@]}" unshare --net -- env DEBIAN_FRONTEND=noninteractive apt-get --no-download install -y "${paths[@]}" ;;
       dnf)
-        "${SUDO[@]}" dnf --disablerepo='*' install -y "${paths[@]}" ;;
+        "${SUDO[@]}" unshare --net -- dnf --disablerepo='*' install -y "${paths[@]}" ;;
       pacman)
-        from_tty "${SUDO[@]}" pacman -U "${yes[@]}" "${paths[@]}" ;;
+        from_tty "${SUDO[@]}" unshare --net -- pacman -U "${yes[@]}" "${paths[@]}" ;;
       *) die "${distro} 尚未配置经过验证的本地离线包管理路径" ;;
     esac
     return
@@ -851,7 +880,6 @@ main() {
   if ((offline_required)); then
     [[ -f "$OFFLINE_DIR/$package" ]] || die "离线目录缺少目标系统包：$package"
     cp -- "$OFFLINE_DIR/SHA256SUMS" "$tmp/SHA256SUMS"
-    cp -- "$OFFLINE_DIR/$package" "$tmp/$package"
     files=("$package")
   else
     fetch_sums "$base" "$tmp/SHA256SUMS" ||
@@ -869,7 +897,7 @@ main() {
     apt-get) pattern='^wowtype-data-rime-ice_[a-zA-Z0-9._+~^-]+_all\.deb$' ;;
     zypper) pattern='^wowtype-data-rime-ice-[a-zA-Z0-9._+~^-]+\.tar\.gz$' ;;
   esac
-  if [[ -n "$pattern" && "$offline_required" == 0 ]]; then
+  if [[ -n "$pattern" ]]; then
     while read -r hash filename || [[ -n "$hash" ]]; do
       filename=${filename#\*}
       if [[ "$filename" =~ $pattern ]]; then
@@ -883,11 +911,21 @@ main() {
     source_install "WowType $version 的发布页没有词库包（wowtype-data-rime-ice-*.tar.gz）"
   local f expected actual
   for f in "${files[@]}"; do
+    if ((offline_required)); then
+      [[ -f "$OFFLINE_DIR/$f" ]] || die "离线目录缺少目标包：$f"
+      cp -- "$OFFLINE_DIR/$f" "$tmp/$f"
+    fi
     expected=$(manifest_hash "$f" "$tmp/SHA256SUMS") || die "$f 缺少唯一且有效的 SHA256"
-    say "下载并校验 $f"
+    if ((offline_required)); then say "校验本地安装包 $f"; else say "下载并校验 $f"; fi
     if ((!offline_required)); then fetch "$base/$f" "$tmp/$f"; fi
     actual=$(sha256sum "$tmp/$f")
-    [[ "${actual%% *}" == "${expected,,}" ]] || die "$f 校验和对不上，请重新下载"
+    if [[ "${actual%% *}" != "${expected,,}" ]]; then
+      if ((offline_required)); then
+        die "$f 校验和对不上，请从可信离线介质重新准备该包和 SHA256SUMS"
+      else
+        die "$f 校验和对不上，请重新下载"
+      fi
+    fi
     chmod 644 "$tmp/$f"
   done
 

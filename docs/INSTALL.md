@@ -38,7 +38,7 @@ openSUSE Leap、RHEL / Rocky / AlmaLinux 也需要先核对 Fcitx 5 和 libadwai
 bash install.sh --version <版本> --offline-dir <离线包目录>
 ```
 
-安装器只校验本地清单并调用无网络下载选项的系统包管理器。请确认包与清单来自可信的授权介质；SHA256SUMS 用于完整性校验，不是数字签名。若缺少依赖，安装会失败并保留现状；请先通过授权离线介质准备依赖后重试。没有可匹配目标系统的离线包时，不能用其他发行版的包代替。`--uninstall` 和 `--print-plan` 保持离线运行。
+安装器只校验本地清单，并在隔离网络命名空间中调用系统包管理器，阻止安装事务及其直接子进程访问网络。请确认包与清单来自可信的授权介质；SHA256SUMS 用于完整性校验，不是数字签名。若缺少依赖或系统不支持网络命名空间，安装会失败并保留现状；请先通过授权离线介质准备依赖或由管理员启用适用的隔离能力后重试。没有可匹配目标系统的离线包时，不能用其他发行版的包代替。`--uninstall` 和 `--print-plan` 保持离线运行。
 
 也可以下载仓库根目录的 `install.ps1`，在 PowerShell 7 中运行；Windows PowerShell 5.1 也可运行，
 Windows CMD 可通过同目录的 `install.cmd` 调用。Linux 和 macOS 需要 Bash；脚本优先使用同目录的
@@ -58,10 +58,10 @@ Windows 直接运行下载的 PowerShell 脚本时可能受执行策略限制；
 请从要使用 WowType 的用户会话启动。旧版安装器可能不会报告登记失败，安装后请检查输入法列表并实际输入。
 `-Uninstall` / `--uninstall` 调用当前平台的卸载入口，只移除 WowType 程序，不清理个人设置和词库，也不移除共享依赖；
 Windows 使用 Inno Setup 卸载器，macOS 使用当前用户安装的 WowType App，Linux 由系统包管理器移除 WowType。
-Linux 卸载先确认操作，再由系统包管理器显示完整事务并请求最终确认；若事务包含其他软件包，请拒绝。
+Linux 包卸载先确认操作，再由系统包管理器显示完整事务并请求最终确认；若事务包含其他软件包，请拒绝。openSUSE 源码安装卸载则按安装清单预检并移除确认无 RPM 归属的文件。
 `-Yes` / `--yes` 接受安装器默认项，但仍保留包管理器对卸载事务的确认并关闭 APT/DNF 的自动确认配置，避免静默移除依赖 WowType 的其他程序。
 Pacman 若取消卸载，安装器会复查实际状态，不会误报成功。openSUSE 源码安装不会登记为 RPM；当前不能由此入口安全自动卸载，脚本会明确停止并提示。
-`-NoImConfig` 和 `-NoRestart` 仅适用于 Linux 首次设置。上述选项也支持双短横线写法。`WOWTYPE_VERSION`、`WOWTYPE_YES` 和 `WOWTYPE_REPO` 仍可使用；
+`-NoImConfig` 和 `-NoRestart` 仅适用于 Linux 首次设置；macOS 会明确拒绝这两个选项。上述选项也支持双短横线写法。`WOWTYPE_VERSION`、`WOWTYPE_YES` 和 `WOWTYPE_REPO` 仍可使用；
 Windows 入口不使用 `WOWTYPE_GITHUB_MIRROR` 或 `WOWTYPE_BASE_URL`。
 
 用普通用户运行；脚本会在安装软件包时调用 sudo：
@@ -71,7 +71,7 @@ curl -fsSL https://raw.githubusercontent.com/Gloridust/WowType/main/install.sh |
 ```
 
 安装指定版本：`bash install.sh --version v0.3.8`。卸载：`bash install.sh --uninstall`。
-Linux 的 `--yes` 只跳过安装器自己的确认，包管理器仍会展示完整卸载事务并要求最终确认；没有控制终端时，卸载会安全失败。
+Linux 的 `--yes` 只跳过安装器自己的确认，包管理器卸载仍会展示完整事务并要求最终确认；源码安装卸载按已确认的清单执行。包卸载没有控制终端时会安全失败。
 卸载只移除 WowType 程序；不会清除个人数据、其他输入法设置或共享软件包。
 
 下载目标来自当前仓库，按系统和 CPU 架构选择 `.deb`、`.pkg.tar.zst` 或 `.rpm`，每个文件都校验 SHA256。
