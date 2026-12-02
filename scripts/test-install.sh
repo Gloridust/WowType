@@ -94,6 +94,7 @@ case "$name" in
     ;;
   rpm)
     if [[ "${1:-}" == -qf ]]; then
+      if [[ -n "${FIXTURE_RPM_QUERY_LOG:-}" ]]; then printf '%s\n' "${5:-}" >> "$FIXTURE_RPM_QUERY_LOG"; fi
       if [[ -n "${FIXTURE_RPM_DENIED_PATH:-}" && "${5:-}" == "$FIXTURE_RPM_DENIED_PATH" ]]; then
         echo 'rpm: Permission denied' >&2; exit 1
       fi
@@ -138,6 +139,7 @@ case "$name" in
     ;&
   apt-get|pacman|dnf|zypper|wowtype-config|installer)
     if [[ "$name" == apt-get && "${FIXTURE_REQUIRE_TRANSACTION_CONFIRMATION:-}" == 1 && "$*" == *'remove wowtype'* ]]; then
+      if [[ -n "${FIXTURE_TRANSACTION_READY_FILE:-}" ]]; then : > "$FIXTURE_TRANSACTION_READY_FILE"; fi
       IFS= read -r confirmation || { echo 'APT did not receive a transaction confirmation' >&2; exit 1; }
       [[ "$confirmation" =~ ^[Yy]$ ]] || { echo 'APT transaction was not confirmed' >&2; exit 1; }
     fi
@@ -246,6 +248,7 @@ sys.exit(os.waitstatus_to_exitcode(status))' "${test_tty_input:-y}" "${test_tty_
     env -u SUDO_USER PATH="$work/bin:$PATH" \
     FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work" \
     FIXTURE_REQUIRE_TRANSACTION_CONFIRMATION="${test_require_transaction_confirmation:-}" \
+  FIXTURE_TRANSACTION_READY_FILE="${test_transaction_ready_file:-}" \
     WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_ARCH="$test_arch" \
     WOWTYPE_REPO=Gloridust/WowType WOWTYPE_YES="${test_yes:-}" HOME="$work/home" \
     bash "$root/install.sh" "$@"
@@ -262,6 +265,7 @@ reset() {
   test_tty_timeout=10
   test_yes=1
   test_require_transaction_confirmation=
+  test_transaction_ready_file=
   test_no_switch=1
   test_desktop=
   test_base="file://$work/assets"
@@ -270,7 +274,7 @@ reset() {
   unset FIXTURE_SETUP_EXIT FIXTURE_EXTENSIONS FIXTURE_ENABLED FIXTURE_KIMPANEL FIXTURE_ENABLE_EXIT FIXTURE_GSETTINGS
   unset FIXTURE_DIRECT_DOWN FIXTURE_MIRROR_FOLLOWS
   unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE FIXTURE_OLD_MANIFEST FIXTURE_CAPTURE_MANIFEST
-  rm -f "$work/removed"
+  rm -f "$work/removed" "$work/transaction-ready" "$work/rpm-queries"
   printf '%s\n' "$1" > "$work/os-release"
 }
 asset() {
@@ -308,6 +312,7 @@ printf '%s\n' "$missing_source_path" "$unowned_source_path" "$rpm_source_path" >
   export FIXTURE_ROOT_EXISTS_PATHS="$unowned_source_path $rpm_source_path"
   export FIXTURE_STAT_MISSING_PATH="$missing_source_path"
   export FIXTURE_RPM_UNOWNED_PATH="$unowned_source_path" FIXTURE_RPM_OWNED_PATH="$rpm_source_path"
+  export FIXTURE_RPM_QUERY_LOG="$work/rpm-queries"
   source "$root/install.sh"
   SUDO=("$work/bin/sudo")
   uninstall_source_install "$work/partial-uninstall-manifest"
@@ -315,6 +320,7 @@ printf '%s\n' "$missing_source_path" "$unowned_source_path" "$rpm_source_path" >
 grep -Fq "rm -f -- $unowned_source_path" "$work/commands" || fail 'retry did not remove remaining unowned source file'
 if grep -Fq "rm -f -- $missing_source_path" "$work/commands"; then fail 'retry attempted to delete an already missing file'; fi
 if grep -Fq "rm -f -- $rpm_source_path" "$work/commands"; then fail 'retry attempted to delete an RPM-owned file'; fi
+grep -Fxq "$rpm_source_path" "$work/rpm-queries" || fail 'retry did not check RPM ownership for the fixture package path'
 pass 'openSUSE source uninstall retry skips missing paths and preserves RPM-owned files'
 
 unreadable_path=/usr/local/share/wowtype/inaccessible-file
@@ -553,7 +559,7 @@ test_yes=
 test_tty_input=$'n\n'
 if run_with_tty --uninstall > "$work/output" 2>&1; then fail 'interactive uninstall did not honor cancellation'; fi
 grep -Fq '已取消卸载' "$work/output" || fail "interactive cancellation was not explained: $(cat "$work/output")"
-if grep -Fq 'apt-get -o APT::Get::Assume-Yes=false remove wowtype' "$work/commands"; then fail 'cancelled uninstall invoked the package manager'; fi
+if grep -Eq '^apt-get .* (remove|purge)( |$)' "$work/commands" || [[ -e "$work/removed" ]]; then fail 'cancelled uninstall invoked an APT removal transaction'; fi
 pass 'interactive uninstall cancellation leaves the package untouched'
 
 reset $'ID=ubuntu\nVERSION_ID=24.04'
@@ -569,11 +575,24 @@ reset $'ID=ubuntu\nVERSION_ID=24.04'
 test_yes=
 test_require_transaction_confirmation=1
 test_tty_input=$'y\n'
-test_tty_timeout=0.5
-if run_with_tty --uninstall > "$work/output" 2>&1; then fail 'PTY timeout case unexpectedly completed'; else status=$?; fi
+test_tty_timeout=5
+test_transaction_ready_file="$work/transaction-ready"
+run_with_tty --uninstall > "$work/output" 2>&1 &
+pty_pid=$!
+ready=0
+for _ in {1..80}; do
+  if [[ -e "$test_transaction_ready_file" ]]; then ready=1; break; fi
+  if ! kill -0 "$pty_pid" 2>/dev/null; then break; fi
+  sleep 0.05
+done
+if (( ! ready )); then
+  wait "$pty_pid" || true
+  fail 'APT timeout test never reached its transaction confirmation prompt'
+fi
+if wait "$pty_pid"; then fail 'PTY timeout case unexpectedly completed'; else status=$?; fi
 [[ "$status" == 124 ]] || fail "PTY timeout returned unexpected status $status: $(cat "$work/output")"
 grep -Fq 'PTY helper timed out' "$work/output" || fail "PTY timeout omitted captured output: $(cat "$work/output")"
-pass 'interactive uninstall PTY helper bounds a stalled transaction confirmation'
+pass 'interactive uninstall PTY helper bounds a stalled transaction confirmation after reaching APT prompt'
 
 reset $'ID=uos\nVERSION_ID=25'
 platform=$( (
