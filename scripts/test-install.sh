@@ -204,6 +204,7 @@ run() {
     WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_ARCH="$test_arch" \
     WOWTYPE_VERSION="$test_version" WOWTYPE_REPO=Gloridust/WowType \
     WOWTYPE_BASE_URL="$test_base" WOWTYPE_SOURCE_URL="$test_source" WOWTYPE_YES=1 \
+    WOWTYPE_OFFLINE_DIR="$test_offline_dir" \
     WOWTYPE_GITHUB_MIRROR="$test_mirror" FIXTURE_MIRROR=https://mirror.test/ \
     FIXTURE_ASSETS="$work/assets" FIXTURE_SOURCE="$work/source.tar.gz" \
     FIXTURE_OLD_MANIFEST="${FIXTURE_OLD_MANIFEST:-}" FIXTURE_CAPTURE_MANIFEST="${FIXTURE_CAPTURE_MANIFEST:-}" \
@@ -290,6 +291,7 @@ reset() {
   test_base="file://$work/assets"
   test_source="file://$work/source.tar.gz"
   test_mirror=
+  test_offline_dir=
   unset FIXTURE_SETUP_EXIT FIXTURE_EXTENSIONS FIXTURE_ENABLED FIXTURE_KIMPANEL FIXTURE_ENABLE_EXIT FIXTURE_GSETTINGS
   unset FIXTURE_DIRECT_DOWN FIXTURE_MIRROR_FOLLOWS
   unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE FIXTURE_OLD_MANIFEST FIXTURE_CAPTURE_MANIFEST
@@ -385,8 +387,30 @@ plan $'ID=ubuntu\nVERSION_ID="24.04"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-ge
 plan $'ID=deepin\nVERSION_ID="25"\nVERSION_CODENAME=crimson' wowtype_0.3.8_deepin25_amd64.deb apt-get 'deepin 25'
 plan $'ID=deepin\nVERSION_ID="25.0.9"' wowtype_0.3.8_deepin25_amd64.deb apt-get 'deepin 25 point release'
 plan $'ID=deepin\nVERSION_ID="23"\nVERSION_CODENAME=beige' wowtype_0.3.8_deepin23_amd64.deb apt-get 'deepin 23'
-rejected $'ID=uos\nVERSION_ID="25"' '尚未验证' 'UOS V25 does not assume deepin package compatibility'
-rejected $'ID=uos\nVERSION_ID="2500"' '尚未验证' 'UOS V25 build number does not assume deepin package compatibility'
+plan $'ID=uos\nVERSION_ID="25"' wowtype_0.3.8_uos25_amd64.deb apt-get 'UOS V25 uses an exact offline DEB target'
+plan $'ID=kylin\nVERSION_ID="V11"' wowtype_0.3.8_kylin11_amd64.deb apt-get 'Kylin Desktop V11 selects its own offline package target'
+plan $'ID=ubuntu\nVERSION_ID="24.04"\nNAME="Ubuntu Kylin"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-get 'Ubuntu Kylin name is detected without blocking regular Ubuntu'
+rejected $'ID=uos\nVERSION_ID="20"' '尚未验证' 'UOS 20 remains outside the V25 offline target'
+reset $'ID=uos\nVERSION_ID="25"'
+asset wowtype_0.3.8_uos25_amd64.deb
+test_offline_dir="$work/assets"
+run > "$work/output" 2>&1 || fail "UOS offline install: $(cat "$work/output")"
+assert_log 'apt-get --no-download install -y'
+assert_log 'wowtype_0.3.8_uos25_amd64.deb'
+if grep -Eq '^(curl|wget) |apt-get update|https?://' "$work/commands" "$work/fetches"; then fail '国产系统离线安装触发了网络操作'; fi
+pass 'UOS V25 installs a checksummed local DEB without refreshing or downloading dependencies'
+reset $'ID=uos\nVERSION_ID="25"'
+if run > "$work/output" 2>&1; then fail 'UOS install without offline media proceeded'; fi
+grep -Fq '强制离线' "$work/output" || fail "缺少离线安装提示：$(cat "$work/output")"
+[[ ! -s "$work/commands" && ! -s "$work/fetches" ]] || fail '国产系统缺少本地包时发生了网络或包管理器调用'
+pass 'Chinese distribution refuses online installation when offline media is absent'
+reset $'ID=uos\nVERSION_ID="25"'
+test_mirror=https://mirror.invalid/
+if run --offline-dir "$work/assets" > "$work/output" 2>&1; then fail 'Chinese installation accepted a proxy exception'; fi
+grep -Fq '强制离线' "$work/output" || fail "代理例外未被明确拒绝：$(cat "$work/output")"
+[[ ! -s "$work/commands" && ! -s "$work/fetches" ]] || fail '拒绝代理时发生了网络操作'
+pass 'Chinese offline policy rejects proxy configuration even with local packages'
+plan $'ID=uos\nVERSION_ID="2500"' wowtype_0.3.8_uos25_amd64.deb apt-get 'UOS V25 build number resolves to the same offline target'
 plan $'ID=ubuntu\nVERSION_ID="26.04"' wowtype_0.3.8_ubuntu26.04_amd64.deb apt-get 'Ubuntu 26.04'
 plan $'ID=debian\nVERSION_ID="13.1"' wowtype_0.3.8_debian13_amd64.deb apt-get 'Debian 13 point release'
 plan $'ID=linuxmint\nVERSION_ID="22.1"\nID_LIKE="ubuntu debian"\nUBUNTU_CODENAME=noble' ubuntu24.04 apt-get 'Linux Mint uses Ubuntu base'
@@ -488,12 +512,13 @@ pass 'Ubuntu 22.04 installs the frontends it has'
 
 reset $'ID=deepin\nVERSION_ID=25\nVERSION_CODENAME=crimson'
 asset wowtype_0.3.8_deepin25_amd64.deb
+test_offline_dir="$work/assets"
 run > "$work/output" 2>&1 || fail "apt install deepin: $(cat "$work/output")"
+assert_log 'apt-get --no-download install -y'
 assert_log 'wowtype_0.3.8_deepin25_amd64.deb'
-assert_log 'fcitx5-frontend-all python3-gi'
-if grep -Eq '(^| )im-config( |$)|fcitx5-config-qt' "$work/commands"; then fail 'deepin 不该装 im-config、fcitx5-config-qt'; fi
 assert_log 'wowtype-config --setup --yes --no-im-config --no-restart'
-pass 'deepin keeps its own IM framework and config tool'
+[[ ! -s "$work/fetches" ]] || fail 'deepin offline install attempted a download'
+pass 'deepin installs only its checksummed local package and retains its own IM setup'
 
 # 输入法框架、输入法列表交给 wowtype-config --setup：不设 WOWTYPE_NO_* 时不带对应的选项，退出码决定最后的提示
 reset $'ID=ubuntu\nVERSION_ID=24.04'
@@ -511,6 +536,7 @@ pass 'Setup is delegated to wowtype-config --setup'
 
 reset $'ID=deepin\nVERSION_ID=25\nVERSION_CODENAME=crimson'
 asset wowtype_0.3.8_deepin25_amd64.deb
+test_offline_dir="$work/assets"
 test_no_switch=
 run > "$work/output" 2>&1 || fail "deepin setup: $(cat "$work/output")"
 grep -Eq '^wowtype-config --setup --yes --no-im-config$' "$work/commands" || fail "deepin 不该切输入法框架：$(cat "$work/commands")"

@@ -17,7 +17,8 @@ WowType 是 Fcitx 5 的输入法插件。安装时需要让插件、Fcitx 5 和�
 | Ubuntu 22.04 / 24.04 / 26.04 | 对应版本 deb | amd64、arm64；不跨 Ubuntu 版本混装。22.04 上 GNOME 扩展用不了，见[下面](#ubuntu-2204fcitx5-50) |
 | Debian 13 / 13.x | Debian 13 deb | amd64、arm64 |
 | deepin 23 / 25 | 对应版本 deb | 只有 amd64；deepin 桌面预装 Fcitx 5，不改输入法框架 |
-| 统信 UOS V25 | 暂无预编译包 | 系统虽使用 deb/apt，桌面、Fcitx 5 和动态库兼容基线仍待实机核对；安装器不会套用 deepin 包 |
+| 统信 UOS V25 | 本地离线包（如已提供匹配发行版的包） | WowType 强制离线；需先用授权介质准备目标系统包及依赖，安装器不会套用 deepin 包或访问软件源 |
+| 银河麒麟桌面操作系统 V11 | 本地离线包（如已提供匹配发行版的包） | WowType 强制离线；包格式和 ABI 以目标系统产物为准，缺少依赖时先通过授权介质准备 |
 | Mint / Pop!_OS 等衍生版 | 明确声明兼容基线时使用 deb | `jammy → ubuntu22.04`、`noble → ubuntu24.04`、`resolute → ubuntu26.04`、`trixie → debian13` |
 | Fedora 43 / 44 / 45 | 对应 `.fc<版本>` RPM | x86_64、aarch64；一键安装只匹配当前系统版本 |
 | openSUSE Tumbleweed | 一键安装（本机源码编译）或手动源码安装 | 脚本问过后用 zypper 装编译依赖，下载这一版源码和词库包编译安装 |
@@ -30,6 +31,14 @@ Alpine 使用 musl，需要单独完成构建与运行验证；这里不把 glib
 openSUSE Leap、RHEL / Rocky / AlmaLinux 也需要先核对 Fcitx 5 和 libadwaita 的可用版本。
 
 ## 一键安装与升级
+
+统信 UOS、银河麒麟、deepin、openKylin、Ubuntu Kylin 等已识别的国产系统强制关闭 WowType 全部联网功能。安装或升级时，不会查询最新版、下载安装包、刷新软件源或获取依赖；请从授权离线介质准备目标发行版及架构的包、`SHA256SUMS` 和所需依赖，再运行本地安装脚本：
+
+```bash
+bash install.sh --version <版本> --offline-dir <离线包目录>
+```
+
+安装器只校验本地清单并调用无网络下载选项的系统包管理器。请确认包与清单来自可信的授权介质；SHA256SUMS 用于完整性校验，不是数字签名。若缺少依赖，安装会失败并保留现状；请先通过授权离线介质准备依赖后重试。没有可匹配目标系统的离线包时，不能用其他发行版的包代替。`--uninstall` 和 `--print-plan` 保持离线运行。
 
 也可以下载仓库根目录的 `install.ps1`，在 PowerShell 7 中运行；Windows PowerShell 5.1 也可运行，
 Windows CMD 可通过同目录的 `install.cmd` 调用。Linux 和 macOS 需要 Bash；脚本优先使用同目录的

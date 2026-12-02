@@ -31,6 +31,8 @@ set -euo pipefail
 
 REPO=${WOWTYPE_REPO:-Gloridust/WowType}
 MIRROR=${WOWTYPE_GITHUB_MIRROR:-}
+OFFLINE_DIR=${WOWTYPE_OFFLINE_DIR:-}
+offline_required=0
 
 say() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m注意：\033[0m%s\n' "$*" >&2; }
@@ -141,8 +143,9 @@ usage() {
   cat <<'EOF'
 用法：bash install.sh [--version <版本>] [--yes] [--no-im-config] [--no-restart] [--print-plan | --uninstall | --help]
 
-默认下载、校验并安装匹配当前发行版的 WowType 包。
+普通系统默认下载并校验匹配当前发行版的 WowType 包；国产系统强制使用本地离线包和已准备好的系统依赖。
 --print-plan  只显示发行版、包管理器和包名，不联网、不安装、不更改配置。
+--offline-dir <目录>  国产系统仅从该目录安装目标发行版包；须包含 SHA256SUMS，缺少依赖时先用授权离线介质准备。
 --version     安装指定版本；--yes 接受安装默认项。Linux 卸载仍显示完整包事务并要求确认。
 --uninstall  只卸载 WowType 程序，保留个人数据及共享依赖。
 
@@ -153,7 +156,7 @@ openSUSE Tumbleweed 没有预编译包：问过以后用 zypper 装编译依赖�
 Manjaro 请在本机用 scripts/package-arch.sh 构建；NixOS 使用 flake。
 Fedora Atomic 桌面使用 rpm-ostree。其他发行版见 docs/INSTALL.md 的源码构建。
 
-环境变量：WOWTYPE_VERSION、WOWTYPE_REPO、WOWTYPE_YES、WOWTYPE_NO_IM_CONFIG、
+环境变量：WOWTYPE_VERSION、WOWTYPE_REPO、WOWTYPE_OFFLINE_DIR、WOWTYPE_YES、WOWTYPE_NO_IM_CONFIG、
           WOWTYPE_NO_RESTART、WOWTYPE_GITHUB_MIRROR（连不上 GitHub 时用的代理前缀，
           见 docs/INSTALL.md「连不上 GitHub」）。
 测试夹具：WOWTYPE_SYSTEM 代替 uname -s（Linux / Darwin），
@@ -170,10 +173,10 @@ read_os_release() {
     [[ -z "${WOWTYPE_OS_RELEASE:-}" ]] && release=/usr/lib/os-release
     [[ -r "$release" ]] || die "找不到 os-release，无法选择安装包"
   }
-  ID= ID_LIKE= VERSION_ID= VERSION_CODENAME= UBUNTU_CODENAME= DEBIAN_CODENAME= VARIANT_ID=
+  ID= ID_LIKE= VERSION_ID= VERSION_CODENAME= UBUNTU_CODENAME= DEBIAN_CODENAME= VARIANT_ID= NAME=
   while IFS='=' read -r key value || [[ -n "$key" ]]; do
     case "$key" in
-      ID|ID_LIKE|VERSION_ID|VERSION_CODENAME|UBUNTU_CODENAME|DEBIAN_CODENAME|VARIANT_ID)
+      ID|ID_LIKE|VERSION_ID|VERSION_CODENAME|UBUNTU_CODENAME|DEBIAN_CODENAME|VARIANT_ID|NAME)
         case "$value" in
           \"*\") value=${value:1:${#value}-2} ;;
           \'*\') value=${value:1:${#value}-2} ;;
@@ -184,6 +187,17 @@ read_os_release() {
         ;;
     esac
   done < "$release"
+  ID=${ID,,}
+}
+
+is_offline_distribution() {
+  case "$ID" in
+    uos|uniontech|uniontechos|deepin|kylin|kylin-desktop|openkylin|ubuntukylin|ubuntu-kylin)
+      return 0 ;;
+    ubuntu)
+      [[ "${NAME,,}" == "ubuntu kylin"* ]] ;;
+    *) return 1 ;;
+  esac
 }
 
 source_install() {
@@ -386,7 +400,7 @@ select_platform() {
   # deepin 25 的磐石系统基于 OSTree，但 apt-get install 照常能用（系统转给 deepin-immutable-ctl），
   # 所以要在下面「不可变系统」那条之前认出来。deepin 20 的 ID 是大写的 Deepin。
   # UOS 与 deepin 是不同产品。确认桌面、Fcitx 5 和动态库基线前，不把 deepin 包套用到 UOS。
-  if [[ "$ID" == uos || "$ID" == UOS ]]; then
+  if [[ "$ID" == uos || "$ID" == uniontech || "$ID" == uniontechos ]]; then
     if [[ "${1:-0}" == 1 ]]; then
       # 卸载只查询系统已有的 deb，不按发行版选择下载包，也不依赖 deepin ABI。
       manager=apt-get
@@ -395,8 +409,32 @@ select_platform() {
     fi
     case "$VERSION_ID" in
       25|25.*|25[0-9][0-9])
-        source_install "统信 UOS V25 的桌面、Fcitx 5 和动态库兼容基线尚未验证，暂不套用 deepin 安装包" ;;
+        distro=uos25; manager=apt-get; return ;;
       *) source_install "统信 UOS ${VERSION_ID:-$VERSION_CODENAME} 尚未验证安装包兼容性" ;;
+    esac
+  fi
+  if [[ "$ID" == kylin || "$ID" == kylin-desktop ]]; then
+    case "$VERSION_ID" in
+      11|11.*|V11|v11) distro=kylin11 ;;
+      *) source_install "银河麒麟桌面操作系统 ${VERSION_ID:-$VERSION_CODENAME} 尚无对应离线包目标" ;;
+    esac
+    if command -v apt-get >/dev/null; then
+      manager=apt-get
+    elif command -v dnf >/dev/null; then
+      manager=dnf
+    else
+      source_install "未识别银河麒麟的本地包管理器；离线安装需要目标系统原生包格式"
+    fi
+    return
+  fi
+  if [[ "$ID" == openkylin ]]; then
+    [[ -x "$(command -v apt-get 2>/dev/null || true)" ]] || source_install "openKylin 缺少 apt-get，无法使用 deb 离线包"
+    distro="openkylin${VERSION_ID}"; manager=apt-get; return
+  fi
+  if [[ "$ID" == ubuntukylin || "$ID" == ubuntu-kylin || ( "$ID" == ubuntu && "${NAME,,}" == "ubuntu kylin"* ) ]]; then
+    case "$VERSION_ID" in
+      22.04|24.04|26.04) distro="ubuntu$VERSION_ID"; manager=apt-get; return ;;
+      *) source_install "Ubuntu Kylin ${VERSION_ID:-$VERSION_CODENAME} 没有对应的受支持离线包" ;;
     esac
   fi
   # deepin 20 的 ID 是大写的 Deepin。
@@ -468,7 +506,7 @@ package_filename() {
   case "$manager" in
     apt-get) printf 'wowtype_%s_%s_%s.deb\n' "$1" "$distro" "$deb_arch" ;;
     pacman) printf 'wowtype-%s-1-x86_64.pkg.tar.zst\n' "$1" ;;
-    dnf) printf 'wowtype-%s-1.fc%s.%s.rpm\n' "$1" "$VERSION_ID" "$rpm_arch" ;;
+    dnf) [[ "$distro" == kylin11 ]] && printf 'wowtype-%s-1.kylin11.%s.rpm\n' "$1" "$rpm_arch" || printf 'wowtype-%s-1.fc%s.%s.rpm\n' "$1" "$VERSION_ID" "$rpm_arch" ;;
     zypper) printf 'WowType-%s 源码 + wowtype-data-rime-ice-<词库版本>.tar.gz（本机编译）\n' "$1" ;;
   esac
 }
@@ -517,6 +555,18 @@ from_control_tty() {
 install_packages() {
   local -a paths=("${files[@]/#/$tmp/}") yes=()
   [[ -n "${WOWTYPE_YES:-}" ]] && yes=(--noconfirm)
+  if ((offline_required)); then
+    case "$manager" in
+      apt-get)
+        from_tty "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get --no-download install -y "${paths[@]}" ;;
+      dnf)
+        "${SUDO[@]}" dnf --disablerepo='*' install -y "${paths[@]}" ;;
+      pacman)
+        from_tty "${SUDO[@]}" pacman -U "${yes[@]}" "${paths[@]}" ;;
+      *) die "${distro} 尚未配置经过验证的本地离线包管理路径" ;;
+    esac
+    return
+  fi
   case "$manager" in
     apt-get)
       local -a extra
@@ -699,6 +749,10 @@ main() {
       --yes|-y) WOWTYPE_YES=1; export WOWTYPE_YES ;;
       --no-im-config) WOWTYPE_NO_IM_CONFIG=1; export WOWTYPE_NO_IM_CONFIG ;;
       --no-restart) WOWTYPE_NO_RESTART=1; export WOWTYPE_NO_RESTART ;;
+      --offline-dir)
+        shift
+        (($#)) && [[ "$1" != -* ]] || die "--offline-dir 需要本地目录"
+        OFFLINE_DIR=$1 ;;
       --version)
         shift
         (($#)) && [[ "$1" != -* ]] || die "--version 需要版本号"
@@ -714,7 +768,20 @@ main() {
     die "无效的版本号：$WOWTYPE_VERSION"
   fi
   [[ "$REPO" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || die "WOWTYPE_REPO 必须是 owner/repo"
-  if (( !uninstall )); then setup_mirror "$plan"; fi
+  if [[ "${WOWTYPE_SYSTEM:-$(uname -s)}" == Linux ]]; then
+    read_os_release
+    if is_offline_distribution; then
+      offline_required=1
+      if ((!uninstall && !plan)) && [[ -n "$MIRROR" ]]; then
+        die "此操作系统强制离线，不能配置 GitHub 代理或其他联网例外"
+      fi
+      MIRROR=
+    fi
+  fi
+  if ((!offline_required)) && [[ -n "$OFFLINE_DIR" ]]; then
+    die "--offline-dir 只适用于强制离线的国产系统；普通系统继续使用原有安装路径"
+  fi
+  if ((!uninstall && !offline_required)); then setup_mirror "$plan"; fi
   if [[ "${WOWTYPE_SYSTEM:-$(uname -s)}" == Darwin ]]; then
     [[ -z "${WOWTYPE_NO_IM_CONFIG:-}" && -z "${WOWTYPE_NO_RESTART:-}" ]] || die "--no-im-config 和 --no-restart 只适用于 Linux 输入法设置"
     if ((uninstall)); then
@@ -732,6 +799,7 @@ main() {
     printf '系统：%s %s\n包基线：%s\n包管理器：%s\n仓库：%s\n包文件：%s\n' \
       "$ID" "$VERSION_ID" "$distro" "$manager" "$REPO" \
       "$(package_filename "${requested#v}")"
+    ((offline_required)) && printf '网络策略：强制离线；安装仅接受 --offline-dir 中的本地包\n'
     if [[ "$manager" == zypper ]]; then
       zypper_deps
       printf '编译依赖：%s\n' "${ZYPPER_DEPS[*]}"
@@ -743,6 +811,11 @@ main() {
     uninstall_linux
     return
   fi
+  if ((offline_required)); then
+    [[ -n "$OFFLINE_DIR" ]] || die "此操作系统强制离线；请准备与本机发行版、架构匹配的包目录并传入 --offline-dir"
+    [[ -d "$OFFLINE_DIR" && -r "$OFFLINE_DIR/SHA256SUMS" ]] || die "离线目录必须包含可读的 SHA256SUMS"
+    [[ -n "${WOWTYPE_VERSION:-}" ]] || die "离线安装必须用 --version 指明本地包版本，不能联网查询最新版"
+  fi
   if [[ $EUID -eq 0 ]]; then
     [[ -n "${SUDO_USER:-}" ]] && die "请直接用普通用户运行，不要加 sudo（需要时脚本会自己调 sudo）"
     SUDO=()
@@ -751,7 +824,9 @@ main() {
     SUDO=(sudo)
   fi
   command -v "$manager" >/dev/null || die "找不到当前发行版的包管理器 $manager"
-  command -v curl >/dev/null || command -v wget >/dev/null || die "需要 curl 或 wget，请先用发行版的包管理器安装"
+  if ((!offline_required)); then
+    command -v curl >/dev/null || command -v wget >/dev/null || die "需要 curl 或 wget，请先用发行版的包管理器安装"
+  fi
   command -v sha256sum >/dev/null || die "需要 sha256sum（coreutils）校验安装包"
 
   local tag version package base
@@ -773,13 +848,20 @@ main() {
     printf '    %s\n' "${ZYPPER_DEPS[*]}"
     confirm "安装这些依赖，再下载 WowType $version 的源码和词库编译安装吗？" || die "已取消，什么都没装"
   fi
-  fetch_sums "$base" "$tmp/SHA256SUMS" ||
-    die "下载 $base/SHA256SUMS 失败，请检查版本和网络；发布页：https://github.com/$REPO/releases"
-  files=()
-  if [[ "$manager" != zypper ]]; then
-    manifest_hash "$package" "$tmp/SHA256SUMS" >/dev/null ||
-      source_install "WowType $version 没有 $distro 的有效安装包（${package}）"
+  if ((offline_required)); then
+    [[ -f "$OFFLINE_DIR/$package" ]] || die "离线目录缺少目标系统包：$package"
+    cp -- "$OFFLINE_DIR/SHA256SUMS" "$tmp/SHA256SUMS"
+    cp -- "$OFFLINE_DIR/$package" "$tmp/$package"
     files=("$package")
+  else
+    fetch_sums "$base" "$tmp/SHA256SUMS" ||
+      die "下载 $base/SHA256SUMS 失败，请检查版本和网络；发布页：https://github.com/$REPO/releases"
+    files=()
+    if [[ "$manager" != zypper ]]; then
+      manifest_hash "$package" "$tmp/SHA256SUMS" >/dev/null ||
+        source_install "WowType $version 没有 $distro 的有效安装包（${package}）"
+      files=("$package")
+    fi
   fi
   # 0.3.3 及以前的 deb 词库是单独的包；openSUSE 源码编译用词库压缩包；其他格式不另装词库。
   local hash filename data= pattern=
@@ -787,7 +869,7 @@ main() {
     apt-get) pattern='^wowtype-data-rime-ice_[a-zA-Z0-9._+~^-]+_all\.deb$' ;;
     zypper) pattern='^wowtype-data-rime-ice-[a-zA-Z0-9._+~^-]+\.tar\.gz$' ;;
   esac
-  if [[ -n "$pattern" ]]; then
+  if [[ -n "$pattern" && "$offline_required" == 0 ]]; then
     while read -r hash filename || [[ -n "$hash" ]]; do
       filename=${filename#\*}
       if [[ "$filename" =~ $pattern ]]; then
@@ -803,7 +885,7 @@ main() {
   for f in "${files[@]}"; do
     expected=$(manifest_hash "$f" "$tmp/SHA256SUMS") || die "$f 缺少唯一且有效的 SHA256"
     say "下载并校验 $f"
-    fetch "$base/$f" "$tmp/$f"
+    if ((!offline_required)); then fetch "$base/$f" "$tmp/$f"; fi
     actual=$(sha256sum "$tmp/$f")
     [[ "${actual%% *}" == "${expected,,}" ]] || die "$f 校验和对不上，请重新下载"
     chmod 644 "$tmp/$f"
@@ -835,8 +917,10 @@ main() {
     esac
   fi
 
-  gnome_kimpanel
-  report_browser_compatibility
+  if ((!offline_required)); then
+    gnome_kimpanel
+    report_browser_compatibility
+  fi
 
   echo
   say "WowType $version 装好了"
