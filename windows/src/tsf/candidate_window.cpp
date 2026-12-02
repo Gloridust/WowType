@@ -246,19 +246,19 @@ void CandidateWindow::layout() {
 }
 
 void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, const Config &config,
-                           const std::string &application) {
+                           const std::string &application, uint64_t configGeneration) {
     if (!ensureWindow()) {
         return;
     }
     page_ = page;
     fontSize_ = std::clamp(config.candidateFontSize(), 10, 40);
     // Windows 没有通用 API 能可靠读取任意宿主窗口的应用主题。
-    ThemeInputs inputs{config.value("CandidateTheme"), config.value("CandidateThemeFallback"),
-                       config.value("CandidateThemeApps"), application, systemDark()};
-    if (!themeInputs_ || *themeInputs_ != inputs) {
-        dark_ = look::candidateDark(std::get<0>(inputs), std::get<1>(inputs), std::get<2>(inputs),
-                                    std::get<3>(inputs), std::nullopt, std::get<4>(inputs));
-        themeInputs_ = std::move(inputs);
+    const auto system = systemDark();
+    if (!themeContext_ || themeContext_->configGeneration != configGeneration ||
+        themeContext_->application != application || themeContext_->systemDark != system) {
+        dark_ = look::candidateDark(config.value("CandidateTheme"), config.value("CandidateThemeFallback"),
+                                    config.value("CandidateThemeApps"), application, std::nullopt, system);
+        themeContext_ = ThemeContext{configGeneration, application, system};
     }
     if (!ensureResources()) {
         return;

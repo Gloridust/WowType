@@ -12,9 +12,10 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
-#include <tuple>
 #include <vector>
 
 #include "../common/composer.h"
@@ -37,7 +38,8 @@ public:
     std::function<void(UINT_PTR id)> onTimer;
 
     /// 画 page，放在 anchor（屏幕坐标里编辑区或光标的框）下面；放不下就放上面。
-    void show(const CandidatePage &page, const RECT &anchor, const Config &config, const std::string &application);
+    void show(const CandidatePage &page, const RECT &anchor, const Config &config, const std::string &application,
+              uint64_t configGeneration);
     void hide();
     bool visible() const { return hwnd_ && IsWindowVisible(hwnd_); }
 
@@ -88,8 +90,12 @@ private:
     D2D1_RECT_F prevArrow_{};
     D2D1_RECT_F nextArrow_{};
     bool hasArrows_ = false;
-    using ThemeInputs = std::tuple<std::string, std::string, std::string, std::string, std::optional<bool>>;
-    std::optional<ThemeInputs> themeInputs_;
+    struct ThemeContext {
+        uint64_t configGeneration;
+        std::string application;
+        std::optional<bool> systemDark;
+    };
+    std::optional<ThemeContext> themeContext_;
     float width_ = 0;
     float height_ = 0;
     float lineHeight_ = 0;
