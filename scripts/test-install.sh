@@ -19,6 +19,20 @@ case "$name" in
         if [[ "${2:-}" == -f && "${3:-}" == /var/lib/wowtype/install_manifest.txt && -n "${FIXTURE_OLD_MANIFEST:-}" ]]; then exit 0; fi
         exec "$@"
         ;;
+      env)
+        if [[ "${FIXTURE_STAT_SUDO_ERROR:-}" == 1 && "${5:-}" == "${FIXTURE_ROOT_EXISTS_PATH:-}" ]]; then
+          echo 'sudo: a password is required' >&2; exit 1
+        fi
+        if [[ -n "${FIXTURE_ROOT_EXISTS_PATH:-}" && "${5:-}" == "$FIXTURE_ROOT_EXISTS_PATH" ]] ||
+          [[ " ${FIXTURE_ROOT_EXISTS_PATHS:-} " == *" ${5:-} "* ]]; then
+          printf '%s\n' "${5}"
+          exit 0
+        fi
+        if [[ -n "${FIXTURE_STAT_MISSING_PATH:-}" && "${5:-}" == "$FIXTURE_STAT_MISSING_PATH" ]]; then
+          echo "stat: cannot stat '$5': No such file or directory" >&2; exit 1
+        fi
+        exec "$@"
+        ;;
       cat)
         if [[ "${2:-}" == /var/lib/wowtype/install_manifest.txt && -n "${FIXTURE_OLD_MANIFEST:-}" ]]; then
           cat "$FIXTURE_OLD_MANIFEST"
@@ -81,6 +95,12 @@ case "$name" in
     if [[ "${1:-}" == -qf ]]; then
       if [[ -n "${FIXTURE_RPM_DENIED_PATH:-}" && "${5:-}" == "$FIXTURE_RPM_DENIED_PATH" ]]; then
         echo 'rpm: Permission denied' >&2; exit 1
+      fi
+      if [[ -n "${FIXTURE_RPM_OWNED_PATH:-}" && "${5:-}" == "$FIXTURE_RPM_OWNED_PATH" ]]; then
+        printf 'mock-system-package\n'; exit 0
+      fi
+      if [[ -n "${FIXTURE_RPM_UNOWNED_PATH:-}" && "${5:-}" == "$FIXTURE_RPM_UNOWNED_PATH" ]]; then
+        echo 'file is not owned by any package' >&2; exit 1
       fi
       case "${5:-}" in
         /usr/bin/bash) printf 'bash\n'; exit 0 ;;
@@ -211,16 +231,22 @@ assert_no_install() {
 }
 
 reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
-printf '%s\n' '/usr/share/wowtype/already-removed' '/usr/local/bin' '/usr/bin/bash' > "$work/partial-uninstall-manifest"
+missing_source_path=/usr/share/wowtype/test-retry-missing
+unowned_source_path=/usr/local/share/wowtype-test/unowned-file
+rpm_source_path=/usr/local/share/wowtype-test/system-file
+printf '%s\n' "$missing_source_path" "$unowned_source_path" "$rpm_source_path" > "$work/partial-uninstall-manifest"
 (
   export PATH="$work/bin:$PATH" FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work"
+  export FIXTURE_ROOT_EXISTS_PATHS="$unowned_source_path $rpm_source_path"
+  export FIXTURE_STAT_MISSING_PATH="$missing_source_path"
+  export FIXTURE_RPM_UNOWNED_PATH="$unowned_source_path" FIXTURE_RPM_OWNED_PATH="$rpm_source_path"
   source "$root/install.sh"
   SUDO=("$work/bin/sudo")
   uninstall_source_install "$work/partial-uninstall-manifest"
 ) > "$work/output" 2>&1 || fail "openSUSE partial uninstall retry: $(cat "$work/output")"
-grep -Fq 'rm -f -- /usr/local/bin' "$work/commands" || fail 'retry did not remove remaining unowned source file'
-if grep -Fq 'rm -f -- /usr/share/wowtype/already-removed' "$work/commands"; then fail 'retry attempted to delete an already missing file'; fi
-if grep -Fq 'rm -f -- /usr/bin/bash' "$work/commands"; then fail 'retry attempted to delete an RPM-owned file'; fi
+grep -Fq "rm -f -- $unowned_source_path" "$work/commands" || fail 'retry did not remove remaining unowned source file'
+if grep -Fq "rm -f -- $missing_source_path" "$work/commands"; then fail 'retry attempted to delete an already missing file'; fi
+if grep -Fq "rm -f -- $rpm_source_path" "$work/commands"; then fail 'retry attempted to delete an RPM-owned file'; fi
 pass 'openSUSE source uninstall retry skips missing paths and preserves RPM-owned files'
 
 unreadable_path=/usr/local/share/wowtype/inaccessible-file
@@ -237,6 +263,20 @@ fi
 grep -Fq '无法确认 RPM 软件包' "$work/output" || fail "access error did not stop source uninstall: $(cat "$work/output")"
 [[ -s "$work/inaccessible-uninstall-manifest" ]] || fail 'source uninstall removed the manifest after an access error'
 pass 'openSUSE source uninstall preserves the manifest when path ownership cannot be checked'
+
+printf '%s\n' "$unreadable_path" > "$work/sudo-failure-uninstall-manifest"
+if (
+  export PATH="$work/bin:$PATH" FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work"
+  export FIXTURE_ROOT_EXISTS_PATH="$unreadable_path" FIXTURE_STAT_SUDO_ERROR=1
+  source "$root/install.sh"
+  SUDO=("$work/bin/sudo")
+  uninstall_source_install "$work/sudo-failure-uninstall-manifest"
+) > "$work/output" 2>&1; then
+  fail 'sudo failure was treated as a missing path'
+fi
+grep -Fq 'a password is required' "$work/output" || fail "sudo failure reason was lost: $(cat "$work/output")"
+[[ -s "$work/sudo-failure-uninstall-manifest" ]] || fail 'source uninstall removed the manifest after sudo failed'
+pass 'openSUSE source uninstall preserves the manifest when sudo path inspection fails'
 
 plan $'ID=ubuntu\nVERSION_ID="22.04"' wowtype_0.3.8_ubuntu22.04_amd64.deb apt-get 'Ubuntu 22.04'
 plan $'ID=linuxmint\nVERSION_ID="21.3"\nID_LIKE="ubuntu debian"\nUBUNTU_CODENAME=jammy' ubuntu22.04 apt-get 'Linux Mint 21 uses Ubuntu 22.04 base'
@@ -435,6 +475,13 @@ grep -Fq '需要交互式控制终端' "$work/output" || fail "APT uninstall did
 pass 'APT uninstall rejects piped confirmation without a control TTY'
 
 reset $'ID=uos\nVERSION_ID=25'
+platform=$( (
+  source "$root/install.sh"
+  WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_ARCH=x86_64
+  select_platform 1
+  printf '%s %s\n' "$manager" "$distro"
+) ) || fail 'UOS uninstall platform detection failed'
+[[ "$platform" == 'apt-get uos' ]] || fail "UOS uninstall selected the wrong package manager: $platform"
 if run --uninstall > "$work/output" 2>&1; then fail 'UOS uninstall bypassed the control TTY requirement'; fi
 grep -Fq '需要交互式控制终端' "$work/output" || fail "UOS did not reach the APT uninstall path: $(cat "$work/output")"
 if grep -Fq '尚未验证安装包兼容性' "$work/output"; then fail 'UOS uninstall was blocked by the installation compatibility guard'; fi

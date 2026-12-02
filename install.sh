@@ -240,8 +240,13 @@ macos_install() { # <只打印计划：0 / 1>
 }
 
 manifest_path_exists() {
-  # 用与后续删除相同的权限检查路径；普通用户无法遍历父目录时，不能把仍存在的文件当作已删除。
-  "${SUDO[@]}" test -e "$1" || "${SUDO[@]}" test -L "$1"
+  # 用提权后的 stat 检查。只有明确的 ENOENT 才能跳过；sudo、权限或文件系统错误都必须保留清单。
+  local output
+  if output=$("${SUDO[@]}" env LC_ALL=C stat -- "$1" 2>&1); then
+    return 0
+  fi
+  [[ "$output" == *"No such file or directory"* ]] && return 1
+  die "无法确认源码安装文件是否存在，已停止且保留卸载清单：${1}（${output}）"
 }
 
 uninstall_source_install() {
