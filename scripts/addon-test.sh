@@ -35,7 +35,9 @@ fi
 
 # 互译用例：本机起一个假的 OpenAI 服务（没有 python3 或 curl 时跳过）
 TRANSLATE_URL=
-if command -v python3 >/dev/null && command -v curl >/dev/null; then
+if [[ "${WOWTYPE_HARNESS_SKIP_TRANSLATE:-0}" == 1 ]]; then
+  echo "skip 互译 mock：当前平台按产品策略强制离线"
+elif command -v python3 >/dev/null && command -v curl >/dev/null; then
   python3 fcitx5-addon/test/mock_openai.py > "$ROOT/mock.port" &
   MOCK_PID=$!
   for _ in $(seq 50); do [[ -s "$ROOT/mock.port" ]] && break; sleep 0.1; done
