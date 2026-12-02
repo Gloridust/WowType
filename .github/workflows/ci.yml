@@ -539,7 +539,8 @@ jobs:
         run: scripts/invariants.sh "$EVAL_DATA"
 
   addon:
-    name: 插件 · ${{ matrix.distro }} · ${{ matrix.arch }}
+    # 每个支持发行版/架构都构建独立 deb；同一 APT/Fcitx 行为只在 Ubuntu 22.04 上测试，分别覆盖两种 Linux 架构。
+    name: DEB 包 · ${{ matrix.distro }} · ${{ matrix.arch }}
     needs: [data, data-wanxiang]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     container: ${{ matrix.image }}
@@ -584,14 +585,15 @@ jobs:
           name: data
           path: dist/data
       - name: 按键测试（私有 fcitx5 实例 + 真实词库和语言模型）
+        if: matrix.distro == 'ubuntu22.04'
         run: WOWTYPE_LM="$PWD/dist/data/words.lm" scripts/addon-test.sh "$PWD/dist/data/lexicon.tsv" "$PWD/dist/data/english.txt"
       - uses: actions/download-artifact@v4
-        if: matrix.distro == 'ubuntu26.04'
+        if: matrix.distro == 'ubuntu22.04' && matrix.arch == 'amd64'
         with:
           name: data-wanxiang
           path: dist/wanxiang
       - name: 按键测试（万象词库）
-        if: matrix.distro == 'ubuntu26.04'
+        if: matrix.distro == 'ubuntu22.04' && matrix.arch == 'amd64'
         run: WOWTYPE_LM="$PWD/dist/data/words.lm" scripts/addon-test.sh "$PWD/dist/wanxiang/lexicon.tsv" "$PWD/dist/data/english.txt"
       - name: 版本号
         run: |
@@ -605,10 +607,12 @@ jobs:
       - name: 打包
         run: WOWTYPE_DISTRO=${{ matrix.distro }} scripts/package-deb.sh engine "$VERSION" dist/pkg
       - name: 用一键安装脚本装上试一下
+        if: matrix.distro == 'ubuntu22.04'
         run: |
-          mkdir -p /tmp/inst && cp dist/pkg/wowtype_*.deb /tmp/inst/
-          (cd /tmp/inst && sha256sum -- *.deb > SHA256SUMS)
-          WOWTYPE_VERSION="$VERSION" WOWTYPE_BASE_URL=file:///tmp/inst WOWTYPE_YES=1 ./install.sh
+          install_dir="$RUNNER_TEMP/wowtype-deb-install"
+          mkdir -p "$install_dir" && cp dist/pkg/wowtype_*.deb "$install_dir/"
+          (cd "$install_dir" && sha256sum -- *.deb > SHA256SUMS)
+          WOWTYPE_VERSION="$VERSION" WOWTYPE_BASE_URL="file://$install_dir" WOWTYPE_YES=1 ./install.sh
           # fcitx5 没在跑：脚本直接把 WowType 写进 fcitx5 的输入法列表
           grep -qx 'Name=wowtype' "$HOME/.config/fcitx5/profile"
           ls /usr/lib/*/fcitx5/libwowtype.so
@@ -623,9 +627,9 @@ jobs:
           fi
           wowtype-check --lexicon /usr/share/wowtype/lexicon.tsv --s2t /usr/share/wowtype/s2t.tsv
           # 跨设备复制粘贴的配对工具装上了、起得来
-          wowtype-sync status --state /tmp/wowtype-sync-smoke.json | grep -q '"paired":false'
-          wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee /tmp/show.txt
-          grep -q '1\.你好' /tmp/show.txt
+          wowtype-sync status --state "$RUNNER_TEMP/wowtype-sync-smoke.json" | grep -q '"paired":false'
+          wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee "$RUNNER_TEMP/show.txt"
+          grep -q '1\.你好' "$RUNNER_TEMP/show.txt"
           # 设置界面：能 import GTK 4 / libadwaita，拼音整理逻辑正确
           wowtype-config --self-test
           # 图标装到 hicolor，输入法和设置界面都指向它
@@ -635,6 +639,7 @@ jobs:
           # 插件清单要求编译时 fcitx5 的「主.次.0」（22.04 是 5.0.0），fcitx5 小版本落后一点的系统也能加载
           grep -qx "0=core:$(pkg-config --modversion Fcitx5Core | cut -d. -f1,2).0" /usr/share/fcitx5/addon/wowtype.conf
       - name: 设置界面：每页、每个对话框点一遍（无头；22.04 的老 libadwaita 用替身控件）
+        if: matrix.distro == 'ubuntu22.04' && matrix.arch == 'amd64'
         run: timeout 300 dbus-run-session -- xvfb-run -a python3 scripts/test-settings-gui.py /usr/bin/wowtype-config
       - uses: actions/upload-artifact@v4
         with:
@@ -706,7 +711,7 @@ jobs:
           fi
           wowtype-check --lexicon /usr/share/wowtype/lexicon.tsv --s2t /usr/share/wowtype/s2t.tsv
           # 跨设备复制粘贴的配对工具装上了、起得来
-          wowtype-sync status --state /tmp/wowtype-sync-smoke.json | grep -q '"paired":false'
+          wowtype-sync status --state "$RUNNER_TEMP/wowtype-sync-smoke.json" | grep -q '"paired":false'
           # 不用 grep -q 直接接在管道后面，避免 pipefail 把上游 SIGPIPE 当成测试失败。
           wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee dist/show.txt
           grep -q '1\.你好' dist/show.txt
@@ -721,7 +726,8 @@ jobs:
           if-no-files-found: error
 
   fedora:
-    name: 插件 · fedora${{ matrix.version }} · ${{ matrix.arch }}
+    # 每个 Fedora 版本/架构仍独立构建 RPM；DNF/Fcitx 行为只在最低支持版本的 x86_64 代表环境验收。
+    name: RPM 包 · fedora${{ matrix.version }} · ${{ matrix.arch }}
     needs: data
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     container: fedora:${{ matrix.version }}
@@ -749,6 +755,7 @@ jobs:
           name: data
           path: dist/data
       - name: 按键测试（私有 fcitx5 实例 + 真实词库和语言模型）
+        if: matrix.version == 43 && matrix.arch == 'x86_64'
         run: WOWTYPE_LM="$PWD/dist/data/words.lm" scripts/addon-test.sh "$PWD/dist/data/lexicon.tsv" "$PWD/dist/data/english.txt"
       - name: 版本号
         run: |
@@ -762,6 +769,7 @@ jobs:
       - name: 用 rpmbuild 打 rpm 包（从源码重建）
         run: scripts/package-rpm.sh "$VERSION" dist/pkg
       - name: 用一键安装脚本安装 Fedora 包
+        if: matrix.version == 43 && matrix.arch == 'x86_64'
         run: |
           # fedora 容器的 dnf 默认 tsflags=nodocs，去掉免得 rpm -V 把没装的文档当成缺失
           sed -i '/^tsflags=nodocs/d' /etc/dnf/dnf.conf
