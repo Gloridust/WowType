@@ -139,10 +139,11 @@ setup_mirror() { # <只打印计划：0 / 1>
 
 usage() {
   cat <<'EOF'
-用法：bash install.sh [--print-plan | --help]
+用法：bash install.sh [--version <版本>] [--yes] [--no-im-config] [--no-restart] [--print-plan | --uninstall | --help]
 
 默认下载、校验并安装匹配当前发行版的 WowType 包。
 --print-plan  只显示发行版、包管理器和包名，不联网、不安装、不更改配置。
+--version     安装指定版本；--yes 接受默认选项。--uninstall 只卸载 WowType 程序包，保留个人数据。
 
 支持 Ubuntu 22.04 / 24.04 / 26.04、Debian 13 及有明确兼容基线的衍生版，deepin 23 / 25、UOS V25，
 Arch Linux / EndeavourOS / Garuda / CachyOS，Fedora；预编译包有 x86_64，
@@ -235,6 +236,47 @@ macos_install() { # <只打印计划：0 / 1>
     echo "已为你打开「系统设置 → 键盘」：输入法 → 编辑 → +，在「简体中文」里添加 WowType；列表里没有就注销重新登录一次。"
     open "x-apple.systempreferences:com.apple.Keyboard-Settings.extension" 2>/dev/null || true
   fi
+}
+
+uninstall_linux() {
+  if [[ $EUID -eq 0 ]]; then
+    [[ -n "${SUDO_USER:-}" ]] && die "请直接用普通用户运行，不要加 sudo（需要时脚本会自己调 sudo）"
+    SUDO=()
+  else
+    command -v sudo >/dev/null || die "需要 sudo 来卸载 WowType 软件包"
+    SUDO=(sudo)
+  fi
+
+  local installed=0
+  case "$manager" in
+    apt-get) dpkg-query -W -f='${db:Status-Status}' wowtype 2>/dev/null | grep -qx installed && installed=1 || true ;;
+    pacman) pacman -Qq wowtype >/dev/null 2>&1 && installed=1 || true ;;
+    dnf|zypper) rpm -q wowtype >/dev/null 2>&1 && installed=1 || true ;;
+  esac
+  if (( ! installed )); then
+    say "WowType 程序包未安装；没有修改输入法设置或用户数据。"
+    return 0
+  fi
+
+  if [[ -z "${WOWTYPE_YES:-}" ]]; then
+    local answer=""
+    if [[ -r /dev/tty ]] && { true </dev/tty; } 2>/dev/null; then
+      read -r -p "只卸载 WowType 程序包，保留设置、词库和其他输入法配置？ [y/N] " answer </dev/tty || answer=""
+    fi
+    [[ "$answer" =~ ^[Yy是] ]] || die "已取消卸载；没有修改软件包或用户数据。需要非交互执行时加 --yes"
+  fi
+
+  case "$manager" in
+    apt-get) "${SUDO[@]}" apt-get remove -y wowtype ;;
+    pacman)
+      local -a yes=()
+      [[ -n "${WOWTYPE_YES:-}" ]] && yes=(--noconfirm)
+      from_tty "${SUDO[@]}" pacman -R "${yes[@]}" wowtype
+      ;;
+    dnf) "${SUDO[@]}" dnf remove -y --noautoremove wowtype ;;
+    zypper) "${SUDO[@]}" zypper remove -y wowtype ;;
+  esac
+  say "WowType 程序包已卸载。个人设置、词库和其他输入法配置均予保留。"
 }
 
 select_platform() {
@@ -523,17 +565,38 @@ report_browser_compatibility() {
 }
 
 main() {
-  local plan=0
-  case "${1:-}" in
-    --help|-h) usage; return ;;
-    --print-plan) plan=1 ;;
-    '') ;;
-    *) die "未知参数：$1（用 --help 查看用法）" ;;
-  esac
-  [[ $# -le 1 ]] || die "参数过多（用 --help 查看用法）"
+  local plan=0 uninstall=0 help=0
+  while (($#)); do
+    case "$1" in
+      --help|-h) help=1 ;;
+      --print-plan) plan=1 ;;
+      --uninstall) uninstall=1 ;;
+      --yes|-y) WOWTYPE_YES=1; export WOWTYPE_YES ;;
+      --no-im-config) WOWTYPE_NO_IM_CONFIG=1; export WOWTYPE_NO_IM_CONFIG ;;
+      --no-restart) WOWTYPE_NO_RESTART=1; export WOWTYPE_NO_RESTART ;;
+      --version)
+        shift
+        (($#)) && [[ "$1" != -* ]] || die "--version 需要版本号"
+        WOWTYPE_VERSION=$1; export WOWTYPE_VERSION
+        ;;
+      *) die "未知参数：$1（用 --help 查看用法）" ;;
+    esac
+    shift
+  done
+  if ((help)); then usage; return; fi
+  ((plan + uninstall <= 1)) || die "--print-plan 和 --uninstall 不能同时使用"
+  if [[ -n "${WOWTYPE_VERSION:-}" && ! "$WOWTYPE_VERSION" =~ ^v?[a-zA-Z0-9][a-zA-Z0-9._+~^-]*$ ]]; then
+    die "无效的版本号：$WOWTYPE_VERSION"
+  fi
   [[ "$REPO" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || die "WOWTYPE_REPO 必须是 owner/repo"
-  setup_mirror "$plan"
+  if (( !uninstall )); then setup_mirror "$plan"; fi
   if [[ "${WOWTYPE_SYSTEM:-$(uname -s)}" == Darwin ]]; then
+    if ((uninstall)); then
+      local app="$HOME/Library/Input Methods/WowType.app/Contents/MacOS/WowType"
+      [[ -x "$app" ]] || die "没有找到已安装的 WowType；请确认当前 macOS 用户或从输入法 App 运行卸载"
+      "$app" --uninstall
+      return
+    fi
     macos_install "$plan"
     return
   fi
@@ -548,6 +611,10 @@ main() {
       printf '编译依赖：%s\n' "${ZYPPER_DEPS[*]}"
     fi
     [[ -z "$MIRROR" ]] || printf 'GitHub 代理：%s\n' "$MIRROR"
+    return
+  fi
+  if ((uninstall)); then
+    uninstall_linux
     return
   fi
   if [[ $EUID -eq 0 ]]; then

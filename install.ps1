@@ -5,11 +5,15 @@ try {
     $yes = -not [string]::IsNullOrEmpty($env:WOWTYPE_YES)
     $help = $false
     $uninstall = $false
+    $noImConfig = $false
+    $noRestart = $false
     for ($i = 0; $i -lt $args.Count; $i++) {
         switch -Regex ($args[$i]) {
             '^--?(help|h|\?)$' { $help = $true; break }
             '^--?(yes|y)$' { $yes = $true; break }
             '^--?uninstall$' { $uninstall = $true; break }
+            '^--?no-?im-?config$' { $noImConfig = $true; break }
+            '^--?no-?restart$' { $noRestart = $true; break }
             '^--?version$' {
                 $i++
                 if ($i -ge $args.Count -or $args[$i].StartsWith('-')) { throw 'Version requires a value.' }
@@ -20,12 +24,11 @@ try {
         }
     }
     if ($help) {
-        Write-Host 'Usage: install.ps1 [-Version <release>] [-Yes] [-Help] [-Uninstall]'
-        Write-Host 'Version selects a release (default: latest); Yes accepts defaults or runs the Windows installer silently.'
-        Write-Host 'Uninstall is not supported by this entry point.'
+        Write-Host 'Usage: install.ps1 [-Version <release>] [-Yes] [-NoImConfig] [-NoRestart] [-Help] [-Uninstall]'
+        Write-Host 'Version selects a release (default: latest); Yes accepts defaults or runs installers non-interactively.'
+        Write-Host 'Uninstall removes WowType only and keeps user settings, dictionaries, and other input-method configuration.'
         exit 0
     }
-    if ($uninstall) { throw 'Uninstall is not supported by this entry point. Use the installed application or system package manager.' }
     if ($version -and $version -notmatch '^v?[a-zA-Z0-9][a-zA-Z0-9._+~^-]*$') { throw 'Invalid release version.' }
     $repo = if ($env:WOWTYPE_REPO) { $env:WOWTYPE_REPO } else { 'Gloridust/WowType' }
     if ($repo -notmatch '^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$') { throw 'Invalid WOWTYPE_REPO.' }
@@ -50,13 +53,56 @@ try {
             try {
                 if ($version) { $env:WOWTYPE_VERSION = $version }
                 if ($yes) { $env:WOWTYPE_YES = '1' }
-                & bash $script
+                $bashArgs = @($script)
+                if ($uninstall) { $bashArgs += '--uninstall' }
+                if ($version) { $bashArgs += @('--version', $version) }
+                if ($yes) { $bashArgs += '--yes' }
+                if ($noImConfig) { $bashArgs += '--no-im-config' }
+                if ($noRestart) { $bashArgs += '--no-restart' }
+                & bash @bashArgs
                 if ($LASTEXITCODE -ne 0) { throw "install.sh failed with exit code $LASTEXITCODE." }
             } finally {
                 $env:WOWTYPE_VERSION = $oldVersion
                 $env:WOWTYPE_YES = $oldYes
             }
         } else {
+            if ($noImConfig -or $noRestart) { throw 'NoImConfig and NoRestart apply only to Linux input-method setup.' }
+            if ($uninstall) {
+                $appId = '{8AF92801-E722-42A0-A358-07EFD5436DF4}_is1'
+                $registryPaths = @(
+                    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$appId",
+                    "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$appId",
+                    "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$appId"
+                )
+                $entry = $null
+                foreach ($registryPath in $registryPaths) {
+                    $entry = Get-ItemProperty -LiteralPath $registryPath -ErrorAction SilentlyContinue
+                    if ($entry) { break }
+                }
+                if (-not $entry -or -not $entry.UninstallString) {
+                    throw 'WowType is not registered as installed for this computer or user.'
+                }
+                $command = [string]$entry.UninstallString
+                if ($command -match '^\s*"([^"]+)"') {
+                    $uninstaller = $Matches[1]
+                } elseif ($command -match '^\s*(\S+)') {
+                    $uninstaller = $Matches[1]
+                } else {
+                    throw 'The WowType uninstall command is invalid.'
+                }
+                if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
+                    throw "The WowType uninstaller is missing: $uninstaller"
+                }
+                if ($yes) {
+                    $process = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+                } else {
+                    $process = Start-Process -FilePath $uninstaller -Wait -PassThru
+                }
+                if ($process.ExitCode -ne 0) { throw "WowType uninstaller failed with exit code $($process.ExitCode)." }
+                if (Test-Path -LiteralPath $registryPath) { throw 'WowType uninstall was cancelled or did not complete.' }
+                Write-Host 'WowType was uninstalled. User settings and dictionaries were kept.'
+                return
+            }
             if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
                 throw 'The released Windows installer supports x64 only.'
             }

@@ -48,6 +48,18 @@ case "$name" in
     esac
     ;;
   pgrep) exit 1 ;;
+  dpkg-query)
+    [[ "${FIXTURE_INSTALLED:-1}" == 1 ]] || exit 1
+    printf 'installed\n'
+    ;;
+  rpm) [[ "${FIXTURE_INSTALLED:-1}" == 1 ]] ;;
+  pacman)
+    if [[ "${1:-}" == -Qq ]]; then [[ "${FIXTURE_INSTALLED:-1}" == 1 ]]; else
+      printf '%s' "$name" >> "$FIXTURE_LOG"
+      printf ' %q' "$@" >> "$FIXTURE_LOG"
+      printf '\n' >> "$FIXTURE_LOG"
+    fi
+    ;;
   # GNOME 扩展：FIXTURE_EXTENSIONS / FIXTURE_ENABLED 是装了的、启用了的；FIXTURE_KIMPANEL=1 时软件源里有 kimpanel
   gnome-extensions)
     case "${1:-}" in
@@ -79,7 +91,7 @@ case "$name" in
 esac
 MOCK
 chmod +x "$work/bin/mock"
-for name in sudo curl apt-get pacman dnf zypper cargo cmake pgrep im-config wowtype-config installer gnome-extensions apt-cache gsettings; do
+for name in sudo curl apt-get pacman dnf zypper cargo cmake pgrep im-config wowtype-config installer gnome-extensions apt-cache gsettings dpkg-query rpm; do
   ln -s mock "$work/bin/$name"
 done
 
@@ -109,6 +121,7 @@ run() {
     WOWTYPE_GITHUB_MIRROR="$test_mirror" FIXTURE_MIRROR=https://mirror.test/ \
     FIXTURE_ASSETS="$work/assets" FIXTURE_SOURCE="$work/source.tar.gz" \
     WOWTYPE_NO_IM_CONFIG="$test_no_switch" WOWTYPE_NO_RESTART="$test_no_switch" XDG_CURRENT_DESKTOP="$test_desktop" \
+    HOME="$work/home" \
     bash "$root/install.sh" "$@"
 }
 reset() {
@@ -125,6 +138,7 @@ reset() {
   test_mirror=
   unset FIXTURE_SETUP_EXIT FIXTURE_EXTENSIONS FIXTURE_ENABLED FIXTURE_KIMPANEL FIXTURE_ENABLE_EXIT FIXTURE_GSETTINGS
   unset FIXTURE_DIRECT_DOWN FIXTURE_MIRROR_FOLLOWS
+  unset FIXTURE_INSTALLED
   printf '%s\n' "$1" > "$work/os-release"
 }
 asset() {
@@ -335,6 +349,40 @@ assert_log 'dnf install -y'
 assert_log 'wowtype-0.3.8-1.fc43.x86_64.rpm'
 assert_log 'fcitx5-gtk3 fcitx5-gtk4 fcitx5-qt5 fcitx5-qt6'
 pass 'DNF installs exact Fedora RPM and GTK/Qt frontends'
+
+# --uninstall removes only the app package; no dependencies or user data are removed.
+reset $'ID=ubuntu\nVERSION_ID=24.04'
+run --uninstall > "$work/output" 2>&1 || fail "APT uninstall: $(cat "$work/output")"
+assert_log 'apt-get remove -y wowtype'
+pass 'APT uninstall keeps dependencies and user data'
+
+reset $'ID=fedora\nVERSION_ID=45'
+run --uninstall > "$work/output" 2>&1 || fail "DNF uninstall: $(cat "$work/output")"
+assert_log 'dnf remove -y --noautoremove wowtype'
+pass 'DNF uninstall does not autoremove shared dependencies'
+
+reset 'ID=arch'
+run --uninstall > "$work/output" 2>&1 || fail "Pacman uninstall: $(cat "$work/output")"
+assert_log 'pacman -R --noconfirm wowtype'
+pass 'Pacman uninstall removes only WowType'
+
+reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
+run --uninstall > "$work/output" 2>&1 || fail "Zypper uninstall: $(cat "$work/output")"
+assert_log 'zypper remove -y wowtype'
+pass 'Zypper uninstall removes only WowType'
+
+reset $'ID=fedora\nVERSION_ID=45'
+export FIXTURE_INSTALLED=0
+run --uninstall > "$work/output" 2>&1 || fail "uninstalled package detection: $(cat "$work/output")"
+grep -Fq '程序包未安装' "$work/output" || fail "缺少未安装提示：$(cat "$work/output")"
+[[ ! -s "$work/commands" ]] || fail '卸载未安装的软件包时调用了包管理器'
+pass 'Uninstall is a no-op when WowType is not installed'
+
+reset 'ID=arch'
+test_version=v0.3.7
+result=$(run --version 0.3.8 --print-plan) || fail 'CLI version option failed'
+[[ "$result" == *'wowtype-0.3.8-1-x86_64.pkg.tar.zst'* ]] || fail "--version 未覆盖环境变量：$result"
+pass 'CLI version option overrides the environment default'
 
 # openSUSE：zypper 装编译依赖，源码用这一版 tag 的压缩包，词库用发布页上校验过的词库包
 opensuse_assets() {
@@ -562,6 +610,19 @@ result=$(run --print-plan) || fail 'macOS 计划失败'
 [[ "$result" == *'WowType-0.3.8-macos.pkg'* ]] || fail "macOS 包选择错误：$result"
 [[ ! -s "$work/commands" && ! -s "$work/fetches" ]] || fail 'macOS --print-plan 有副作用'
 pass 'macOS plan picks the pkg'
+
+reset 'ID=unused'
+test_system=Darwin
+mkdir -p "$work/home/Library/Input Methods/WowType.app/Contents/MacOS"
+cat > "$work/home/Library/Input Methods/WowType.app/Contents/MacOS/WowType" <<'APP'
+#!/usr/bin/env bash
+printf 'app %q\n' "$@" >> "$FIXTURE_LOG"
+APP
+chmod +x "$work/home/Library/Input Methods/WowType.app/Contents/MacOS/WowType"
+run --uninstall > "$work/output" 2>&1 || fail "macOS uninstall: $(cat "$work/output")"
+assert_log 'app --uninstall'
+[[ ! -s "$work/fetches" ]] || fail 'macOS uninstall downloaded or installed a package'
+pass 'macOS uninstall delegates to the installed app and preserves its user data'
 
 reset 'ID=unused'
 test_system=Darwin

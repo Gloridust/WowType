@@ -40,13 +40,16 @@ Windows 直接运行下载的 PowerShell 脚本时可能受执行策略限制；
 ```powershell
 ./install.ps1 -Help
 ./install.ps1 -Version v0.3.8 -Yes
+./install.ps1 -Uninstall
 ```
 
 `-Version` 选择发布版本，默认最新版；`-Yes` 接受默认选项，Windows 上使用静默安装（仍需授权管理员权限）。
 版本须填写实际发布标签（例如 `v0.3.8`）；Windows 安装器为启动安装器的用户登记输入法，
 请从要使用 WowType 的用户会话启动。旧版安装器可能不会报告登记失败，安装后请检查输入法列表并实际输入。
-也支持 `--version`、`--yes`、`--help`。`-Uninstall` / `--uninstall` 会明确报错：卸载请使用系统软件包管理器、
-macOS 设置窗口或 Windows 的「设置 → 应用」。`WOWTYPE_VERSION`、`WOWTYPE_YES` 和 `WOWTYPE_REPO` 也适用；
+`-Uninstall` / `--uninstall` 调用当前平台的卸载入口，只移除 WowType 程序，不清理个人设置和词库，也不移除共享依赖；
+Windows 使用 Inno Setup 卸载器，macOS 使用当前用户安装的 WowType App，Linux 由系统包管理器移除 WowType。
+Linux 卸载默认为拒绝，需在交互提示中确认；非交互时显式加 `-Yes` / `--yes`。`-NoImConfig` 和 `-NoRestart`
+仅适用于 Linux 首次设置。上述选项也支持双短横线写法。`WOWTYPE_VERSION`、`WOWTYPE_YES` 和 `WOWTYPE_REPO` 仍可使用；
 Windows 入口不使用 `WOWTYPE_GITHUB_MIRROR` 或 `WOWTYPE_BASE_URL`。
 
 用普通用户运行；脚本会在安装软件包时调用 sudo：
@@ -54,6 +57,9 @@ Windows 入口不使用 `WOWTYPE_GITHUB_MIRROR` 或 `WOWTYPE_BASE_URL`。
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Gloridust/WowType/main/install.sh | bash
 ```
+
+安装指定版本：`bash install.sh --version v0.3.8`。卸载：`bash install.sh --uninstall`；无人值守时需明确确认，
+运行 `bash install.sh --uninstall --yes`。卸载只移除 WowType 程序包；不会清除个人数据、其他输入法设置或共享软件包。
 
 下载目标来自当前仓库，按系统和 CPU 架构选择 `.deb`、`.pkg.tar.zst` 或 `.rpm`，每个文件都校验 SHA256。
 缺少匹配包、校验记录重复、哈希不符或下载失败时，脚本在安装前停止。
