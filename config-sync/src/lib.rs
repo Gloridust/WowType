@@ -609,9 +609,11 @@ impl BackupRepository {
             .and_then(|id| self.repo.find_commit(id).ok());
         let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
         let parent_tree = parent.as_ref().map(|commit| commit.tree()).transpose()?;
-        let blob_id = self.repo.blob(&fs::read(self.root.join(SNAPSHOT_PATH))?)?;
+        let snapshot_entry = index
+            .get_path(Path::new(SNAPSHOT_PATH), 0)
+            .ok_or_else(|| git2::Error::from_str("snapshot missing from index"))?;
         let mut tree_builder = self.repo.treebuilder(parent_tree.as_ref())?;
-        tree_builder.insert(SNAPSHOT_PATH, blob_id, 0o100644)?;
+        tree_builder.insert(SNAPSHOT_PATH, snapshot_entry.id, snapshot_entry.mode)?;
         let tree_id = tree_builder.write()?;
         let tree = self.repo.find_tree(tree_id)?;
         Ok(self.repo.commit(
