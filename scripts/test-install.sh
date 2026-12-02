@@ -12,7 +12,17 @@ cat > "$work/bin/mock" <<'MOCK'
 set -euo pipefail
 name=${0##*/}
 case "$name" in
-  sudo) exec "$@" ;;
+  sudo)
+    case "${1:-}" in
+      install|mv|rm|rmdir)
+        printf '%s' "$1" >> "$FIXTURE_LOG"
+        printf ' %q' "${@:2}" >> "$FIXTURE_LOG"
+        printf '\n' >> "$FIXTURE_LOG"
+        exit 0
+        ;;
+    esac
+    exec "$@"
+    ;;
   # GitHub 的地址从本地夹具取：FIXTURE_MIRROR 是测试里的代理前缀（去掉前缀再认地址），
   # FIXTURE_DIRECT_DOWN=1 时直连 GitHub 像被重置一样失败（curl 35），
   # FIXTURE_MIRROR_FOLLOWS=1 时代理自己跟着跳转，releases/latest 不跳到 tag 地址、直接返回发布页
@@ -79,6 +89,8 @@ case "$name" in
   cmake)
     if [[ "$name" == cmake && "${1:-}" == --install ]]; then
       [[ -f "${2%/build}/dist/data/lexicon.tsv" ]] || { echo "词库没解到 dist/data" >&2; exit 1; }
+      mkdir -p "$2"
+      printf '/usr/lib/fcitx5/wowtype.so\n/usr/share/wowtype/data/lexicon.tsv\n' > "$2/install_manifest.txt"
     fi
     ;&
   apt-get|pacman|dnf|zypper|wowtype-config|installer)
@@ -578,6 +590,10 @@ grep -Fxq 'curl https://mirror.test/https://github.com/Gloridust/WowType/archive
 grep -Fxq "curl $mirror_dl/wowtype-data-rime-ice-2026.1.1.1.tar.gz" "$work/fetches" || fail "词库包没走代理：$(cat "$work/fetches")"
 only_mirror "$gh_dl/SHA256SUMS"
 assert_log 'cmake --install'
+assert_log 'install -d -m 0755 /var/lib/wowtype'
+grep -Eq '^install -m 0644 .*/install_manifest[.]txt /var/lib/wowtype/install_manifest[.]txt[.][0-9]+$' "$work/commands" ||
+  fail "openSUSE source install did not persist its uninstall manifest: $(cat "$work/commands")"
+assert_log 'mv -f /var/lib/wowtype/install_manifest.txt.'
 pass 'openSUSE source and lexicon tarballs go through the mirror'
 
 reset 'ID=unused'

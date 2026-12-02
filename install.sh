@@ -143,7 +143,8 @@ usage() {
 
 默认下载、校验并安装匹配当前发行版的 WowType 包。
 --print-plan  只显示发行版、包管理器和包名，不联网、不安装、不更改配置。
---version     安装指定版本；--yes 接受默认选项。--uninstall 只卸载 WowType 程序包，保留个人数据。
+--version     安装指定版本；--yes 接受安装默认项。Linux 卸载仍显示完整包事务并要求确认。
+--uninstall  只卸载 WowType 程序，保留个人数据及共享依赖。
 
 支持 Ubuntu 22.04 / 24.04 / 26.04、Debian 13 及有明确兼容基线的衍生版，deepin 23 / 25、UOS V25，
 Arch Linux / EndeavourOS / Garuda / CachyOS，Fedora；预编译包有 x86_64，
@@ -238,7 +239,24 @@ macos_install() { # <只打印计划：0 / 1>
   fi
 }
 
+uninstall_source_install() {
+  local manifest=/var/lib/wowtype/install_manifest.txt path
+  [[ -s "$manifest" ]] || die "openSUSE 源码安装清单不存在：${manifest}；无法安全判断哪些文件属于 WowType，请按 https://github.com/$REPO/blob/main/docs/INSTALL.md 手动处理。"
+  while IFS= read -r path || [[ -n "$path" ]]; do
+    [[ "$path" == /usr/* && "$path" != *'/../'* && "$path" != */.. && "$path" != *'/./'* ]] ||
+      die "源码安装清单包含不安全路径，已停止且未删除文件：$path"
+  done < "$manifest"
+  say "卸载清单：$manifest"
+  while IFS= read -r path || [[ -n "$path" ]]; do
+    "${SUDO[@]}" rm -f -- "$path"
+  done < "$manifest"
+  "${SUDO[@]}" rm -f -- "$manifest"
+  "${SUDO[@]}" rmdir -- /var/lib/wowtype 2>/dev/null || true
+  say "WowType 源码安装文件已卸载；个人设置、词库和其他输入法配置均予保留。"
+}
+
 uninstall_linux() {
+  local source_install=0 source_manifest=/var/lib/wowtype/install_manifest.txt
   if [[ $EUID -eq 0 ]]; then
     [[ -n "${SUDO_USER:-}" ]] && die "请直接用普通用户运行，不要加 sudo（需要时脚本会自己调 sudo）"
     SUDO=()
@@ -253,9 +271,13 @@ uninstall_linux() {
     pacman) pacman -Qq wowtype >/dev/null 2>&1 && installed=1 || true ;;
     dnf|zypper) rpm -q wowtype >/dev/null 2>&1 && installed=1 || true ;;
   esac
+  if [[ "$manager" == zypper ]] && (( ! installed )) && [[ -s "$source_manifest" ]]; then
+    installed=1
+    source_install=1
+  fi
   if (( ! installed )); then
     if [[ "$manager" == zypper ]]; then
-      die "没有检测到 WowType RPM。openSUSE 源码安装不会登记为 RPM；请按 https://github.com/$REPO/blob/main/docs/INSTALL.md 的 openSUSE 源码安装说明手动卸载，本脚本不会猜测删除 /usr 下的文件。"
+      die "没有检测到 WowType RPM 或受管理的源码安装清单。openSUSE 源码安装不会登记为 RPM；旧版安装没有保留清单，无法安全自动卸载。请按 https://github.com/$REPO/blob/main/docs/INSTALL.md 的 openSUSE 源码安装说明手动处理，本脚本不会猜测删除 /usr 下的文件。"
     fi
     say "WowType 程序包未安装；没有修改输入法设置或用户数据。"
     return 0
@@ -264,19 +286,23 @@ uninstall_linux() {
   if [[ -z "${WOWTYPE_YES:-}" ]]; then
     local answer=""
     if [[ -r /dev/tty ]] && { true </dev/tty; } 2>/dev/null; then
-      read -r -p "只卸载 WowType 程序包，保留设置、词库和其他输入法配置？ [y/N] " answer </dev/tty || answer=""
+      read -r -p "只卸载 WowType 程序或源码安装文件，保留设置、词库和其他输入法配置？ [y/N] " answer </dev/tty || answer=""
     fi
     [[ "$answer" =~ ^[Yy是] ]] || die "已取消卸载；没有修改软件包或用户数据。需要非交互执行时加 --yes"
   fi
 
   say "接下来会显示包管理器的完整卸载事务；若其中包含其他软件包，请拒绝该事务。"
+  if (( source_install )); then
+    uninstall_source_install
+    return
+  fi
   case "$manager" in
-    apt-get) "${SUDO[@]}" apt-get -o APT::Get::Assume-Yes=false remove wowtype ;;
+    apt-get) from_control_tty "${SUDO[@]}" apt-get -o APT::Get::Assume-Yes=false remove wowtype ;;
     pacman)
-      from_tty "${SUDO[@]}" pacman -R wowtype
+      from_control_tty "${SUDO[@]}" pacman -R wowtype
       ;;
-    dnf) "${SUDO[@]}" dnf --setopt=assumeyes=False remove --noautoremove wowtype ;;
-    zypper) env -u ZYPP_NON_INTERACTIVE "${SUDO[@]}" zypper remove wowtype ;;
+    dnf) from_control_tty "${SUDO[@]}" dnf --setopt=assumeyes=False remove --noautoremove wowtype ;;
+    zypper) from_control_tty env -u ZYPP_NON_INTERACTIVE "${SUDO[@]}" zypper remove wowtype ;;
   esac
   local still_installed=0
   case "$manager" in
@@ -409,6 +435,15 @@ from_tty() {
   fi
 }
 
+# 包管理器必须能读取完整事务确认；curl | bash 时，显式从控制终端接收输入。
+from_control_tty() {
+  if { : < /dev/tty; } 2>/dev/null; then
+    "$@" < /dev/tty
+  else
+    "$@"
+  fi
+}
+
 install_packages() {
   local -a paths=("${files[@]/#/$tmp/}") yes=()
   [[ -n "${WOWTYPE_YES:-}" ]] && yes=(--noconfirm)
@@ -467,6 +502,11 @@ install_packages() {
         cmake --build build -j"$(nproc)") ||
         die "编译失败。可以按 https://github.com/$REPO/blob/main/docs/INSTALL.md 手动构建"
       "${SUDO[@]}" cmake --install "$src/build"
+      [[ -s "$src/build/install_manifest.txt" ]] || die "安装成功但 CMake 未生成卸载清单，无法安全登记源码安装文件"
+      "${SUDO[@]}" install -d -m 0755 /var/lib/wowtype
+      "${SUDO[@]}" install -m 0644 "$src/build/install_manifest.txt" "/var/lib/wowtype/install_manifest.txt.$$"
+      "${SUDO[@]}" mv -f "/var/lib/wowtype/install_manifest.txt.$$" /var/lib/wowtype/install_manifest.txt
+      say "已保存源码卸载清单：/var/lib/wowtype/install_manifest.txt"
       ;;
   esac
 }

@@ -25,7 +25,7 @@ try {
     }
     if ($help) {
         Write-Host 'Usage: install.ps1 [-Version <release>] [-Yes] [-NoImConfig] [-NoRestart] [-Help] [-Uninstall]'
-        Write-Host 'Version selects a release (default: latest); Yes accepts defaults or runs installers non-interactively.'
+        Write-Host 'Version selects a release (default: latest); Yes accepts defaults. Linux package removal still confirms the full transaction.'
         Write-Host 'Uninstall removes WowType only and keeps user settings, dictionaries, and other input-method configuration.'
         exit 0
     }
@@ -134,14 +134,38 @@ try {
                     $version = $Matches[1]
                 } finally { $response.Close() }
             }
-            if ($version -notmatch '^v?[a-zA-Z0-9][a-zA-Z0-9._+~^-]*$') { throw 'Invalid release version.' }
-            $number = $version -replace '^[vV]', ''
-            $tag = "v$number"
-            $package = "WowType-$number-windows-x64-setup.exe"
-            $base = "https://github.com/$repo/releases/download/$tag"
+            if ($version -notmatch '^[vV]?[a-zA-Z0-9][a-zA-Z0-9._+~^-]*$') { throw 'Invalid release version.' }
             $sums = Join-Path $temp 'SHA256SUMS'
+            if ($latest) {
+                $tagCandidates = @($version)
+            } elseif ($version -match '^[vV](.+)$') {
+                $number = $Matches[1]
+                $tagCandidates = @($version)
+                if ($version -cne "v$number") { $tagCandidates += "v$number" }
+            } else {
+                $number = $version
+                $tagCandidates = @($version, "v$version")
+            }
+            $tag = $null
+            $base = $null
+            foreach ($candidateTag in $tagCandidates) {
+                $candidateBase = "https://github.com/$repo/releases/download/$candidateTag"
+                try {
+                    Invoke-WebRequest -UseBasicParsing -Uri "$candidateBase/SHA256SUMS" -OutFile $sums -TimeoutSec 60 -ErrorAction Stop
+                    $tag = $candidateTag
+                    $base = $candidateBase
+                    break
+                } catch {
+                    $statusCode = 0
+                    if ($_.Exception.Response -and $_.Exception.Response.StatusCode) { $statusCode = [int]$_.Exception.Response.StatusCode }
+                    if (-not $latest -and $statusCode -eq 404) { continue }
+                    throw
+                }
+            }
+            if (-not $base) { throw "No published release tag matched '$version'." }
+            $number = $tag -replace '^[vV]', ''
+            $package = "WowType-$number-windows-x64-setup.exe"
             $setup = Join-Path $temp $package
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums -TimeoutSec 60
             $pattern = '^([a-fA-F0-9]{64})\s+\*?' + [regex]::Escape($package) + '$'
             $matches = @(Get-Content -LiteralPath $sums | Where-Object { $_ -match $pattern })
             if ($matches.Count -ne 1) { throw "Missing or duplicate checksum for $package." }

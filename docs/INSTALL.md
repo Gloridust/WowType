@@ -60,8 +60,9 @@ Windows 入口不使用 `WOWTYPE_GITHUB_MIRROR` 或 `WOWTYPE_BASE_URL`。
 curl -fsSL https://raw.githubusercontent.com/Gloridust/WowType/main/install.sh | bash
 ```
 
-安装指定版本：`bash install.sh --version v0.3.8`。卸载：`bash install.sh --uninstall`；无人值守时需明确确认，
-运行 `bash install.sh --uninstall --yes`。卸载只移除 WowType 程序包；不会清除个人数据、其他输入法设置或共享软件包。
+安装指定版本：`bash install.sh --version v0.3.8`。卸载：`bash install.sh --uninstall`。
+Linux 的 `--yes` 只跳过安装器自己的确认，包管理器仍会展示完整卸载事务并要求最终确认；没有控制终端时，卸载会安全失败。
+卸载只移除 WowType 程序；不会清除个人数据、其他输入法设置或共享软件包。
 
 下载目标来自当前仓库，按系统和 CPU 架构选择 `.deb`、`.pkg.tar.zst` 或 `.rpm`，每个文件都校验 SHA256。
 缺少匹配包、校验记录重复、哈希不符或下载失败时，脚本在安装前停止。
@@ -179,7 +180,10 @@ GTK 和 Qt 前端显式安装各自的版本子包，适用于禁用弱依赖的
 
 #### openSUSE Tumbleweed
 
-一键安装脚本会自动做这一节和第 2、4 节（词库用 Release 里的词库包）；下面是手动构建的步骤。
+一键安装脚本会自动做这一节和第 2、4 节（词库用 Release 里的词库包），并把 CMake 安装清单保存到
+`/var/lib/wowtype/install_manifest.txt`，供 `bash install.sh --uninstall` 精确移除源码安装的文件。
+较早版本的一键源码安装没有保存清单，卸载入口会明确停止；请使用保留的构建目录中的 `build/install_manifest.txt` 手动处理。
+下面是手动构建的步骤。
 
 ```bash
 sudo zypper refresh
@@ -468,6 +472,7 @@ deb、Arch 和 Fedora 原生安装包可使用设置界面的更新页；它只�
 | Arch / Manjaro | `sudo pacman -R wowtype` |
 | Fedora | `sudo dnf remove wowtype` |
 | Fedora Atomic | `rpm-ostree uninstall wowtype`，然后重启 |
+| openSUSE 一键源码安装 | `bash install.sh --uninstall`（使用 `/var/lib/wowtype/install_manifest.txt`） |
 | NixOS / Home Manager | 从 `fcitx5.addons` 移除 WowType，再重建配置 |
 | 通用源码 | 在原仓库中检查 `build/install_manifest.txt` 后运行下方命令 |
 
