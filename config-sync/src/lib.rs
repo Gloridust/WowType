@@ -5,8 +5,8 @@
 //! opt-in at the application layer; [`BackupRepository`] works fully offline.
 
 use git2::{
-    Cred, Direction, FetchOptions, IndexEntry, IndexTime, PushOptions, RemoteCallbacks, Repository,
-    Signature,
+    Cred, Direction, FetchOptions, Index, IndexEntry, IndexTime, PushOptions, RemoteCallbacks,
+    Repository, Signature,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -587,6 +587,25 @@ impl Drop for HeadLock {
     }
 }
 
+struct IndexLock(PathBuf);
+
+impl IndexLock {
+    fn acquire(index_path: &Path) -> Result<Self> {
+        let path = index_path.with_file_name("index.lock");
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 struct SnapshotBackup(Option<tempfile::TempPath>);
 
 impl SnapshotBackup {
@@ -796,21 +815,27 @@ impl BackupRepository {
         document.validate()?;
         let bytes = serde_json::to_vec_pretty(&document)?;
         let snapshot_path = self.root.join(SNAPSHOT_PATH);
-        let previous_file = SnapshotBackup::capture(&self.root, &snapshot_path)?;
         let (head_target, local_head) = self.current_head()?;
         let mut head_lock = if head_target == "HEAD" {
             None
         } else {
             Some(HeadLock::acquire(&self.repo)?)
         };
+        // Keep detached HEAD locked for the entire local publication. The
+        // transaction is committed only after the file and index are ready.
+        let mut detached_head_transaction = if head_target == "HEAD" {
+            let mut transaction = self.repo.transaction()?;
+            transaction.lock_ref("HEAD")?;
+            Some(transaction)
+        } else {
+            None
+        };
         if !self.head_is(&head_target, local_head)? {
             return Err(SyncError::ConcurrentHeadChange);
         }
-        let previous_index_entry = self
-            .repo
-            .index()?
-            .get_path(Path::new(SNAPSHOT_PATH), 0)
-            .map(|entry| copy_index_entry(&entry));
+        // Capture rollback state only after the active branch is protected and
+        // verified, so the file and index snapshots belong to the same branch.
+        let previous_file = SnapshotBackup::capture(&self.root, &snapshot_path)?;
         let oid = self.snapshot_with_parent(document, message, local_head, None)?;
         let commit = self.repo.find_commit(oid)?;
         let blob_id = commit.tree()?.get_path(Path::new(SNAPSHOT_PATH))?.id();
@@ -822,17 +847,6 @@ impl BackupRepository {
             .persist(&snapshot_path)
             .map_err(|error| error.error)?;
 
-        let mut index = match self.repo.index() {
-            Ok(index) => index,
-            Err(error) => {
-                if let Err(rollback_error) = previous_file.restore(&snapshot_path) {
-                    return Err(SyncError::SnapshotRollback(format!(
-                        "index open error: {error}; working file rollback error: {rollback_error}"
-                    )));
-                }
-                return Err(error.into());
-            }
-        };
         let entry = IndexEntry {
             ctime: IndexTime::new(0, 0),
             mtime: IndexTime::new(0, 0),
@@ -847,17 +861,29 @@ impl BackupRepository {
             flags_extended: 0,
             path: SNAPSHOT_PATH.as_bytes().to_vec(),
         };
-        if let Err(error) = index.add(&entry).and_then(|()| index.write()) {
-            if let Err(rollback_error) = previous_file.restore(&snapshot_path) {
-                return Err(SyncError::SnapshotRollback(format!(
-                    "index write error: {error}; working file rollback error: {rollback_error}"
-                )));
+        let previous_index_entry = match self.update_snapshot_index(Some(&entry)) {
+            Ok(previous) => previous,
+            Err(error) => {
+                if let Err(rollback_error) = previous_file.restore(&snapshot_path) {
+                    return Err(SyncError::SnapshotRollback(format!(
+                        "index update error: {error}; working file rollback error: {rollback_error}"
+                    )));
+                }
+                return Err(error);
             }
-            return Err(error.into());
-        }
-        if let Err(error) =
+        };
+        let publish_result = if let Some(transaction) = detached_head_transaction.take() {
+            self.advance_detached_head_if_unchanged(local_head, oid, transaction)
+        } else {
             self.advance_head_if_unchanged(&head_target, local_head, oid, head_lock.as_mut())
-        {
+        };
+        if let Err(error) = publish_result {
+            // If another Git process switched branches after detached HEAD's
+            // transaction was released on failure, its checkout owns the work
+            // tree now. Never restore the old branch's file/index over it.
+            if !self.head_is(&head_target, local_head)? {
+                return Err(error);
+            }
             if let Err(rollback_error) =
                 self.rollback_snapshot(&snapshot_path, previous_file, previous_index_entry)
             {
@@ -870,6 +896,61 @@ impl BackupRepository {
         Ok(oid)
     }
 
+    fn update_snapshot_index(&self, entry: Option<&IndexEntry>) -> Result<Option<IndexEntry>> {
+        let index_path = self
+            .repo
+            .index()?
+            .path()
+            .ok_or_else(|| git2::Error::from_str("Git index has no on-disk path"))?
+            .to_path_buf();
+        let _lock = IndexLock::acquire(&index_path)?;
+        let parent = index_path
+            .parent()
+            .ok_or_else(|| git2::Error::from_str("Git index has no parent directory"))?;
+        let temporary_path = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+        if index_path.exists() {
+            fs::copy(&index_path, &temporary_path)?;
+        } else {
+            // Ask libgit2 to create a valid empty index for the repository's
+            // object format rather than hand-writing an index header.
+            let temporary_repository = tempfile::tempdir_in(parent)?;
+            let repository = Repository::init(temporary_repository.path())?;
+            repository.index()?.write()?;
+            fs::copy(repository.path().join("index"), &temporary_path)?;
+        }
+
+        let mut index = Index::open(&temporary_path)?;
+        let previous = index
+            .get_path(Path::new(SNAPSHOT_PATH), 0)
+            .map(|entry| copy_index_entry(&entry));
+        match entry {
+            Some(entry) => index.add(entry)?,
+            None if previous.is_some() => index.remove_path(Path::new(SNAPSHOT_PATH))?,
+            None => {}
+        }
+        index.write()?;
+        drop(index);
+        temporary_path
+            .persist(&index_path)
+            .map_err(|error| error.error)?;
+        self.repo.index()?.read(true)?;
+        Ok(previous)
+    }
+
+    fn advance_detached_head_if_unchanged(
+        &self,
+        expected: Option<git2::Oid>,
+        oid: git2::Oid,
+        mut transaction: git2::Transaction<'_>,
+    ) -> Result<()> {
+        if !self.head_is("HEAD", expected)? {
+            return Err(SyncError::ConcurrentHeadChange);
+        }
+        let signature = signature()?;
+        transaction.set_target("HEAD", oid, Some(&signature), "Synchronize WowType backup")?;
+        Ok(transaction.commit()?)
+    }
+
     fn rollback_snapshot(
         &self,
         path: &Path,
@@ -877,13 +958,7 @@ impl BackupRepository {
         previous_index_entry: Option<IndexEntry>,
     ) -> Result<()> {
         previous_file.restore(path)?;
-        let mut index = self.repo.index()?;
-        if let Some(entry) = previous_index_entry {
-            index.add(&entry)?;
-        } else if index.get_path(Path::new(SNAPSHOT_PATH), 0).is_some() {
-            index.remove_path(Path::new(SNAPSHOT_PATH))?;
-        }
-        index.write()?;
+        self.update_snapshot_index(previous_index_entry.as_ref())?;
         Ok(())
     }
 
@@ -1913,10 +1988,20 @@ mod tests {
         let snapshot_path = backup.root.join(SNAPSHOT_PATH);
         let previous = b"previous local snapshot";
         fs::write(&snapshot_path, previous).unwrap();
+        fs::write(backup.root.join("user-staged.txt"), "keep staged entry").unwrap();
+        let mut index = backup.repo.index().unwrap();
+        index.add_path(Path::new("user-staged.txt")).unwrap();
+        index.write().unwrap();
         fs::create_dir(backup.repo.path().join("index.lock")).unwrap();
 
         assert!(backup.snapshot(SyncDocument::empty(), "must fail").is_err());
         assert_eq!(fs::read(snapshot_path).unwrap(), previous);
+        assert!(backup
+            .repo
+            .index()
+            .unwrap()
+            .get_path(Path::new("user-staged.txt"), 0)
+            .is_some());
     }
 
     #[cfg(unix)]
@@ -1952,6 +2037,25 @@ mod tests {
             backup.snapshot(SyncDocument::empty(), "must wait for git"),
             Err(SyncError::ConcurrentHeadChange)
         ));
+    }
+
+    #[test]
+    fn detached_snapshot_respects_external_head_lock_before_touching_worktree() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let head = backup
+            .snapshot(SyncDocument::empty(), "initial snapshot")
+            .unwrap();
+        backup.repo.set_head_detached(head).unwrap();
+        let snapshot_path = backup.root.join(SNAPSHOT_PATH);
+        let previous_file = fs::read(&snapshot_path).unwrap();
+        let _external_git_lock = HeadLock::acquire(&backup.repo).unwrap();
+
+        assert!(backup
+            .snapshot(SyncDocument::empty(), "must wait for git")
+            .is_err());
+        assert_eq!(backup.repo.head().unwrap().target(), Some(head));
+        assert_eq!(fs::read(snapshot_path).unwrap(), previous_file);
     }
 
     #[test]

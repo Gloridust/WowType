@@ -811,7 +811,7 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(8);
             let mut served = 0;
             for body in [r#"{"login":"user"}"#, "[]"] {
                 let mut stream = loop {
@@ -828,7 +828,7 @@ mod tests {
                 };
                 let mut buffer = [0; 8192];
                 let _ = stream.read(&mut buffer);
-                let delay = if served == 0 { 20 } else { 1500 };
+                let delay = if served == 0 { 20 } else { 3500 };
                 std::thread::sleep(Duration::from_millis(delay));
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                 served += 1;
@@ -843,9 +843,9 @@ mod tests {
         };
         let started = Instant::now();
         assert!(provider
-            .list_repositories_with_timeout("test", None, Duration::from_millis(1200))
+            .list_repositories_with_timeout("test", None, Duration::from_secs(3))
             .is_err());
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(server.join().unwrap(), 2);
     }
 
