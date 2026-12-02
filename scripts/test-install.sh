@@ -13,6 +13,7 @@ set -euo pipefail
 name=${0##*/}
 case "$name" in
   sudo)
+    if [[ -n "${FIXTURE_SUDO_LOG:-}" ]]; then printf '%s\n' "$*" >> "$FIXTURE_SUDO_LOG"; fi
     case "${1:-}" in
       test)
         [[ -n "${FIXTURE_ROOT_EXISTS_PATH:-}" && "${3:-}" == "$FIXTURE_ROOT_EXISTS_PATH" ]] && exit 0
@@ -107,6 +108,24 @@ case "$name" in
     fi
     [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]]
     ;;
+  stat)
+    path=${@: -1}
+    if [[ "${FIXTURE_STAT_SUDO_ERROR:-}" == 1 && "$path" == "${FIXTURE_ROOT_EXISTS_PATH:-}" ]]; then
+      echo 'sudo: a password is required' >&2; exit 1
+    fi
+    if [[ -n "${FIXTURE_ROOT_EXISTS_PATH:-}" && "$path" == "$FIXTURE_ROOT_EXISTS_PATH" ]] ||
+      [[ " ${FIXTURE_ROOT_EXISTS_PATHS:-} " == *" $path "* ]]; then exit 0; fi
+    if [[ -n "${FIXTURE_STAT_MISSING_PATH:-}" && "$path" == "$FIXTURE_STAT_MISSING_PATH" ]]; then
+      echo "stat: cannot stat '$path': No such file or directory" >&2; exit 1
+    fi
+    exec /usr/bin/stat "$@"
+    ;;
+  rm|rmdir)
+    printf '%s' "$name" >> "$FIXTURE_LOG"
+    printf ' %q' "$@" >> "$FIXTURE_LOG"
+    printf '\n' >> "$FIXTURE_LOG"
+    exec "/usr/bin/$name" "$@"
+    ;;
   pacman)
     if [[ "${1:-}" == -Qq ]]; then [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]]; else
       printf '%s' "$name" >> "$FIXTURE_LOG"
@@ -156,7 +175,7 @@ case "$name" in
 esac
 MOCK
 chmod +x "$work/bin/mock"
-for name in sudo curl apt-get pacman dnf zypper cargo cmake pgrep shasum im-config wowtype-config installer gnome-extensions apt-cache gsettings dpkg-query rpm; do
+for name in sudo curl apt-get pacman dnf zypper cargo cmake pgrep shasum im-config wowtype-config installer gnome-extensions apt-cache gsettings dpkg-query rpm stat rm rmdir; do
   ln -s mock "$work/bin/$name"
 done
 
@@ -311,6 +330,7 @@ printf '%s\n' "$missing_source_path" "$unowned_source_path" "$rpm_source_path" >
   export PATH="$work/bin:$PATH" FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work"
   export FIXTURE_ROOT_EXISTS_PATHS="$unowned_source_path $rpm_source_path"
   export FIXTURE_STAT_MISSING_PATH="$missing_source_path"
+  export FIXTURE_SUDO_LOG="$work/source-uninstall-sudo.log"
   export FIXTURE_RPM_UNOWNED_PATH="$unowned_source_path" FIXTURE_RPM_OWNED_PATH="$rpm_source_path"
   export FIXTURE_RPM_QUERY_LOG="$work/rpm-queries"
   source "$root/install.sh"
@@ -322,6 +342,8 @@ if grep -Fq "rm -f -- $missing_source_path" "$work/commands"; then fail 'retry a
 if grep -Fq "rm -f -- $rpm_source_path" "$work/commands"; then fail 'retry attempted to delete an RPM-owned file'; fi
 grep -Fxq "$rpm_source_path" "$work/rpm-queries" || fail 'retry did not check RPM ownership for the fixture package path'
 pass 'openSUSE source uninstall retry skips missing paths and preserves RPM-owned files'
+[[ $(wc -l < "$work/source-uninstall-sudo.log") -eq 1 ]] || fail 'source uninstall did not use one sudo transaction'
+pass 'openSUSE source uninstall checks and removes the manifest in one sudo transaction'
 
 unreadable_path=/usr/local/share/wowtype/inaccessible-file
 printf '%s\n' "$unreadable_path" > "$work/inaccessible-uninstall-manifest"

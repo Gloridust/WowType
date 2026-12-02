@@ -239,41 +239,76 @@ macos_install() { # <只打印计划：0 / 1>
   fi
 }
 
-manifest_path_exists() {
-  # 用提权后的 stat 检查。只有明确的 ENOENT 才能跳过；sudo、权限或文件系统错误都必须保留清单。
-  local output
-  if output=$("${SUDO[@]}" env LC_ALL=C stat -- "$1" 2>&1); then
-    return 0
-  fi
-  [[ "$output" == *"No such file or directory"* ]] && return 1
-  die "无法确认源码安装文件是否存在，已停止且保留卸载清单：${1}（${output}）"
-}
-
 uninstall_source_install() {
-  local manifest="${1:-/var/lib/wowtype/install_manifest.txt}" path owner_output
+  local manifest="${1:-/var/lib/wowtype/install_manifest.txt}"
   [[ -s "$manifest" ]] || die "openSUSE 源码安装清单不存在：${manifest}；无法安全判断哪些文件属于 WowType，请按 https://github.com/$REPO/blob/main/docs/INSTALL.md 手动处理。"
-  while IFS= read -r path || [[ -n "$path" ]]; do
-    [[ "$path" == /usr/* && "$path" != *'/../'* && "$path" != */.. && "$path" != *'/./'* ]] ||
-      die "源码安装清单包含不安全路径，已停止且未删除文件：$path"
-    manifest_path_exists "$path" || continue
-    if owner_output=$(LC_ALL=C rpm -qf --qf '%{NAME}\n' -- "$path" 2>&1); then
-      warn "保留由 RPM 软件包 ${owner_output//$'\n'/、} 管理的文件：$path"
-    elif [[ "$owner_output" != *'is not owned by any package'* ]]; then
-      die "无法确认 RPM 软件包对该文件的所有权，已停止且未删除文件：$path"
-    fi
-  done < "$manifest"
   say "卸载清单：$manifest"
-  while IFS= read -r path || [[ -n "$path" ]]; do
-    manifest_path_exists "$path" || continue
-    if owner_output=$(LC_ALL=C rpm -qf --qf '%{NAME}\n' -- "$path" 2>&1); then
-      continue
-    elif [[ "$owner_output" != *'is not owned by any package'* ]]; then
-      die "无法确认 RPM 软件包对该文件的所有权，已停止删除后续文件：$path"
-    fi
-    "${SUDO[@]}" rm -f -- "$path"
-  done < "$manifest"
-  "${SUDO[@]}" rm -f -- "$manifest"
-  "${SUDO[@]}" rmdir -- /var/lib/wowtype 2>/dev/null || true
+  # 在单次提权进程中检查整个清单并执行删除，避免 sudoers 禁用凭据缓存时
+  # 每个路径都重新询问密码。先完成全量预检；归属查询或权限检查失败时不删文件。
+  if "${SUDO[@]}" bash -s -- "$manifest" <<'WOWTYPE_UNINSTALL'
+set -euo pipefail
+manifest=$1
+declare -a removable=()
+while IFS= read -r path || [[ -n "$path" ]]; do
+  [[ "$path" == /usr/* && "$path" != *'/../'* && "$path" != */.. && "$path" != *'/./'* ]] || {
+    printf '源码安装清单包含不安全路径，已停止且未删除文件：%s\n' "$path" >&2
+    exit 1
+  }
+  if output=$(LC_ALL=C stat --format= -- "$path" 2>&1); then
+    :
+  elif [[ "$output" == *'No such file or directory'* ]] && [[ ! -L "$path" ]]; then
+    continue
+  elif [[ -L "$path" ]]; then
+    :
+  else
+    printf '无法确认源码安装文件是否存在，已停止且保留卸载清单：%s（%s）\n' "$path" "$output" >&2
+    exit 1
+  fi
+  if owner_output=$(LC_ALL=C rpm -qf --qf '%{NAME}\n' -- "$path" 2>&1); then
+    printf '保留由 RPM 软件包 %s 管理的文件：%s\n' "${owner_output//$'\n'/、}" "$path" >&2
+  elif [[ "$owner_output" == *'is not owned by any package'* ]]; then
+    removable+=("$path")
+  else
+    printf '无法确认 RPM 软件包对该文件的所有权，已停止且保留卸载清单：%s（%s）\n' "$path" "$owner_output" >&2
+    exit 1
+  fi
+done < "$manifest"
+
+# 在实际删除前再查一次状态和 RPM 归属；错误仍会保留清单以便恢复。
+for path in "${removable[@]}"; do
+  if output=$(LC_ALL=C stat --format= -- "$path" 2>&1); then
+    :
+  elif [[ "$output" == *'No such file or directory'* ]] && [[ ! -L "$path" ]]; then
+    continue
+  elif [[ -L "$path" ]]; then
+    :
+  else
+    printf '无法确认源码安装文件是否存在，已停止且保留卸载清单：%s（%s）\n' "$path" "$output" >&2
+    exit 1
+  fi
+  if owner_output=$(LC_ALL=C rpm -qf --qf '%{NAME}\n' -- "$path" 2>&1); then
+    printf '文件现在由 RPM 软件包管理，予以保留：%s\n' "$path" >&2
+  elif [[ "$owner_output" == *'is not owned by any package'* ]]; then
+    rm -f -- "$path" || {
+      printf '删除源码安装文件失败，已停止且保留卸载清单：%s\n' "$path" >&2
+      exit 1
+    }
+  else
+    printf '无法确认 RPM 软件包对该文件的所有权，已停止删除后续文件：%s（%s）\n' "$path" "$owner_output" >&2
+    exit 1
+  fi
+done
+rm -f -- "$manifest" || {
+  printf '无法删除源码安装清单，后续可安全重试：%s\n' "$manifest" >&2
+  exit 1
+}
+rmdir -- /var/lib/wowtype 2>/dev/null || true
+WOWTYPE_UNINSTALL
+  then
+    :
+  else
+    die "源码安装卸载未能完成；清单已保留，请检查上方错误后重试。"
+  fi
   say "WowType 源码安装文件已卸载；个人设置、词库和其他输入法配置均予保留。"
 }
 
