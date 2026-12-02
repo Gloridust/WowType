@@ -94,11 +94,11 @@ def step(name, action):
 
 def new_windows(window, action):
     """做 action，返回它新打开的顶层窗口（替身对话框、文件对话框）。"""
-    before = {id(w) for w in Gtk.Window.list_toplevels()}
+    before = set(Gtk.Window.list_toplevels())
     action()
     pump(0.5)
     return [w for w in Gtk.Window.list_toplevels()
-            if id(w) not in before and w is not window and w.get_visible()]
+            if w not in before and w is not window and w.get_visible()]
 
 
 def visible_adw_dialog(window):
