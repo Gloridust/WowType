@@ -7408,7 +7408,8 @@ class SettingsWindow(Adw.ApplicationWindow):
                     if latest is None:
                         restored(False)
                         return
-                    conflict = any(latest[key] not in (THEME_VALUES[key], original[key]) for key in THEME_VALUES)
+                    conflict = bool(backup["conflicts"]) or any(
+                        latest[key] not in (THEME_VALUES[key], original[key]) for key in THEME_VALUES)
                     changed = {key: original[key] for key in THEME_VALUES
                                if key not in backup["conflicts"]
                                if latest[key] == THEME_VALUES[key] and latest[key] != original[key]}
@@ -7430,8 +7431,9 @@ class SettingsWindow(Adw.ApplicationWindow):
                             if confirmed_latest is None:
                                 retryable_read_failure("最终复核 Fcitx 主题失败，未发送恢复写入；可重试")
                                 return
-                            conflict = any(confirmed_latest[key] not in (THEME_VALUES[key], original[key])
-                                           for key in THEME_VALUES)
+                            conflict = bool(backup["conflicts"]) or any(
+                                confirmed_latest[key] not in (THEME_VALUES[key], original[key])
+                                for key in THEME_VALUES)
                             newly_pending = [key for key in THEME_VALUES if key not in backup["conflicts"]
                                              and key not in changed
                                              and confirmed_latest[key] == THEME_VALUES[key]

@@ -266,6 +266,7 @@ class ThemeTests(unittest.TestCase):
         self.assertTrue(hasattr(self.win, "confirmed"))
         self.win.confirmed()
         self.assertEqual(self.win.fcitx.config, {**self.original, "Theme": "wowtype"})
+        self.assertIn("已保留当前 Fcitx 主题", self.win.messages[-1])
         self.assertFalse(os.path.exists(env["THEME_BACKUP"]))
 
     def test_pending_write_excludes_another_window(self):
