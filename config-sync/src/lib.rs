@@ -835,7 +835,12 @@ impl BackupRepository {
         let tree = commit.tree()?;
         self.repo.checkout_tree(
             tree.as_object(),
-            Some(git2::build::CheckoutBuilder::new().force()),
+            Some(
+                git2::build::CheckoutBuilder::new()
+                    .force()
+                    .disable_pathspec_match(true)
+                    .path(SNAPSHOT_PATH),
+            ),
         )?;
         Ok(Some(oid))
     }
