@@ -19,16 +19,9 @@ impl NetworkPolicy {
     pub fn current() -> Self {
         #[cfg(target_os = "linux")]
         {
-            let primary = std::fs::read_to_string("/etc/os-release").ok();
-            let fallback = if primary.is_none() {
-                std::fs::read_to_string("/usr/lib/os-release").ok()
-            } else {
-                None
-            };
-            Self::from_os_release_contents(
-                primary.as_deref(),
-                fallback.as_deref(),
-                primary.is_none() && has_recognized_vendor_marker(),
+            Self::from_os_release_reader(
+                |path| std::fs::read_to_string(path).ok(),
+                has_recognized_vendor_marker,
             )
         }
         #[cfg(not(target_os = "linux"))]
@@ -73,6 +66,23 @@ impl NetworkPolicy {
             // crate with an explicit trusted target policy in the future.
             Self::Allowed
         }
+    }
+
+    fn from_os_release_reader(
+        mut read: impl FnMut(&str) -> Option<String>,
+        has_marker: impl FnOnce() -> bool,
+    ) -> Self {
+        let primary = read("/etc/os-release");
+        let fallback = if primary.is_none() {
+            read("/usr/lib/os-release")
+        } else {
+            None
+        };
+        Self::from_os_release_contents(
+            primary.as_deref(),
+            fallback.as_deref(),
+            primary.is_none() && fallback.is_none() && has_marker(),
+        )
     }
 }
 
@@ -213,6 +223,20 @@ mod tests {
             ),
             NetworkPolicy::Allowed
         );
+    }
+
+    #[test]
+    fn production_reader_checks_usr_lib_after_missing_etc_release() {
+        let mut paths = Vec::new();
+        let policy = NetworkPolicy::from_os_release_reader(
+            |path| {
+                paths.push(path.to_owned());
+                (path == "/usr/lib/os-release").then(|| "ID=uos\n".to_owned())
+            },
+            || panic!("vendor marker must not override a readable os-release"),
+        );
+        assert_eq!(policy, NetworkPolicy::OfflineRequired);
+        assert_eq!(paths, ["/etc/os-release", "/usr/lib/os-release"]);
     }
 
     #[test]

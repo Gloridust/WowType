@@ -446,6 +446,17 @@ def run(app):
     def clipboard_sync():
         # 跨设备复制粘贴：设置界面这台和命令行起的两台「设备」真配一次对（都在本机，直接连，不靠广播）
         import subprocess
+
+        # 本地凭据文件的保存权限和清理不依赖联网；离线发行版也应覆盖这部分。
+        win.sync_token_row.set_text("relay-token")
+        pump(0.8)
+        key_file = ns["SYNC_RELAY_KEY_FILE"]
+        check(open(key_file).read() == "relay-token\n" and os.stat(key_file).st_mode & 0o777 == 0o600,
+              "访问口令没存成只有自己能读的文件")
+        win.sync_token_row.set_text("")
+        pump(0.8)
+        check(not os.path.exists(key_file), "口令清空以后文件应该删掉")
+
         if os.environ.get("WOWTYPE_HARNESS_SKIP_SYNC") == "1":
             print("skip 跨设备复制粘贴（当前平台按产品策略强制离线）")
             return
@@ -514,12 +525,7 @@ def run(app):
         keys = {json.load(open(path, encoding="utf-8"))["group_key"] for path in (state_file, other, third)}
         check(len(keys) == 1 and None not in keys, "三台设备的组密钥不一样")
 
-        # 3. 中转服务的访问口令单独存 0600 的文件；地址不对时测试说得出原因（不联网）
-        win.sync_token_row.set_text("relay-token")
-        pump(0.8)
-        key_file = ns["SYNC_RELAY_KEY_FILE"]
-        check(open(key_file).read() == "relay-token\n" and os.stat(key_file).st_mode & 0o777 == 0o600,
-              "访问口令没存成只有自己能读的文件")
+        # 3. 地址不对时测试说得出原因（不联网）
         win.on_sync_ping(None)
         check(not win.sync_busy, "没填地址不该去测")
         win.sync_relay_row.set_text("http://relay.example.com")
@@ -530,7 +536,6 @@ def run(app):
         win.sync_relay_row.set_text("")
         win.sync_token_row.set_text("")
         pump(0.8)
-        check(not os.path.exists(key_file), "口令清空以后文件应该删掉")
 
         # 4. 取消配对：只动这台
         for w in new_windows(win, lambda: win.on_sync_unpair(None)):

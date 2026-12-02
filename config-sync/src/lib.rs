@@ -2007,12 +2007,32 @@ mod tests {
     fn checkout_does_not_write_published_snapshot_after_head_changes() {
         let dir = TestDir::new();
         let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let mut published_doc = SyncDocument::empty();
+        published_doc.settings.insert(
+            "theme".into(),
+            VersionedSetting {
+                value: "light".into(),
+                changed_at_ms: 1,
+                device_id: "published".into(),
+                deleted: false,
+            },
+        );
         let published = backup
-            .snapshot(SyncDocument::empty(), "published snapshot")
+            .snapshot(published_doc, "published snapshot")
             .unwrap();
         let target = backup.current_head().unwrap().0;
+        let mut concurrent_doc = SyncDocument::empty();
+        concurrent_doc.settings.insert(
+            "theme".into(),
+            VersionedSetting {
+                value: "dark".into(),
+                changed_at_ms: 2,
+                device_id: "concurrent".into(),
+                deleted: false,
+            },
+        );
         let changed = backup
-            .snapshot(SyncDocument::empty(), "concurrent snapshot")
+            .snapshot(concurrent_doc, "concurrent snapshot")
             .unwrap();
         let path = backup.root.join(SNAPSHOT_PATH);
         let concurrent_worktree = fs::read(&path).unwrap();
