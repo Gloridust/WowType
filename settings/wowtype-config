@@ -7257,9 +7257,13 @@ class SettingsWindow(Adw.ApplicationWindow):
             return
 
         def finish(message):
-            lock.close()
-            self.toast(message)
-            self.refresh_theme()
+            def complete():
+                if not lock.closed:
+                    lock.close()
+                self.toast(message)
+                self.refresh_theme()
+                return GLib.SOURCE_REMOVE
+            GLib.idle_add(complete)
 
         def guarded(callback):
             def run(*args):
@@ -7340,6 +7344,17 @@ class SettingsWindow(Adw.ApplicationWindow):
                 finish("Fcitx 恢复结果未知，请手动检查主题；备份已保留")
                 return
             def restored(ok):
+                if not ok:
+                    finish("恢复主题失败或结果未知；请手动检查主题，备份已保留")
+                    return
+                def record_and_restore_gnome():
+                    restored_sync(True)
+                def restore_done(error):
+                    if error:
+                        log(f"恢复主题或 GNOME 扩展失败：{error!r}")
+                        finish("主题恢复未完整完成；请检查 Fcitx、GNOME 扩展和备份后重试")
+                run_theme_backup_io(record_and_restore_gnome, restore_done)
+            def restored_sync(ok):
                 if not ok:
                     finish("恢复主题失败或结果未知；请手动检查主题，备份已保留")
                     return
@@ -7434,7 +7449,6 @@ class SettingsWindow(Adw.ApplicationWindow):
                     if changed:
                         previous_phase = backup["classicui_write"]
                         backup["classicui_write"] = "restoring"
-                        write_theme_backup(backup)
                         def retryable_read_failure(message):
                             backup["classicui_write"] = previous_phase
                             def rollback_saved(error):
@@ -7469,7 +7483,12 @@ class SettingsWindow(Adw.ApplicationWindow):
                                 self.fcitx.set_config(CLASSICUI_URI, safe_to_restore, guarded(restored))
                             else:
                                 restored(True)
-                        self.fcitx.get_config(CLASSICUI_URI, guarded(got_rechecked))
+                        def phase_saved(error):
+                            if error:
+                                finish("无法保存 Fcitx 恢复进度；请手动检查主题，备份已保留")
+                                return
+                            self.fcitx.get_config(CLASSICUI_URI, guarded(got_rechecked))
+                        run_theme_backup_io(lambda: write_theme_backup(backup), phase_saved)
                     else:
                         restored(True)
                 self.fcitx.get_config(CLASSICUI_URI, guarded(got_latest))

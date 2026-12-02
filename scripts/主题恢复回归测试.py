@@ -27,6 +27,7 @@ class Threading:
 
 
 class GLib:
+    SOURCE_REMOVE = 0
     @staticmethod
     def idle_add(callback, *args):
         return callback(*args)
@@ -61,6 +62,8 @@ class FakeFcitx:
         done(self.config)
 
     def set_config(self, uri, values, done):
+        if not os.path.exists(env["THEME_BACKUP"]):
+            raise AssertionError("Fcitx 写入前必须先持久化主题备份")
         self.calls.append(values.copy())
         if self.ok:
             self.config.update(values)
