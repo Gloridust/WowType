@@ -7258,12 +7258,27 @@ class SettingsWindow(Adw.ApplicationWindow):
 
         def finish(message):
             def complete():
+                nonlocal application_held
                 if not lock.closed:
                     lock.close()
-                self.toast(message)
-                self.refresh_theme()
+                try:
+                    self.toast(message)
+                    self.refresh_theme()
+                finally:
+                    release_application()
                 return GLib.SOURCE_REMOVE
             GLib.idle_add(complete)
+
+        application = self.get_application()
+        application_held = application is not None
+        if application_held:
+            application.hold()
+
+        def release_application():
+            nonlocal application_held
+            if application_held:
+                application_held = False
+                application.release()
 
         def guarded(callback):
             def run(*args):
@@ -7424,6 +7439,7 @@ class SettingsWindow(Adw.ApplicationWindow):
                 restored(True)
                 return
             if conflict and confirmed is None:
+                release_application()
                 lock.close()
                 self.confirm("保留更改的主题选项？", "Fcitx 主题已在别处修改。将保留你改过的选项，恢复其他选项并尝试恢复 GNOME 扩展。",
                              "保留更改", lambda: self.change_classicui_theme(False, (backup, current)))
@@ -7493,6 +7509,7 @@ class SettingsWindow(Adw.ApplicationWindow):
                         restored(True)
                 self.fcitx.get_config(CLASSICUI_URI, guarded(got_latest))
             if backup["classicui_write"] == "pending" and confirmed is None:
+                release_application()
                 lock.close()
                 self.confirm("恢复原主题？", "此前启用主题的结果未知。将恢复当前仍与 WowType 主题相同的选项。",
                              "恢复", lambda: self.change_classicui_theme(False, (backup, current)))

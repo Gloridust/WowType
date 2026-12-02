@@ -76,12 +76,25 @@ class Window:
     def __init__(self, config):
         self.fcitx = FakeFcitx(config)
         self.messages = []
+        self.application = FakeApplication()
+    def get_application(self):
+        return self.application
     def toast(self, message):
         self.messages.append(message)
     def refresh_theme(self):
         pass
     def confirm(self, heading, body, label, callback):
         self.confirmed = callback
+
+
+class FakeApplication:
+    def __init__(self):
+        self.holds = 0
+        self.releases = 0
+    def hold(self):
+        self.holds += 1
+    def release(self):
+        self.releases += 1
 
 
 class Shell:
@@ -333,6 +346,8 @@ class ThemeTests(unittest.TestCase):
                 self.pending = (values, done)
         self.win.fcitx = DeferredFcitx(self.original)
         self.win.change(True)
+        self.assertEqual(self.win.application.holds, 1)
+        self.assertEqual(self.win.application.releases, 0)
         other = Window(self.original)
         other.change(False)
         self.assertIn("正在进行", other.messages[-1])
@@ -340,6 +355,7 @@ class ThemeTests(unittest.TestCase):
         values, done = self.win.fcitx.pending
         self.win.fcitx.config.update(values)
         done(True)
+        self.assertEqual(self.win.application.releases, 1)
         other.fcitx.config = self.win.fcitx.config.copy()
         other.change(False)
         self.assertEqual(other.fcitx.config, self.original)
