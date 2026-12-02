@@ -159,6 +159,11 @@ def run(app):
              lambda: native_dialog(lambda: win.stats_clear(None), "清除打字统计"))
 
         def cancel_reset():
+            default_page_size = str(ns["DEFAULTS"]["PageSize"])
+            sentinel_page_size = 8 if default_page_size != "8" else 7
+            win.page_row.set_value(sentinel_page_size)
+            check(win.values["PageSize"] == str(sentinel_page_size),
+                  "恢复默认测试未能设置非默认值")
             old_values = dict(win.values)
             native_dialog(win.on_reset, "恢复默认设置")
             check(win.values == old_values, "取消原生确认框后设置发生变化")
