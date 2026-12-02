@@ -12,6 +12,7 @@
   "update.openFailed": "无法打开更新页：",
   "update.saveFailed": "请先重试保存失败的设置。",
   "status.discardFailed": "有设置保存失败，关闭窗口会放弃这些更改。仍要关闭吗？",
+  "confirm.closeAfterImportError": "等待关闭时词库导入未能完成。仍要关闭设置窗口吗？",
   "switch.autoSpace": "中英文之间自动加空格",
   "help.autoSpace": "例如第5章变为第 5 章。需要应用提供光标周围的文字；终端和敏感输入框中可能不起作用。",
   "switch.autoSpaceLetters": "汉字和英文字母之间",

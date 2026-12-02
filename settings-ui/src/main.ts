@@ -39,6 +39,7 @@ let currentPage: SettingsPage = "candidates";
 let customWords: CustomWord[] = [];
 let wordImportMessage = "";
 let wordImportVersion = 0;
+let wordImportFailureVersion = 0;
 let statsReport: StatsReport = { enabled: false, days: [], totalChars: 0, activeMs: 0 };
 let previewPinyin = "nihao";
 let searchQuery = "";
@@ -715,6 +716,7 @@ function status(value: string) {
 function wordImportStatus(value: string, version: number) {
   if (version !== wordImportVersion) return;
   wordImportMessage = value;
+  if (value) wordImportFailureVersion += 1;
   const node = root.querySelector<HTMLElement>("#word-import-status");
   if (node) node.textContent = value;
 }
@@ -1035,9 +1037,15 @@ function installCloseGuard() {
     event.preventDefault();
     if (closeGuardBusy) return;
     closeGuardBusy = true;
+    const importFailuresAtClose = wordImportFailureVersion;
     const drain = async () => {
       while (pending.size || wordImportsInFlight > 0) {
         await Promise.all([...writeQueues.values(), wordWriteQueue, wordImportQueue]);
+      }
+      if (wordImportFailureVersion > importFailuresAtClose && wordImportMessage &&
+          !(await confirmAction(t("confirm.closeAfterImportError")))) {
+        closeGuardBusy = false;
+        return;
       }
       if (saveFailures.size && !(await confirmAction(t("status.discardFailed")))) {
         closeGuardBusy = false;
