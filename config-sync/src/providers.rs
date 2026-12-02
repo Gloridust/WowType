@@ -460,9 +460,13 @@ impl ApiProvider {
                 Some(owner) => format!("/orgs/{owner}/repos?per_page=100"),
                 None => "/user/repos?per_page=100".into(),
             },
-            ProviderKind::Gitlab => {
-                "/projects?membership=true&visibility=private&per_page=100".into()
-            }
+            ProviderKind::Gitlab => match self.namespace(namespace) {
+                Some(group) => {
+                    let group_id = self.gitlab_namespace_id(&client, &token, &group)?;
+                    format!("/groups/{group_id}/projects?visibility=private&per_page=100&include_subgroups=true")
+                }
+                None => "/projects?membership=true&visibility=private&per_page=100".into(),
+            },
             ProviderKind::Gitea | ProviderKind::Forgejo => match self.namespace(namespace) {
                 Some(owner) => format!("/orgs/{owner}/repos?limit=100"),
                 None => "/user/repos?limit=100".into(),
@@ -762,6 +766,31 @@ mod tests {
         };
         assert!(provider.list_repositories("test", None).is_err());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn gitlab_group_listing_uses_selected_namespace() {
+        let (base, server) = serve_pages(vec![
+            r#"{"id":77}"#,
+            r#"[{"name":"team/subgroup/private","clone_url":"https://example.test/private","visibility":"private"}]"#,
+            "[]",
+        ]);
+        let provider = ApiProvider {
+            kind: ProviderKind::Gitlab,
+            api_base: base,
+            workspace: None,
+            credentials: Arc::new(TestCredentials),
+        };
+        let repos = provider
+            .list_repositories("test", Some("team/subgroup"))
+            .unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].name, "team/subgroup/private");
+        let requests = server.join().unwrap();
+        assert!(requests[0].contains("/groups/team%2Fsubgroup"));
+        assert!(requests[1].contains("/groups/77/projects?visibility=private"));
+        assert!(requests[1].contains("include_subgroups=true"));
+        assert!(requests[2].contains("page=2"));
     }
 
     #[test]

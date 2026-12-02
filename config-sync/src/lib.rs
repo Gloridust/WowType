@@ -106,6 +106,8 @@ pub struct VersionedSetting {
     pub value: Value,
     pub changed_at_ms: u64,
     pub device_id: String,
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -181,6 +183,14 @@ impl SyncDocument {
         Ok(merged)
     }
 
+    pub fn active_settings(&self) -> BTreeMap<String, Value> {
+        self.settings
+            .iter()
+            .filter(|(_, setting)| !setting.deleted)
+            .map(|(key, setting)| (key.clone(), setting.value.clone()))
+            .collect()
+    }
+
     /// Compare the current local settings and dictionary with the last synced
     /// document. Only changed fields receive a new revision, and removed words
     /// become tombstones so another device cannot silently resurrect them.
@@ -193,21 +203,38 @@ impl SyncDocument {
     ) -> Result<Self> {
         self.validate()?;
         let mut next = self.clone();
+        let local_setting_keys = settings
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
         for (key, value) in settings {
             let changed = next
                 .settings
                 .get(&key)
-                .map(|current| current.value != value)
+                .map(|current| current.deleted || current.value != value)
                 .unwrap_or(true);
             if changed {
+                let revision = next_local_revision(
+                    next.settings.get(&key).map(|current| current.changed_at_ms),
+                    changed_at_ms,
+                )?;
                 next.settings.insert(
                     key,
                     VersionedSetting {
                         value,
-                        changed_at_ms,
+                        changed_at_ms: revision,
                         device_id: device_id.to_owned(),
+                        deleted: false,
                     },
                 );
+            }
+        }
+        for (key, current) in &mut next.settings {
+            if !local_setting_keys.contains(key) && !current.deleted {
+                current.deleted = true;
+                current.changed_at_ms =
+                    next_local_revision(Some(current.changed_at_ms), changed_at_ms)?;
+                current.device_id = device_id.to_owned();
             }
         }
         let mut local_ids = std::collections::BTreeSet::new();
@@ -225,6 +252,10 @@ impl SyncDocument {
                 })
                 .unwrap_or(true);
             if changed {
+                let revision = next_local_revision(
+                    next.words.get(&id).map(|current| current.changed_at_ms),
+                    changed_at_ms,
+                )?;
                 next.words.insert(
                     id,
                     WordRecord {
@@ -232,7 +263,7 @@ impl SyncDocument {
                         word: word.word.clone(),
                         frequency: word.frequency,
                         deleted: false,
-                        changed_at_ms,
+                        changed_at_ms: revision,
                         device_id: device_id.to_owned(),
                     },
                 );
@@ -242,11 +273,23 @@ impl SyncDocument {
             if !existing.deleted && !local_ids.contains(id) {
                 existing.deleted = true;
                 existing.frequency = 0;
-                existing.changed_at_ms = changed_at_ms;
+                existing.changed_at_ms =
+                    next_local_revision(Some(existing.changed_at_ms), changed_at_ms)?;
                 existing.device_id = device_id.to_owned();
             }
         }
         Ok(next)
+    }
+}
+
+fn next_local_revision(previous: Option<u64>, requested: u64) -> Result<u64> {
+    match previous {
+        Some(previous) => Ok(requested.max(
+            previous
+                .checked_add(1)
+                .ok_or_else(|| SyncError::UnrelatedHistory("sync revision exhausted".into()))?,
+        )),
+        None => Ok(requested),
     }
 }
 
@@ -271,10 +314,11 @@ impl SyncDocument {
     }
 }
 
-fn setting_order(value: &VersionedSetting) -> (u64, &str, String) {
+fn setting_order(value: &VersionedSetting) -> (u64, &str, bool, String) {
     (
         value.changed_at_ms,
         value.device_id.as_str(),
+        value.deleted,
         serde_json::to_string(&value.value).unwrap_or_default(),
     )
 }
@@ -691,6 +735,7 @@ impl BackupRepository {
         let settings = restored
             .settings
             .into_iter()
+            .filter(|(_, entry)| !entry.deleted)
             .map(|(key, entry)| (key, entry.value))
             .collect();
         let next = current.reconcile_local(settings, &words, &self.device_id, revision)?;
@@ -1229,6 +1274,7 @@ mod tests {
                 value: "old".into(),
                 changed_at_ms: 10,
                 device_id: "old".into(),
+                deleted: false,
             },
         );
         let old_id = backup.snapshot(old, "old").unwrap();
@@ -1239,6 +1285,7 @@ mod tests {
                 value: "new".into(),
                 changed_at_ms: 100,
                 device_id: "remote".into(),
+                deleted: false,
             },
         );
         let word = LocalWord {
@@ -1246,8 +1293,18 @@ mod tests {
             word: "你".into(),
             frequency: 1,
         };
+        current.settings.insert(
+            "added-after-backup".into(),
+            VersionedSetting {
+                value: true.into(),
+                changed_at_ms: 100,
+                device_id: "remote".into(),
+                deleted: false,
+            },
+        );
+        let current_settings = current.active_settings();
         current = current
-            .reconcile_local(BTreeMap::new(), &[word.clone()], "remote", 100)
+            .reconcile_local(current_settings, &[word.clone()], "remote", 100)
             .unwrap();
         backup
             .restore(&old_id.to_string(), current.clone())
@@ -1256,7 +1313,63 @@ mod tests {
         let merged = restored.merge(&current).unwrap();
         assert_eq!(merged.settings["theme"].value, "old");
         assert!(merged.settings["theme"].changed_at_ms > 100);
+        assert!(merged.settings["added-after-backup"].deleted);
+        assert!(!restored
+            .active_settings()
+            .contains_key("added-after-backup"));
         assert!(merged.words[&WordRecord::stable_id(&word.code, &word.word)].deleted);
+    }
+
+    #[test]
+    fn local_revisions_advance_past_imported_records() {
+        let mut document = SyncDocument::empty();
+        document.settings.insert(
+            "theme".into(),
+            VersionedSetting {
+                value: "old".into(),
+                changed_at_ms: 500,
+                device_id: "fast-clock".into(),
+                deleted: false,
+            },
+        );
+        let word = LocalWord {
+            code: "ni".into(),
+            word: "你".into(),
+            frequency: 1,
+        };
+        let id = WordRecord::stable_id(&word.code, &word.word);
+        document.words.insert(
+            id.clone(),
+            WordRecord {
+                code: word.code.clone(),
+                word: word.word.clone(),
+                frequency: 1,
+                deleted: false,
+                changed_at_ms: 800,
+                device_id: "fast-clock".into(),
+            },
+        );
+        let next = document
+            .reconcile_local(
+                BTreeMap::from([("theme".into(), Value::String("new".into()))]),
+                &[LocalWord {
+                    frequency: 2,
+                    ..word
+                }],
+                "local",
+                10,
+            )
+            .unwrap();
+        assert_eq!(next.settings["theme"].changed_at_ms, 501);
+        assert_eq!(next.words[&id].changed_at_ms, 801);
+    }
+
+    #[test]
+    fn legacy_settings_default_to_active() {
+        let setting: VersionedSetting =
+            serde_json::from_str(r#"{"value":"dark","changed_at_ms":7,"device_id":"old"}"#)
+                .unwrap();
+        assert!(!setting.deleted);
     }
 
     #[test]
