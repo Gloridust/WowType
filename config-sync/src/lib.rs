@@ -622,7 +622,12 @@ impl BackupRepository {
     }
 
     pub fn latest(&self) -> Result<Option<SyncDocument>> {
-        let Some(head) = self.repo.head().ok().and_then(|head| head.target()) else {
+        let head = self.repo.head().ok().and_then(|head| head.target());
+        self.latest_at(head)
+    }
+
+    fn latest_at(&self, head: Option<git2::Oid>) -> Result<Option<SyncDocument>> {
+        let Some(head) = head else {
             return Ok(None);
         };
         let commit = self.repo.find_commit(head)?;
@@ -773,7 +778,10 @@ impl BackupRepository {
         };
         let remote_has_branch = fetched_branches.contains(&branch);
 
-        let local = self.latest()?.unwrap_or_else(SyncDocument::empty);
+        let (head_target, local_head) = self.current_head()?;
+        let local = self
+            .latest_at(local_head)?
+            .unwrap_or_else(SyncDocument::empty);
         let remote_ref = format!("refs/remotes/wowtype-sync/{branch}");
         let remote_commit = if remote_has_branch {
             let reference = self.repo.find_reference(&remote_ref)?;
@@ -798,12 +806,14 @@ impl BackupRepository {
             if merged == local
                 && self.repo.head().ok().and_then(|head| head.target()) == Some(commit.id())
             {
+                self.checkout_snapshot(commit.id())?;
                 return Ok(Some(commit.id()));
             }
         }
         let oid = self.snapshot_with_parent(
             merged,
             "Synchronize WowType backup",
+            local_head,
             remote_commit.as_ref().map(|commit| commit.id()),
         )?;
 
@@ -814,24 +824,61 @@ impl BackupRepository {
             &expected_url,
             git_username.as_deref(),
         ));
-        remote.push(&[format!("{oid}:refs/heads/{branch}")], Some(&mut push))?;
+        let push_ref = format!("refs/wowtype-sync/push/{}", Uuid::new_v4());
+        self.repo
+            .reference(&push_ref, oid, true, "Temporary WowType sync push")?;
+        let push_result = remote.push(
+            &[format!("{push_ref}:refs/heads/{branch}")],
+            Some(&mut push),
+        );
+        let cleanup_result = self
+            .repo
+            .find_reference(&push_ref)
+            .and_then(|mut reference| reference.delete());
+        push_result?;
+        // The remote already accepted the candidate. A stale temporary ref is
+        // harmless; do not report sync failure before publishing the accepted
+        // snapshot locally just because ref cleanup failed.
+        let _ = cleanup_result;
+        self.advance_head_if_unchanged(&head_target, local_head, oid)?;
+        self.checkout_snapshot(oid)?;
+        Ok(Some(oid))
+    }
+
+    fn current_head(&self) -> Result<(String, Option<git2::Oid>)> {
         let head = self.repo.find_reference("HEAD")?;
-        let target = head.symbolic_target().unwrap_or("HEAD");
-        match head.resolve().ok().and_then(|reference| reference.target()) {
-            Some(previous) => {
-                self.repo.reference_matching(
-                    target,
-                    oid,
-                    true,
-                    previous,
-                    "Synchronize WowType backup",
-                )?;
-            }
+        let target = head.symbolic_target().unwrap_or("HEAD").to_owned();
+        let oid = match head.resolve() {
+            Ok(reference) => reference.target(),
+            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok((target, oid))
+    }
+
+    fn advance_head_if_unchanged(
+        &self,
+        target: &str,
+        expected: Option<git2::Oid>,
+        oid: git2::Oid,
+    ) -> Result<()> {
+        match expected {
+            Some(previous) => self.repo.reference_matching(
+                target,
+                oid,
+                true,
+                previous,
+                "Synchronize WowType backup",
+            )?,
             None => {
                 self.repo
                     .reference(target, oid, false, "Synchronize WowType backup")?;
             }
         }
+        Ok(())
+    }
+
+    fn checkout_snapshot(&self, oid: git2::Oid) -> Result<()> {
         let commit = self.repo.find_commit(oid)?;
         let tree = commit.tree()?;
         self.repo.checkout_tree(
@@ -842,21 +889,17 @@ impl BackupRepository {
                     .path(SNAPSHOT_PATH),
             ),
         )?;
-        Ok(Some(oid))
+        Ok(())
     }
 
     fn snapshot_with_parent(
         &self,
         document: SyncDocument,
         message: &str,
+        local_parent: Option<git2::Oid>,
         merge_parent: Option<git2::Oid>,
     ) -> Result<git2::Oid> {
-        let local_parent = self
-            .repo
-            .head()
-            .ok()
-            .and_then(|head| head.target())
-            .and_then(|id| self.repo.find_commit(id).ok());
+        let local_parent = local_parent.and_then(|id| self.repo.find_commit(id).ok());
         let remote_parent = merge_parent.and_then(|id| self.repo.find_commit(id).ok());
         let mut parents: Vec<&git2::Commit<'_>> = local_parent.iter().collect();
         if let Some(remote_parent) = remote_parent.as_ref() {
@@ -1231,6 +1274,45 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(backup.repo.head().unwrap().target(), Some(first));
         assert_eq!(remote.head().unwrap().target(), Some(first));
+        assert!(backup
+            .repo
+            .references_glob("refs/wowtype-sync/push/*")
+            .unwrap()
+            .next()
+            .is_none());
+    }
+
+    #[test]
+    fn synchronize_repairs_working_snapshot_after_already_synced_head() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        backup.snapshot(SyncDocument::empty(), "local").unwrap();
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        backup.synchronize("origin", true).unwrap();
+        let expected = fs::read(backup.root.join(SNAPSHOT_PATH)).unwrap();
+        fs::write(backup.root.join(SNAPSHOT_PATH), b"stale worktree data").unwrap();
+        backup.synchronize("origin", true).unwrap();
+        assert_eq!(fs::read(backup.root.join(SNAPSHOT_PATH)).unwrap(), expected);
+    }
+
+    #[test]
+    fn head_advance_does_not_replace_a_concurrent_local_snapshot() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let original = backup.snapshot(SyncDocument::empty(), "original").unwrap();
+        let (target, expected) = backup.current_head().unwrap();
+        assert_eq!(expected, Some(original));
+        let concurrent = backup
+            .snapshot(SyncDocument::empty(), "concurrent local snapshot")
+            .unwrap();
+        assert!(backup
+            .advance_head_if_unchanged(&target, expected, original)
+            .is_err());
+        assert_eq!(backup.repo.head().unwrap().target(), Some(concurrent));
     }
 
     #[test]
@@ -1297,6 +1379,12 @@ mod tests {
         assert_eq!(backup.latest().unwrap(), Some(original));
         assert_eq!(fs::read(backup.root.join(SNAPSHOT_PATH)).unwrap(), snapshot);
         assert!(remote.head().is_err());
+        assert!(backup
+            .repo
+            .references_glob("refs/wowtype-sync/push/*")
+            .unwrap()
+            .next()
+            .is_none());
     }
 
     #[test]
