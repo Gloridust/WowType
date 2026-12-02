@@ -15,8 +15,9 @@ case "$name" in
   sudo)
     case "${1:-}" in
       test)
-        [[ "${2:-}" == -f && "${3:-}" == /var/lib/wowtype/install_manifest.txt && -n "${FIXTURE_OLD_MANIFEST:-}" ]]
-        exit
+        [[ -n "${FIXTURE_ROOT_EXISTS_PATH:-}" && "${3:-}" == "$FIXTURE_ROOT_EXISTS_PATH" ]] && exit 0
+        if [[ "${2:-}" == -f && "${3:-}" == /var/lib/wowtype/install_manifest.txt && -n "${FIXTURE_OLD_MANIFEST:-}" ]]; then exit 0; fi
+        exec "$@"
         ;;
       cat)
         if [[ "${2:-}" == /var/lib/wowtype/install_manifest.txt && -n "${FIXTURE_OLD_MANIFEST:-}" ]]; then
@@ -78,6 +79,9 @@ case "$name" in
     ;;
   rpm)
     if [[ "${1:-}" == -qf ]]; then
+      if [[ -n "${FIXTURE_RPM_DENIED_PATH:-}" && "${5:-}" == "$FIXTURE_RPM_DENIED_PATH" ]]; then
+        echo 'rpm: Permission denied' >&2; exit 1
+      fi
       case "${5:-}" in
         /usr/bin/bash) printf 'bash\n'; exit 0 ;;
         /usr/local/bin) printf 'file /usr/local/bin is not owned by any package\n' >&2; exit 1 ;;
@@ -218,6 +222,21 @@ grep -Fq 'rm -f -- /usr/local/bin' "$work/commands" || fail 'retry did not remov
 if grep -Fq 'rm -f -- /usr/share/wowtype/already-removed' "$work/commands"; then fail 'retry attempted to delete an already missing file'; fi
 if grep -Fq 'rm -f -- /usr/bin/bash' "$work/commands"; then fail 'retry attempted to delete an RPM-owned file'; fi
 pass 'openSUSE source uninstall retry skips missing paths and preserves RPM-owned files'
+
+unreadable_path=/usr/local/share/wowtype/inaccessible-file
+printf '%s\n' "$unreadable_path" > "$work/inaccessible-uninstall-manifest"
+if (
+  export PATH="$work/bin:$PATH" FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work"
+  export FIXTURE_ROOT_EXISTS_PATH="$unreadable_path" FIXTURE_RPM_DENIED_PATH="$unreadable_path"
+  source "$root/install.sh"
+  SUDO=("$work/bin/sudo")
+  uninstall_source_install "$work/inaccessible-uninstall-manifest"
+) > "$work/output" 2>&1; then
+  fail 'inaccessible source path was treated as absent'
+fi
+grep -Fq '无法确认 RPM 软件包' "$work/output" || fail "access error did not stop source uninstall: $(cat "$work/output")"
+[[ -s "$work/inaccessible-uninstall-manifest" ]] || fail 'source uninstall removed the manifest after an access error'
+pass 'openSUSE source uninstall preserves the manifest when path ownership cannot be checked'
 
 plan $'ID=ubuntu\nVERSION_ID="22.04"' wowtype_0.3.8_ubuntu22.04_amd64.deb apt-get 'Ubuntu 22.04'
 plan $'ID=linuxmint\nVERSION_ID="21.3"\nID_LIKE="ubuntu debian"\nUBUNTU_CODENAME=jammy' ubuntu22.04 apt-get 'Linux Mint 21 uses Ubuntu 22.04 base'
