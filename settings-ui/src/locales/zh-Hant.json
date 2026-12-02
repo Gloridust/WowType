@@ -147,6 +147,7 @@
   "page.translate.title": "翻譯",
   "page.translate.description": "設定互譯語言和使用方式。",
   "network.offlineNotice": "此作業系統要求 WowType 保持離線，線上翻譯和更新檢查無法使用；已儲存的設定會保留。",
+  "network.settingPaused": "已儲存為開啟，但受離線策略限制而暫停。若希望在其他系統上也保持關閉，可在此關閉。",
   "switch.translate": "啟用互譯",
   "field.translateTarget": "翻譯成",
   "switch.translateFormal": "正式語氣",

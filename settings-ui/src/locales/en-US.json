@@ -147,6 +147,7 @@
   "page.translate.title": "Translation",
   "page.translate.description": "Choose the target language and translation behavior.",
   "network.offlineNotice": "This operating system requires WowType to stay offline. Online translation and update checks are unavailable; your saved settings are preserved.",
+  "network.settingPaused": "Saved as on, but paused by the offline policy. Turn this off to keep it disabled if you later use WowType on another system.",
   "switch.translate": "Enable translation",
   "field.translateTarget": "Translate to",
   "switch.translateFormal": "Formal tone",

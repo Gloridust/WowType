@@ -509,6 +509,7 @@ mod tests {
 
     #[test]
     fn check_update_round_trip() {
+        let policy = wowtype_platform_policy::NetworkPolicy::Allowed;
         let dir = tempfile::tempdir().unwrap();
         env::set_var("WOWTYPE_DATA_DIR", dir.path());
         let custom = dir.path().join("external").join("words.tsv");
@@ -526,28 +527,28 @@ mod tests {
         env::remove_var("WOWTYPE_CUSTOM");
         assert!(load_settings().unwrap().check_update);
         assert!(!load_settings().unwrap().beta_updates);
-        save_setting("BetaUpdates".into(), "True".into()).unwrap();
+        save_setting_with_policy("BetaUpdates".into(), "True".into(), policy).unwrap();
         assert!(load_settings().unwrap().beta_updates);
-        assert!(save_setting("BetaUpdates".into(), "invalid".into()).is_err());
-        save_setting("BetaUpdates".into(), "False".into()).unwrap();
+        assert!(save_setting_with_policy("BetaUpdates".into(), "invalid".into(), policy).is_err());
+        save_setting_with_policy("BetaUpdates".into(), "False".into(), policy).unwrap();
         assert!(!load_settings().unwrap().beta_updates);
-        save_setting("CheckUpdate".into(), "False".into()).unwrap();
+        save_setting_with_policy("CheckUpdate".into(), "False".into(), policy).unwrap();
         assert!(!load_settings().unwrap().check_update);
-        assert!(save_setting("CheckUpdate".into(), "invalid".into()).is_err());
+        assert!(save_setting_with_policy("CheckUpdate".into(), "invalid".into(), policy).is_err());
         assert!(!load_settings().unwrap().check_update);
-        save_setting("CheckUpdate".into(), "True".into()).unwrap();
+        save_setting_with_policy("CheckUpdate".into(), "True".into(), policy).unwrap();
         assert!(load_settings().unwrap().check_update);
         let defaults = load_settings().unwrap();
         assert!(!defaults.translate && !defaults.translate_formal && !defaults.translate_one_shot);
         assert_eq!(defaults.translate_target, "en");
         for (key, value) in [("Translate", "True"), ("TranslateFormal", "True"), ("TranslateOneShot", "True"), ("TranslateTarget", "ja")] {
-            save_setting(key.into(), value.into()).unwrap();
+            save_setting_with_policy(key.into(), value.into(), policy).unwrap();
         }
         let loaded = load_settings().unwrap();
         assert!(loaded.translate && loaded.translate_formal && loaded.translate_one_shot);
         assert_eq!(loaded.translate_target, "ja");
-        assert!(save_setting("TranslateTarget".into(), "EN".into()).is_err());
-        assert!(save_setting("TranslateFormal".into(), "invalid".into()).is_err());
+        assert!(save_setting_with_policy("TranslateTarget".into(), "EN".into(), policy).is_err());
+        assert!(save_setting_with_policy("TranslateFormal".into(), "invalid".into(), policy).is_err());
         let loaded = load_settings().unwrap();
         assert_eq!(loaded.translate_target, "ja");
         assert!(loaded.translate_formal);
@@ -687,10 +688,18 @@ fn default_settings() -> CandidateSettings {
 
 #[tauri::command]
 fn save_setting(key: String, value: String) -> Result<(), String> {
+    save_setting_with_policy(key, value, wowtype_platform_policy::NetworkPolicy::current())
+}
+
+fn save_setting_with_policy(
+    key: String,
+    value: String,
+    policy: wowtype_platform_policy::NetworkPolicy,
+) -> Result<(), String> {
     check_network_setting(
         &key,
         &value,
-        wowtype_platform_policy::NetworkPolicy::current(),
+        policy,
     )?;
     let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
     let mut allowed = BTreeMap::new();

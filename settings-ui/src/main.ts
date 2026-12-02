@@ -388,7 +388,9 @@ function selectRow(key: string, label: string, help: string, values: Array<[stri
 }
 
 function switchRow(key: string, label: string, checked: boolean, help = "") {
-  return `<label class="setting-row switch-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap"><input class="switch" type="checkbox" data-key="${key}" aria-label="${t(label)}" ${checked ? "checked" : ""}><span class="switch-visual" aria-hidden="true"></span></span></label>`;
+  const networkSetting = ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"].includes(key);
+  const paused = networkSetting && !networkAllowed && checked;
+  return `<label class="setting-row switch-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}${paused ? `<span class="row-help offline-policy">${t("network.settingPaused")}</span>` : ""}</span><span class="control-wrap"><input id="setting-${key}" class="switch" type="checkbox" data-key="${key}" aria-label="${t(label)}" ${checked ? "checked" : ""}><span class="switch-visual" aria-hidden="true"></span></span></label>`;
 }
 
 function numberRow(key: string, label: string, help: string, value: number, min: number, max: number, disabled = false) {
@@ -685,9 +687,13 @@ function applyNetworkPolicyLocks() {
   for (const key of lockedSettings) {
     const row = root.querySelector<HTMLElement>(`[data-setting="${key}"]`);
     if (!row) continue;
-    row.setAttribute("aria-disabled", String(!networkAllowed));
+    const checkbox = row.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    const canTurnOff = !networkAllowed && checkbox?.checked === true;
+    row.setAttribute("aria-disabled", String(!networkAllowed && !canTurnOff));
     row.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>("input, select, button")
-      .forEach((control) => { control.disabled = !networkAllowed; });
+      .forEach((control) => {
+        control.disabled = !networkAllowed && !(control === checkbox && canTurnOff);
+      });
   }
   const legacyUpdate = root.querySelector<HTMLButtonElement>("#open-legacy-update");
   if (legacyUpdate) legacyUpdate.disabled = !networkAllowed;
@@ -828,7 +834,10 @@ function bind() {
     else if (property) (settings[property] as boolean) = element.checked;
     if (key === "Fuzzy") render();
     if (key === "TypingStats") { statsReport.enabled = element.checked; render(); }
-    void save(key, element.checked ? "True" : "False", previous);
+    const networkSetting = ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"].includes(key);
+    const nextValue = element.checked ? "True" : "False";
+    if (networkSetting && !networkAllowed) render();
+    void save(key, nextValue, previous);
   }));
   root.querySelectorAll<HTMLButtonElement>("[data-step]").forEach((element) => element.addEventListener("click", () => {
     const key = element.dataset.target!;

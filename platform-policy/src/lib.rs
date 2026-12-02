@@ -20,10 +20,7 @@ impl NetworkPolicy {
         #[cfg(target_os = "linux")]
         {
             match std::fs::read_to_string("/etc/os-release") {
-                Ok(contents) if requires_offline_from_os_release(&contents) => {
-                    Self::OfflineRequired
-                }
-                Ok(_) => Self::Allowed,
+                Ok(contents) => policy_from_os_release(&contents, has_recognized_vendor_marker()),
                 Err(_) if has_recognized_vendor_marker() => Self::OfflineRequired,
                 // A missing/unreadable identity file alone does not identify a
                 // Chinese distribution; official packages can also build this
@@ -47,6 +44,14 @@ impl NetworkPolicy {
         } else {
             Err(OfflineMode)
         }
+    }
+}
+
+fn policy_from_os_release(contents: &str, has_vendor_marker: bool) -> NetworkPolicy {
+    if requires_offline_from_os_release(contents) || has_vendor_marker {
+        NetworkPolicy::OfflineRequired
+    } else {
+        NetworkPolicy::Allowed
     }
 }
 
@@ -179,6 +184,18 @@ mod tests {
         ] {
             assert!(!requires_offline_from_os_release(contents), "{contents}");
         }
+    }
+
+    #[test]
+    fn recognized_vendor_marker_blocks_unknown_readable_distribution() {
+        assert_eq!(
+            policy_from_os_release("ID=unknown-linux\n", true),
+            NetworkPolicy::OfflineRequired
+        );
+        assert_eq!(
+            policy_from_os_release("ID=ubuntu\n", false),
+            NetworkPolicy::Allowed
+        );
     }
 
     #[test]
