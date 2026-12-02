@@ -4,7 +4,10 @@
 //! token, SSH key, input history, or machine-specific paths. Network access is
 //! opt-in at the application layer; [`BackupRepository`] works fully offline.
 
-use git2::{Cred, Direction, FetchOptions, PushOptions, RemoteCallbacks, Repository, Signature};
+use git2::{
+    Cred, Direction, FetchOptions, IndexEntry, IndexTime, PushOptions, RemoteCallbacks, Repository,
+    Signature,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -20,7 +23,8 @@ use uuid::Uuid;
 
 pub mod providers;
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
+const LEGACY_FORMAT_VERSION: u32 = 1;
 const SNAPSHOT_PATH: &str = "wowtype-sync.json";
 #[cfg(feature = "native-credentials")]
 const KEYRING_SERVICE: &str = "com.wowtype.git-sync";
@@ -148,7 +152,7 @@ impl SyncDocument {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.format_version != FORMAT_VERSION {
+        if !matches!(self.format_version, LEGACY_FORMAT_VERSION | FORMAT_VERSION) {
             return Err(SyncError::UnsupportedFormat(self.format_version));
         }
         Ok(())
@@ -160,6 +164,7 @@ impl SyncDocument {
         self.validate()?;
         other.validate()?;
         let mut merged = self.clone();
+        merged.format_version = FORMAT_VERSION;
         for (key, incoming) in &other.settings {
             if merged
                 .settings
@@ -642,6 +647,22 @@ impl BackupRepository {
         let bytes = serde_json::to_vec_pretty(&document)?;
         fs::write(self.root.join(SNAPSHOT_PATH), &bytes)?;
         let blob_id = self.repo.blob(&bytes)?;
+        let mut index = self.repo.index()?;
+        index.add(&IndexEntry {
+            ctime: IndexTime::new(0, 0),
+            mtime: IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            file_size: 0,
+            id: blob_id,
+            flags: 0,
+            flags_extended: 0,
+            path: SNAPSHOT_PATH.as_bytes().to_vec(),
+        })?;
+        index.write()?;
         let signature = signature()?;
         let parent = self
             .repo
@@ -908,13 +929,15 @@ impl BackupRepository {
         oid: git2::Oid,
     ) -> Result<()> {
         match expected {
-            Some(previous) => self.repo.reference_matching(
-                target,
-                oid,
-                true,
-                previous,
-                "Synchronize WowType backup",
-            )?,
+            Some(previous) => {
+                self.repo.reference_matching(
+                    target,
+                    oid,
+                    true,
+                    previous,
+                    "Synchronize WowType backup",
+                )?;
+            }
             None => {
                 self.repo
                     .reference(target, oid, false, "Synchronize WowType backup")?;
@@ -944,6 +967,8 @@ impl BackupRepository {
         local_parent: Option<git2::Oid>,
         merge_parent: Option<git2::Oid>,
     ) -> Result<git2::Oid> {
+        let mut document = document;
+        document.format_version = FORMAT_VERSION;
         let local_parent = local_parent.and_then(|id| self.repo.find_commit(id).ok());
         let remote_parent = merge_parent.and_then(|id| self.repo.find_commit(id).ok());
         let mut parents: Vec<&git2::Commit<'_>> = local_parent.iter().collect();
@@ -1373,6 +1398,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_snapshot_is_readable_and_next_merge_upgrades_format() {
+        let legacy: SyncDocument =
+            serde_json::from_str(r#"{"format_version":1,"settings":{},"words":{}}"#).unwrap();
+        legacy.validate().unwrap();
+        let merged = legacy.merge(&SyncDocument::empty()).unwrap();
+        assert_eq!(merged.format_version, FORMAT_VERSION);
+
+        let unsupported = SyncDocument {
+            format_version: FORMAT_VERSION + 1,
+            ..SyncDocument::empty()
+        };
+        assert!(matches!(
+            unsupported.validate(),
+            Err(SyncError::UnsupportedFormat(_))
+        ));
+    }
+
+    #[test]
     fn synchronized_unchanged_head_does_not_create_another_commit() {
         let dir = TestDir::new();
         let backup = BackupRepository::open(dir.0.join("local")).unwrap();
@@ -1454,12 +1497,19 @@ mod tests {
             .unwrap()
             .get_path(Path::new("private-token.txt"), 0)
             .is_some());
-        assert!(backup
+        let snapshot_index = backup
             .repo
             .index()
             .unwrap()
             .get_path(Path::new(SNAPSHOT_PATH), 0)
-            .is_none());
+            .unwrap();
+        assert_eq!(
+            snapshot_index.id,
+            snapshot_tree
+                .get_path(Path::new(SNAPSHOT_PATH))
+                .unwrap()
+                .id()
+        );
 
         backup
             .add_remote("origin", remote.path().to_str().unwrap(), true)
