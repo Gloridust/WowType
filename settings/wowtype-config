@@ -7262,8 +7262,11 @@ class SettingsWindow(Adw.ApplicationWindow):
                 if not lock.closed:
                     lock.close()
                 try:
-                    self.toast(message)
-                    self.refresh_theme()
+                    windows = application.get_windows() if application is not None else ()
+                    target = next((window for window in windows
+                                   if hasattr(window, "refresh_theme") and hasattr(window, "toast")), self)
+                    target.toast(message)
+                    target.refresh_theme()
                 finally:
                     release_application()
                 return GLib.SOURCE_REMOVE
@@ -7272,13 +7275,21 @@ class SettingsWindow(Adw.ApplicationWindow):
         application = self.get_application()
         application_held = application is not None
         if application_held:
+            application.theme_operation_pending = True
             application.hold()
 
         def release_application():
             nonlocal application_held
             if application_held:
                 application_held = False
-                application.release()
+                application.theme_operation_pending = False
+                pending_restart = getattr(application, "pending_theme_restart", None)
+                application.pending_theme_restart = None
+                try:
+                    if pending_restart is not None:
+                        pending_restart()
+                finally:
+                    application.release()
 
         def guarded(callback):
             def run(*args):
@@ -8955,12 +8966,23 @@ class SettingsWindow(Adw.ApplicationWindow):
                      "重启输入法", lambda: self.on_restart_fcitx(None), no_label="稍后")
 
     def on_restart_fcitx(self, _button):
+        application = self.get_application()
+        if application is not None and getattr(application, "theme_operation_pending", False):
+            self.toast("主题操作正在进行，请完成后再重启输入法")
+            return
+
+        def restart_updated_settings():
+            application.quit()
+            os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), "--page", "update"])
+
         def done(ok):
             if ok and getattr(self, "updated", False):
                 # 刚装了新版：这个窗口还是旧程序，换成新装的设置界面（停在「更新」页）
-                self.get_application().quit()
-                os.execv(sys.executable, [sys.executable, os.path.abspath(__file__),
-                                          "--page", "update"])
+                if application is not None and getattr(application, "theme_operation_pending", False):
+                    application.pending_theme_restart = restart_updated_settings
+                    self.toast("主题恢复完成后会切换到新版设置界面")
+                    return
+                restart_updated_settings()
             self.toast("输入法已重启" if ok else "重启失败，可以注销后重新登录")
             if ok:
                 self.restart_row.set_visible(False)

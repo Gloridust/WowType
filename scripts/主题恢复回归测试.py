@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,7 +15,7 @@ tree = ast.parse(script.read_text(encoding="utf-8"))
 names = {"theme_snapshot", "read_theme_backup", "run_theme_backup_io", "save_theme_backup", "write_theme_backup", "apply_saved_gnome_theme", "sync_theme_dir"}
 nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
 window = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SettingsWindow")
-nodes += [n for n in window.body if isinstance(n, ast.FunctionDef) and n.name in {"change_classicui_theme", "refresh_theme"}]
+nodes += [n for n in window.body if isinstance(n, ast.FunctionDef) and n.name in {"change_classicui_theme", "refresh_theme", "on_restart_fcitx"}]
 class ImmediateThread:
     def __init__(self, target, daemon=False):
         self.target, self.daemon = target, daemon
@@ -33,7 +34,7 @@ class GLib:
         return callback(*args)
 
 
-env = {"os": os, "fcntl": fcntl, "json": json, "tempfile": tempfile, "threading": Threading, "GLib": GLib,
+env = {"os": os, "sys": sys, "__file__": str(script), "fcntl": fcntl, "json": json, "tempfile": tempfile, "threading": Threading, "GLib": GLib,
        "log": lambda message: None,
        "THEME_LIGHT": "wowtype", "THEME_DARK": "wowtype-dark",
        "THEME_VALUES": {"Theme": "wowtype", "DarkTheme": "wowtype-dark", "UseDarkTheme": "True"},
@@ -51,6 +52,8 @@ class FakeFcitx:
         self.get_count = 0
         self.before_get = None
         self.fail_reads = set()
+        self.restart_calls = 0
+        self.restart_done = None
 
     def get_config(self, uri, done):
         self.get_count += 1
@@ -69,20 +72,29 @@ class FakeFcitx:
             self.config.update(values)
         done(self.ok)
 
+    def restart(self, done=None):
+        self.restart_calls += 1
+        self.restart_done = done
+
 
 class Window:
     change = env["change_classicui_theme"]
     change_classicui_theme = change
+    on_restart_fcitx = env["on_restart_fcitx"]
     def __init__(self, config):
         self.fcitx = FakeFcitx(config)
         self.messages = []
         self.application = FakeApplication()
+        self.application.windows = [self]
+        self.refreshes = 0
+        self.updated = False
+        self.restart_row = FakeRow()
     def get_application(self):
         return self.application
     def toast(self, message):
         self.messages.append(message)
     def refresh_theme(self):
-        pass
+        self.refreshes += 1
     def confirm(self, heading, body, label, callback):
         self.confirmed = callback
 
@@ -91,10 +103,25 @@ class FakeApplication:
     def __init__(self):
         self.holds = 0
         self.releases = 0
+        self.theme_operation_pending = False
+        self.pending_theme_restart = None
+        self.windows = []
+        self.quit_called = False
     def hold(self):
         self.holds += 1
     def release(self):
         self.releases += 1
+    def get_windows(self):
+        return list(self.windows)
+    def quit(self):
+        self.quit_called = True
+
+
+class FakeRow:
+    def __init__(self):
+        self.visible = True
+    def set_visible(self, visible):
+        self.visible = visible
 
 
 class Shell:
@@ -352,13 +379,43 @@ class ThemeTests(unittest.TestCase):
         other.change(False)
         self.assertIn("正在进行", other.messages[-1])
         self.assertTrue(os.path.exists(env["THEME_BACKUP"]))
+        reopened = Window(self.original)
+        reopened.application = self.win.application
+        self.win.application.windows = [reopened]
+        restart_events = []
+        self.win.application.pending_theme_restart = lambda: restart_events.append(
+            "after-theme-completion" if not self.win.application.theme_operation_pending else "too-early")
         values, done = self.win.fcitx.pending
         self.win.fcitx.config.update(values)
         done(True)
         self.assertEqual(self.win.application.releases, 1)
+        self.assertIn("已启用 WowType 全局主题", reopened.messages[-1])
+        self.assertEqual(reopened.refreshes, 1)
+        self.assertEqual(restart_events, ["after-theme-completion"])
         other.fcitx.config = self.win.fcitx.config.copy()
         other.change(False)
         self.assertEqual(other.fcitx.config, self.original)
+
+    def test_update_restart_waits_for_theme_operation(self):
+        app = self.win.application
+        app.theme_operation_pending = True
+        self.win.on_restart_fcitx(None)
+        self.assertEqual(self.win.fcitx.restart_calls, 0)
+        self.assertIn("主题操作正在进行", self.win.messages[-1])
+
+        app.theme_operation_pending = False
+        self.win.updated = True
+        self.win.on_restart_fcitx(None)
+        self.assertEqual(self.win.fcitx.restart_calls, 1)
+        app.theme_operation_pending = True
+        self.win.fcitx.restart_done(True)
+        self.assertIsNotNone(app.pending_theme_restart)
+        self.assertIn("主题恢复完成后", self.win.messages[-1])
+        with patch.object(os, "execv") as execv:
+            app.theme_operation_pending = False
+            app.pending_theme_restart()
+            self.assertTrue(app.quit_called)
+            execv.assert_called_once()
 
     def test_uncertain_fcitx_restore_never_retries_write(self):
         self.win.change(True)
