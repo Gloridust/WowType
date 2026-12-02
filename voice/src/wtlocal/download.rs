@@ -41,10 +41,13 @@ fn ensure_with_policy(dir: &Path, policy: wowtype_platform_policy::NetworkPolicy
         policy
             .ensure_network()
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    }
-    std::fs::create_dir_all(dir.parent().unwrap_or(dir))?;
-    if !pack_file.is_file() {
-        download(&pack_file)?;
+        std::fs::create_dir_all(dir.parent().unwrap_or(dir))?;
+        if !pack_file.is_file() {
+            policy
+                .ensure_network()
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            download(&pack_file)?;
+        }
     }
     verify(&pack_file)?;
     pack::unpack(&pack_file, dir)?;

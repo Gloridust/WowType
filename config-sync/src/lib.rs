@@ -1245,9 +1245,30 @@ impl BackupRepository {
             return Err(SyncError::ConcurrentHeadChange);
         }
         self.advance_head_if_unchanged(&head_target, local_head, oid, head_lock.as_mut())?;
-        drop(head_lock);
-        self.checkout_snapshot_if_head_unchanged(&head_target, oid)?;
+        self.checkout_published_snapshot(&head_target, oid, head_lock)?;
         Ok(Some(oid))
+    }
+
+    fn checkout_published_snapshot(
+        &self,
+        head_target: &str,
+        expected: git2::Oid,
+        head_lock: Option<HeadLock>,
+    ) -> Result<()> {
+        if let Some(_head_lock) = head_lock {
+            if !self.head_is(head_target, Some(expected))? {
+                return Err(SyncError::LocalRefAdvancedNotCheckedOut);
+            }
+            self.checkout_snapshot(expected)?;
+            if !self.head_is(head_target, Some(expected))? {
+                return Err(SyncError::LocalRefAdvancedNotCheckedOut);
+            }
+            return Ok(());
+        }
+
+        // Detached HEAD is published through a ref transaction; reacquire its
+        // lock only after that transaction has committed.
+        self.checkout_snapshot_if_head_unchanged(head_target, expected)
     }
 
     fn checkout_snapshot_if_head_unchanged(
@@ -2003,6 +2024,28 @@ mod tests {
         ));
         assert_eq!(backup.repo.head().unwrap().target(), Some(changed));
         assert_eq!(fs::read(path).unwrap(), concurrent_worktree);
+    }
+
+    #[test]
+    fn symbolic_head_checkout_keeps_the_published_head_lock() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let published = backup
+            .snapshot(SyncDocument::empty(), "published snapshot")
+            .unwrap();
+        let snapshot_path = backup.root.join(SNAPSHOT_PATH);
+        let published_snapshot = fs::read(&snapshot_path).unwrap();
+        fs::write(&snapshot_path, b"stale worktree data").unwrap();
+        let (target, current) = backup.current_head().unwrap();
+        assert_ne!(target, "HEAD");
+        assert_eq!(current, Some(published));
+
+        let head_lock = HeadLock::acquire(&backup.repo).unwrap();
+        backup
+            .checkout_published_snapshot(&target, published, Some(head_lock))
+            .unwrap();
+        assert_eq!(backup.repo.head().unwrap().target(), Some(published));
+        assert_eq!(fs::read(snapshot_path).unwrap(), published_snapshot);
     }
 
     #[test]

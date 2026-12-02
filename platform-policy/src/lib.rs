@@ -19,17 +19,17 @@ impl NetworkPolicy {
     pub fn current() -> Self {
         #[cfg(target_os = "linux")]
         {
-            match std::fs::read_to_string("/etc/os-release") {
-                Ok(contents) if requires_offline_from_os_release(&contents) => {
-                    Self::OfflineRequired
-                }
-                Ok(_) => Self::Allowed,
-                Err(_) if has_recognized_vendor_marker() => Self::OfflineRequired,
-                // A missing/unreadable identity file alone does not identify a
-                // Chinese distribution; official packages can also build this
-                // crate with an explicit trusted target policy in the future.
-                Err(_) => Self::Allowed,
-            }
+            let primary = std::fs::read_to_string("/etc/os-release").ok();
+            let fallback = if primary.is_none() {
+                std::fs::read_to_string("/usr/lib/os-release").ok()
+            } else {
+                None
+            };
+            Self::from_os_release_contents(
+                primary.as_deref(),
+                fallback.as_deref(),
+                primary.is_none() && has_recognized_vendor_marker(),
+            )
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -46,6 +46,32 @@ impl NetworkPolicy {
             Ok(())
         } else {
             Err(OfflineMode)
+        }
+    }
+
+    fn from_os_release_contents(
+        primary: Option<&str>,
+        fallback: Option<&str>,
+        recognized_vendor_marker: bool,
+    ) -> Self {
+        if let Some(contents) = primary {
+            if requires_offline_from_os_release(contents) {
+                return Self::OfflineRequired;
+            }
+            return Self::Allowed;
+        }
+
+        if fallback.is_some_and(requires_offline_from_os_release) {
+            return Self::OfflineRequired;
+        }
+
+        if recognized_vendor_marker {
+            Self::OfflineRequired
+        } else {
+            // A missing/unreadable identity file alone does not identify a
+            // Chinese distribution; official packages can also build this
+            // crate with an explicit trusted target policy in the future.
+            Self::Allowed
         }
     }
 }
@@ -167,6 +193,26 @@ mod tests {
         assert!(!requires_offline_from_os_release(
             "ID=ubuntu\nNAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n"
         ));
+    }
+
+    #[test]
+    fn falls_back_to_usr_lib_os_release_when_etc_file_is_missing() {
+        assert_eq!(
+            NetworkPolicy::from_os_release_contents(None, Some("ID=deepin\n"), false),
+            NetworkPolicy::OfflineRequired
+        );
+        assert_eq!(
+            NetworkPolicy::from_os_release_contents(None, Some("ID=ubuntu\n"), true),
+            NetworkPolicy::OfflineRequired
+        );
+        assert_eq!(
+            NetworkPolicy::from_os_release_contents(
+                Some("ID=ubuntu\n"),
+                Some("ID=deepin\n"),
+                false
+            ),
+            NetworkPolicy::Allowed
+        );
     }
 
     #[test]
