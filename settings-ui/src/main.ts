@@ -37,6 +37,7 @@ let settings: Settings;
 let pending = new Set<string>();
 let currentPage: SettingsPage = "candidates";
 let customWords: CustomWord[] = [];
+let wordImportMessage = "";
 let statsReport: StatsReport = { enabled: false, days: [], totalChars: 0, activeMs: 0 };
 let previewPinyin = "nihao";
 let searchQuery = "";
@@ -565,6 +566,7 @@ function wordsPage() {
     <label><span>${t("field.wordCode")}</span><input id="new-code" type="text" maxlength="128" autocomplete="off" value="${escape(newCodeDraft)}"></label>
     <button id="add-word" type="button">${icon("add")}<span>${t("action.add")}</span></button></div></section>
   <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span>${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${t("action.import")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.export")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
+    <p id="word-import-status" class="word-import-status" role="status" aria-live="polite">${escape(wordImportMessage)}</p>
     <label class="word-search">${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>
     <div class="word-list" id="word-list">${pageWords.length ? pageWords.map(({code, word}) =>
       `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${escape(word)}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
@@ -576,10 +578,19 @@ function wordsPage() {
 function statsPage() {
   const number = (value: number) => new Intl.NumberFormat(locale).format(value);
   const activeMinutes = Math.floor(statsReport.activeMs / 60_000);
-  const maxChars = Math.max(1, ...statsReport.days.map((day) => day.chars));
-  const rows = statsReport.days.map(({date, chars, activeMs}) => {
-    const parsed = new Date(date + "T12:00:00");
-    if (Number.isNaN(parsed.getTime())) return "";
+  const validDays = statsReport.days.flatMap((day) => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day.date);
+    if (!match) return [];
+    const [, rawYear, rawMonth, rawDate] = match;
+    const year = Number(rawYear);
+    const month = Number(rawMonth);
+    const date = Number(rawDate);
+    const parsed = new Date(year, month - 1, date, 12);
+    if (parsed.getFullYear() !== year || parsed.getMonth() !== month - 1 || parsed.getDate() !== date) return [];
+    return [{ ...day, parsed }];
+  });
+  const maxChars = Math.max(1, ...validDays.map((day) => day.chars));
+  const rows = validDays.map(({parsed, chars, activeMs}) => {
     const day = new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(parsed);
     const minutes = Math.floor(activeMs / 60_000);
     const width = Math.round(chars / maxChars * 100);
@@ -696,6 +707,12 @@ function status(value: string) {
   if (saveFailures.size && value === t("status.saved")) return;
   saveMessage = value;
   renderStatus();
+}
+
+function wordImportStatus(value: string) {
+  wordImportMessage = value;
+  const node = root.querySelector<HTMLElement>("#word-import-status");
+  if (node) node.textContent = value;
 }
 
 function confirmAction(message: string): Promise<boolean> {
@@ -874,9 +891,10 @@ function bind() {
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
+    wordImportStatus("");
     try {
       if (file.size > MAX_CUSTOM_WORD_IMPORT_BYTES) {
-        status(t("status.importTooLarge"));
+        wordImportStatus(t("status.importTooLarge"));
         return;
       }
       const rows = [] as { code: string; word: string; frequency: string | undefined }[];
@@ -890,26 +908,26 @@ function bind() {
         const word = rawWord.trim();
         if (!code || !word) continue;
         if (frequency !== undefined && new TextEncoder().encode(frequency).length > 128) {
-          status(t("status.importFrequencyTooLong").replace("{line}", String(index + 1)));
+        wordImportStatus(t("status.importFrequencyTooLong").replace("{line}", String(index + 1)));
           return;
         }
         rows.push({ code, word, frequency });
       }
       if (!rows.length) {
-        status(t("status.importEmpty"));
+        wordImportStatus(t("status.importEmpty"));
         return;
       }
       const imported = new Map(rows.map((row) => [row.word, row]));
       const merged = customWords.filter((entry) => !imported.has(entry.word));
       if (merged.length + imported.size > MAX_CUSTOM_WORDS) {
-        status(t("status.importWordLimit"));
+        wordImportStatus(t("status.importWordLimit"));
         return;
       }
       for (const row of imported.values()) merged.push(row);
       customWords = merged;
       await persistCustomWords();
     } catch {
-      status(t("status.importFailed"));
+      wordImportStatus(t("status.importFailed"));
     } finally {
       input.value = "";
     }
