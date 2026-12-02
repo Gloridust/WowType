@@ -49,6 +49,8 @@ pub enum SyncError {
     Provider(String),
     #[error("network synchronization is turned off")]
     NetworkSyncDisabled,
+    #[error("the local Git branch changed during synchronization; the remote was updated but the local snapshot was left untouched")]
+    ConcurrentHeadChange,
     #[error("remote repository must be confirmed private before it can be used")]
     PrivateRemoteNotConfirmed,
     #[error("selected directory already contains a repository not managed by WowType")]
@@ -869,9 +871,7 @@ impl BackupRepository {
         };
         let merged = local.merge(&incoming)?;
         if let Some(commit) = remote_commit.as_ref() {
-            if merged == local
-                && self.repo.head().ok().and_then(|head| head.target()) == Some(commit.id())
-            {
+            if merged == local && self.head_is(&head_target, Some(commit.id()))? {
                 self.checkout_snapshot(commit.id())?;
                 return Ok(Some(commit.id()));
             }
@@ -906,9 +906,20 @@ impl BackupRepository {
         // harmless; do not report sync failure before publishing the accepted
         // snapshot locally just because ref cleanup failed.
         let _ = cleanup_result;
+        if !self.head_is(&head_target, local_head)? {
+            return Err(SyncError::ConcurrentHeadChange);
+        }
         self.advance_head_if_unchanged(&head_target, local_head, oid)?;
+        if !self.head_is(&head_target, Some(oid))? {
+            return Err(SyncError::ConcurrentHeadChange);
+        }
         self.checkout_snapshot(oid)?;
         Ok(Some(oid))
+    }
+
+    fn head_is(&self, target: &str, expected: Option<git2::Oid>) -> Result<bool> {
+        let (current_target, current_oid) = self.current_head()?;
+        Ok(current_target == target && current_oid == expected)
     }
 
     fn current_head(&self) -> Result<(String, Option<git2::Oid>)> {
@@ -1469,6 +1480,21 @@ mod tests {
             .advance_head_if_unchanged(&target, expected, original)
             .is_err());
         assert_eq!(backup.repo.head().unwrap().target(), Some(concurrent));
+    }
+
+    #[test]
+    fn head_check_detects_branch_switch_even_when_oid_is_shared() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let oid = backup.snapshot(SyncDocument::empty(), "first").unwrap();
+        let (original_target, original_oid) = backup.current_head().unwrap();
+        backup
+            .repo
+            .reference("refs/heads/other", oid, false, "test branch")
+            .unwrap();
+        backup.repo.set_head("refs/heads/other").unwrap();
+        assert_eq!(original_oid, Some(oid));
+        assert!(!backup.head_is(&original_target, original_oid).unwrap());
     }
 
     #[test]
