@@ -909,7 +909,13 @@ impl BackupRepository {
             .ok_or_else(|| git2::Error::from_str("Git index has no parent directory"))?;
         let temporary_path = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
         if index_path.exists() {
-            fs::copy(&index_path, &temporary_path)?;
+            fs::remove_file(&temporary_path)?;
+            if fs::hard_link(&index_path, &temporary_path).is_err() {
+                // Some filesystems do not support hard links. Keep the update
+                // portable while avoiding a full index copy on normal local
+                // filesystems.
+                fs::copy(&index_path, &temporary_path)?;
+            }
         } else {
             // Ask libgit2 to create a valid empty index for the repository's
             // object format rather than hand-writing an index header.
@@ -933,6 +939,8 @@ impl BackupRepository {
         temporary_path
             .persist(&index_path)
             .map_err(|error| error.error)?;
+        // Refresh libgit2's repository-owned index view after replacing the
+        // on-disk index; later operations on this repository reuse that view.
         self.repo.index()?.read(true)?;
         Ok(previous)
     }
