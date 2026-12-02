@@ -46,8 +46,10 @@ if _fcitx5_on_bus():
 
 # 会改设置、加自定义词：放到临时目录里，不动本机的
 home = tempfile.mkdtemp(prefix="wowtype-gui-test-")
+relay_key_file = os.path.join(home, "sync-relay.key")
 os.environ.update(HOME=home, XDG_CONFIG_HOME=f"{home}/.config", XDG_DATA_HOME=f"{home}/.local/share",
-                  XDG_CACHE_HOME=f"{home}/.cache", XDG_STATE_HOME=f"{home}/.local/state")
+                  XDG_CACHE_HOME=f"{home}/.cache", XDG_STATE_HOME=f"{home}/.local/state",
+                  WOWTYPE_SYNC_RELAY_KEY_FILE=relay_key_file)
 
 # 五笔码表放进数据目录：「五笔输入」能选（没有码表时灰掉，下面也试）
 wubi_table = f"{home}/.local/share/wowtype/wubi86.tsv"

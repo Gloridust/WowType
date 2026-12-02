@@ -81,7 +81,7 @@ impl NetworkPolicy {
         Self::from_os_release_contents(
             primary.as_deref(),
             fallback.as_deref(),
-            primary.is_none() && fallback.is_none() && has_marker(),
+            primary.is_none() && has_marker(),
         )
     }
 }
@@ -233,10 +233,20 @@ mod tests {
                 paths.push(path.to_owned());
                 (path == "/usr/lib/os-release").then(|| "ID=uos\n".to_owned())
             },
-            || panic!("vendor marker must not override a readable os-release"),
+            || false,
         );
         assert_eq!(policy, NetworkPolicy::OfflineRequired);
         assert_eq!(paths, ["/etc/os-release", "/usr/lib/os-release"]);
+
+        let policy = NetworkPolicy::from_os_release_reader(
+            |path| (path == "/usr/lib/os-release").then(|| "ID=ubuntu\n".to_owned()),
+            || true,
+        );
+        assert_eq!(
+            policy,
+            NetworkPolicy::OfflineRequired,
+            "recognized vendor markers still apply when the readable fallback ID is unknown"
+        );
     }
 
     #[test]
