@@ -400,11 +400,12 @@ final class AppState {
         translator?.configure(WowtypeConfig(), keyFile: "", defaultLocalModel: "")
     }
 
-    /// 候选框的设置（字号）。
+    /// 候选框的设置（字号和强调色）。
     private func applyPanelSettings() {
         // 候选框是第一次要画时才建的，自检时不要建窗口
         guard panelCreated else { return }
         candidatePanel.fontSize = CGFloat(config.candidateFontSize)
+        candidatePanel.accent = config.accent
     }
 
     /// 设置里管引擎的部分 + 自定义词。

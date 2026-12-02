@@ -29,8 +29,13 @@ struct CandidateTheme {
         highlight: .rgb(0x13B57C), highlightText: .rgb(0xFFFFFF), arrow: .rgb(0x3CCB93),
         row: .rgb(0x13B57C, alpha: 0.2))
 
-    static func matching(_ appearance: NSAppearance) -> CandidateTheme {
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+    static func matching(_ appearance: NSAppearance, accent: WowtypeConfig.AccentPreset) -> CandidateTheme {
+        let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        var theme = isDark ? dark : light
+        theme.highlight = .rgb(accent.strong)
+        theme.arrow = .rgb(isDark ? accent.light : accent.strong)
+        theme.row = .rgb(accent.color, alpha: isDark ? 0.2 : 0.12)
+        return theme
     }
 }
 
@@ -284,6 +289,7 @@ struct CandidateLayout {
 
 /// 照 CandidateLayout 画候选框。颜色按自己的外观（跟着系统的浅色 / 深色）挑。
 final class CandidateView: NSView {
+    var accent = WowtypeConfig.accentPresets[0] { didSet { needsDisplay = true } }
     var layout: CandidateLayout? {
         didSet { needsDisplay = true }
     }
@@ -379,7 +385,7 @@ final class CandidateView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let layout else { return }
-        let theme = CandidateTheme.matching(effectiveAppearance)
+        let theme = CandidateTheme.matching(effectiveAppearance, accent: accent)
 
         let panel = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
                                  xRadius: CandidateLayout.cornerRadius - 0.5,
@@ -448,6 +454,7 @@ final class CandidatePanel {
     private let view = CandidateView()
     /// 候选的字号（磅）；序号小一号
     var fontSize: CGFloat = 17
+    var accent = WowtypeConfig.accentPresets[0] { didSet { view.accent = accent } }
     /// 输入框这一行和候选框之间
     private let gap: CGFloat = 4
     /// 正在显示的这一页的排版；收起时 nil
