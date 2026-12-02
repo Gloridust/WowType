@@ -833,6 +833,11 @@ mod tests {
                 let Ok(read) = stream.read(&mut buffer) else {
                     return served;
                 };
+                if served == 0 {
+                    // Consume part of the shared listing deadline before the
+                    // paginated request starts.
+                    std::thread::sleep(Duration::from_secs(2));
+                }
                 if served == 1 {
                     let request = String::from_utf8_lossy(&buffer[..read])
                         .lines()
@@ -840,7 +845,7 @@ mod tests {
                         .unwrap_or_default()
                         .to_owned();
                     let _ = second_page_tx.send(request);
-                    if release_rx.recv_timeout(Duration::from_secs(7)).is_err() {
+                    if release_rx.recv_timeout(Duration::from_secs(4)).is_err() {
                         return served;
                     }
                 }
@@ -863,8 +868,8 @@ mod tests {
                 Duration::from_secs(5),
             ));
         });
-        let second_page_request = second_page_rx.recv_timeout(Duration::from_secs(6));
-        let result_before_response = result_rx.recv_timeout(Duration::from_secs(6)).ok();
+        let second_page_request = second_page_rx.recv_timeout(Duration::from_secs(4));
+        let result_before_response = result_rx.recv_timeout(Duration::from_secs(4)).ok();
         let completed_before_response = result_before_response.is_some();
         let _ = release_tx.send(());
         let served = server.join().unwrap();
