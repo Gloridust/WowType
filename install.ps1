@@ -69,18 +69,25 @@ try {
             if ($noImConfig -or $noRestart) { throw 'NoImConfig and NoRestart apply only to Linux input-method setup.' }
             if ($uninstall) {
                 $appId = '{8AF92801-E722-42A0-A358-07EFD5436DF4}_is1'
-                $registryPaths = @(
-                    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$appId",
-                    "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$appId",
-                    "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$appId"
-                )
                 $entry = $null
-                foreach ($registryPath in $registryPaths) {
-                    $entry = Get-ItemProperty -LiteralPath $registryPath -ErrorAction SilentlyContinue
-                    if ($entry) { break }
+                $uninstallSubKey = "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$appId"
+                $registryViews = if ([Environment]::Is64BitOperatingSystem) {
+                    @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)
+                } else { @([Microsoft.Win32.RegistryView]::Registry32) }
+                foreach ($registryView in $registryViews) {
+                    $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $registryView)
+                    try {
+                        $machineKey = $baseKey.OpenSubKey($uninstallSubKey, $false)
+                        if ($machineKey) {
+                            try {
+                                $uninstallString = $machineKey.GetValue('UninstallString', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                                if ($uninstallString) { $entry = [pscustomobject]@{ UninstallString = $uninstallString }; break }
+                            } finally { $machineKey.Dispose() }
+                        }
+                    } finally { $baseKey.Dispose() }
                 }
                 if (-not $entry -or -not $entry.UninstallString) {
-                    throw 'WowType is not registered as installed for this computer or user.'
+                    throw 'WowType is not registered as installed for this computer.'
                 }
                 $command = [string]$entry.UninstallString
                 if ($command -match '^\s*"([^"]+)"') {
@@ -99,7 +106,16 @@ try {
                     $process = Start-Process -FilePath $uninstaller -Wait -PassThru
                 }
                 if ($process.ExitCode -ne 0) { throw "WowType uninstaller failed with exit code $($process.ExitCode)." }
-                if (Test-Path -LiteralPath $registryPath) { throw 'WowType uninstall was cancelled or did not complete.' }
+                foreach ($registryView in $registryViews) {
+                    $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $registryView)
+                    try {
+                        $remainingKey = $baseKey.OpenSubKey($uninstallSubKey, $false)
+                        if ($remainingKey) {
+                            $remainingKey.Dispose()
+                            throw 'WowType uninstall was cancelled or did not complete.'
+                        }
+                    } finally { $baseKey.Dispose() }
+                }
                 Write-Host 'WowType was uninstalled. User settings and dictionaries were kept.'
                 return
             }
@@ -119,8 +135,8 @@ try {
                 } finally { $response.Close() }
             }
             if ($version -notmatch '^v?[a-zA-Z0-9][a-zA-Z0-9._+~^-]*$') { throw 'Invalid release version.' }
-            $number = $version -replace '^v', ''
-            $tag = $version
+            $number = $version -replace '^[vV]', ''
+            $tag = "v$number"
             $package = "WowType-$number-windows-x64-setup.exe"
             $base = "https://github.com/$repo/releases/download/$tag"
             $sums = Join-Path $temp 'SHA256SUMS'

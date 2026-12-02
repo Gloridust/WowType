@@ -254,6 +254,9 @@ uninstall_linux() {
     dnf|zypper) rpm -q wowtype >/dev/null 2>&1 && installed=1 || true ;;
   esac
   if (( ! installed )); then
+    if [[ "$manager" == zypper ]]; then
+      die "没有检测到 WowType RPM。openSUSE 源码安装不会登记为 RPM；请按 https://github.com/$REPO/blob/main/docs/INSTALL.md 的 openSUSE 源码安装说明手动卸载，本脚本不会猜测删除 /usr 下的文件。"
+    fi
     say "WowType 程序包未安装；没有修改输入法设置或用户数据。"
     return 0
   fi
@@ -266,16 +269,22 @@ uninstall_linux() {
     [[ "$answer" =~ ^[Yy是] ]] || die "已取消卸载；没有修改软件包或用户数据。需要非交互执行时加 --yes"
   fi
 
+  say "接下来会显示包管理器的完整卸载事务；若其中包含其他软件包，请拒绝该事务。"
   case "$manager" in
-    apt-get) "${SUDO[@]}" apt-get remove -y wowtype ;;
+    apt-get) "${SUDO[@]}" apt-get -o APT::Get::Assume-Yes=false remove wowtype ;;
     pacman)
-      local -a yes=()
-      [[ -n "${WOWTYPE_YES:-}" ]] && yes=(--noconfirm)
-      from_tty "${SUDO[@]}" pacman -R "${yes[@]}" wowtype
+      from_tty "${SUDO[@]}" pacman -R wowtype
       ;;
-    dnf) "${SUDO[@]}" dnf remove -y --noautoremove wowtype ;;
-    zypper) "${SUDO[@]}" zypper remove -y wowtype ;;
+    dnf) "${SUDO[@]}" dnf --setopt=assumeyes=False remove --noautoremove wowtype ;;
+    zypper) env -u ZYPP_NON_INTERACTIVE "${SUDO[@]}" zypper remove wowtype ;;
   esac
+  local still_installed=0
+  case "$manager" in
+    apt-get) dpkg-query -W -f='${db:Status-Status}' wowtype 2>/dev/null | grep -qx installed && still_installed=1 || true ;;
+    pacman) pacman -Qq wowtype >/dev/null 2>&1 && still_installed=1 || true ;;
+    dnf|zypper) rpm -q wowtype >/dev/null 2>&1 && still_installed=1 || true ;;
+  esac
+  (( ! still_installed )) || die "WowType 仍显示为已安装；卸载可能已取消。没有报告卸载成功。"
   say "WowType 程序包已卸载。个人设置、词库和其他输入法配置均予保留。"
 }
 
@@ -591,6 +600,7 @@ main() {
   [[ "$REPO" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || die "WOWTYPE_REPO 必须是 owner/repo"
   if (( !uninstall )); then setup_mirror "$plan"; fi
   if [[ "${WOWTYPE_SYSTEM:-$(uname -s)}" == Darwin ]]; then
+    [[ -z "${WOWTYPE_NO_IM_CONFIG:-}" && -z "${WOWTYPE_NO_RESTART:-}" ]] || die "--no-im-config 和 --no-restart 只适用于 Linux 输入法设置"
     if ((uninstall)); then
       local app="$HOME/Library/Input Methods/WowType.app/Contents/MacOS/WowType"
       [[ -x "$app" ]] || die "没有找到已安装的 WowType；请确认当前 macOS 用户或从输入法 App 运行卸载"

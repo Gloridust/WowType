@@ -49,15 +49,16 @@ case "$name" in
     ;;
   pgrep) exit 1 ;;
   dpkg-query)
-    [[ "${FIXTURE_INSTALLED:-1}" == 1 ]] || exit 1
+    [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]] || exit 1
     printf 'installed\n'
     ;;
-  rpm) [[ "${FIXTURE_INSTALLED:-1}" == 1 ]] ;;
+  rpm) [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]] ;;
   pacman)
-    if [[ "${1:-}" == -Qq ]]; then [[ "${FIXTURE_INSTALLED:-1}" == 1 ]]; else
+    if [[ "${1:-}" == -Qq ]]; then [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]]; else
       printf '%s' "$name" >> "$FIXTURE_LOG"
       printf ' %q' "$@" >> "$FIXTURE_LOG"
       printf '\n' >> "$FIXTURE_LOG"
+      if [[ "${1:-}" == -R && -z "${FIXTURE_REFUSE_REMOVE:-}" ]]; then touch "$FIXTURE_STATE/removed"; fi
     fi
     ;;
   # GNOME 扩展：FIXTURE_EXTENSIONS / FIXTURE_ENABLED 是装了的、启用了的；FIXTURE_KIMPANEL=1 时软件源里有 kimpanel
@@ -84,6 +85,9 @@ case "$name" in
     printf '%s' "$name" >> "$FIXTURE_LOG"
     printf ' %q' "$@" >> "$FIXTURE_LOG"
     printf '\n' >> "$FIXTURE_LOG"
+    case "$name:$*" in
+      apt-get:*remove*|dnf:*remove*|zypper:remove*) [[ -n "${FIXTURE_REFUSE_REMOVE:-}" ]] || touch "$FIXTURE_STATE/removed" ;;
+    esac
     # wowtype-config --setup 的退出码：0 好了、2 要注销重新登录、3 刚重启了 fcitx5、4 还差一步、1 出错
     [[ "$name $*" != "wowtype-config --setup"* ]] || exit "${FIXTURE_SETUP_EXIT:-0}"
     ;;
@@ -114,7 +118,7 @@ $bad"
 
 run() {
   env -u SUDO_USER PATH="$work/bin:$PATH" \
-    FIXTURE_LOG="$work/commands" FIXTURE_FETCH_LOG="$work/fetches" \
+    FIXTURE_LOG="$work/commands" FIXTURE_FETCH_LOG="$work/fetches" FIXTURE_STATE="$work" \
     WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_ARCH="$test_arch" \
     WOWTYPE_VERSION="$test_version" WOWTYPE_REPO=Gloridust/WowType \
     WOWTYPE_BASE_URL="$test_base" WOWTYPE_SOURCE_URL="$test_source" WOWTYPE_YES=1 \
@@ -138,7 +142,8 @@ reset() {
   test_mirror=
   unset FIXTURE_SETUP_EXIT FIXTURE_EXTENSIONS FIXTURE_ENABLED FIXTURE_KIMPANEL FIXTURE_ENABLE_EXIT FIXTURE_GSETTINGS
   unset FIXTURE_DIRECT_DOWN FIXTURE_MIRROR_FOLLOWS
-  unset FIXTURE_INSTALLED
+  unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE
+  rm -f "$work/removed"
   printf '%s\n' "$1" > "$work/os-release"
 }
 asset() {
@@ -353,23 +358,36 @@ pass 'DNF installs exact Fedora RPM and GTK/Qt frontends'
 # --uninstall removes only the app package; no dependencies or user data are removed.
 reset $'ID=ubuntu\nVERSION_ID=24.04'
 run --uninstall > "$work/output" 2>&1 || fail "APT uninstall: $(cat "$work/output")"
-assert_log 'apt-get remove -y wowtype'
-pass 'APT uninstall keeps dependencies and user data'
+assert_log 'apt-get -o APT::Get::Assume-Yes=false remove wowtype'
+pass 'APT uninstall leaves the full transaction confirmation to apt'
 
 reset $'ID=fedora\nVERSION_ID=45'
 run --uninstall > "$work/output" 2>&1 || fail "DNF uninstall: $(cat "$work/output")"
-assert_log 'dnf remove -y --noautoremove wowtype'
-pass 'DNF uninstall does not autoremove shared dependencies'
+assert_log 'dnf --setopt=assumeyes=False remove --noautoremove wowtype'
+pass 'DNF uninstall displays the full transaction for confirmation'
 
 reset 'ID=arch'
 run --uninstall > "$work/output" 2>&1 || fail "Pacman uninstall: $(cat "$work/output")"
-assert_log 'pacman -R --noconfirm wowtype'
-pass 'Pacman uninstall removes only WowType'
+assert_log 'pacman -R wowtype'
+pass 'Pacman uninstall leaves package confirmation to pacman'
+
+reset 'ID=arch'
+export FIXTURE_REFUSE_REMOVE=1
+if run --uninstall > "$work/output" 2>&1; then fail 'Pacman refusal reported a successful uninstall'; fi
+grep -Fq '仍显示为已安装' "$work/output" || fail "拒绝卸载后缺少准确状态：$(cat "$work/output")"
+pass 'Pacman refusal is not reported as a successful uninstall'
 
 reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
 run --uninstall > "$work/output" 2>&1 || fail "Zypper uninstall: $(cat "$work/output")"
-assert_log 'zypper remove -y wowtype'
-pass 'Zypper uninstall removes only WowType'
+assert_log 'zypper remove wowtype'
+pass 'Zypper uninstall displays the full transaction for confirmation'
+
+reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
+export FIXTURE_INSTALLED=0
+if run --uninstall > "$work/output" 2>&1; then fail 'openSUSE source install was reported as a successful no-op'; fi
+grep -Fq '源码安装不会登记为 RPM' "$work/output" || fail "源码安装卸载提示不明确：$(cat "$work/output")"
+[[ ! -s "$work/commands" ]] || fail 'openSUSE without RPM ran package manager commands'
+pass 'openSUSE source installs are not misreported as absent RPM packages'
 
 reset $'ID=fedora\nVERSION_ID=45'
 export FIXTURE_INSTALLED=0
@@ -564,6 +582,7 @@ pass 'openSUSE source and lexicon tarballs go through the mirror'
 
 reset 'ID=unused'
 test_system=Darwin
+test_no_switch=
 test_base=
 test_mirror=https://mirror.test/
 asset WowType-0.3.8-macos.pkg
@@ -605,6 +624,7 @@ pass 'Connection failures without a mirror explain how to use one'
 # macOS：下载 pkg，用系统的 installer 只装给当前用户，不碰 Linux 的包管理器
 reset 'ID=unused'
 test_system=Darwin
+test_no_switch=
 test_arch=arm64
 result=$(run --print-plan) || fail 'macOS 计划失败'
 [[ "$result" == *'WowType-0.3.8-macos.pkg'* ]] || fail "macOS 包选择错误：$result"
@@ -613,6 +633,7 @@ pass 'macOS plan picks the pkg'
 
 reset 'ID=unused'
 test_system=Darwin
+test_no_switch=
 mkdir -p "$work/home/Library/Input Methods/WowType.app/Contents/MacOS"
 cat > "$work/home/Library/Input Methods/WowType.app/Contents/MacOS/WowType" <<'APP'
 #!/usr/bin/env bash
@@ -626,6 +647,7 @@ pass 'macOS uninstall delegates to the installed app and preserves its user data
 
 reset 'ID=unused'
 test_system=Darwin
+test_no_switch=
 asset WowType-0.3.8-macos.pkg
 run > "$work/output" 2>&1 || fail "macOS install: $(cat "$work/output")"
 assert_log 'installer -pkg'
@@ -635,6 +657,15 @@ pass 'macOS installs the verified pkg for the current user'
 
 reset 'ID=unused'
 test_system=Darwin
+test_no_switch=1
+if run --no-im-config > "$work/output" 2>&1; then fail 'macOS silently accepted a Linux-only option'; fi
+grep -Fq '只适用于 Linux' "$work/output" || fail "macOS 不适用选项提示不清楚：$(cat "$work/output")"
+[[ ! -s "$work/fetches" ]] || fail 'macOS fetched files before rejecting a Linux-only option'
+pass 'macOS rejects Linux-only setup options'
+
+reset 'ID=unused'
+test_system=Darwin
+test_no_switch=
 asset WowType-0.3.8-macos.pkg
 printf 'corruption\n' >> "$work/assets/WowType-0.3.8-macos.pkg"
 if run > "$work/output" 2>&1; then fail 'Corrupted macOS pkg accepted'; fi
@@ -643,6 +674,7 @@ pass 'macOS checksum mismatch prevents install'
 
 reset 'ID=unused'
 test_system=Darwin
+test_no_switch=
 asset wowtype-0.3.8-1-x86_64.pkg.tar.zst
 if run > "$work/output" 2>&1; then fail 'Release without macOS pkg accepted'; fi
 grep -Fq 'macOS 安装包' "$work/output" || fail "缺少 macOS 提示：$(cat "$work/output")"
@@ -651,6 +683,7 @@ pass 'Release without a macOS pkg fails clearly'
 
 reset 'ID=unused'
 test_system=Darwin
+test_no_switch=
 test_arch=ppc
 if run --print-plan > "$work/output" 2>&1; then fail 'Unexpected PowerPC Mac'; fi
 assert_no_install

@@ -44,12 +44,14 @@ Windows 直接运行下载的 PowerShell 脚本时可能受执行策略限制；
 ```
 
 `-Version` 选择发布版本，默认最新版；`-Yes` 接受默认选项，Windows 上使用静默安装（仍需授权管理员权限）。
-版本须填写实际发布标签（例如 `v0.3.8`）；Windows 安装器为启动安装器的用户登记输入法，
+版本填写已发布的版本号或标签（例如 `0.3.8` 或 `v0.3.8`）；Windows 安装器为启动安装器的用户登记输入法，
 请从要使用 WowType 的用户会话启动。旧版安装器可能不会报告登记失败，安装后请检查输入法列表并实际输入。
 `-Uninstall` / `--uninstall` 调用当前平台的卸载入口，只移除 WowType 程序，不清理个人设置和词库，也不移除共享依赖；
 Windows 使用 Inno Setup 卸载器，macOS 使用当前用户安装的 WowType App，Linux 由系统包管理器移除 WowType。
-Linux 卸载默认为拒绝，需在交互提示中确认；非交互时显式加 `-Yes` / `--yes`。`-NoImConfig` 和 `-NoRestart`
-仅适用于 Linux 首次设置。上述选项也支持双短横线写法。`WOWTYPE_VERSION`、`WOWTYPE_YES` 和 `WOWTYPE_REPO` 仍可使用；
+Linux 卸载先确认操作，再由系统包管理器显示完整事务并请求最终确认；若事务包含其他软件包，请拒绝。
+`-Yes` / `--yes` 接受安装器默认项，但仍保留包管理器对卸载事务的确认并关闭 APT/DNF 的自动确认配置，避免静默移除依赖 WowType 的其他程序。
+Pacman 若取消卸载，安装器会复查实际状态，不会误报成功。openSUSE 源码安装不会登记为 RPM；当前不能由此入口安全自动卸载，脚本会明确停止并提示。
+`-NoImConfig` 和 `-NoRestart` 仅适用于 Linux 首次设置。上述选项也支持双短横线写法。`WOWTYPE_VERSION`、`WOWTYPE_YES` 和 `WOWTYPE_REPO` 仍可使用；
 Windows 入口不使用 `WOWTYPE_GITHUB_MIRROR` 或 `WOWTYPE_BASE_URL`。
 
 用普通用户运行；脚本会在安装软件包时调用 sudo：
