@@ -35,7 +35,7 @@ mkdir -p "$work"/{SOURCES,SPECS,BUILD,BUILDROOT,SRPMS}
 src="$work/source"
 mkdir -p "$src/dist/data" "$src/packaging"
 tar --exclude=target --exclude='build*' -cf - \
-  Cargo.toml Cargo.lock core voice voice-daemon sync config-sync \
+  Cargo.toml Cargo.lock core voice voice-daemon sync config-sync platform-policy \
   fcitx5-addon icons themes settings README.md |
   tar -xf - -C "$src"
 cp "$DATA"/{lexicon.tsv,english.txt,words.lm,LICENSE,SOURCE.txt} "$src/dist/data/"
