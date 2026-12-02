@@ -5,7 +5,7 @@
 
 主要防的是老系统：Ubuntu 22.04 是 GTK 4.6、libadwaita 1.1，好些控件要用 wowtype-config 里的替身；
 新系统用原生控件。两边都要能把每一页、每个对话框走一遍。对话框里的回答只在替身（真窗口）上点得到，
-原生的 Adw 对话框画在设置窗口里面，这里只检查打得开。
+原生的 Adw 对话框画在设置窗口里面，通过 get_visible_dialog 检查它确实出现并且关闭。
 """
 
 import json
@@ -99,6 +99,36 @@ def new_windows(window, action):
     pump(0.5)
     return [w for w in Gtk.Window.list_toplevels()
             if id(w) not in before and w is not window and w.get_visible()]
+
+
+def visible_adw_dialog(window):
+    getter = getattr(window, "get_visible_dialog", None)
+    return getter() if getter else None
+
+
+def close_new_dialogs(window, action, answer=None, name="对话框", require_dialog=True):
+    """关闭新出现的顶层/Adw 对话框；至少出现一个，且关闭后不再可见。"""
+    before = visible_adw_dialog(window)
+    windows = new_windows(window, action)
+    found = bool(windows)
+    for dialog in windows:
+        if isinstance(dialog, Gtk.MessageDialog) and answer is not None:
+            dialog.response(answer)
+        elif isinstance(dialog, Gtk.Dialog):
+            dialog.response(Gtk.ResponseType.CANCEL)
+        else:
+            dialog.close()
+
+    native = visible_adw_dialog(window)
+    if native is not None and native is not before:
+        adw_dialog = getattr(Adw, "Dialog", None)
+        check(adw_dialog is not None and isinstance(native, adw_dialog),
+              f"{name} 返回的不是 Adw.Dialog：{type(native).__name__}")
+        native.close()
+        check(pump_until(lambda: visible_adw_dialog(window) is None), f"{name} 关闭后仍可见")
+        found = True
+    if require_dialog:
+        check(found, f"{name} 未显示任何对话框")
 
 
 def check(condition, message):
@@ -361,16 +391,8 @@ def run(app):
             win.refresh_translate_status()
     step("双击 Shift 单次互译", one_shot)
 
-    def dialog(name, action, answer=None):
-        def go():
-            for w in new_windows(win, action):
-                if isinstance(w, Gtk.MessageDialog) and answer is not None:
-                    w.response(answer)
-                elif isinstance(w, Gtk.Dialog):
-                    w.response(Gtk.ResponseType.CANCEL)
-                else:
-                    w.close()
-        step(name, go)
+    def dialog(name, action, answer=None, require_dialog=True):
+        step(name, lambda: close_new_dialogs(win, action, answer, name, require_dialog))
     dialog("关于", win.on_about)
     dialog("清除打字统计（取消）", lambda: win.stats_clear(None))
     dialog("删语音模型（取消）", lambda: win.on_voice_delete(None))
@@ -391,8 +413,7 @@ def run(app):
             check(win.local_download.get_visible() and win.local_download.get_label() == "升级",
                   f"上一代模型没给「升级」：{win.local_download.get_label()}")
             check("上一代" in win.local_model_row.get_subtitle(), win.local_model_row.get_subtitle())
-            for w in new_windows(win, lambda: win.on_local_download(None)):
-                w.close()
+            close_new_dialogs(win, lambda: win.on_local_download(None), name="升级确认")
             check(win.local_cancel is None and os.path.isfile(legacy), "取消升级不该动旧模型")
             # 真升级一遍（下载地址换成本机的假服务）：新模型下好、校验过了，旧模型和它的半截都删掉
             import hashlib
@@ -530,8 +551,7 @@ def run(app):
         check(not os.path.exists(key_file), "口令清空以后文件应该删掉")
 
         # 4. 取消配对：只动这台
-        for w in new_windows(win, lambda: win.on_sync_unpair(None)):
-            w.close()
+        close_new_dialogs(win, lambda: win.on_sync_unpair(None), name="取消配对确认")
         check(ns["sync_devices"]()[0], "关掉确认框不该取消配对")
         win.sync_run([tool, "unpair", "--state", state_file], lambda ok, text: check(ok, text))
         check(pump_until(lambda: not win.sync_busy, 30), "取消配对一直没结果")
@@ -583,9 +603,9 @@ def run(app):
     step("开发者模式：确认才打开，记录能导出和清空", developer_mode)
     dialog("清空打字记录（取消）", lambda: win.on_devlog_clear(None))
     dialog("恢复默认设置（确定）", win.on_reset, answer=1)
-    dialog("导出日志（取消）", win.on_export_log)
-    dialog("导入自定义词（取消）", win.on_import_words)
-    dialog("从文件装词库（取消）", lambda: win.on_lexicon_from_file(None))
+    dialog("导出日志（取消）", win.on_export_log, require_dialog=False)
+    dialog("导入自定义词（取消）", win.on_import_words, require_dialog=False)
+    dialog("从文件装词库（取消）", lambda: win.on_lexicon_from_file(None), require_dialog=False)
 
     def setup_button():
         # 测试的会话总线上没有 fcitx5：第一页给「一键设置」；没有插件，也就不提示重启输入法
