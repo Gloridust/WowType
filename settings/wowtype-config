@@ -7407,16 +7407,32 @@ class SettingsWindow(Adw.ApplicationWindow):
                     changed = {key: original[key] for key in THEME_VALUES
                                if latest[key] == THEME_VALUES[key] and latest[key] != original[key]}
                     if changed:
+                        previous_phase = backup["classicui_write"]
                         backup["classicui_write"] = "restoring"
                         write_theme_backup(backup)
+                        def retryable_read_failure(message):
+                            backup["classicui_write"] = previous_phase
+                            try:
+                                write_theme_backup(backup)
+                            except OSError:
+                                finish("无法保存 Fcitx 恢复状态；请手动检查主题，备份已保留")
+                                return
+                            finish(message)
                         def got_rechecked(config):
                             nonlocal conflict
                             confirmed_latest = theme_snapshot(config)
                             if confirmed_latest is None:
-                                restored(False)
+                                retryable_read_failure("最终复核 Fcitx 主题失败，未发送恢复写入；可重试")
                                 return
                             conflict = any(confirmed_latest[key] not in (THEME_VALUES[key], original[key])
                                            for key in THEME_VALUES)
+                            newly_pending = [key for key in THEME_VALUES if key not in changed
+                                             and confirmed_latest[key] == THEME_VALUES[key]
+                                             and confirmed_latest[key] != original[key]]
+                            if newly_pending:
+                                conflict = True
+                                retryable_read_failure("Fcitx 主题在恢复期间又有更改，未覆盖该更改；可确认后重试")
+                                return
                             safe_to_restore = {key: original[key] for key in changed
                                                if confirmed_latest[key] == THEME_VALUES[key]
                                                and confirmed_latest[key] != original[key]}

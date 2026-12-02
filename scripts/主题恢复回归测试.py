@@ -31,11 +31,15 @@ class FakeFcitx:
         self.ok = True
         self.get_count = 0
         self.before_get = None
+        self.fail_reads = set()
 
     def get_config(self, uri, done):
         self.get_count += 1
         if self.before_get is not None:
             self.before_get(self.get_count)
+        if self.get_count in self.fail_reads:
+            done(None)
+            return
         done(self.config)
 
     def set_config(self, uri, values, done):
@@ -231,6 +235,33 @@ class ThemeTests(unittest.TestCase):
         self.assertEqual(len(self.win.fcitx.calls), calls)
         self.assertFalse(os.path.exists(env["THEME_BACKUP"]))
         self.assertIn("已恢复原 Fcitx 主题", self.win.messages[-1])
+
+    def test_final_fcitx_read_failure_remains_retryable(self):
+        self.win.change(True)
+        self.win.fcitx.fail_reads.add(5)
+        self.win.change(False)
+        self.assertEqual(env["read_theme_backup"]()["classicui_write"], "applied")
+        self.win.fcitx.before_get = None
+        self.win.change(False)
+        self.assertEqual(self.win.fcitx.config, self.original)
+        self.assertFalse(os.path.exists(env["THEME_BACKUP"]))
+
+    def test_new_restore_field_is_not_overwritten_or_discarded(self):
+        self.win.change(True)
+        self.win.fcitx.config["Theme"] = self.original["Theme"]
+        def change_before_final_read(count):
+            if count == 6:
+                self.win.fcitx.config["Theme"] = "wowtype"
+        self.win.fcitx.before_get = change_before_final_read
+        self.win.change(False)
+        self.win.confirmed()
+        self.assertEqual(self.win.fcitx.config, env["THEME_VALUES"])
+        self.assertTrue(os.path.exists(env["THEME_BACKUP"]))
+        self.assertEqual(env["read_theme_backup"]()["classicui_write"], "applied")
+        self.win.fcitx.before_get = None
+        self.win.change(False)
+        self.assertEqual(self.win.fcitx.config, self.original)
+        self.assertFalse(os.path.exists(env["THEME_BACKUP"]))
 
     def test_pending_write_excludes_another_window(self):
         class DeferredFcitx(FakeFcitx):
