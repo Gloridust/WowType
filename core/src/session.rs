@@ -146,6 +146,8 @@ pub mod key_hints {
     pub const NO_LEARN: u32 = 1 << 4;
     /// 应用告诉了光标后面的字：[`Key::next_char`] 是 None 时光标后确实没有字。有选区时外壳别带。
     pub const NEXT_CHAR: u32 = 1 << 5;
+    /// 外壳选择把普通输入中的 ASCII 大写直接交给应用，仍要更新会话的上屏与配对状态。
+    pub const UPPERCASE_PASSTHROUGH: u32 = 1 << 6;
 }
 
 /// 互译用的翻译器（[`crate::translate::Translator`]，或外壳自己的实现）。都不阻塞。
@@ -1441,6 +1443,21 @@ impl<'e> Session<'e> {
             return true;
         }
         if key.has_command_modifier() {
+            return false;
+        }
+        // 外壳可选择让大写键直接到应用；仍走会话，联想、配对和上文才能跟上这个字。
+        if key.hints & key_hints::UPPERCASE_PASSTHROUGH != 0
+            && key.action == KeyAction::None
+            && !self.translating()
+            && char::from_u32(key.keysym).is_some_and(|c| c.is_ascii_uppercase())
+        {
+            if self.composing() {
+                self.commit_input_now();
+            }
+            // 之后应用还会打上这个大写字母，紧接着的退格删的不是刚上屏的词。
+            self.undo_commit = None;
+            self.association_due = false;
+            self.last_char = char::from_u32(key.keysym);
             return false;
         }
         if self.composing() {
@@ -4135,6 +4152,40 @@ mod tests {
         session.key(&caps_a);
         assert_eq!(session.input(), "niA");
         assert_eq!(typed("Hello").input(), "Hello");
+    }
+
+    #[test]
+    fn uppercase_passthrough_commits_pending_and_keeps_pair_state() {
+        let mut session = Session::new();
+        session.configure(Config { auto_pair_punct: true, ..Config::default() });
+        session.key(&Key::char('('));
+        session.key(&Key::char('n'));
+        session.key(&Key::char('i'));
+        let frame = session.key(&Key {
+            hints: key_hints::UPPERCASE_PASSTHROUGH,
+            ..Key::char('A')
+        });
+        assert!(!frame.handled);
+        assert_eq!(frame.commit.as_deref(), Some("ni"));
+        assert!(!session.composing());
+        let close = session.key(&Key::char(')'));
+        assert!(close.handled);
+        assert_eq!(close.cursor_delta, 1);
+        assert!(close.commit.is_none());
+    }
+
+    #[test]
+    fn uppercase_passthrough_counts_the_app_character_before_backspace() {
+        let mut session = Session::new();
+        session.configure(Config { auto_pair_punct: true, ..Config::default() });
+        session.key(&Key::char('('));
+        let capital = session.key(&Key {
+            hints: key_hints::UPPERCASE_PASSTHROUGH,
+            ..Key::char('A')
+        });
+        assert!(!capital.handled && capital.commit.is_none());
+        let backspace = session.key(&Key::press(keysym::BACKSPACE));
+        assert!(!backspace.handled && !backspace.delete_next);
     }
 
     #[test]
