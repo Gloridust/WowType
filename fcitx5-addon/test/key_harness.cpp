@@ -3533,6 +3533,11 @@ std::string readFile(const std::string &path) {
 }
 
 void runSyncCase(Instance &instance, std::function<void()> done) {
+    if (const char *skip = std::getenv("WOWTYPE_HARNESS_SKIP_SYNC"); skip && std::string(skip) == "1") {
+        std::printf("skip 跨设备复制粘贴（当前平台按产品策略强制离线）\n");
+        done();
+        return;
+    }
     const char *peerOut = std::getenv("WOWTYPE_HARNESS_SYNC_PEER_OUT");
     const char *sendCommand = std::getenv("WOWTYPE_HARNESS_SYNC_SEND");
     if (!peerOut || !*peerOut || !sendCommand || !*sendCommand || !fakeClipboard) {

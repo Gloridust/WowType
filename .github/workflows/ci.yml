@@ -567,6 +567,9 @@ jobs:
           name: data
           path: dist/data
       - name: 按键测试（私有 fcitx5 实例 + 真实词库和语言模型）
+        env:
+          # Deepin 按产品策略强制离线；真实局域网同步由共享核心测试验证其拒绝路径。
+          WOWTYPE_HARNESS_SKIP_SYNC: ${{ startsWith(matrix.distro, 'deepin') && '1' || '0' }}
         run: WOWTYPE_LM="$PWD/dist/data/words.lm" scripts/addon-test.sh "$PWD/dist/data/lexicon.tsv" "$PWD/dist/data/english.txt"
       - uses: actions/download-artifact@v4
         if: matrix.distro == 'ubuntu26.04'
