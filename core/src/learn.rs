@@ -111,9 +111,10 @@ pub const MAX_ENGLISH: usize = 5_000;
 /// 才改回「之前」，后来又被别的学习改过的不动。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
-    /// 选词热度（history.tsv 的 w 行）。
+    /// 选词热度（history.tsv 的 w / r 行）。
     Word {
         word: String,
+        reading: Option<String>,
         before: Option<HistoryEntry>,
         after: Option<HistoryEntry>,
     },
@@ -405,21 +406,51 @@ pub fn history_text_with(
     english: &HashMap<String, EnglishWord>,
     now_ms: u64,
 ) -> String {
-    let history = words;
+    history_text_with_readings(words, pairs, new_words, forgotten, english, &HashMap::new(), now_ms)
+}
+
+/// 只有能确定完整音节的单字才按读音记。
+pub(crate) type Readings = HashMap<String, HashMap<String, HistoryEntry>>;
+
+pub(crate) fn history_text_with_readings(
+    words: &HashMap<String, HistoryEntry>,
+    pairs: &UserPairs,
+    new_words: &HashMap<String, NewWord>,
+    forgotten: &Forgotten,
+    english: &HashMap<String, EnglishWord>,
+    readings: &Readings,
+    now_ms: u64,
+) -> String {
     let mut out = String::from("# wowtype 用户输入习惯 v1\n");
     let one_column = |s: &str| !s.is_empty() && !s.contains(['\t', '\n', '\r']);
     let clean = |s: &str| one_column(s) && !plain_ascii(s);
     let live = |e: &HistoryEntry| decayed(*e, now_ms) >= PRUNE_HEAT;
-    let words = words
+    let selected_words = words
         .iter()
         .filter(|(w, e)| clean(w) && live(e))
         .map(|(w, e)| (w, *e))
         .collect();
-    let mut words = kept_for_save(words, now_ms, MAX_WORDS);
-    words.sort_by(|a, b| a.0.cmp(b.0));
-    for (word, entry) in words {
+    let mut selected_words = kept_for_save(selected_words, now_ms, MAX_WORDS);
+    selected_words.sort_by(|a, b| a.0.cmp(b.0));
+    for (word, entry) in selected_words {
         out.push_str(&format!(
             "w\t{word}\t{}\t{}\n",
+            heat_text(entry.count),
+            entry.last_used_ms
+        ));
+    }
+    let readings = readings
+        .iter()
+        .filter(|(word, _)| clean(word))
+        .flat_map(|(word, readings)| {
+            readings.iter().filter(|(_, e)| live(e)).map(move |(pinyin, e)| ((word, pinyin), *e))
+        })
+        .collect();
+    let mut readings = kept_for_save(readings, now_ms, MAX_WORDS);
+    readings.sort_by(|a, b| a.0.cmp(&b.0));
+    for ((word, pinyin), entry) in readings {
+        out.push_str(&format!(
+            "r\t{word}\t{pinyin}\t{}\t{}\n",
             heat_text(entry.count),
             entry.last_used_ms
         ));
@@ -454,7 +485,7 @@ pub fn history_text_with(
         .filter(|(w, at)| {
             one_column(w)
                 && now_ms.saturating_sub(**at) <= FORGOTTEN_TTL_MS
-                && history.get(w.as_str()).map_or(true, |e| e.last_used_ms <= **at)
+                && words.get(w.as_str()).map_or(true, |e| e.last_used_ms <= **at)
                 // 忘掉以后又选了的英文原串（e 行的时间更晚）也算又要了
                 && english_word_key(w)
                     .and_then(|key| english.get(&key))
@@ -569,6 +600,18 @@ pub fn load_history_with<P: AsRef<Path>>(
     forgotten: &mut Forgotten,
     english: &mut HashMap<String, EnglishWord>,
 ) -> Result<usize> {
+    load_history_with_readings(path, words, pairs, new_words, forgotten, english, &mut HashMap::new())
+}
+
+pub(crate) fn load_history_with_readings<P: AsRef<Path>>(
+    path: P,
+    words: &mut HashMap<String, HistoryEntry>,
+    pairs: &mut UserPairs,
+    new_words: &mut HashMap<String, NewWord>,
+    forgotten: &mut Forgotten,
+    english: &mut HashMap<String, EnglishWord>,
+    readings: &mut Readings,
+) -> Result<usize> {
     let path = path.as_ref();
     let (lines, _bad) = crate::fsutil::read_lines_lossy(path)
         .with_context(|| format!("读取 {}", path.display()))?;
@@ -592,6 +635,18 @@ pub fn load_history_with<P: AsRef<Path>>(
                     let newer = words.get(*word).map_or(true, |old| e.last_used_ms > old.last_used_ms);
                     if newer {
                         words.insert((*word).to_string(), e);
+                    }
+                    loaded += 1;
+                }
+            }
+            ["r", word, pinyin, count, last]
+                if word.chars().count() == 1 && !plain_ascii(word) && crate::syllable::is_valid(pinyin) =>
+            {
+                if let Some(e) = entry(count, last) {
+                    let reading = crate::syllable::canonical(pinyin);
+                    let by_reading = readings.entry((*word).to_string()).or_default();
+                    if by_reading.get(reading).is_none_or(|old| e.last_used_ms > old.last_used_ms) {
+                        by_reading.insert(reading.to_string(), e);
                     }
                     loaded += 1;
                 }
@@ -659,6 +714,12 @@ pub fn load_history_with<P: AsRef<Path>>(
     english.retain(|key, word| {
         let at = forgotten.get(&word.text).or_else(|| forgotten.get(key.as_str()));
         at.map_or(true, |at| word.entry.last_used_ms > *at)
+    });
+    readings.retain(|word, entries| {
+        if let Some(at) = forgotten.get(word) {
+            entries.retain(|_, e| e.last_used_ms > *at);
+        }
+        !entries.is_empty()
     });
     apply_forgotten(forgotten, words, pairs, new_words);
     Ok(loaded)

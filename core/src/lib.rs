@@ -206,6 +206,19 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Clone, Default)]
+struct SelectionHistory {
+    words: HashMap<String, HistoryEntry>,
+    readings: learn::Readings,
+}
+
+impl SelectionHistory {
+    fn entries(&self, word: &str) -> impl Iterator<Item = &HistoryEntry> {
+        self.words.get(word).into_iter()
+            .chain(self.readings.get(word).into_iter().flat_map(HashMap::values))
+    }
+}
+
 /// 拼音引擎。
 pub struct Engine {
     /// 原始词库（只读）。
@@ -218,8 +231,8 @@ pub struct Engine {
     general_lm: Arc<dyn LanguageModel>,
     ranker: Arc<dyn Ranker>,
     config: EngineConfig,
-    /// 用户选词历史：候选文本 -> (次数, 上次时间)。
-    history: RwLock<HashMap<String, HistoryEntry>>,
+    /// 用户选词历史：单字有完整读音时按字和读音记，其余按文本记。
+    history: RwLock<SelectionHistory>,
     /// 光标前已上屏的文本，用于上下文 bigram 特征。
     context: RwLock<String>,
     /// 用户学到的词搭配（上一个词 -> 这个词）。
@@ -259,7 +272,7 @@ impl Engine {
             lm,
             ranker: Arc::new(LinearRanker::default()),
             config: EngineConfig::default(),
-            history: RwLock::new(HashMap::new()),
+            history: RwLock::new(SelectionHistory::default()),
             context: RwLock::new(String::new()),
             pairs: RwLock::new(UserPairs::default()),
             last_word: RwLock::new(String::new()),
@@ -337,14 +350,51 @@ impl Engine {
 
     /// 带时间戳的 [`Engine::record_selection_with_pinyin`]。
     pub fn record_selection_with_pinyin_at(&self, word: &str, pinyin: Option<&str>, at_ms: u64) {
+        self.record_selection_reading(word, pinyin, at_ms, true);
+    }
+
+    pub(crate) fn record_candidate_selection(&self, word: &str, pinyin: &str) {
+        self.record_selection_reading(word, Some(pinyin), now_ms(), false);
+    }
+
+    fn record_selection_reading(
+        &self,
+        word: &str,
+        pinyin: Option<&str>,
+        at_ms: u64,
+        legacy_shuangpin: bool,
+    ) {
         let word = &self.lexicon_form(word);
-        let heat = self.record_selection_at(word, at_ms);
-        if !self.config.auto_learn || word.is_empty() {
-            return;
-        }
-        let Some(pinyin) = pinyin.filter(|p| !p.trim().is_empty()) else {
+        let pinyin = pinyin.map(str::trim).filter(|p| !p.is_empty());
+        // 旧前端可能传双拼键串（如 vsgo）。会话传的候选读音已是全拼，xian 不能再解成 xi an。
+        let decoded;
+        let pinyin = if let Some(keys) =
+            pinyin.filter(|p| legacy_shuangpin && self.config.shuangpin && !p.contains(' '))
+        {
+            decoded = crate::shuangpin::to_full_pinyin(self.config.shuangpin_scheme, keys);
+            Some(decoded.as_str()).filter(|p| !p.is_empty())
+        } else {
+            pinyin
+        };
+        let reading = pinyin
+            .filter(|_| word.chars().count() == 1)
+            .and_then(syllable::Syllable::from_text)
+            .map(|s| s.text);
+        let heat = self.record_selection_key_at(word, reading, at_ms);
+        let Some(pinyin) = pinyin.filter(|_| self.config.auto_learn && !word.is_empty()) else {
             return;
         };
+        // 用户词库每个字只存一条。另一读音的偏好由各自的选词热度保存。
+        if let Some(reading) = reading {
+            let saved = self.lexicon.entry(word);
+            let remembered = saved.as_ref().map(|(pinyin, _)| syllable::canonical(pinyin));
+            let legacy = saved.is_none()
+                && self.history.read().is_ok_and(|h| h.words.contains_key(word));
+            let previous = if legacy { self.primary_char_reading(word) } else { remembered };
+            if previous.is_some_and(|previous| previous != reading) {
+                return;
+            }
+        }
         let threshold = f64::from(self.config.auto_learn_threshold.max(1));
         if reached(heat, threshold) {
             self.add_learned_word(word, pinyin, heat);
@@ -353,22 +403,19 @@ impl Engine {
         }
     }
 
+    fn primary_char_reading(&self, word: &str) -> Option<&'static str> {
+        self.base_lexicon.primary_char_reading(word.chars().next()?)
+    }
+
     /// 学到的词收进用户词库。heat 是选用热度，决定频次。
     fn add_learned_word(&self, word: &str, pinyin: &str, heat: f64) {
-        // 候选带的拼音已经是全拼（双拼也翻好了）；以前的前端会传双拼键位串（如 "vsgo"），
-        // 那样的要先展开，否则用户词会带着一串无效音节存进去，永远也打不出来。
-        let pinyin = if self.config.shuangpin && !pinyin.trim().contains(' ') {
-            crate::shuangpin::to_full_pinyin(self.config.shuangpin_scheme, pinyin.trim())
-        } else {
-            pinyin.to_string()
-        };
         if pinyin.trim().is_empty() {
             return;
         }
         // 频次随选用次数增长但有上限，避免用户词压过通用高频词
         let freq = (1000.0 * heat.round().max(1.0)).min(50_000.0);
         let before = self.lexicon.entry(word);
-        if self.lexicon.add(&pinyin, word, freq).is_ok() {
+        if self.lexicon.add(pinyin, word, freq).is_ok() {
             self.journal(vec![learn::Change::UserWord {
                 word: word.to_string(),
                 before,
@@ -393,7 +440,7 @@ impl Engine {
         let word = &self.lexicon_form(word);
         // 超过四个字的多半是先选句首词、再选剩下的长句，不是要造的词：照常按次数学
         if word.chars().count() > COMPOSED_WORD_MAX_CHARS {
-            self.record_selection_with_pinyin_at(word, Some(pinyin), at_ms);
+            self.record_selection_reading(word, Some(pinyin), at_ms, false);
             return;
         }
         let heat = self.record_selection_at(word, at_ms);
@@ -510,20 +557,29 @@ impl Engine {
     /// 记两样：这个词的热度，和它跟前后词的搭配（见 [`learn`]）。改了什么记进学习日志，
     /// [`Engine::undo_learning`] 能退回去。
     pub fn record_selection_at(&self, word: &str, at_ms: u64) -> f64 {
+        self.record_selection_key_at(&self.lexicon_form(word), None, at_ms)
+    }
+
+    fn record_selection_key_at(&self, word: &str, reading: Option<&str>, at_ms: u64) -> f64 {
         if word.is_empty() {
             return 0.0;
         }
-        let word = &self.lexicon_form(word);
         let mut changes = Vec::new();
         let mut heat = 0.0;
         if let Ok(mut history) = self.history.write() {
             // 先按时间衰减再加 1：很久以前用得多的词不会一直顶着
-            let before = history.get(word.as_str()).copied();
+            let (entries, key) = if let Some(reading) = reading {
+                (history.readings.entry(word.to_owned()).or_default(), reading)
+            } else {
+                (&mut history.words, word)
+            };
+            let before = entries.get(key).copied();
             let after = learn::bumped(before, at_ms);
             heat = after.count;
-            history.insert(word.to_string(), after);
+            entries.insert(key.to_owned(), after);
             changes.push(learn::Change::Word {
-                word: word.to_string(),
+                word: word.to_owned(),
+                reading: reading.map(str::to_owned),
                 before,
                 after: Some(after),
             });
@@ -588,17 +644,28 @@ impl Engine {
     /// 把一条改动改回去（现在的值还是那次改成的才改）。
     fn revert(&self, change: learn::Change) -> bool {
         match change {
-            learn::Change::Word { word, before, after } => {
+            learn::Change::Word { word, reading, before, after } => {
                 let Ok(mut history) = self.history.write() else {
                     return false;
                 };
-                if history.get(&word).copied() != after {
+                let (entries, key) = if let Some(reading) = reading.as_ref() {
+                    let Some(entries) = history.readings.get_mut(&word) else {
+                        return false;
+                    };
+                    (entries, reading)
+                } else {
+                    (&mut history.words, &word)
+                };
+                if entries.get(key).copied() != after {
                     return false;
                 }
                 match before {
-                    Some(entry) => history.insert(word, entry),
-                    None => history.remove(&word),
+                    Some(entry) => entries.insert(key.clone(), entry),
+                    None => entries.remove(key),
                 };
+                if reading.is_some() && entries.is_empty() {
+                    history.readings.remove(&word);
+                }
             }
             learn::Change::Pair {
                 prev,
@@ -711,8 +778,9 @@ impl Engine {
         // 后台还排着、正在写的旧数据先写完，别等这次写好以后再盖上去
         self.saver.flush();
         let (history, pairs, new_words, forgotten, english) = self.history_snapshot()?;
-        let text =
-            crate::learn::history_text_with(&history, &pairs, &new_words, &forgotten, &english, now_ms());
+        let text = crate::learn::history_text_with_readings(
+            &history.words, &pairs, &new_words, &forgotten, &english, &history.readings, now_ms(),
+        );
         crate::fsutil::write_atomic(path.as_ref(), text.as_bytes())
     }
 
@@ -724,8 +792,8 @@ impl Engine {
         self.saver.submit(
             path.as_ref().to_path_buf(),
             Box::new(move || {
-                Ok(crate::learn::history_text_with(
-                    &history, &pairs, &new_words, &forgotten, &english, now,
+                Ok(crate::learn::history_text_with_readings(
+                    &history.words, &pairs, &new_words, &forgotten, &english, &history.readings, now,
                 ))
             }),
         );
@@ -753,7 +821,7 @@ impl Engine {
     fn history_snapshot(
         &self,
     ) -> Result<(
-        HashMap<String, HistoryEntry>,
+        SelectionHistory,
         UserPairs,
         HashMap<String, learn::NewWord>,
         learn::Forgotten,
@@ -809,13 +877,15 @@ impl Engine {
             .user_english
             .write()
             .map_err(|_| anyhow::anyhow!("english lock poisoned"))?;
-        let n = crate::learn::load_history_with(
+        let SelectionHistory { words, readings } = &mut *history;
+        let n = crate::learn::load_history_with_readings(
             path,
-            &mut history,
+            words,
             &mut pairs,
             &mut new_words,
             &mut forgotten,
             &mut english,
+            readings,
         )?;
         drop((history, pairs, new_words, forgotten, english));
         // 别的进程忘掉的词：用户词库里的也去掉（用户词库没有时间，按忘掉的记录来）
@@ -823,12 +893,12 @@ impl Engine {
         Ok(n)
     }
 
-    /// 上次选这个词时的次数（衰减过、四舍五入），没选过是 0。
+    /// 这个词各条选词记录里的次数合计（四舍五入），没选过是 0。
     pub fn history_count(&self, word: &str) -> u32 {
         self.history
             .read()
             .ok()
-            .and_then(|h| h.get(word).map(|e| e.count.round() as u32))
+            .map(|h| h.entries(word).map(|e| e.count).sum::<f64>().round() as u32)
             .unwrap_or(0)
     }
 
@@ -837,7 +907,7 @@ impl Engine {
         self.history
             .read()
             .ok()
-            .and_then(|h| h.get(word).map(|e| learn::decayed(*e, at_ms)))
+            .map(|h| h.entries(word).map(|e| learn::decayed(*e, at_ms)).sum())
             .unwrap_or(0.0)
     }
 
@@ -1093,7 +1163,7 @@ impl Engine {
         let words: Vec<String> = match (self.forgotten.read(), self.history.read()) {
             (Ok(f), Ok(history)) if !f.is_empty() => f
                 .iter()
-                .filter(|(w, at)| history.get(w.as_str()).map_or(true, |e| e.last_used_ms <= **at))
+                .filter(|(w, at)| history.entries(w).all(|e| e.last_used_ms <= **at))
                 .map(|(w, _)| w.clone())
                 .collect(),
             _ => return,
@@ -1127,7 +1197,8 @@ impl Engine {
         }
         let mut forgot = self.lexicon.remove(word);
         if let Ok(mut history) = self.history.write() {
-            forgot |= history.remove(word).is_some();
+            forgot |= history.words.remove(word).is_some();
+            forgot |= history.readings.remove(word).is_some();
         }
         if let Ok(mut new_words) = self.new_words.write() {
             forgot |= new_words.remove(word).is_some();
@@ -1164,7 +1235,7 @@ impl Engine {
             return false;
         }
         self.lexicon.contains(word)
-            || self.history.read().is_ok_and(|h| h.contains_key(word))
+            || self.history.read().is_ok_and(|h| h.entries(word).next().is_some())
             || self.new_words.read().is_ok_and(|n| n.contains_key(word))
             || self.pairs.read().is_ok_and(|p| p.has_prev(word))
             || learn::english_word_key(word)
@@ -2463,50 +2534,50 @@ impl Engine {
         // 排序用热度（30 天半衰期衰减后的次数，取 ln(1+热度)），见 [`learn`]。
         // 末词只算多字词，而且算一半：选过「种地」，「我想种地」也该靠前；
         // 选过「你」不能把所有以「你」结尾的整句都抬上来。
-        let history_hot_val = self
+        let (history_hot_val, picked, history_count, history_time_diff) = self
             .history
             .read()
             .ok()
             .map(|history| {
-                let exact = history
-                    .get(&path.text)
-                    .map(|e| crate::learn::decayed(*e, at_ms))
-                    .unwrap_or(0.0);
-                let tail = path
-                    .words
-                    .last()
-                    .filter(|w| path.words.len() >= 2 && w.text.chars().count() >= 2)
-                    .and_then(|w| history.get(&w.text))
-                    .map(|e| crate::learn::decayed(*e, at_ms))
-                    .unwrap_or(0.0);
-                ((1.0 + exact + 0.5 * tail).ln() as f32, exact as f32)
-            })
-            .unwrap_or((0.0, 0.0));
-        let (history_hot_val, picked) = history_hot_val;
-        let (history_count, history_time_diff) = self
-            .history
-            .read()
-            .ok()
-            .map(|history| {
-                let exact = history.get(&path.text).copied();
-                let tail = path
-                    .words
-                    .last()
-                    .and_then(|w| history.get(&w.text))
-                    .copied();
-                let merged = match (exact, tail) {
-                    (Some(a), Some(b)) if b.count > a.count => b,
-                    (Some(a), _) => a,
-                    (None, Some(b)) => b,
-                    (None, None) => HistoryEntry {
-                        count: 0.0,
-                        last_used_ms: at_ms,
-                    },
+                let word = path.text.as_str();
+                let legacy = history.words.get(word).copied();
+                let exact = if path.words.len() == 1 && word.chars().count() == 1 {
+                    let pinyin = path.pinyin.as_str();
+                    let readings = history.readings.get(word);
+                    let (scoped, legacy) = if !path.jianpin && syllable::is_valid(pinyin) {
+                        // 旧记录只有字形。优先用用户词条的读音，否则归给基础词库的首要读音。
+                        let legacy = legacy.filter(|_| match self.lexicon.entry(word) {
+                            Some((saved, _)) => syllable::canonical(&saved) == pinyin,
+                            None => self.primary_char_reading(word).is_none_or(|primary| primary == pinyin),
+                        });
+                        (readings.and_then(|entries| entries.get(pinyin).copied()), legacy)
+                    } else {
+                        let best = readings.into_iter().flat_map(|entries| entries.iter())
+                            .filter(|(reading, _)| reading.starts_with(pinyin))
+                            .map(|(_, entry)| *entry)
+                            .max_by(|a, b| learn::decayed(*a, at_ms).total_cmp(&learn::decayed(*b, at_ms)));
+                        (best, legacy)
+                    };
+                    scoped.into_iter().chain(legacy)
+                        .max_by(|a, b| learn::decayed(*a, at_ms).total_cmp(&learn::decayed(*b, at_ms)))
+                } else {
+                    legacy
                 };
+                let exact_heat = exact.map_or(0.0, |e| learn::decayed(e, at_ms));
+                let tail = path.words.last()
+                    .filter(|_| path.words.len() >= 2)
+                    .and_then(|w| history.words.get(&w.text).copied());
+                let tail_heat = path.words.last()
+                    .filter(|w| w.text.chars().count() >= 2)
+                    .and(tail)
+                    .map_or(0.0, |e| learn::decayed(e, at_ms));
+                let merged = exact.into_iter().chain(tail).max_by(|a, b| a.count.total_cmp(&b.count))
+                    .unwrap_or(HistoryEntry { count: 0.0, last_used_ms: at_ms });
                 let seconds = at_ms.saturating_sub(merged.last_used_ms) as f64 / 1000.0;
-                (merged.count as f32, (1.0 + seconds).ln() as f32)
+                ((1.0 + exact_heat + 0.5 * tail_heat).ln() as f32, exact_heat as f32,
+                    merged.count as f32, (1.0 + seconds).ln() as f32)
             })
-            .unwrap_or((0.0, 0.0));
+            .unwrap_or_default();
 
         // 上下文：用候选首词去查二元分。
         //
@@ -4187,6 +4258,55 @@ mod tests {
         let at = |word: &str| texts.iter().position(|t| t == word);
         assert_eq!(texts.first().map(String::as_str), Some("和"), "{texts:?}");
         assert!(at("何") < at("合"), "{texts:?}");
+    }
+
+    #[test]
+    fn character_history_follows_the_reading_across_input_modes() {
+        let tsv = concat!(
+            "he\t何\t1000000\nhe\t和\t900000\n",
+            "huo\t或\t1000000\nhuo\t和\t4000\n",
+        );
+        let mut e = engine(tsv);
+        let dir = std::env::temp_dir().join(format!("wowtype-reading-history-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.tsv");
+        let top = |e: &Engine, raw: &str| e.input(raw)[0].text.clone();
+
+        // 旧历史只有字形，词库读音可以挡住它给低频的 huo 加分。
+        std::fs::write(&path, format!("w\t和\t65\t{}\n", now_ms())).unwrap();
+        e.load_history(&path).unwrap();
+        assert_eq!(top(&e, "he"), "和");
+        assert_eq!(top(&e, "huo"), "或");
+        e.add_user_word("he", "和", 50000.0).unwrap();
+
+        for _ in 0..10 {
+            e.record_candidate_selection("和", "he");
+        }
+        assert_eq!(top(&e, "huo"), "或");
+        e.config.shuangpin = true;
+        e.config.shuangpin_scheme = shuangpin::Scheme::Xiaohe;
+        assert_eq!(top(&e, "he"), "和");
+        assert_eq!(top(&e, "ho"), "或");
+
+        let mark = e.learn_mark();
+        let huo = e.input("ho").into_iter().find(|c| c.text == "和").unwrap();
+        assert_eq!(huo.pinyin, "huo");
+        for _ in 0..8 {
+            e.record_candidate_selection(&huo.text, &huo.pinyin);
+        }
+        assert_eq!(top(&e, "ho"), "和", "主动选 huo 的「和」可以升为首选");
+        assert_eq!(e.lexicon.entry("和").unwrap().0, "he");
+        assert!(e.undo_learning(mark, e.learn_mark()));
+        assert_eq!(top(&e, "ho"), "或");
+
+        // 此后不用旧历史，再次载入也能按读音分别使用新历史。
+        e.history.write().unwrap().words.clear();
+        e.save_history(&path).unwrap();
+        let fresh = engine(tsv);
+        fresh.load_history(&path).unwrap();
+        assert_eq!(top(&fresh, "he"), "和");
+        assert_eq!(top(&fresh, "huo"), "或");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

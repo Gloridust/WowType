@@ -216,6 +216,11 @@ pub trait Lexicon: Send + Sync {
         true
     }
 
+    /// 单字最高频的完整读音，用于兼容没有拼音的旧选词记录。
+    fn primary_char_reading(&self, _word: char) -> Option<&'static str> {
+        None
+    }
+
     fn total_freq(&self) -> f64;
 
     fn len(&self) -> usize;
@@ -398,6 +403,7 @@ pub struct MemoryLexicon {
     ///
     /// 默认不构建——模糊音默认关闭；第一次模糊查询或 `prepare_fuzzy` 时再建。快照里带着一份。
     fuzzy_index: OnceLock<FuzzyIndex>,
+    primary_char_readings: OnceLock<HashMap<char, u16>>,
     /// 全拼读音组所有「真前缀」的哈希，供 has_longer 剪枝（哈希碰撞只会少剪，不会错剪）。
     full_prefixes: FpSet,
     /// 同上，按声母：简拼和「全拼混简拼」（kyi、yongzwen）的查询用它剪枝。
@@ -483,6 +489,7 @@ impl MemoryLexicon {
 
     /// 建好以后再加一个词条：组不存在就接在最后新开一组，下标记进 `extra`。
     fn add_entry(&mut self, raw: &[u16], word: &str, freq: f64) {
+        self.primary_char_readings.take();
         let idx = self.freqs.len() as u32;
         self.words.to_mut().extend_from_slice(word.as_bytes());
         self.word_end.push(self.words.len() as u32);
@@ -667,6 +674,7 @@ impl MemoryLexicon {
             full,
             jianpin,
             fuzzy_index: OnceLock::new(),
+            primary_char_readings: OnceLock::new(),
             full_prefixes,
             initial_prefixes,
             total_freq: p.total_freq,
@@ -904,6 +912,7 @@ impl MemoryLexicon {
             full,
             jianpin,
             fuzzy_index: OnceLock::from(fuzzy),
+            primary_char_readings: OnceLock::new(),
             full_prefixes,
             initial_prefixes,
             total_freq,
@@ -1302,6 +1311,33 @@ impl MemoryLexicon {
 }
 
 impl Lexicon for MemoryLexicon {
+    fn primary_char_reading(&self, word: char) -> Option<&'static str> {
+        let readings = self.primary_char_readings.get_or_init(|| {
+            let mut best: HashMap<char, (u16, f64)> = HashMap::new();
+            for group in 0..self.full.len() as u32 {
+                let &[reading] = self.full.key(group) else {
+                    continue;
+                };
+                if key_of_raw(reading).erhua {
+                    continue;
+                }
+                self.each_in(&self.full.post, group, false, &mut |entry| {
+                    let mut chars = self.word(entry).chars();
+                    if let (Some(ch), None) = (chars.next(), chars.next()) {
+                        let freq = self.freq(entry);
+                        let prior = best.entry(ch).or_insert((reading, freq));
+                        if freq > prior.1 || (freq == prior.1 && reading < prior.0) {
+                            *prior = (reading, freq);
+                        }
+                    }
+                });
+            }
+            best.into_iter().map(|(ch, (reading, _))| (ch, reading)).collect()
+        });
+        let reading = *readings.get(&word)?;
+        crate::syllable::SYLLABLES.get(usize::from(reading)).copied()
+    }
+
     fn lookup(&self, query: &[SyllableQuery]) -> Vec<LexEntry> {
         self.lookup_impl(query, false)
     }
@@ -1518,6 +1554,7 @@ impl MemoryLexicon {
             self.freqs.to_mut()[idx] = old;
             return false;
         }
+        self.primary_char_readings.take();
         // 从头加一遍而不是加上差值：和重建出来的一位不差，改多少次也不会越漂越远。
         // 几千个数相加是几微秒
         self.total_freq = self.freqs.iter().fold(0.0, |sum, f| sum + f);
@@ -1714,10 +1751,8 @@ impl UserLexicon {
     /// 用户词 word 的（拼音, 频次），不是用户词是 None。
     pub fn entry(&self, word: &str) -> Option<(String, f64)> {
         let user = self.user.read().ok()?;
-        user.list
-            .iter()
-            .find(|(_, w, _)| w == word)
-            .map(|(pinyin, _, freq)| (pinyin.clone(), *freq))
+        let (pinyin, _, freq) = user.list.get(*user.pos.get(word)?)?;
+        Some((pinyin.clone(), *freq))
     }
 
     pub fn clear(&self) {
