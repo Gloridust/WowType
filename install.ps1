@@ -93,7 +93,11 @@ try {
             $options = @('/NORESTART')
             if ($yes) { $options += @('/VERYSILENT', '/SUPPRESSMSGBOXES') }
             $process = Start-Process -FilePath $setup -ArgumentList $options -Wait -PassThru
-            if ($process.ExitCode -eq 100) { throw 'Setup installed the files, but could not register the input method. In the intended user session, run the installed wowtype-settings.exe --enable-input without elevation to retry registration.' }
+            if ($process.ExitCode -eq 100) {
+                $settingsPath = Join-Path $env:ProgramFiles 'WowType\wowtype-settings.exe'
+                $retryCommand = '& "' + $settingsPath + '" --enable-input'
+                throw ("Setup installed the files, but could not register the input method. In the intended user session, run {0} without elevation to retry registration." -f $retryCommand)
+            }
             if ($process.ExitCode -ne 0) { throw "Installer failed with exit code $($process.ExitCode)." }
             Write-Host 'Setup completed. Verify WowType in the intended user session; older installers may not report registration failures.'
         }
