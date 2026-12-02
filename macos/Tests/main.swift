@@ -2963,6 +2963,7 @@ func checkDevLog() {
 
     let linkTarget = dir + "/linked-target.jsonl"
     let linkPath = dir + "/linked.jsonl"
+    let retargetPath = dir + "/linked-retarget.jsonl"
     writeFile(linkTarget, "one\n")
     let madeLink = (try? FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: linkTarget)) != nil
     check(madeLink, "创建日志符号链接回归夹具")
@@ -2971,6 +2972,13 @@ func checkDevLog() {
         check(linkedCache.summary(linkPath).count == 1, "符号链接日志初次统计")
         writeFile(linkTarget, "one\ntwo\n")
         check(linkedCache.summary(linkPath).count == 2, "符号链接目标变化后重新统计")
+        writeFile(retargetPath, "a\nb\n")
+        let removedLink = (try? FileManager.default.removeItem(atPath: linkPath)) != nil
+        let retargeted = removedLink && (try? FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: retargetPath)) != nil
+        check(retargeted, "将日志符号链接改指向另一文件")
+        if retargeted {
+            check(linkedCache.summary(linkPath).count == 2, "符号链接改指向后重新统计")
+        }
     }
 
     // 导出：旧的（.1）在前合成一个，只有自己能读
@@ -2991,6 +2999,7 @@ func checkDevLog() {
     unlink(out)
     unlink(linkPath)
     unlink(linkTarget)
+    unlink(retargetPath)
     rmdir(dir)
 }
 checkDevLog()
