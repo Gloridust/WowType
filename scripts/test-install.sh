@@ -76,7 +76,15 @@ case "$name" in
     [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]] || exit 1
     printf 'installed\n'
     ;;
-  rpm) [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]] ;;
+  rpm)
+    if [[ "${1:-}" == -qf ]]; then
+      case "${5:-}" in
+        /usr/bin/bash) printf 'bash\n'; exit 0 ;;
+        /usr/local/bin) printf 'file /usr/local/bin is not owned by any package\n' >&2; exit 1 ;;
+      esac
+    fi
+    [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]]
+    ;;
   pacman)
     if [[ "${1:-}" == -Qq ]]; then [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]]; else
       printf '%s' "$name" >> "$FIXTURE_LOG"
@@ -197,6 +205,19 @@ assert_log() { grep -Fq -- "$1" "$work/commands" || fail "缺少命令：$1"; }
 assert_no_install() {
   if grep -Eq '^(apt-get|pacman|dnf|zypper|cargo|cmake|installer) ' "$work/commands"; then fail '校验失败仍运行包管理器'; fi
 }
+
+reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
+printf '%s\n' '/usr/share/wowtype/already-removed' '/usr/local/bin' '/usr/bin/bash' > "$work/partial-uninstall-manifest"
+(
+  export PATH="$work/bin:$PATH" FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work"
+  source "$root/install.sh"
+  SUDO=("$work/bin/sudo")
+  uninstall_source_install "$work/partial-uninstall-manifest"
+) > "$work/output" 2>&1 || fail "openSUSE partial uninstall retry: $(cat "$work/output")"
+grep -Fq 'rm -f -- /usr/local/bin' "$work/commands" || fail 'retry did not remove remaining unowned source file'
+if grep -Fq 'rm -f -- /usr/share/wowtype/already-removed' "$work/commands"; then fail 'retry attempted to delete an already missing file'; fi
+if grep -Fq 'rm -f -- /usr/bin/bash' "$work/commands"; then fail 'retry attempted to delete an RPM-owned file'; fi
+pass 'openSUSE source uninstall retry skips missing paths and preserves RPM-owned files'
 
 plan $'ID=ubuntu\nVERSION_ID="22.04"' wowtype_0.3.8_ubuntu22.04_amd64.deb apt-get 'Ubuntu 22.04'
 plan $'ID=linuxmint\nVERSION_ID="21.3"\nID_LIKE="ubuntu debian"\nUBUNTU_CODENAME=jammy' ubuntu22.04 apt-get 'Linux Mint 21 uses Ubuntu 22.04 base'
