@@ -838,7 +838,6 @@ impl BackupRepository {
             Some(
                 git2::build::CheckoutBuilder::new()
                     .force()
-                    .disable_pathspec_match(true)
                     .path(SNAPSHOT_PATH),
             ),
         )?;
