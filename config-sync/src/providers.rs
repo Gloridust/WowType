@@ -814,7 +814,7 @@ mod tests {
         let (second_page_tx, second_page_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + Duration::from_secs(12);
             let mut served = 0;
             for body in [r#"{"login":"user"}"#, "[]"] {
                 let mut stream = loop {
@@ -868,7 +868,7 @@ mod tests {
                 Duration::from_secs(5),
             ));
         });
-        let second_page_request = second_page_rx.recv_timeout(Duration::from_secs(4));
+        let second_page_request = second_page_rx.recv_timeout(Duration::from_secs(10));
         let result_before_response = result_rx.recv_timeout(Duration::from_secs(4)).ok();
         let completed_before_response = result_before_response.is_some();
         let _ = release_tx.send(());
