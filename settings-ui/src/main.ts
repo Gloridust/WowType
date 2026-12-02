@@ -343,7 +343,8 @@ function renderStatus() {
   node.replaceChildren();
   node.textContent = saveFailures.size ? t("status.saveFailed") : pending.size ? t("status.saving") : saveMessage;
   if (saveFailures.size) {
-    const retryableFailure = [...saveFailures.entries()].find(([key]) => key !== "CustomWords" || !customWordRetryPending);
+    const retryableFailure = [...saveFailures.entries()].find(([key]) =>
+      key === "CustomWords" ? !customWordRetryPending : !pending.has(key) && !writeQueues.has(key));
     const retry = document.createElement("button");
     retry.className = "status-retry";
     retry.type = "button";
@@ -365,6 +366,7 @@ function renderStatus() {
         return;
       }
       applySettingValue(key, value);
+      if (!networkAllowed && ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"].includes(key)) render();
       void save(key, value);
     });
     node.append(" ", retry);
