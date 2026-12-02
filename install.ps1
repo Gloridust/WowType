@@ -151,7 +151,7 @@ try {
             foreach ($candidateTag in $tagCandidates) {
                 if (-not $latest) {
                     $encodedTag = [Uri]::EscapeDataString($candidateTag)
-                    $releaseRequest = [Net.HttpWebRequest]::Create("https://api.github.com/repos/$repo/releases/tags/$encodedTag")
+                    $releaseRequest = [Net.HttpWebRequest]::Create("https://github.com/$repo/releases/tag/$encodedTag")
                     $releaseRequest.Timeout = 60000
                     $releaseRequest.UserAgent = 'WowType-installer'
                     try {

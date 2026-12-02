@@ -240,14 +240,24 @@ macos_install() { # <只打印计划：0 / 1>
 }
 
 uninstall_source_install() {
-  local manifest=/var/lib/wowtype/install_manifest.txt path
+  local manifest=/var/lib/wowtype/install_manifest.txt path owner_output
   [[ -s "$manifest" ]] || die "openSUSE 源码安装清单不存在：${manifest}；无法安全判断哪些文件属于 WowType，请按 https://github.com/$REPO/blob/main/docs/INSTALL.md 手动处理。"
   while IFS= read -r path || [[ -n "$path" ]]; do
     [[ "$path" == /usr/* && "$path" != *'/../'* && "$path" != */.. && "$path" != *'/./'* ]] ||
       die "源码安装清单包含不安全路径，已停止且未删除文件：$path"
+    if owner_output=$(LC_ALL=C rpm -qf --qf '%{NAME}\n' -- "$path" 2>&1); then
+      warn "保留由 RPM 软件包 ${owner_output//$'\n'/、} 管理的文件：$path"
+    elif [[ "$owner_output" != *'is not owned by any package'* ]]; then
+      die "无法确认 RPM 软件包对该文件的所有权，已停止且未删除文件：$path"
+    fi
   done < "$manifest"
   say "卸载清单：$manifest"
   while IFS= read -r path || [[ -n "$path" ]]; do
+    if owner_output=$(LC_ALL=C rpm -qf --qf '%{NAME}\n' -- "$path" 2>&1); then
+      continue
+    elif [[ "$owner_output" != *'is not owned by any package'* ]]; then
+      die "无法确认 RPM 软件包对该文件的所有权，已停止删除后续文件：$path"
+    fi
     "${SUDO[@]}" rm -f -- "$path"
   done < "$manifest"
   "${SUDO[@]}" rm -f -- "$manifest"
