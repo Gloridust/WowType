@@ -7297,15 +7297,19 @@ class SettingsWindow(Adw.ApplicationWindow):
                     if not ok:
                         finish("启用主题失败或结果未知；原主题备份已保留，可关闭开关重试恢复")
                         return
-                    try:
+                    state = {}
+                    def apply_gnome_and_record():
                         saved = read_theme_backup()
                         saved["classicui_write"] = "applied"
                         write_theme_backup(saved)
-                        message = apply_saved_gnome_theme(saved)
-                    except (GLib.Error, OSError, ValueError, TypeError) as e:
-                        log(f"启用 GNOME 主题失败：{e!r}")
-                        message = "Fcitx 主题已启用，但 GNOME 扩展设置失败；备份已保留"
-                    finish(message or "已启用 WowType 全局主题")
+                        state["message"] = apply_saved_gnome_theme(saved)
+                    def applied_recorded(error):
+                        if error:
+                            log(f"启用 GNOME 主题失败：{error!r}")
+                            finish("Fcitx 主题已启用，但 GNOME 扩展设置失败；备份已保留")
+                        else:
+                            finish(state.get("message") or "已启用 WowType 全局主题")
+                    run_theme_backup_io(apply_gnome_and_record, applied_recorded)
                 def recheck(config):
                     if theme_snapshot(config) != current:
                         def remove_backup(error):

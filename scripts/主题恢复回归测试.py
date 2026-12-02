@@ -99,6 +99,23 @@ class ThemeTests(unittest.TestCase):
         self.original = {"Theme": "custom", "DarkTheme": "custom-dark", "UseDarkTheme": "False"}
         self.win = Window(self.original)
 
+    def test_backup_io_is_dispatched_to_worker(self):
+        captured = {}
+        events = []
+        class DeferredThread:
+            def __init__(self, target, daemon=False):
+                captured["thread"] = self
+                self.target, self.daemon = target, daemon
+            def start(self):
+                events.append("worker-start")
+                self.target()
+        class DeferredThreading:
+            Thread = DeferredThread
+        with patch.dict(env, threading=DeferredThreading):
+            env["run_theme_backup_io"](lambda: events.append("operation"), lambda error: events.append("done"))
+        self.assertEqual(events, ["worker-start", "operation", "done"])
+        self.assertTrue(captured["thread"].daemon)
+
     def test_round_trip(self):
         self.win.change(True)
         self.assertEqual(env["read_theme_backup"]()["classicui"], self.original)
