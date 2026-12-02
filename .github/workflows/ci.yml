@@ -591,7 +591,11 @@ jobs:
         run: |
           mkdir -p /tmp/inst && cp dist/pkg/wowtype_*.deb /tmp/inst/
           (cd /tmp/inst && sha256sum -- *.deb > SHA256SUMS)
-          WOWTYPE_VERSION="$VERSION" WOWTYPE_BASE_URL=file:///tmp/inst WOWTYPE_YES=1 ./install.sh
+          if [[ "${{ matrix.distro }}" == deepin23 || "${{ matrix.distro }}" == deepin25 ]]; then
+            WOWTYPE_VERSION="$VERSION" WOWTYPE_YES=1 ./install.sh --offline-dir /tmp/inst
+          else
+            WOWTYPE_VERSION="$VERSION" WOWTYPE_BASE_URL=file:///tmp/inst WOWTYPE_YES=1 ./install.sh
+          fi
           # fcitx5 没在跑：脚本直接把 WowType 写进 fcitx5 的输入法列表
           grep -qx 'Name=wowtype' "$HOME/.config/fcitx5/profile"
           ls /usr/lib/*/fcitx5/libwowtype.so
