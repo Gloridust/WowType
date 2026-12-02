@@ -446,6 +446,9 @@ def run(app):
     def clipboard_sync():
         # 跨设备复制粘贴：设置界面这台和命令行起的两台「设备」真配一次对（都在本机，直接连，不靠广播）
         import subprocess
+        if os.environ.get("WOWTYPE_HARNESS_SKIP_SYNC") == "1":
+            print("skip 跨设备复制粘贴（当前平台按产品策略强制离线）")
+            return
         tool = ns["sync_tool"]()
         if not tool:
             print("skip 跨设备复制粘贴（没有 wowtype-sync）")
