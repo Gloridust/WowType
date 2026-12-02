@@ -2528,6 +2528,19 @@ def read_theme_backup():
             "gnome": gnome, "conflicts": conflicts}
 
 
+def run_theme_backup_io(operation, done):
+    """将可能触发 fsync 的主题备份写入移出 GTK 主线程。"""
+    def worker():
+        try:
+            operation()
+            error = None
+        except Exception as exc:
+            error = exc
+        GLib.idle_add(done, error)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
 def save_theme_backup(config):
     shell = gnome_shell_settings()
     gnome = ({"original": {key: GNOME_THEME_EXT in shell.get_strv(key + "-extensions")
@@ -7280,11 +7293,6 @@ class SettingsWindow(Adw.ApplicationWindow):
                 if current["Theme"] == THEME_LIGHT:
                     finish("当前已使用 WowType 主题但没有原主题备份，请在 Fcitx 设置中手动选择主题")
                     return
-                try:
-                    save_theme_backup(current)
-                except OSError:
-                    finish("保存原主题失败，未修改主题")
-                    return
                 def applied(ok):
                     if not ok:
                         finish("启用主题失败或结果未知；原主题备份已保留，可关闭开关重试恢复")
@@ -7300,16 +7308,20 @@ class SettingsWindow(Adw.ApplicationWindow):
                     finish(message or "已启用 WowType 全局主题")
                 def recheck(config):
                     if theme_snapshot(config) != current:
-                        try:
-                            os.unlink(THEME_BACKUP)
-                            sync_theme_dir()
-                        except OSError:
-                            finish("Fcitx 主题已更改，未启用主题；无法删除备份")
-                            return
-                        finish("Fcitx 主题已在保存备份后更改，未启用主题")
+                        def remove_backup(error):
+                            if error:
+                                finish("Fcitx 主题已更改，未启用主题；无法删除备份")
+                            else:
+                                finish("Fcitx 主题已在保存备份后更改，未启用主题")
+                        run_theme_backup_io(lambda: (os.unlink(THEME_BACKUP), sync_theme_dir()), remove_backup)
                         return
                     self.fcitx.set_config(CLASSICUI_URI, THEME_VALUES, guarded(applied))
-                self.fcitx.get_config(CLASSICUI_URI, guarded(recheck))
+                def backup_saved(error):
+                    if error:
+                        finish("保存原主题失败，未修改主题")
+                        return
+                    self.fcitx.get_config(CLASSICUI_URI, guarded(recheck))
+                run_theme_backup_io(lambda: save_theme_backup(current), backup_saved)
                 return
             if backup is None:
                 shell = gnome_shell_settings()
@@ -7421,12 +7433,12 @@ class SettingsWindow(Adw.ApplicationWindow):
                         write_theme_backup(backup)
                         def retryable_read_failure(message):
                             backup["classicui_write"] = previous_phase
-                            try:
-                                write_theme_backup(backup)
-                            except OSError:
-                                finish("无法保存 Fcitx 恢复状态；请手动检查主题，备份已保留")
-                                return
-                            finish(message)
+                            def rollback_saved(error):
+                                if error:
+                                    finish("无法保存 Fcitx 恢复状态；请手动检查主题，备份已保留")
+                                else:
+                                    finish(message)
+                            run_theme_backup_io(lambda: write_theme_backup(backup), rollback_saved)
                         def got_rechecked(config):
                             nonlocal conflict
                             confirmed_latest = theme_snapshot(config)

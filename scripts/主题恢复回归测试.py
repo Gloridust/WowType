@@ -11,11 +11,29 @@ from unittest.mock import patch
 
 script = Path(__file__).resolve().parents[1] / "settings" / "wowtype-config"
 tree = ast.parse(script.read_text(encoding="utf-8"))
-names = {"theme_snapshot", "read_theme_backup", "save_theme_backup", "write_theme_backup", "apply_saved_gnome_theme", "sync_theme_dir"}
+names = {"theme_snapshot", "read_theme_backup", "run_theme_backup_io", "save_theme_backup", "write_theme_backup", "apply_saved_gnome_theme", "sync_theme_dir"}
 nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
 window = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SettingsWindow")
 nodes += [n for n in window.body if isinstance(n, ast.FunctionDef) and n.name in {"change_classicui_theme", "refresh_theme"}]
-env = {"os": os, "fcntl": fcntl, "json": json, "tempfile": tempfile, "log": lambda message: None,
+class ImmediateThread:
+    def __init__(self, target, daemon=False):
+        self.target, self.daemon = target, daemon
+    def start(self):
+        self.target()
+
+
+class Threading:
+    Thread = ImmediateThread
+
+
+class GLib:
+    @staticmethod
+    def idle_add(callback, *args):
+        return callback(*args)
+
+
+env = {"os": os, "fcntl": fcntl, "json": json, "tempfile": tempfile, "threading": Threading, "GLib": GLib,
+       "log": lambda message: None,
        "THEME_LIGHT": "wowtype", "THEME_DARK": "wowtype-dark",
        "THEME_VALUES": {"Theme": "wowtype", "DarkTheme": "wowtype-dark", "UseDarkTheme": "True"},
        "CLASSICUI_URI": "classicui", "gnome_shell_settings": lambda: None,
