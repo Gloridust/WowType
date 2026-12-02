@@ -2510,8 +2510,11 @@ def read_theme_backup():
     with open(THEME_BACKUP, encoding="utf-8") as f:
         backup = json.load(f)
     gnome = backup.get("gnome") if isinstance(backup, dict) else None
+    conflicts = backup.get("conflicts", {}) if isinstance(backup, dict) else None
     if (not isinstance(backup, dict) or theme_snapshot(backup.get("classicui")) is None
             or backup.get("classicui_write") not in ("pending", "applied", "restoring", "restored")
+            or not isinstance(conflicts, dict)
+            or any(key not in THEME_VALUES or not isinstance(value, str) for key, value in conflicts.items())
             or "gnome" not in backup or (gnome is not None and
                 (not isinstance(gnome, dict) or set(gnome) != {"original", "writes"}
                  or not isinstance(gnome["original"], dict)
@@ -2521,7 +2524,8 @@ def read_theme_backup():
                  or any(k not in ("enabled", "disabled") or v not in ("pending", "applied", "restoring")
                         for k, v in gnome["writes"].items())))):
         raise ValueError("invalid theme backup")
-    return {"classicui": theme_snapshot(backup["classicui"]), "classicui_write": backup["classicui_write"], "gnome": gnome}
+    return {"classicui": theme_snapshot(backup["classicui"]), "classicui_write": backup["classicui_write"],
+            "gnome": gnome, "conflicts": conflicts}
 
 
 def save_theme_backup(config):
@@ -2533,7 +2537,7 @@ def save_theme_backup(config):
     fd, tmp = tempfile.mkstemp(prefix=".theme-", dir=os.path.dirname(THEME_BACKUP))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"classicui": config, "classicui_write": "pending", "gnome": gnome}, f, ensure_ascii=False)
+            json.dump({"classicui": config, "classicui_write": "pending", "gnome": gnome, "conflicts": {}}, f, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
         os.link(tmp, THEME_BACKUP)
@@ -7314,7 +7318,8 @@ class SettingsWindow(Adw.ApplicationWindow):
                 finish("没有原主题备份（可能来自旧版），请在 Fcitx 设置中手动选择主题" + suffix)
                 return
             original = backup["classicui"]
-            conflict = current != THEME_VALUES and current != original
+            conflict = (current != THEME_VALUES and current != original) or any(
+                key in backup["conflicts"] for key in THEME_VALUES)
             if backup["classicui_write"] == "restoring" and current != original:
                 finish("Fcitx 恢复结果未知，请手动检查主题；备份已保留")
                 return
@@ -7405,6 +7410,7 @@ class SettingsWindow(Adw.ApplicationWindow):
                         return
                     conflict = any(latest[key] not in (THEME_VALUES[key], original[key]) for key in THEME_VALUES)
                     changed = {key: original[key] for key in THEME_VALUES
+                               if key not in backup["conflicts"]
                                if latest[key] == THEME_VALUES[key] and latest[key] != original[key]}
                     if changed:
                         previous_phase = backup["classicui_write"]
@@ -7426,11 +7432,13 @@ class SettingsWindow(Adw.ApplicationWindow):
                                 return
                             conflict = any(confirmed_latest[key] not in (THEME_VALUES[key], original[key])
                                            for key in THEME_VALUES)
-                            newly_pending = [key for key in THEME_VALUES if key not in changed
+                            newly_pending = [key for key in THEME_VALUES if key not in backup["conflicts"]
+                                             and key not in changed
                                              and confirmed_latest[key] == THEME_VALUES[key]
                                              and confirmed_latest[key] != original[key]]
                             if newly_pending:
                                 conflict = True
+                                backup["conflicts"].update({key: confirmed_latest[key] for key in newly_pending})
                                 retryable_read_failure("Fcitx 主题在恢复期间又有更改，未覆盖该更改；可确认后重试")
                                 return
                             safe_to_restore = {key: original[key] for key in changed

@@ -258,9 +258,14 @@ class ThemeTests(unittest.TestCase):
         self.assertEqual(self.win.fcitx.config, env["THEME_VALUES"])
         self.assertTrue(os.path.exists(env["THEME_BACKUP"]))
         self.assertEqual(env["read_theme_backup"]()["classicui_write"], "applied")
+        self.assertEqual(env["read_theme_backup"]()["conflicts"], {"Theme": "wowtype"})
         self.win.fcitx.before_get = None
+        calls = len(self.win.fcitx.calls)
         self.win.change(False)
-        self.assertEqual(self.win.fcitx.config, self.original)
+        self.assertEqual(len(self.win.fcitx.calls), calls)
+        self.assertTrue(hasattr(self.win, "confirmed"))
+        self.win.confirmed()
+        self.assertEqual(self.win.fcitx.config, {**self.original, "Theme": "wowtype"})
         self.assertFalse(os.path.exists(env["THEME_BACKUP"]))
 
     def test_pending_write_excludes_another_window(self):
@@ -318,6 +323,11 @@ class ThemeTests(unittest.TestCase):
             json.dump({"classicui": self.original, "classicui_write": "applied", "gnome": {"original": ["enabled", "disabled"], "writes": {}}}, f)
         self.win.change(False)
         self.assertIn("无法读取", self.win.messages[-1])
+
+    def test_older_backup_defaults_to_no_recorded_conflicts(self):
+        with open(env["THEME_BACKUP"], "w", encoding="utf-8") as f:
+            json.dump({"classicui": self.original, "classicui_write": "applied", "gnome": None}, f)
+        self.assertEqual(env["read_theme_backup"]()["conflicts"], {})
 
     def test_failed_refresh_restores_confirmed_switch(self):
         class Row:
