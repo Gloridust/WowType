@@ -24,7 +24,6 @@ type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | 
 
 const root = document.querySelector<HTMLElement>("#app")!;
 const MAX_CUSTOM_WORD_IMPORT_BYTES = 80 * 1024 * 1024;
-const MAX_CUSTOM_WORDS = 100_000;
 const localeChoices: string[] = [
   "en-US", "zh-Hans", "zh-Hant", "zh-CN", "zh-Hant-CN", "zh-TW", "zh-Hans-TW",
   "zh-HK", "zh-Hans-HK", "zh-MO", "zh-Hans-MO", "zh-SG", "zh-Hant-SG", "zh-MY", "zh-Hant-MY",
@@ -906,41 +905,23 @@ function bind() {
           wordImportStatus(t("status.importTooLarge"), version);
           return;
         }
-        const rows = [] as { code: string; word: string; frequency: string | undefined }[];
         const contents = await file.text();
-        const lines = contents.replace(/^\uFEFF/, "").split(/\r?\n/);
-        for (const [index, line] of lines.entries()) {
-          if (!line.trim() || line.startsWith("#")) continue;
-          const fields = line.split("\t", 3);
-          if (fields.length < 2) continue;
-          const [rawCode, rawWord, frequency] = fields;
-          const code = rawCode.trim();
-          const word = rawWord.trim();
-          if (!code || !word) continue;
-          if (frequency !== undefined && new TextEncoder().encode(frequency).length > 128) {
-            wordImportStatus(
-              t("status.importFrequencyTooLong").replace("{line}", String(index + 1)),
-              version,
-            );
-            return;
-          }
-          rows.push({ code, word, frequency });
-        }
-        if (!rows.length) {
-          wordImportStatus(t("status.importEmpty"), version);
-          return;
-        }
-        const imported = new Map(rows.map((row) => [row.word, row]));
-        const merged = customWords.filter((entry) => !imported.has(entry.word));
-        if (merged.length + imported.size > MAX_CUSTOM_WORDS) {
-          wordImportStatus(t("status.importWordLimit"), version);
-          return;
-        }
-        for (const row of imported.values()) merged.push(row);
-        customWords = merged;
+        customWords = await invoke<CustomWord[]>("import_custom_words", {
+          words: customWords,
+          contents: contents.replace(/^\uFEFF/, ""),
+        });
         await persistCustomWords();
-      } catch {
-        wordImportStatus(t("status.importFailed"), version);
+      } catch (error) {
+        const message = String(error || "");
+        if (message.startsWith("frequency-too-long:")) {
+          wordImportStatus(t("status.importFrequencyTooLong").replace("{line}", message.slice("frequency-too-long:".length)), version);
+        } else if (message.includes("word-limit") || message.includes("too large")) {
+          wordImportStatus(t("status.importWordLimit"), version);
+        } else if (message.includes("empty-import")) {
+          wordImportStatus(t("status.importEmpty"), version);
+        } else {
+          wordImportStatus(t("status.importFailed"), version);
+        }
       } finally {
         if (version === wordImportVersion) input.value = "";
         wordImportsInFlight -= 1;

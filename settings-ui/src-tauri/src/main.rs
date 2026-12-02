@@ -319,9 +319,41 @@ fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
     }).collect()
 }
 
+fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<CustomWord>, String> {
+    let mut incoming = Vec::<CustomWord>::new();
+    for (index, line) in raw.lines().enumerate() {
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let mut fields = line.split('\t');
+        let (Some(code), Some(word)) = (fields.next(), fields.next()) else { continue; };
+        let code = code.trim();
+        let word = word.trim();
+        if code.is_empty() || word.is_empty() { continue; }
+        let frequency = fields.next().map(str::to_owned);
+        if frequency.as_ref().is_some_and(|value| value.len() > 128) {
+            return Err(format!("frequency-too-long:{}", index + 1));
+        }
+        let entry = CustomWord { code: code.to_owned(), word: word.to_owned(), frequency };
+        if let Some(position) = incoming.iter().position(|previous| previous.word == entry.word) {
+            incoming[position] = entry;
+        } else {
+            incoming.push(entry);
+        }
+    }
+    if incoming.is_empty() { return Err("empty-import".into()); }
+    let imported_words = incoming.iter().map(|entry| entry.word.as_str()).collect::<BTreeSet<_>>();
+    let mut merged = existing.into_iter().filter(|entry| !imported_words.contains(entry.word.as_str())).collect::<Vec<_>>();
+    merged.extend(incoming);
+    if merged.len() > 100_000 { return Err("word-limit".into()); }
+    validate_custom_words(&merged)?;
+    Ok(merged)
+}
+
 #[tauri::command]
-fn save_custom_words(words: Vec<CustomWord>) -> Result<(), String> {
-    let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
+fn import_custom_words(words: Vec<CustomWord>, contents: String) -> Result<Vec<CustomWord>, String> {
+    merge_custom_word_import(words, &contents)
+}
+
+fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
     if words.len() > 100_000 { return Err("The custom word list is too large".into()); }
     let mut unique = BTreeSet::new();
     let mut output = String::from("# WowType custom words: code<TAB>word. Use \\\\n to add a line break in a word.\n");
@@ -342,15 +374,22 @@ fn save_custom_words(words: Vec<CustomWord>) -> Result<(), String> {
         output.push_str(&code);
         output.push('\t');
         output.push_str(word);
-        if let Some(frequency) = item.frequency {
+        if let Some(frequency) = &item.frequency {
             if frequency.len() > 128 || frequency.chars().any(|ch| matches!(ch, '\t' | '\n' | '\r')) {
                 return Err("Invalid custom word frequency".into());
             }
             output.push('\t');
-            output.push_str(&frequency);
+            output.push_str(frequency);
         }
         output.push('\n');
     }
+    Ok(output)
+}
+
+#[tauri::command]
+fn save_custom_words(words: Vec<CustomWord>) -> Result<(), String> {
+    let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
+    let output = validate_custom_words(&words)?;
     let path = custom_words_path()?;
     let parent = path.parent().ok_or("Custom word path has no parent")?;
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -418,6 +457,24 @@ mod tests {
         let words = parse_custom_words("ni hao\t你好\t40\tlegacy-note\n");
         assert_eq!(words.len(), 1);
         assert_eq!(words[0].frequency.as_deref(), Some("40"));
+    }
+
+    #[test]
+    fn custom_word_import_merge_replaces_existing_and_keeps_input_order() {
+        let existing = vec![
+            CustomWord { code: "jiu".into(), word: "旧词".into(), frequency: None },
+            CustomWord { code: "ni".into(), word: "你好".into(), frequency: Some("2".into()) },
+        ];
+        let merged = merge_custom_word_import(existing, "# list\nni hao\t你好\t40\nshi jie\t世界\t10\n").unwrap();
+        assert_eq!(merged.iter().map(|entry| entry.word.as_str()).collect::<Vec<_>>(), ["旧词", "你好", "世界"]);
+        assert_eq!(merged[1].frequency.as_deref(), Some("40"));
+    }
+
+    #[test]
+    fn custom_word_import_merge_rejects_frequency_and_empty_input() {
+        let too_long_frequency = format!("ni\t你好\t{}", "x".repeat(129));
+        assert_eq!(merge_custom_word_import(Vec::new(), &too_long_frequency).unwrap_err(), "frequency-too-long:1");
+        assert_eq!(merge_custom_word_import(Vec::new(), "# empty\ninvalid\n").unwrap_err(), "empty-import");
     }
 
     #[test]
@@ -772,6 +829,7 @@ fn main() {
             default_settings,
             save_setting,
             load_custom_words,
+            import_custom_words,
             save_custom_words,
             load_stats,
             clear_stats,
