@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WowType 一键安装：Ubuntu / Debian、Fedora（x86_64、arm64），Arch Linux、deepin、UOS V25（x86_64），macOS 12 以上；
+# WowType 一键安装：Ubuntu / Debian、Fedora（x86_64、arm64），Arch Linux、deepin，macOS 12 以上；
 # openSUSE Tumbleweed 没有预编译包，问过以后在本机从源码编译安装。
 #
 #   curl -fsSL https://raw.githubusercontent.com/Gloridust/WowType/main/install.sh | bash
@@ -341,6 +341,12 @@ select_platform() {
   # 所以要在下面「不可变系统」那条之前认出来。deepin 20 的 ID 是大写的 Deepin。
   # UOS 与 deepin 是不同产品。确认桌面、Fcitx 5 和动态库基线前，不把 deepin 包套用到 UOS。
   if [[ "$ID" == uos || "$ID" == UOS ]]; then
+    if [[ "${1:-0}" == 1 ]]; then
+      # 卸载只查询系统已有的 deb，不按发行版选择下载包，也不依赖 deepin ABI。
+      manager=apt-get
+      distro=uos
+      return
+    fi
     case "$VERSION_ID" in
       25|25.*|25[0-9][0-9])
         source_install "统信 UOS V25 的桌面、Fcitx 5 和动态库兼容基线尚未验证，暂不套用 deepin 安装包" ;;
@@ -674,7 +680,7 @@ main() {
     macos_install "$plan"
     return
   fi
-  select_platform
+  select_platform "$uninstall"
   if ((plan)); then
     local requested=${WOWTYPE_VERSION:-<版本>}
     printf '系统：%s %s\n包基线：%s\n包管理器：%s\n仓库：%s\n包文件：%s\n' \
@@ -798,6 +804,6 @@ main() {
   echo "    设置在应用菜单「WowType 设置」里；以后有新版本会自动提醒。"
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+if [[ -z "${BASH_SOURCE[0]-}" || "${BASH_SOURCE[0]-}" == "$0" ]]; then
   main "$@"
 fi

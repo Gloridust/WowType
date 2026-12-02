@@ -300,6 +300,11 @@ result=$(run --print-plan)
 [[ "$result" == *'wowtype-<版本>-1-x86_64.pkg.tar.zst'* && ! -s "$work/fetches" ]] || fail 'Default plan needs network'
 pass 'Plan with unspecified version stays offline'
 
+# 管道入口没有 BASH_SOURCE[0]；--help 仍应在入口守卫后正常执行。
+result=$(cat "$root/install.sh" | env WOWTYPE_SYSTEM=Linux bash -s -- --help) || fail 'install.sh from stdin failed under nounset'
+[[ "$result" == *'用法：bash install.sh'* ]] || fail 'stdin help did not reach main'
+pass 'install.sh supports execution from stdin'
+
 reset $'ID=ubuntu\nVERSION_ID=24.04'
 asset wowtype_0.3.8_ubuntu24.04_amd64.deb
 asset wowtype-data-rime-ice_20260101_all.deb
@@ -409,6 +414,12 @@ if printf 'y\n' | run --uninstall > "$work/output" 2>&1; then fail 'APT uninstal
 grep -Fq '需要交互式控制终端' "$work/output" || fail "APT uninstall did not explain the TTY requirement: $(cat "$work/output")"
 [[ ! -s "$work/commands" ]] || fail 'APT uninstall invoked the package manager without a TTY'
 pass 'APT uninstall rejects piped confirmation without a control TTY'
+
+reset $'ID=uos\nVERSION_ID=25'
+if run --uninstall > "$work/output" 2>&1; then fail 'UOS uninstall bypassed the control TTY requirement'; fi
+grep -Fq '需要交互式控制终端' "$work/output" || fail "UOS did not reach the APT uninstall path: $(cat "$work/output")"
+if grep -Fq '尚未验证安装包兼容性' "$work/output"; then fail 'UOS uninstall was blocked by the installation compatibility guard'; fi
+pass 'UOS V25 keeps the existing DEB uninstall path'
 
 reset $'ID=fedora\nVERSION_ID=45'
 if run --uninstall > "$work/output" 2>&1; then fail 'DNF uninstall proceeded without a control TTY'; fi
