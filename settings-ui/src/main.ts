@@ -38,6 +38,7 @@ let pending = new Set<string>();
 let currentPage: SettingsPage = "candidates";
 let customWords: CustomWord[] = [];
 let wordImportMessage = "";
+let wordImportVersion = 0;
 let statsReport: StatsReport = { enabled: false, days: [], totalChars: 0, activeMs: 0 };
 let previewPinyin = "nihao";
 let searchQuery = "";
@@ -709,7 +710,8 @@ function status(value: string) {
   renderStatus();
 }
 
-function wordImportStatus(value: string) {
+function wordImportStatus(value: string, version: number) {
+  if (version !== wordImportVersion) return;
   wordImportMessage = value;
   const node = root.querySelector<HTMLElement>("#word-import-status");
   if (node) node.textContent = value;
@@ -889,16 +891,19 @@ function bind() {
   });
   root.querySelector<HTMLInputElement>("#word-file")?.addEventListener("change", async (event) => {
     const input = event.currentTarget as HTMLInputElement;
+    const version = ++wordImportVersion;
     const file = input.files?.[0];
     if (!file) return;
-    wordImportStatus("");
+    wordImportStatus("", version);
     try {
       if (file.size > MAX_CUSTOM_WORD_IMPORT_BYTES) {
-        wordImportStatus(t("status.importTooLarge"));
+        wordImportStatus(t("status.importTooLarge"), version);
         return;
       }
       const rows = [] as { code: string; word: string; frequency: string | undefined }[];
-      const lines = (await file.text()).replace(/^\uFEFF/, "").split(/\r?\n/);
+      const contents = await file.text();
+      if (version !== wordImportVersion) return;
+      const lines = contents.replace(/^\uFEFF/, "").split(/\r?\n/);
       for (const [index, line] of lines.entries()) {
         if (!line.trim() || line.startsWith("#")) continue;
         const fields = line.split("\t", 3);
@@ -908,28 +913,31 @@ function bind() {
         const word = rawWord.trim();
         if (!code || !word) continue;
         if (frequency !== undefined && new TextEncoder().encode(frequency).length > 128) {
-        wordImportStatus(t("status.importFrequencyTooLong").replace("{line}", String(index + 1)));
+          wordImportStatus(
+            t("status.importFrequencyTooLong").replace("{line}", String(index + 1)),
+            version,
+          );
           return;
         }
         rows.push({ code, word, frequency });
       }
       if (!rows.length) {
-        wordImportStatus(t("status.importEmpty"));
+        wordImportStatus(t("status.importEmpty"), version);
         return;
       }
       const imported = new Map(rows.map((row) => [row.word, row]));
       const merged = customWords.filter((entry) => !imported.has(entry.word));
       if (merged.length + imported.size > MAX_CUSTOM_WORDS) {
-        wordImportStatus(t("status.importWordLimit"));
+        wordImportStatus(t("status.importWordLimit"), version);
         return;
       }
       for (const row of imported.values()) merged.push(row);
       customWords = merged;
       await persistCustomWords();
     } catch {
-      wordImportStatus(t("status.importFailed"));
+      wordImportStatus(t("status.importFailed"), version);
     } finally {
-      input.value = "";
+      if (version === wordImportVersion) input.value = "";
     }
   });
   root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => {
