@@ -88,6 +88,7 @@ case "$name" in
   pgrep) exit 1 ;;
   shasum) [[ "${1:-}" == -a && "${2:-}" == 256 ]] && shift 2; sha256sum "$@" ;;
   dpkg-query)
+    printf 'dpkg-query %s\n' "$*" >> "$FIXTURE_LOG"
     [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]] || exit 1
     printf 'installed\n'
     ;;
@@ -136,6 +137,10 @@ case "$name" in
     fi
     ;&
   apt-get|pacman|dnf|zypper|wowtype-config|installer)
+    if [[ "$name" == apt-get && "${FIXTURE_REQUIRE_TRANSACTION_CONFIRMATION:-}" == 1 && "$*" == *'remove wowtype'* ]]; then
+      IFS= read -r confirmation || { echo 'APT did not receive a transaction confirmation' >&2; exit 1; }
+      [[ "$confirmation" =~ ^[Yy]$ ]] || { echo 'APT transaction was not confirmed' >&2; exit 1; }
+    fi
     printf '%s' "$name" >> "$FIXTURE_LOG"
     printf ' %q' "$@" >> "$FIXTURE_LOG"
     printf '\n' >> "$FIXTURE_LOG"
@@ -181,22 +186,43 @@ run() {
     WOWTYPE_GITHUB_MIRROR="$test_mirror" FIXTURE_MIRROR=https://mirror.test/ \
     FIXTURE_ASSETS="$work/assets" FIXTURE_SOURCE="$work/source.tar.gz" \
     FIXTURE_OLD_MANIFEST="${FIXTURE_OLD_MANIFEST:-}" FIXTURE_CAPTURE_MANIFEST="${FIXTURE_CAPTURE_MANIFEST:-}" \
+    FIXTURE_REQUIRE_TRANSACTION_CONFIRMATION="${test_require_transaction_confirmation:-}" \
     WOWTYPE_NO_IM_CONFIG="$test_no_switch" WOWTYPE_NO_RESTART="$test_no_switch" XDG_CURRENT_DESKTOP="$test_desktop" \
     HOME="$work/home" \
     bash "$root/install.sh" "$@"
 }
 run_no_tty() { test_session=1 run "$@"; }
 run_with_tty() {
-  python3 -c 'import errno, os, pty, select, sys
+  python3 -c 'import errno, os, pty, select, signal, sys, time
 tty_input = sys.argv[1].encode()
-command = sys.argv[2:]
+timeout = float(sys.argv[2])
+command = sys.argv[3:]
 pid, master = pty.fork()
 if pid == 0:
+    null_fd = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null_fd, 0)
+    os.close(null_fd)
     os.execvp(command[0], command)
 os.write(master, tty_input)
 status = None
+captured = bytearray()
+deadline = time.monotonic() + timeout
 while True:
-    ready, _, _ = select.select([master], [], [], 0.1)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        sys.stdout.buffer.write(b"\nPTY helper timed out; captured output follows:\n" + captured)
+        sys.stdout.buffer.flush()
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            _, status = os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        os.close(master)
+        sys.exit(124)
+    ready, _, _ = select.select([master], [], [], min(0.1, remaining))
     if ready:
         try:
             output = os.read(master, 4096)
@@ -206,6 +232,7 @@ while True:
             raise
         if not output:
             break
+        captured.extend(output)
         sys.stdout.buffer.write(output)
         sys.stdout.buffer.flush()
     else:
@@ -215,11 +242,12 @@ while True:
             break
 if status is None:
     _, status = os.waitpid(pid, 0)
-sys.exit(os.waitstatus_to_exitcode(status))' "${test_tty_input:-y}" \
+sys.exit(os.waitstatus_to_exitcode(status))' "${test_tty_input:-y}" "${test_tty_timeout:-10}" \
     env -u SUDO_USER PATH="$work/bin:$PATH" \
     FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work" \
+    FIXTURE_REQUIRE_TRANSACTION_CONFIRMATION="${test_require_transaction_confirmation:-}" \
     WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_ARCH="$test_arch" \
-    WOWTYPE_REPO=Gloridust/WowType WOWTYPE_YES= HOME="$work/home" \
+    WOWTYPE_REPO=Gloridust/WowType WOWTYPE_YES="${test_yes:-}" HOME="$work/home" \
     bash "$root/install.sh" "$@"
 }
 reset() {
@@ -231,6 +259,9 @@ reset() {
   test_system=Linux
   test_session=
   test_tty_input=y
+  test_tty_timeout=10
+  test_yes=1
+  test_require_transaction_confirmation=
   test_no_switch=1
   test_desktop=
   test_base="file://$work/assets"
@@ -513,23 +544,36 @@ pass 'DNF installs exact Fedora RPM and GTK/Qt frontends'
 reset $'ID=ubuntu\nVERSION_ID=24.04'
 if printf 'y\n' | run_no_tty --uninstall > "$work/output" 2>&1; then fail 'APT uninstall accepted piped confirmation without a control TTY'; fi
 grep -Fq '需要交互式控制终端' "$work/output" || fail "APT uninstall did not explain the TTY requirement: $(cat "$work/output")"
-[[ ! -s "$work/commands" ]] || fail 'APT uninstall invoked the package manager without a TTY'
+if grep -Fq 'apt-get -o APT::Get::Assume-Yes=false remove wowtype' "$work/commands"; then fail 'APT uninstall invoked the package manager without a TTY'; fi
 pass 'APT uninstall rejects piped confirmation without a control TTY'
 
 reset $'ID=ubuntu\nVERSION_ID=24.04'
 test_no_switch=
+test_yes=
 test_tty_input=$'n\n'
 if run_with_tty --uninstall > "$work/output" 2>&1; then fail 'interactive uninstall did not honor cancellation'; fi
 grep -Fq '已取消卸载' "$work/output" || fail "interactive cancellation was not explained: $(cat "$work/output")"
-[[ ! -s "$work/commands" ]] || fail 'cancelled uninstall invoked the package manager'
+if grep -Fq 'apt-get -o APT::Get::Assume-Yes=false remove wowtype' "$work/commands"; then fail 'cancelled uninstall invoked the package manager'; fi
 pass 'interactive uninstall cancellation leaves the package untouched'
 
 reset $'ID=ubuntu\nVERSION_ID=24.04'
 test_no_switch=
-test_tty_input=$'y\n'
+test_yes=
+test_require_transaction_confirmation=1
+test_tty_input=$'y\ny\n'
 run_with_tty --uninstall > "$work/output" 2>&1 || fail "interactive uninstall confirmation failed: $(cat "$work/output")"
 assert_log 'apt-get -o APT::Get::Assume-Yes=false remove wowtype'
-pass 'interactive uninstall confirmation reaches the package manager transaction'
+pass 'interactive uninstall sends a separate confirmation to the package manager transaction'
+
+reset $'ID=ubuntu\nVERSION_ID=24.04'
+test_yes=
+test_require_transaction_confirmation=1
+test_tty_input=$'y\n'
+test_tty_timeout=0.5
+if run_with_tty --uninstall > "$work/output" 2>&1; then fail 'PTY timeout case unexpectedly completed'; else status=$?; fi
+[[ "$status" == 124 ]] || fail "PTY timeout returned unexpected status $status: $(cat "$work/output")"
+grep -Fq 'PTY helper timed out' "$work/output" || fail "PTY timeout omitted captured output: $(cat "$work/output")"
+pass 'interactive uninstall PTY helper bounds a stalled transaction confirmation'
 
 reset $'ID=uos\nVERSION_ID=25'
 platform=$( (
@@ -542,6 +586,12 @@ platform=$( (
 if run_no_tty --uninstall > "$work/output" 2>&1; then fail 'UOS uninstall bypassed the control TTY requirement'; fi
 grep -Fq '需要交互式控制终端' "$work/output" || fail "UOS did not reach the APT uninstall path: $(cat "$work/output")"
 if grep -Fq '尚未验证安装包兼容性' "$work/output"; then fail 'UOS uninstall was blocked by the installation compatibility guard'; fi
+if grep -Fq 'apt-get -o APT::Get::Assume-Yes=false remove wowtype' "$work/commands"; then fail 'UOS uninstall invoked APT without a control TTY'; fi
+test_yes=1
+run_with_tty --uninstall > "$work/output" 2>&1 || fail "UOS uninstall did not reach its package manager: $(cat "$work/output")"
+assert_log 'dpkg-query -W -f=${db:Status-Status} wowtype'
+assert_log 'apt-get -o APT::Get::Assume-Yes=false remove wowtype'
+if grep -Eq '^(dnf|pacman|zypper) ' "$work/commands"; then fail 'UOS uninstall was routed to a non-APT package manager'; fi
 pass 'UOS V25 keeps the existing DEB uninstall path'
 
 reset $'ID=fedora\nVERSION_ID=45'

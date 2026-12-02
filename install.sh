@@ -313,11 +313,12 @@ uninstall_linux() {
     [[ "$answer" =~ ^[Yy是] ]] || die "已取消卸载；没有修改软件包或用户数据。需要非交互执行时加 --yes"
   fi
 
-  say "接下来会显示包管理器的完整卸载事务；若其中包含其他软件包，请拒绝该事务。"
   if (( source_install )); then
+    say "接下来会按 WowType 源码安装清单移除程序文件；个人设置、词库和其他输入法配置会保留。"
     uninstall_source_install
     return
   fi
+  say "接下来会显示包管理器的完整卸载事务；若其中包含其他软件包，请拒绝该事务。"
   case "$manager" in
     apt-get) from_control_tty "${SUDO[@]}" apt-get -o APT::Get::Assume-Yes=false remove wowtype ;;
     pacman)
