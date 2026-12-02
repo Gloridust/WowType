@@ -23,6 +23,7 @@ type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;act
 type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | "translate" | "words" | "stats" | "update";
 
 const root = document.querySelector<HTMLElement>("#app")!;
+const MAX_CUSTOM_WORD_IMPORT_BYTES = 80 * 1024 * 1024;
 const localeChoices: string[] = [
   "en-US", "zh-Hans", "zh-Hant", "zh-CN", "zh-Hant-CN", "zh-TW", "zh-Hans-TW",
   "zh-HK", "zh-Hans-HK", "zh-MO", "zh-Hans-MO", "zh-SG", "zh-Hant-SG", "zh-MY", "zh-Hant-MY",
@@ -873,11 +874,15 @@ function bind() {
     const file = input.files?.[0];
     if (!file) return;
     try {
+      if (file.size > MAX_CUSTOM_WORD_IMPORT_BYTES) {
+        status(t("status.importTooLarge"));
+        return;
+      }
       const rows = [] as { code: string; word: string; frequency: string | undefined }[];
       const lines = (await file.text()).replace(/^\uFEFF/, "").split(/\r?\n/);
       for (const [index, line] of lines.entries()) {
         if (!line.trim() || line.startsWith("#")) continue;
-        const fields = line.split("\t");
+        const fields = line.split("\t", 3);
         if (fields.length < 2) continue;
         const [rawCode, rawWord, frequency] = fields;
         const code = rawCode.trim();
