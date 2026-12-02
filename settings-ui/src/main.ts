@@ -47,6 +47,7 @@ let newWordDraft = "";
 let newCodeDraft = "";
 let wordPage = 0;
 let wordWriteQueue: Promise<void> = Promise.resolve();
+let wordImportQueue: Promise<void> = Promise.resolve();
 let wordWriteVersion = 0;
 let saveMessage = "";
 const saveFailures = new Map<string, { value: string; reason: string }>();
@@ -895,50 +896,53 @@ function bind() {
     const file = input.files?.[0];
     if (!file) return;
     wordImportStatus("", version);
-    try {
-      if (file.size > MAX_CUSTOM_WORD_IMPORT_BYTES) {
-        wordImportStatus(t("status.importTooLarge"), version);
-        return;
-      }
-      const rows = [] as { code: string; word: string; frequency: string | undefined }[];
-      const contents = await file.text();
-      if (version !== wordImportVersion) return;
-      const lines = contents.replace(/^\uFEFF/, "").split(/\r?\n/);
-      for (const [index, line] of lines.entries()) {
-        if (!line.trim() || line.startsWith("#")) continue;
-        const fields = line.split("\t", 3);
-        if (fields.length < 2) continue;
-        const [rawCode, rawWord, frequency] = fields;
-        const code = rawCode.trim();
-        const word = rawWord.trim();
-        if (!code || !word) continue;
-        if (frequency !== undefined && new TextEncoder().encode(frequency).length > 128) {
-          wordImportStatus(
-            t("status.importFrequencyTooLong").replace("{line}", String(index + 1)),
-            version,
-          );
+    const operation = wordImportQueue.then(async () => {
+      try {
+        if (file.size > MAX_CUSTOM_WORD_IMPORT_BYTES) {
+          wordImportStatus(t("status.importTooLarge"), version);
           return;
         }
-        rows.push({ code, word, frequency });
+        const rows = [] as { code: string; word: string; frequency: string | undefined }[];
+        const contents = await file.text();
+        const lines = contents.replace(/^\uFEFF/, "").split(/\r?\n/);
+        for (const [index, line] of lines.entries()) {
+          if (!line.trim() || line.startsWith("#")) continue;
+          const fields = line.split("\t", 3);
+          if (fields.length < 2) continue;
+          const [rawCode, rawWord, frequency] = fields;
+          const code = rawCode.trim();
+          const word = rawWord.trim();
+          if (!code || !word) continue;
+          if (frequency !== undefined && new TextEncoder().encode(frequency).length > 128) {
+            wordImportStatus(
+              t("status.importFrequencyTooLong").replace("{line}", String(index + 1)),
+              version,
+            );
+            return;
+          }
+          rows.push({ code, word, frequency });
+        }
+        if (!rows.length) {
+          wordImportStatus(t("status.importEmpty"), version);
+          return;
+        }
+        const imported = new Map(rows.map((row) => [row.word, row]));
+        const merged = customWords.filter((entry) => !imported.has(entry.word));
+        if (merged.length + imported.size > MAX_CUSTOM_WORDS) {
+          wordImportStatus(t("status.importWordLimit"), version);
+          return;
+        }
+        for (const row of imported.values()) merged.push(row);
+        customWords = merged;
+        await persistCustomWords();
+      } catch {
+        wordImportStatus(t("status.importFailed"), version);
+      } finally {
+        if (version === wordImportVersion) input.value = "";
       }
-      if (!rows.length) {
-        wordImportStatus(t("status.importEmpty"), version);
-        return;
-      }
-      const imported = new Map(rows.map((row) => [row.word, row]));
-      const merged = customWords.filter((entry) => !imported.has(entry.word));
-      if (merged.length + imported.size > MAX_CUSTOM_WORDS) {
-        wordImportStatus(t("status.importWordLimit"), version);
-        return;
-      }
-      for (const row of imported.values()) merged.push(row);
-      customWords = merged;
-      await persistCustomWords();
-    } catch {
-      wordImportStatus(t("status.importFailed"), version);
-    } finally {
-      if (version === wordImportVersion) input.value = "";
-    }
+    });
+    wordImportQueue = operation;
+    await operation;
   });
   root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => {
     const contents = ["# WowType custom words: code<TAB>word[<TAB>frequency]", ...customWords.map(({code, word, frequency}) => code + "\t" + word + (frequency == null ? "" : "\t" + frequency))].join("\n") + "\n";
