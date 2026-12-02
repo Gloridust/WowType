@@ -877,8 +877,11 @@ impl BackupRepository {
             SyncDocument::empty()
         };
         let merged = local.merge(&incoming)?;
+        if !self.head_is(&head_target, local_head)? {
+            return Err(SyncError::ConcurrentHeadChange);
+        }
         if let Some(commit) = remote_commit.as_ref() {
-            if merged == local && self.head_is(&head_target, Some(commit.id()))? {
+            if merged == local && local_head == Some(commit.id()) {
                 self.checkout_snapshot(commit.id())?;
                 return Ok(Some(commit.id()));
             }

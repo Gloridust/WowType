@@ -381,7 +381,13 @@ impl ApiProvider {
             })
     }
 
-    fn gitlab_namespace_id(&self, client: &Client, token: &str, namespace: &str) -> Result<u64> {
+    fn gitlab_namespace_id(
+        &self,
+        client: &Client,
+        token: &str,
+        namespace: &str,
+        deadline: Option<Instant>,
+    ) -> Result<u64> {
         let mut url = Url::parse(&format!("{}/", self.api_base))
             .map_err(|_| SyncError::Provider("invalid GitLab API address".into()))?;
         url.path_segments_mut()
@@ -389,7 +395,11 @@ impl ApiProvider {
             .pop_if_empty()
             .push("groups")
             .push(namespace);
-        let group = self.send_json(client.get(url), token)?;
+        let mut request = client.get(url);
+        if let Some(deadline) = deadline {
+            request = request.timeout(Self::remaining(deadline)?.min(PROVIDER_REQUEST_TIMEOUT));
+        }
+        let group = self.send_json(request, token)?;
         group
             .get("id")
             .and_then(Value::as_u64)
@@ -462,7 +472,8 @@ impl ApiProvider {
             },
             ProviderKind::Gitlab => match self.namespace(namespace) {
                 Some(group) => {
-                    let group_id = self.gitlab_namespace_id(&client, &token, &group)?;
+                    let group_id =
+                        self.gitlab_namespace_id(&client, &token, &group, Some(deadline))?;
                     format!("/groups/{group_id}/projects?visibility=private&per_page=100&include_subgroups=true&with_shared=false")
                 }
                 None => "/projects?membership=true&visibility=private&per_page=100".into(),
@@ -598,7 +609,7 @@ impl ProviderAdapter for ApiProvider {
             ProviderKind::Gitlab => {
                 let namespace_id = self
                     .namespace(namespace)
-                    .map(|namespace| self.gitlab_namespace_id(&client, &token, &namespace))
+                    .map(|namespace| self.gitlab_namespace_id(&client, &token, &namespace, None))
                     .transpose()?;
                 let mut body = json!({"name": name, "visibility": "private"});
                 if let Some(namespace_id) = namespace_id {
@@ -835,6 +846,32 @@ mod tests {
             .is_err());
         assert!(started.elapsed() < Duration::from_secs(3));
         assert_eq!(server.join().unwrap(), 2);
+    }
+
+    #[test]
+    fn gitlab_namespace_lookup_respects_repository_listing_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 8192];
+            let _ = stream.read(&mut buffer);
+            std::thread::sleep(Duration::from_millis(700));
+            let body = r#"{"id":77}"#;
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+        });
+        let provider = ApiProvider {
+            kind: ProviderKind::Gitlab,
+            api_base: base,
+            workspace: None,
+            credentials: Arc::new(TestCredentials),
+        };
+        let started = Instant::now();
+        assert!(provider
+            .list_repositories_with_timeout("test", Some("team"), Duration::from_millis(120))
+            .is_err());
+        assert!(started.elapsed() < Duration::from_millis(500));
+        server.join().unwrap();
     }
 
     #[test]
