@@ -76,12 +76,16 @@ public enum DevLog {
         private func signature(_ path: String) -> [Signature]? {
             var result: [Signature] = []
             for file in DevLog.files(path) {
-                guard let attrs = try? FileManager.default.attributesOfItem(atPath: file),
+                let targetPath = URL(fileURLWithPath: file).resolvingSymlinksInPath().path
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: targetPath),
                       attrs[.type] as? FileAttributeType == .typeRegular,
                       let size = attrs[.size] as? NSNumber,
                       let modified = attrs[.modificationDate] as? Date,
                       let inode = attrs[.systemFileNumber] as? NSNumber else { return nil }
-                result.append(Signature(path: file, size: size.uint64Value, modified: modified, inode: inode.uint64Value))
+                result.append(Signature(path: targetPath,
+                                       size: size.uint64Value,
+                                       modified: modified,
+                                       inode: inode.uint64Value))
             }
             return result
         }
