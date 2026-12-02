@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
     time::{SystemTime, UNIX_EPOCH},
@@ -553,6 +553,7 @@ fn repository_operation_lock(root: &Path) -> Arc<Mutex<()>> {
 struct HeadLock {
     path: PathBuf,
     file: Option<File>,
+    owns_path: bool,
 }
 
 impl HeadLock {
@@ -572,27 +573,44 @@ impl HeadLock {
         Ok(Self {
             path,
             file: Some(file),
+            owns_path: true,
         })
+    }
+
+    fn publish_detached(&mut self, oid: git2::Oid) -> Result<()> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| git2::Error::from_str("HEAD lock is no longer available"))?;
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        writeln!(file, "{oid}")?;
+        file.sync_all()?;
+        self.file.take();
+        fs::rename(&self.path, self.path.with_file_name("HEAD"))?;
+        self.owns_path = false;
+        Ok(())
     }
 }
 
 impl Drop for HeadLock {
     fn drop(&mut self) {
         self.file.take();
-        let _ = fs::remove_file(&self.path);
+        if self.owns_path {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
-struct SnapshotBackup(Option<tempfile::NamedTempFile>);
+struct SnapshotBackup(Option<tempfile::TempPath>);
 
 impl SnapshotBackup {
     fn capture(root: &Path, path: &Path) -> Result<Self> {
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_file() => {
-                let mut source = File::open(path)?;
-                let mut backup = tempfile::NamedTempFile::new_in(root)?;
-                io::copy(&mut source, backup.as_file_mut())?;
-                backup.as_file().sync_all()?;
+                let backup = tempfile::NamedTempFile::new_in(root)?.into_temp_path();
+                fs::remove_file(&backup)?;
+                fs::hard_link(path, &backup)?;
                 Ok(Self(Some(backup)))
             }
             Ok(_) => Err(SyncError::SnapshotPathNotRegular),
@@ -613,6 +631,34 @@ impl SnapshotBackup {
             },
         }
         Ok(())
+    }
+}
+
+struct FetchNamespaceCleanup<'repo> {
+    repository: &'repo Repository,
+    namespace: String,
+}
+
+impl<'repo> FetchNamespaceCleanup<'repo> {
+    fn new(repository: &'repo Repository, namespace: String) -> Self {
+        Self {
+            repository,
+            namespace,
+        }
+    }
+}
+
+impl Drop for FetchNamespaceCleanup<'_> {
+    fn drop(&mut self) {
+        let Ok(references) = self
+            .repository
+            .references_glob(&format!("{}/*", self.namespace))
+        else {
+            return;
+        };
+        for mut reference in references.flatten() {
+            let _ = reference.delete();
+        }
     }
 }
 
@@ -761,7 +807,7 @@ impl BackupRepository {
             .operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _head_lock = HeadLock::acquire(&self.repo)?;
+        let mut head_lock = HeadLock::acquire(&self.repo)?;
         document.format_version = FORMAT_VERSION;
         document.validate()?;
         let bytes = serde_json::to_vec_pretty(&document)?;
@@ -817,7 +863,9 @@ impl BackupRepository {
             }
             return Err(error.into());
         }
-        if let Err(error) = self.advance_head_if_unchanged(&head_target, local_head, oid) {
+        if let Err(error) =
+            self.advance_head_if_unchanged(&head_target, local_head, oid, &mut head_lock)
+        {
             if let Err(rollback_error) =
                 self.rollback_snapshot(&snapshot_path, previous_file, previous_index_entry)
             {
@@ -963,6 +1011,7 @@ impl BackupRepository {
             .and_then(|name| name.strip_prefix("refs/heads/").map(str::to_owned));
         drop(connection);
         let fetch_namespace = format!("refs/remotes/wowtype-sync/{}", Uuid::new_v4());
+        let _fetch_cleanup = FetchNamespaceCleanup::new(&self.repo, fetch_namespace.clone());
         let mut fetch = FetchOptions::new();
         fetch.remote_callbacks(self.remote_callbacks(
             remote_name,
@@ -1018,14 +1067,6 @@ impl BackupRepository {
         } else {
             None
         };
-        for reference in fetched_refs {
-            if let Some(name) = reference.name().map(str::to_owned) {
-                drop(reference);
-                if let Ok(mut reference) = self.repo.find_reference(&name) {
-                    let _ = reference.delete();
-                }
-            }
-        }
         let incoming = if let Some(commit) = remote_commit.as_ref() {
             let tree = commit.tree()?;
             let entry = tree.get_path(Path::new(SNAPSHOT_PATH)).map_err(|_| {
@@ -1087,11 +1128,11 @@ impl BackupRepository {
             .operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _head_lock = HeadLock::acquire(&self.repo)?;
+        let mut head_lock = HeadLock::acquire(&self.repo)?;
         if !self.head_is(&head_target, local_head)? {
             return Err(SyncError::ConcurrentHeadChange);
         }
-        self.advance_head_if_unchanged(&head_target, local_head, oid)?;
+        self.advance_head_if_unchanged(&head_target, local_head, oid, &mut head_lock)?;
         if !self.head_is(&head_target, Some(oid))? {
             return Err(SyncError::LocalRefAdvancedNotCheckedOut);
         }
@@ -1123,7 +1164,14 @@ impl BackupRepository {
         target: &str,
         expected: Option<git2::Oid>,
         oid: git2::Oid,
+        head_lock: &mut HeadLock,
     ) -> Result<()> {
+        if target == "HEAD" {
+            if !self.head_is(target, expected)? {
+                return Err(SyncError::ConcurrentHeadChange);
+            }
+            return head_lock.publish_detached(oid);
+        }
         match expected {
             Some(previous) => {
                 self.repo.reference_matching(
@@ -1757,7 +1805,12 @@ mod tests {
             .snapshot(SyncDocument::empty(), "concurrent local snapshot")
             .unwrap();
         assert!(backup
-            .advance_head_if_unchanged(&target, expected, original)
+            .advance_head_if_unchanged(
+                &target,
+                expected,
+                original,
+                &mut HeadLock::acquire(&backup.repo).unwrap(),
+            )
             .is_err());
         assert_eq!(backup.repo.head().unwrap().target(), Some(concurrent));
     }
@@ -1874,6 +1927,70 @@ mod tests {
             backup.snapshot(SyncDocument::empty(), "must wait for git"),
             Err(SyncError::ConcurrentHeadChange)
         ));
+    }
+
+    #[test]
+    fn snapshot_and_sync_publish_detached_head() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        let first = backup
+            .snapshot(SyncDocument::empty(), "first snapshot")
+            .unwrap();
+        backup.repo.set_head_detached(first).unwrap();
+
+        let offline = backup
+            .snapshot(SyncDocument::empty(), "offline detached snapshot")
+            .unwrap();
+        assert!(backup.repo.head_detached().unwrap());
+        assert_eq!(backup.repo.head().unwrap().target(), Some(offline));
+
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        let synchronized = backup.synchronize("origin", true).unwrap().unwrap();
+        assert!(backup.repo.head_detached().unwrap());
+        assert_eq!(backup.repo.head().unwrap().target(), Some(synchronized));
+        assert_eq!(remote.head().unwrap().target(), Some(synchronized));
+    }
+
+    #[test]
+    fn fetched_namespace_is_cleaned_when_head_lock_is_busy() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        backup
+            .snapshot(SyncDocument::empty(), "initial snapshot")
+            .unwrap();
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        backup.synchronize("origin", true).unwrap();
+        let keep_oid = remote.head().unwrap().target().unwrap();
+        backup
+            .repo
+            .reference(
+                "refs/remotes/wowtype-sync/keep/main",
+                keep_oid,
+                true,
+                "unrelated fetch namespace",
+            )
+            .unwrap();
+        let _external_git_lock = HeadLock::acquire(&backup.repo).unwrap();
+
+        assert!(matches!(
+            backup.synchronize("origin", true),
+            Err(SyncError::ConcurrentHeadChange)
+        ));
+        let remaining = backup
+            .repo
+            .references_glob("refs/remotes/wowtype-sync/*")
+            .unwrap()
+            .map(|reference| reference.unwrap().name().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(remaining, ["refs/remotes/wowtype-sync/keep/main"]);
     }
 
     #[test]
