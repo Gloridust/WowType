@@ -48,6 +48,7 @@ let newCodeDraft = "";
 let wordPage = 0;
 let wordWriteQueue: Promise<void> = Promise.resolve();
 let wordImportQueue: Promise<void> = Promise.resolve();
+let wordImportsInFlight = 0;
 let wordWriteVersion = 0;
 let saveMessage = "";
 const saveFailures = new Map<string, { value: string; reason: string }>();
@@ -895,6 +896,7 @@ function bind() {
     const version = ++wordImportVersion;
     const file = input.files?.[0];
     if (!file) return;
+    wordImportsInFlight += 1;
     wordImportStatus("", version);
     const operation = wordImportQueue.then(async () => {
       try {
@@ -939,6 +941,7 @@ function bind() {
         wordImportStatus(t("status.importFailed"), version);
       } finally {
         if (version === wordImportVersion) input.value = "";
+        wordImportsInFlight -= 1;
       }
     });
     wordImportQueue = operation;
@@ -1028,18 +1031,20 @@ async function start() {
 
 function installCloseGuard() {
   void getCurrentWindow().onCloseRequested((event) => {
-    if (allowWindowClose || (pending.size === 0 && saveFailures.size === 0)) return;
+    if (allowWindowClose || (pending.size === 0 && wordImportsInFlight === 0 && saveFailures.size === 0)) return;
     event.preventDefault();
     if (closeGuardBusy) return;
     closeGuardBusy = true;
     const drain = async () => {
-      while (pending.size) await Promise.all([...writeQueues.values(), wordWriteQueue]);
+      while (pending.size || wordImportsInFlight > 0) {
+        await Promise.all([...writeQueues.values(), wordWriteQueue, wordImportQueue]);
+      }
       if (saveFailures.size && !(await confirmAction(t("status.discardFailed")))) {
         closeGuardBusy = false;
         return;
       }
       closeGuardBusy = false;
-      if (pending.size === 0) {
+      if (pending.size === 0 && wordImportsInFlight === 0) {
         allowWindowClose = true;
         await getCurrentWindow().close();
       }
