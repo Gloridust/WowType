@@ -463,7 +463,7 @@ impl ApiProvider {
             ProviderKind::Gitlab => match self.namespace(namespace) {
                 Some(group) => {
                     let group_id = self.gitlab_namespace_id(&client, &token, &group)?;
-                    format!("/groups/{group_id}/projects?visibility=private&per_page=100&include_subgroups=true")
+                    format!("/groups/{group_id}/projects?visibility=private&per_page=100&include_subgroups=true&with_shared=false")
                 }
                 None => "/projects?membership=true&visibility=private&per_page=100".into(),
             },
@@ -790,6 +790,7 @@ mod tests {
         assert!(requests[0].contains("/groups/team%2Fsubgroup"));
         assert!(requests[1].contains("/groups/77/projects?visibility=private"));
         assert!(requests[1].contains("include_subgroups=true"));
+        assert!(requests[1].contains("with_shared=false"));
         assert!(requests[2].contains("page=2"));
     }
 
