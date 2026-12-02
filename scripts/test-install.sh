@@ -102,10 +102,6 @@ case "$name" in
       if [[ -n "${FIXTURE_RPM_UNOWNED_PATH:-}" && "${5:-}" == "$FIXTURE_RPM_UNOWNED_PATH" ]]; then
         echo 'file is not owned by any package' >&2; exit 1
       fi
-      case "${5:-}" in
-        /usr/bin/bash) printf 'bash\n'; exit 0 ;;
-        /usr/local/bin) printf 'file /usr/local/bin is not owned by any package\n' >&2; exit 1 ;;
-      esac
     fi
     [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]]
     ;;
@@ -175,7 +171,9 @@ bad=$(cd "$root" && git ls-files -z '*.sh' macos/pkg/scripts | xargs -0 perl -ne
 $bad"
 
 run() {
-  env -u SUDO_USER PATH="$work/bin:$PATH" \
+  local -a session=()
+  if [[ "${test_session:-}" == 1 ]]; then session=(setsid --wait); fi
+  "${session[@]}" env -u SUDO_USER PATH="$work/bin:$PATH" \
     FIXTURE_LOG="$work/commands" FIXTURE_FETCH_LOG="$work/fetches" FIXTURE_STATE="$work" \
     WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_ARCH="$test_arch" \
     WOWTYPE_VERSION="$test_version" WOWTYPE_REPO=Gloridust/WowType \
@@ -187,6 +185,43 @@ run() {
     HOME="$work/home" \
     bash "$root/install.sh" "$@"
 }
+run_no_tty() { test_session=1 run "$@"; }
+run_with_tty() {
+  python3 -c 'import errno, os, pty, select, sys
+tty_input = sys.argv[1].encode()
+command = sys.argv[2:]
+pid, master = pty.fork()
+if pid == 0:
+    os.execvp(command[0], command)
+os.write(master, tty_input)
+status = None
+while True:
+    ready, _, _ = select.select([master], [], [], 0.1)
+    if ready:
+        try:
+            output = os.read(master, 4096)
+        except OSError as error:
+            if error.errno == errno.EIO:
+                break
+            raise
+        if not output:
+            break
+        sys.stdout.buffer.write(output)
+        sys.stdout.buffer.flush()
+    else:
+        finished, child_status = os.waitpid(pid, os.WNOHANG)
+        if finished:
+            status = child_status
+            break
+if status is None:
+    _, status = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(status))' "${test_tty_input:-y}" \
+    env -u SUDO_USER PATH="$work/bin:$PATH" \
+    FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work" \
+    WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_ARCH="$test_arch" \
+    WOWTYPE_REPO=Gloridust/WowType WOWTYPE_YES= HOME="$work/home" \
+    bash "$root/install.sh" "$@"
+}
 reset() {
   : > "$work/commands"
   : > "$work/fetches"
@@ -194,6 +229,8 @@ reset() {
   test_arch=x86_64
   test_version=v0.3.8
   test_system=Linux
+  test_session=
+  test_tty_input=y
   test_no_switch=1
   test_desktop=
   test_base="file://$work/assets"
@@ -265,8 +302,10 @@ grep -Fq '无法确认 RPM 软件包' "$work/output" || fail "access error did n
 pass 'openSUSE source uninstall preserves the manifest when path ownership cannot be checked'
 
 printf '%s\n' "$unreadable_path" > "$work/sudo-failure-uninstall-manifest"
+sudo_failure_commands="$work/sudo-failure-commands"
+: > "$sudo_failure_commands"
 if (
-  export PATH="$work/bin:$PATH" FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work"
+  export PATH="$work/bin:$PATH" FIXTURE_LOG="$sudo_failure_commands" FIXTURE_STATE="$work"
   export FIXTURE_ROOT_EXISTS_PATH="$unreadable_path" FIXTURE_STAT_SUDO_ERROR=1
   source "$root/install.sh"
   SUDO=("$work/bin/sudo")
@@ -276,6 +315,9 @@ if (
 fi
 grep -Fq 'a password is required' "$work/output" || fail "sudo failure reason was lost: $(cat "$work/output")"
 [[ -s "$work/sudo-failure-uninstall-manifest" ]] || fail 'source uninstall removed the manifest after sudo failed'
+if grep -Fq "rm -f -- $work/sudo-failure-uninstall-manifest" "$sudo_failure_commands"; then
+  fail 'source uninstall requested removal of the manifest after sudo failed'
+fi
 pass 'openSUSE source uninstall preserves the manifest when sudo path inspection fails'
 
 plan $'ID=ubuntu\nVERSION_ID="22.04"' wowtype_0.3.8_ubuntu22.04_amd64.deb apt-get 'Ubuntu 22.04'
@@ -467,12 +509,27 @@ assert_log 'wowtype-0.3.8-1.fc43.x86_64.rpm'
 assert_log 'fcitx5-gtk3 fcitx5-gtk4 fcitx5-qt5 fcitx5-qt6'
 pass 'DNF installs exact Fedora RPM and GTK/Qt frontends'
 
-# --uninstall requires a control TTY; piped input must never confirm a package removal.
+# --uninstall requires a control TTY; run these cases in a new session even if the test runner has a terminal.
 reset $'ID=ubuntu\nVERSION_ID=24.04'
-if printf 'y\n' | run --uninstall > "$work/output" 2>&1; then fail 'APT uninstall accepted piped confirmation without a control TTY'; fi
+if printf 'y\n' | run_no_tty --uninstall > "$work/output" 2>&1; then fail 'APT uninstall accepted piped confirmation without a control TTY'; fi
 grep -Fq '需要交互式控制终端' "$work/output" || fail "APT uninstall did not explain the TTY requirement: $(cat "$work/output")"
 [[ ! -s "$work/commands" ]] || fail 'APT uninstall invoked the package manager without a TTY'
 pass 'APT uninstall rejects piped confirmation without a control TTY'
+
+reset $'ID=ubuntu\nVERSION_ID=24.04'
+test_no_switch=
+test_tty_input=$'n\n'
+if run_with_tty --uninstall > "$work/output" 2>&1; then fail 'interactive uninstall did not honor cancellation'; fi
+grep -Fq '已取消卸载' "$work/output" || fail "interactive cancellation was not explained: $(cat "$work/output")"
+[[ ! -s "$work/commands" ]] || fail 'cancelled uninstall invoked the package manager'
+pass 'interactive uninstall cancellation leaves the package untouched'
+
+reset $'ID=ubuntu\nVERSION_ID=24.04'
+test_no_switch=
+test_tty_input=$'y\n'
+run_with_tty --uninstall > "$work/output" 2>&1 || fail "interactive uninstall confirmation failed: $(cat "$work/output")"
+assert_log 'apt-get -o APT::Get::Assume-Yes=false remove wowtype'
+pass 'interactive uninstall confirmation reaches the package manager transaction'
 
 reset $'ID=uos\nVERSION_ID=25'
 platform=$( (
@@ -482,23 +539,23 @@ platform=$( (
   printf '%s %s\n' "$manager" "$distro"
 ) ) || fail 'UOS uninstall platform detection failed'
 [[ "$platform" == 'apt-get uos' ]] || fail "UOS uninstall selected the wrong package manager: $platform"
-if run --uninstall > "$work/output" 2>&1; then fail 'UOS uninstall bypassed the control TTY requirement'; fi
+if run_no_tty --uninstall > "$work/output" 2>&1; then fail 'UOS uninstall bypassed the control TTY requirement'; fi
 grep -Fq '需要交互式控制终端' "$work/output" || fail "UOS did not reach the APT uninstall path: $(cat "$work/output")"
 if grep -Fq '尚未验证安装包兼容性' "$work/output"; then fail 'UOS uninstall was blocked by the installation compatibility guard'; fi
 pass 'UOS V25 keeps the existing DEB uninstall path'
 
 reset $'ID=fedora\nVERSION_ID=45'
-if run --uninstall > "$work/output" 2>&1; then fail 'DNF uninstall proceeded without a control TTY'; fi
+if run_no_tty --uninstall > "$work/output" 2>&1; then fail 'DNF uninstall proceeded without a control TTY'; fi
 [[ ! -s "$work/commands" ]] || fail 'DNF uninstall invoked the package manager without a TTY'
 pass 'DNF uninstall rejects non-interactive package removal'
 
 reset 'ID=arch'
-if run --uninstall > "$work/output" 2>&1; then fail 'Pacman uninstall proceeded without a control TTY'; fi
+if run_no_tty --uninstall > "$work/output" 2>&1; then fail 'Pacman uninstall proceeded without a control TTY'; fi
 [[ ! -s "$work/commands" ]] || fail 'Pacman uninstall invoked the package manager without a TTY'
 pass 'Pacman uninstall rejects non-interactive package removal'
 
 reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
-if run --uninstall > "$work/output" 2>&1; then fail 'Zypper uninstall proceeded without a control TTY'; fi
+if run_no_tty --uninstall > "$work/output" 2>&1; then fail 'Zypper uninstall proceeded without a control TTY'; fi
 [[ ! -s "$work/commands" ]] || fail 'Zypper uninstall invoked the package manager without a TTY'
 pass 'Zypper uninstall rejects non-interactive package removal'
 
