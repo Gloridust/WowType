@@ -587,6 +587,19 @@ impl Translator {
 
     /// 开始翻译 source。正在译（或刚译完）同一句话就什么也不做；别的请求会被取消。
     pub fn start(&self, source: &str) {
+        self.start_with_policy(source, wowtype_platform_policy::NetworkPolicy::current());
+    }
+
+    fn start_with_policy(
+        &self,
+        source: &str,
+        policy: wowtype_platform_policy::NetworkPolicy,
+    ) {
+        if !policy.allows_network() {
+            // A local llama-server currently exposes HTTP on a loopback TCP
+            // listener, which is also disallowed by the offline policy.
+            self.local.shutdown();
+        }
         let mut inner = self.inner.lock().unwrap();
         let signature = inner.config.signature();
         if inner.job.source == source
@@ -615,6 +628,11 @@ impl Translator {
         if let Some(hit) = inner.cache.get(&cache_key) {
             inner.job.raw = hit.clone();
             inner.job.state = JobState::Done;
+            return;
+        }
+        if !policy.allows_network() {
+            inner.job.state = JobState::Error;
+            inner.job.error = "此操作系统强制离线，在线翻译不可用；当前本地模型服务使用网络回环接口".to_string();
             return;
         }
         if !inner.config.is_ready() {
@@ -927,6 +945,23 @@ fn run_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_policy_rejects_uncached_remote_translation_before_spawning_curl() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let translator = Translator::new();
+        translator.configure(config(&endpoint));
+        translator.start_with_policy(
+            "需要翻译",
+            wowtype_platform_policy::NetworkPolicy::OfflineRequired,
+        );
+        let snapshot = translator.poll();
+        assert_eq!(snapshot.state, JobState::Error);
+        assert!(snapshot.error.contains("强制离线"));
+        assert!(listener.accept().is_err(), "离线策略不应连接翻译端点");
+    }
 
     // 假的 llama-server 是 Python 脚本（带 #!），只在 Unix 上起得来
     #[cfg(unix)]

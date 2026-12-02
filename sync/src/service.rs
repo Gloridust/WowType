@@ -203,6 +203,24 @@ impl Service {
 
     /// 照设置起停。不阻塞；设置没变时什么都不做。
     pub fn configure(&self, config: Config) {
+        self.configure_with_policy(config, wowtype_platform_policy::NetworkPolicy::current());
+    }
+
+    fn configure_with_policy(
+        &self,
+        config: Config,
+        policy: wowtype_platform_policy::NetworkPolicy,
+    ) {
+        let mut config = config;
+        if !policy.allows_network() {
+            // Clear every network-capable option before the manager can read
+            // pairing/relay credentials or create LAN sockets.
+            config.enabled = false;
+            config.lan = false;
+            config.relay_url.clear();
+            config.relay_key_file = None;
+            config.extra_targets.clear();
+        }
         let _ = self.commands.send(Command::Configure(Box::new(config)));
     }
 
@@ -754,6 +772,29 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn offline_platform_cancels_saved_clipboard_network_configuration() {
+        let dir = Dir::new("offline-policy");
+        let mut config = device(&dir, "离线设备", [6u8; 32]);
+        let key_file = dir.0.join("relay.key");
+        std::fs::write(&key_file, "must-not-be-read\n").unwrap();
+        config.relay_url = "https://relay.invalid".into();
+        config.relay_key_file = Some(key_file);
+        config.lan = true;
+
+        let service = Service::new();
+        service.configure_with_policy(
+            config,
+            wowtype_platform_policy::NetworkPolicy::OfflineRequired,
+        );
+        assert!(wait_for(|| {
+            let status = service.status();
+            (!status.enabled && !status.lan && status.lan_port == 0).then_some(())
+        })
+        .is_some());
+        service.shutdown();
     }
 
     fn local(port: u16) -> SocketAddr {

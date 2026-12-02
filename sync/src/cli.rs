@@ -94,6 +94,7 @@ pub fn pair_host(
     cancel: &AtomicBool,
     on_code: &mut dyn FnMut(&str, Option<SocketAddr>),
 ) -> Result<Device, String> {
+    wowtype_platform_policy::ensure_network_allowed().map_err(|e| e.to_string())?;
     let (mut state, me) = load(options)?;
     if !options.lan && options.relay.is_none() {
         return Err("局域网和中转服务至少要开一个".to_string());
@@ -204,6 +205,7 @@ pub fn pair_host(
 
 /// 加入：拿另一台设备上显示的配对码换组密钥，写进配对文件。返回主持的那台设备。
 pub fn pair_join(options: &PairOptions, code: &str) -> Result<Device, String> {
+    wowtype_platform_policy::ensure_network_allowed().map_err(|e| e.to_string())?;
     let code = pairing::normalize_code(code).ok_or("配对码是 6 位数字")?;
     let (mut state, me) = load(options)?;
     let mut wrong = false;
@@ -359,6 +361,14 @@ fn send(
 
 /// 命令行入口。`args` 不含程序名。返回退出码。
 pub fn run(args: &[String], out: &mut dyn Write) -> i32 {
+    run_with_policy(args, out, wowtype_platform_policy::NetworkPolicy::current())
+}
+
+fn run_with_policy(
+    args: &[String],
+    out: &mut dyn Write,
+    policy: wowtype_platform_policy::NetworkPolicy,
+) -> i32 {
     let mut say = |line: String| {
         let _ = writeln!(out, "{line}");
         let _ = out.flush();
@@ -367,6 +377,12 @@ pub fn run(args: &[String], out: &mut dyn Write) -> i32 {
         say(usage());
         return 2;
     };
+    if matches!(command, "pair-host" | "pair-join" | "listen" | "ping" | "send") {
+        if let Err(error) = policy.ensure_network() {
+            say(format!("error {error}"));
+            return 1;
+        }
+    }
     let mut positional = Vec::new();
     let mut state_file = None;
     let mut name = String::new();
@@ -736,5 +752,24 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_policy_rejects_cli_network_commands_before_secret_or_state_access() {
+        let args = vec![
+            "send".to_string(),
+            "text".to_string(),
+            "--state".to_string(),
+            "/missing/private-state.json".to_string(),
+        ];
+        let mut out = Vec::new();
+        let code = run_with_policy(
+            &args,
+            &mut out,
+            wowtype_platform_policy::NetworkPolicy::OfflineRequired,
+        );
+        assert_eq!(code, 1);
+        let message = String::from_utf8(out).unwrap();
+        assert!(message.contains("强制离线"), "{message}");
     }
 }

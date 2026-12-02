@@ -29,11 +29,20 @@ pub fn is_ready(dir: &Path) -> bool {
 
 /// 确保模型可用：已存在直接返回，否则下载 + 校验 + 解包。
 pub fn ensure(dir: &Path) -> Result<()> {
+    ensure_with_policy(dir, wowtype_platform_policy::NetworkPolicy::current())
+}
+
+fn ensure_with_policy(dir: &Path, policy: wowtype_platform_policy::NetworkPolicy) -> Result<()> {
     if is_ready(dir) {
         return Ok(());
     }
-    std::fs::create_dir_all(dir.parent().unwrap_or(dir))?;
     let pack_file = dir.with_extension("apk");
+    if !pack_file.is_file() {
+        policy
+            .ensure_network()
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    }
+    std::fs::create_dir_all(dir.parent().unwrap_or(dir))?;
     if !pack_file.is_file() {
         download(&pack_file)?;
     }
@@ -116,5 +125,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!is_ready(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_policy_does_not_create_or_download_missing_model() {
+        let dir = std::env::temp_dir().join(format!(
+            "wtlocal_offline_{}",
+            uuid_for_test()
+        ));
+        assert!(ensure_with_policy(
+            &dir,
+            wowtype_platform_policy::NetworkPolicy::OfflineRequired,
+        )
+        .is_err());
+        assert!(!dir.exists());
+        assert!(!dir.with_extension("apk").exists());
+    }
+
+    fn uuid_for_test() -> String {
+        format!("{}-{}", std::process::id(), std::thread::current().name().unwrap_or("test"))
     }
 }

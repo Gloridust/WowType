@@ -50,6 +50,8 @@ pub enum SyncError {
     Provider(String),
     #[error("network synchronization is turned off")]
     NetworkSyncDisabled,
+    #[error("network features are unavailable on this operating system")]
+    PlatformOffline,
     #[error("the local Git branch changed during synchronization; the remote was updated but the local snapshot was left untouched")]
     ConcurrentHeadChange,
     #[error("the remote and local backup reference were updated, but the active branch changed before the working snapshot could be checked out")]
@@ -1054,6 +1056,22 @@ impl BackupRepository {
         remote_name: &str,
         network_sync_enabled: bool,
     ) -> Result<Option<git2::Oid>> {
+        self.synchronize_with_policy(
+            remote_name,
+            network_sync_enabled,
+            wowtype_platform_policy::NetworkPolicy::current(),
+        )
+    }
+
+    fn synchronize_with_policy(
+        &self,
+        remote_name: &str,
+        network_sync_enabled: bool,
+        policy: wowtype_platform_policy::NetworkPolicy,
+    ) -> Result<Option<git2::Oid>> {
+        if !policy.allows_network() {
+            return Err(SyncError::PlatformOffline);
+        }
         if !network_sync_enabled {
             return Err(SyncError::NetworkSyncDisabled);
         }
@@ -1553,6 +1571,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn offline_policy_rejects_before_remote_lookup_or_credentials() {
+        let dir = TestDir::new();
+        let credentials = Arc::new(MemoryCredentials::default());
+        let backup = BackupRepository::open_with_adapters(
+            dir.0.join("repo"),
+            credentials.clone(),
+            default_git_authenticator(),
+        )
+        .unwrap();
+        assert!(matches!(
+            backup.synchronize_with_policy(
+                "missing-remote",
+                true,
+                wowtype_platform_policy::NetworkPolicy::OfflineRequired,
+            ),
+            Err(SyncError::PlatformOffline)
+        ));
+        assert!(credentials.0.lock().unwrap().is_empty());
     }
 
     #[test]

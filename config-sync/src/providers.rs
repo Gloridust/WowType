@@ -253,6 +253,9 @@ impl ApiProvider {
     }
 
     fn client(&self, credential_entry: &str) -> Result<(Client, String)> {
+        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
+            return Err(SyncError::PlatformOffline);
+        }
         let token = self.credentials.get(credential_entry)?;
         let client = Client::builder()
             .user_agent("WowType/0.1 config-sync")

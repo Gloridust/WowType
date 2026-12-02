@@ -150,6 +150,8 @@ impl Relay {
         max_time: u64,
         canceller: Option<&Canceller>,
     ) -> Result<(u16, String), RelayError> {
+        wowtype_platform_policy::ensure_network_allowed()
+            .map_err(|e| RelayError::Network(e.to_string()))?;
         if canceller.is_some_and(Canceller::is_cancelled) {
             return Err(RelayError::Cancelled);
         }

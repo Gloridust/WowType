@@ -10,6 +10,7 @@ default = ["native-credentials"]
 native-credentials = ["dep:keyring"]
 
 [dependencies]
+wowtype-platform-policy = { path = "../platform-policy" }
 git2 = { version = "0.19.0", features = ["vendored-libgit2", "vendored-openssl"] }
 keyring = { version = "3.6.3", optional = true, default-features = false, features = ["apple-native", "windows-native", "linux-native-sync-persistent", "crypto-rust", "vendored"] }
 serde = { version = "1", features = ["derive"] }
