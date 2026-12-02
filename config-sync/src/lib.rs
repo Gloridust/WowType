@@ -600,8 +600,6 @@ impl BackupRepository {
         let mut index = self.repo.index()?;
         index.add_path(Path::new(SNAPSHOT_PATH))?;
         index.write()?;
-        let tree_id = index.write_tree()?;
-        let tree = self.repo.find_tree(tree_id)?;
         let signature = signature()?;
         let parent = self
             .repo
@@ -610,6 +608,12 @@ impl BackupRepository {
             .and_then(|head| head.target())
             .and_then(|id| self.repo.find_commit(id).ok());
         let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
+        let parent_tree = parent.as_ref().map(|commit| commit.tree()).transpose()?;
+        let blob_id = self.repo.blob(&fs::read(self.root.join(SNAPSHOT_PATH))?)?;
+        let mut tree_builder = self.repo.treebuilder(parent_tree.as_ref())?;
+        tree_builder.insert(SNAPSHOT_PATH, blob_id, 0o100644)?;
+        let tree_id = tree_builder.write()?;
+        let tree = self.repo.find_tree(tree_id)?;
         Ok(self.repo.commit(
             Some("HEAD"),
             &signature,
@@ -1230,6 +1234,44 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(backup.repo.head().unwrap().target(), Some(first));
         assert_eq!(remote.head().unwrap().target(), Some(first));
+    }
+
+    #[test]
+    fn snapshot_and_sync_never_commit_other_staged_files() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+
+        fs::write(backup.root.join("private-token.txt"), "must stay local").unwrap();
+        let mut index = backup.repo.index().unwrap();
+        index.add_path(Path::new("private-token.txt")).unwrap();
+        index.write().unwrap();
+
+        let snapshot = backup
+            .snapshot(SyncDocument::empty(), "local snapshot")
+            .unwrap();
+        let snapshot_tree = backup.repo.find_commit(snapshot).unwrap().tree().unwrap();
+        assert!(snapshot_tree
+            .get_path(Path::new("private-token.txt"))
+            .is_err());
+        assert!(snapshot_tree.get_path(Path::new(SNAPSHOT_PATH)).is_ok());
+        assert!(backup
+            .repo
+            .index()
+            .unwrap()
+            .get_path(Path::new("private-token.txt"), 0)
+            .is_some());
+
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        let pushed = backup.synchronize("origin", true).unwrap().unwrap();
+        let pushed_tree = remote.find_commit(pushed).unwrap().tree().unwrap();
+        assert!(pushed_tree
+            .get_path(Path::new("private-token.txt"))
+            .is_err());
+        assert!(pushed_tree.get_path(Path::new(SNAPSHOT_PATH)).is_ok());
     }
 
     #[test]
