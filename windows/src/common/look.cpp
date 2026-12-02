@@ -62,18 +62,34 @@ bool candidateDark(const std::string &mode, const std::string &fallback,
             while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
             return s;
         };
-        std::string_view remaining = overrides;
-        while (!remaining.empty() && !application.empty()) {
-            const auto end = remaining.find(';');
-            const auto item = remaining.substr(0, end);
-            const auto eq = item.find('=');
-            if (eq != std::string_view::npos && lower(std::string(trim(item.substr(0, eq)))) == lower(application)) {
-                const auto value = trim(item.substr(eq + 1));
-                if (isLight(value)) return false;
-                if (isDark(value)) return true;
+        for (std::size_t begin = 0; begin < overrides.size() && !application.empty();) {
+            std::size_t end = begin;
+            bool quoted = false;
+            for (; end < overrides.size(); ++end) {
+                if (overrides[end] == '"') quoted = !quoted;
+                if (overrides[end] == ';' && !quoted) break;
             }
-            if (end == std::string_view::npos) break;
-            remaining.remove_prefix(end + 1);
+            const std::string_view item(overrides.data() + begin, end - begin);
+            std::size_t eq = std::string_view::npos;
+            quoted = false;
+            for (std::size_t i = 0; i < item.size(); ++i) {
+                if (item[i] == '"') quoted = !quoted;
+                if (item[i] == '=' && !quoted) eq = i;
+            }
+            if (eq != std::string_view::npos) {
+                auto path = trim(item.substr(0, eq));
+                if (path.size() >= 2 && path.front() == '"' && path.back() == '"') {
+                    path.remove_prefix(1);
+                    path.remove_suffix(1);
+                }
+                if (lower(std::string(path)) == lower(application)) {
+                    const auto value = trim(item.substr(eq + 1));
+                    if (isLight(value)) return false;
+                    if (isDark(value)) return true;
+                }
+            }
+            if (end == overrides.size()) break;
+            begin = end + 1;
         }
         if (applicationDark) return *applicationDark;
     }

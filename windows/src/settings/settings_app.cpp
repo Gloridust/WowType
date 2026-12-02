@@ -798,9 +798,13 @@ void SettingsWindow::build() {
                                     id++);
                 break;
             }
-            if (std::string(key) == "CandidateThemeApps") {
+            if (std::string(key) == "CandidateTheme") {
                 row.note = child(L"STATIC",
-                                 L"每项填写“程序完整路径=浅色或深色”，多项用分号分隔。仅在“跟随当前应用”时使用。",
+                                 L"Windows 当前无法可靠读取任意应用主题；无法识别时跟随系统。可在下方单独设置应用覆盖。",
+                                 SS_LEFT, 0);
+            } else if (std::string(key) == "CandidateThemeApps") {
+                row.note = child(L"STATIC",
+                                 L"每项填写“程序完整路径=浅色或深色”，多项用分号分隔；路径含分号时用双引号括起。",
                                  SS_LEFT, 0);
             }
             rows_.push_back(row);
@@ -1198,8 +1202,10 @@ Config SettingsWindow::fromControls() const {
             break;
         }
         default: {
-            wchar_t buffer[2048] = {};
-            GetWindowTextW(row.control, buffer, 2048);
+            const int length = GetWindowTextLengthW(row.control);
+            std::wstring buffer(static_cast<std::size_t>(std::max(length, 0)) + 1, L'\0');
+            const int copied = GetWindowTextW(row.control, buffer.data(), static_cast<int>(buffer.size()));
+            buffer.resize(static_cast<std::size_t>(std::max(copied, 0)));
             config.setValue(row.def->key, narrow(buffer));
             break;
         }

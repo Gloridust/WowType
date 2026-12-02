@@ -74,7 +74,7 @@
     {"key": "CandidateThemeFallback", "type": "enum", "default": "Light", "values": ["Light", "Dark"],
      "platforms": ["windows"], "note": "系统主题也未知时的候选窗颜色。"},
     {"key": "CandidateThemeApps", "type": "string", "default": "",
-     "platforms": ["windows"], "note": "单独的应用主题覆盖入口，仅在「跟随当前应用」下使用；按完整程序路径设置浅色或深色，用分号分隔，路径不含分号或等号。兼容原有 Light/Dark 值。"},
+     "platforms": ["windows"], "note": "单独的应用主题覆盖入口，仅在「跟随当前应用」下使用；按完整程序路径设置浅色或深色，用分号分隔；路径含分号时用双引号括起。兼容原有 Light/Dark 值。"},
     {"key": "PageKeysMinusEqual", "type": "bool", "default": true,
      "platforms": ["fcitx5", "settings", "macos", "windows"], "note": "翻页键 - ="},
     {"key": "PageKeysBracket", "type": "bool", "default": false,
