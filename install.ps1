@@ -151,7 +151,10 @@ try {
             foreach ($candidateTag in $tagCandidates) {
                 if (-not $latest) {
                     $encodedTag = [Uri]::EscapeDataString($candidateTag)
-                    $releaseRequest = [Net.HttpWebRequest]::Create("https://github.com/$repo/releases/tag/$encodedTag")
+                    # The tag page also exists for tags without a GitHub Release.
+                    # expanded_assets is only available for an actual release, so
+                    # a tag-only candidate can fall through to its v-prefixed form.
+                    $releaseRequest = [Net.HttpWebRequest]::Create("https://github.com/$repo/releases/expanded_assets/$encodedTag")
                     $releaseRequest.Timeout = 60000
                     $releaseRequest.UserAgent = 'WowType-installer'
                     try {
