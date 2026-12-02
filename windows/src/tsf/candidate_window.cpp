@@ -4,6 +4,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <utility>
 
 #include "globals.h"
 #include "../common/look.h"
@@ -252,8 +253,13 @@ void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, const 
     page_ = page;
     fontSize_ = std::clamp(config.candidateFontSize(), 10, 40);
     // Windows 没有通用 API 能可靠读取任意宿主窗口的应用主题。
-    dark_ = look::candidateDark(config.value("CandidateTheme"), config.value("CandidateThemeFallback"),
-                                config.value("CandidateThemeApps"), application, std::nullopt, systemDark());
+    ThemeInputs inputs{config.value("CandidateTheme"), config.value("CandidateThemeFallback"),
+                       config.value("CandidateThemeApps"), application, systemDark()};
+    if (!themeInputs_ || *themeInputs_ != inputs) {
+        dark_ = look::candidateDark(std::get<0>(inputs), std::get<1>(inputs), std::get<2>(inputs),
+                                    std::get<3>(inputs), std::nullopt, std::get<4>(inputs));
+        themeInputs_ = std::move(inputs);
+    }
     if (!ensureResources()) {
         return;
     }

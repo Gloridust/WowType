@@ -10,6 +10,7 @@
 #include <new>
 
 #include "../common/keys.h"
+#include "../common/look.h"
 #include "../common/utf.h"
 #include "display_attribute.h"
 #include "edit_session.h"
@@ -65,11 +66,24 @@ std::string focusedApplication(ITfThreadMgr *threadMgr, ITfContext *context) {
     if (FAILED(threadMgr->GetFocus(&currentDocument)) || !currentDocument ||
         FAILED(currentDocument->GetTop(&currentFocus)) || currentFocus.Get() != context ||
         GetForegroundWindow() != foreground) return {};
+    ComPtr<ITfContextView> currentView;
+    HWND currentWindow = nullptr;
+    if (FAILED(context->GetActiveView(&currentView)) || !currentView ||
+        FAILED(currentView->GetWnd(&currentWindow)) || currentWindow != window) return {};
     const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, static_cast<int>(length), nullptr, 0, nullptr, nullptr);
     if (!bytes) return {};
     std::string result(static_cast<size_t>(bytes), '\0');
     if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, static_cast<int>(length), result.data(), bytes, nullptr, nullptr)) return {};
     return result;
+}
+
+std::string candidateThemeApplication(ITfThreadMgr *threadMgr, ITfContext *context) {
+    const auto &config = EngineHost::instance().config();
+    if (!look::candidateThemeNeedsApplicationContext(config.value("CandidateTheme"),
+                                                     config.value("CandidateThemeApps"))) {
+        return {};
+    }
+    return focusedApplication(threadMgr, context);
 }
 
 constexpr UINT_PTR kTranslateTimer = 1;
@@ -1065,7 +1079,7 @@ void TextService::updateWindow(TfEditCookie ec, ITfContext *context) {
             anchor_ = RECT{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
         }
     }
-    window_->show(*page_, anchor_, EngineHost::instance().config(), focusedApplication(threadMgr_.Get(), context));
+    window_->show(*page_, anchor_, EngineHost::instance().config(), candidateThemeApplication(threadMgr_.Get(), context));
 }
 
 // ---------------------------------------------------------------- 组字被打断、换输入框
@@ -1156,7 +1170,8 @@ STDMETHODIMP TextService::OnSetThreadFocus() {
         noteWindow(topLevelWindow(focus.Get()), true);
     }
     if (window_ && page_ && composer_ && composer_->hasPendingText()) {
-        window_->show(*page_, anchor_, EngineHost::instance().config(), focusedApplication(threadMgr_.Get(), currentContext()));
+        window_->show(*page_, anchor_, EngineHost::instance().config(),
+                      candidateThemeApplication(threadMgr_.Get(), currentContext()));
     }
     return S_OK;
 }

@@ -14,6 +14,7 @@
 
 #include <functional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "../common/composer.h"
@@ -87,6 +88,8 @@ private:
     D2D1_RECT_F prevArrow_{};
     D2D1_RECT_F nextArrow_{};
     bool hasArrows_ = false;
+    using ThemeInputs = std::tuple<std::string, std::string, std::string, std::string, std::optional<bool>>;
+    std::optional<ThemeInputs> themeInputs_;
     float width_ = 0;
     float height_ = 0;
     float lineHeight_ = 0;

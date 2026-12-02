@@ -2,7 +2,8 @@
 
 #include <cmath>
 #include <cstdio>
-#include <string_view>
+
+#include "wowtype_core.h"
 
 namespace wowtype::look {
 
@@ -48,53 +49,13 @@ bool dark(const std::string &theme, bool systemDark) {
 bool candidateDark(const std::string &mode, const std::string &fallback,
                    const std::string &overrides, const std::string &application,
                    std::optional<bool> applicationDark, std::optional<bool> systemDark) {
-    auto isLight = [](std::string_view value) { return value == "Light" || value == "浅色" || value == "淺色"; };
-    auto isDark = [](std::string_view value) { return value == "Dark" || value == "深色"; };
-    if (mode == "Light") return false;
-    if (mode == "Dark") return true;
-    if (mode == "Auto") {
-        auto lower = [](std::string s) {
-            for (char &c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-            return s;
-        };
-        auto trim = [](std::string_view s) {
-            while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
-            while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
-            return s;
-        };
-        for (std::size_t begin = 0; begin < overrides.size() && !application.empty();) {
-            std::size_t end = begin;
-            bool quoted = false;
-            for (; end < overrides.size(); ++end) {
-                if (overrides[end] == '"') quoted = !quoted;
-                if (overrides[end] == ';' && !quoted) break;
-            }
-            const std::string_view item(overrides.data() + begin, end - begin);
-            std::size_t eq = std::string_view::npos;
-            quoted = false;
-            for (std::size_t i = 0; i < item.size(); ++i) {
-                if (item[i] == '"') quoted = !quoted;
-                if (item[i] == '=' && !quoted) eq = i;
-            }
-            if (eq != std::string_view::npos) {
-                auto path = trim(item.substr(0, eq));
-                if (path.size() >= 2 && path.front() == '"' && path.back() == '"') {
-                    path.remove_prefix(1);
-                    path.remove_suffix(1);
-                }
-                if (lower(std::string(path)) == lower(application)) {
-                    const auto value = trim(item.substr(eq + 1));
-                    if (isLight(value)) return false;
-                    if (isDark(value)) return true;
-                }
-            }
-            if (end == overrides.size()) break;
-            begin = end + 1;
-        }
-        if (applicationDark) return *applicationDark;
-    }
-    if (systemDark) return *systemDark;
-    return fallback == "Dark";
+    const auto triState = [](std::optional<bool> value) { return value ? (*value ? 1 : 0) : -1; };
+    return wowtype_theme_candidate_dark(mode.c_str(), fallback.c_str(), overrides.c_str(), application.c_str(),
+                                        triState(applicationDark), triState(systemDark)) != 0;
+}
+
+bool candidateThemeNeedsApplicationContext(const std::string &mode, const std::string &overrides) {
+    return wowtype_theme_needs_application_context(mode.c_str(), overrides.c_str()) != 0;
 }
 
 uint32_t blend(uint32_t over, uint32_t under, double alpha) {

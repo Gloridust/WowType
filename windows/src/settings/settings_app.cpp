@@ -804,7 +804,7 @@ void SettingsWindow::build() {
                                  SS_LEFT, 0);
             } else if (std::string(key) == "CandidateThemeApps") {
                 row.note = child(L"STATIC",
-                                 L"每项填写“程序完整路径=浅色或深色”，多项用分号分隔；路径含分号时用双引号括起。",
+                                 L"仅在“跟随当前应用”时生效。每项填写“程序完整路径=浅色或深色”，多项用分号分隔；路径含分号时用双引号括起。",
                                  SS_LEFT, 0);
             }
             rows_.push_back(row);

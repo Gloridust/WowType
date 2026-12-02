@@ -41,6 +41,9 @@ bool candidateDark(const std::string &mode, const std::string &fallback,
                    const std::string &overrides, const std::string &application,
                    std::optional<bool> applicationDark, std::optional<bool> systemDark);
 
+/// 仅在主题策略会用到逐应用覆盖时才需查询输入上下文的应用路径。
+bool candidateThemeNeedsApplicationContext(const std::string &mode, const std::string &overrides);
+
 /// over 以 alpha（0–1）的不透明度叠在 under 上，返回 0xRRGGBB
 uint32_t blend(uint32_t over, uint32_t under, double alpha);
 
