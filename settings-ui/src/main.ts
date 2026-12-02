@@ -343,14 +343,15 @@ function renderStatus() {
   node.replaceChildren();
   node.textContent = saveFailures.size ? t("status.saveFailed") : pending.size ? t("status.saving") : saveMessage;
   if (saveFailures.size) {
+    const retryableFailure = [...saveFailures.entries()].find(([key]) => key !== "CustomWords" || !customWordRetryPending);
     const retry = document.createElement("button");
     retry.className = "status-retry";
     retry.type = "button";
     retry.textContent = t("action.retry");
-    retry.title = saveFailures.values().next().value?.reason ?? "";
-    retry.disabled = saveFailures.keys().next().value === "CustomWords" && customWordRetryPending;
+    retry.title = retryableFailure?.[1].reason ?? "";
+    retry.disabled = !retryableFailure;
     retry.addEventListener("click", () => {
-      const first = saveFailures.entries().next().value as [string, { value: string; reason: string }] | undefined;
+      const first = retryableFailure;
       if (!first) return;
       const [key, { value }] = first;
       if (key === "CustomWords") {
@@ -390,7 +391,8 @@ function selectRow(key: string, label: string, help: string, values: Array<[stri
 function switchRow(key: string, label: string, checked: boolean, help = "") {
   const networkSetting = ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"].includes(key);
   const paused = networkSetting && !networkAllowed && checked;
-  return `<label class="setting-row switch-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}${paused ? `<span class="row-help offline-policy">${t("network.settingPaused")}</span>` : ""}</span><span class="control-wrap"><input id="setting-${key}" class="switch" type="checkbox" data-key="${key}" aria-label="${t(label)}" ${checked ? "checked" : ""}><span class="switch-visual" aria-hidden="true"></span></span></label>`;
+  const pausedId = `setting-${key}-paused`;
+  return `<label class="setting-row switch-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}${paused ? `<span id="${pausedId}" class="row-help offline-policy">${t("network.settingPaused")}</span>` : ""}</span><span class="control-wrap"><input id="setting-${key}" class="switch" type="checkbox" data-key="${key}" aria-label="${t(label)}" ${paused ? `aria-describedby="${pausedId}"` : ""} ${checked ? "checked" : ""}><span class="switch-visual" aria-hidden="true"></span></span></label>`;
 }
 
 function numberRow(key: string, label: string, help: string, value: number, min: number, max: number, disabled = false) {
@@ -675,7 +677,8 @@ function render() {
   if (content) content.scrollTop = oldScrollTop;
   if (oldActiveId) {
     const replacement = root.querySelector<HTMLInputElement>(`#${CSS.escape(oldActiveId)}`);
-    replacement?.focus({ preventScroll: true });
+    if (replacement?.disabled) replacement.closest<HTMLElement>(".setting-row")?.focus({ preventScroll: true });
+    else replacement?.focus({ preventScroll: true });
     if (replacement && oldSelection?.[0] !== null && oldSelection?.[0] !== undefined) replacement.setSelectionRange(oldSelection[0], oldSelection[1] ?? oldSelection[0]);
   }
   void refreshMaximizeButton();
@@ -725,6 +728,7 @@ function save(key: string, value: string, previousValue?: string) {
         const reason = error instanceof Error ? error.message : String(error || "");
         saveFailures.set(key, { value, reason });
         saveMessage = "";
+        if (!networkAllowed && ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"].includes(key)) render();
       }
       return false;
     }
