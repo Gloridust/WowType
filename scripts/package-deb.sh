@@ -149,9 +149,6 @@ engine)
   cmake --build "$work/build" -j"$(nproc)"
   DESTDIR="$stage" cmake --install "$work/build" >/dev/null
   rm -rf "$stage/usr/include"          # 头文件只给开发用
-  install -d "$stage/usr/share/fcitx5/themes" "$stage/usr/share/gnome-shell/extensions"
-  cp -a themes/fcitx5/wowtype themes/fcitx5/wowtype-dark "$stage/usr/share/fcitx5/themes/"
-  cp -a themes/gnome-shell/wowtype-theme@gloridust.github.io "$stage/usr/share/gnome-shell/extensions/"
   for bin in wowtype-check wowtype-show wowtype-sync; do
     install -Dm755 "target/release/$bin" "$stage/usr/bin/$bin"
   done

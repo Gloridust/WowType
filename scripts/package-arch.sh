@@ -92,9 +92,6 @@ package() {
   DESTDIR="$pkgdir" cmake --install build
   rm -r "$pkgdir/usr/include/wowtype"
   rmdir --ignore-fail-on-non-empty "$pkgdir/usr/include"
-  install -d "$pkgdir/usr/share/fcitx5/themes" "$pkgdir/usr/share/gnome-shell/extensions"
-  cp -a themes/fcitx5/wowtype themes/fcitx5/wowtype-dark "$pkgdir/usr/share/fcitx5/themes/"
-  cp -a themes/gnome-shell/wowtype-theme@gloridust.github.io "$pkgdir/usr/share/gnome-shell/extensions/"
   for bin in wowtype-check wowtype-show wowtype-sync; do
     install -Dm755 "target/release/$bin" "$pkgdir/usr/bin/$bin"
   done
