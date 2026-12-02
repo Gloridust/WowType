@@ -94,7 +94,8 @@ try {
             if ($yes) { $options += @('/VERYSILENT', '/SUPPRESSMSGBOXES') }
             $process = Start-Process -FilePath $setup -ArgumentList $options -Wait -PassThru
             if ($process.ExitCode -eq 100) {
-                $settingsPath = Join-Path $env:ProgramFiles 'WowType\wowtype-settings.exe'
+                $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+                $settingsPath = Join-Path $programFiles 'WowType\wowtype-settings.exe'
                 $retryCommand = '& "' + $settingsPath + '" --enable-input'
                 throw ("Setup installed the files, but could not register the input method. In the intended user session, run {0} without elevation to retry registration." -f $retryCommand)
             }
