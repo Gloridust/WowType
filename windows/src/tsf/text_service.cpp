@@ -10,7 +10,6 @@
 #include <new>
 
 #include "../common/keys.h"
-#include "../common/look.h"
 #include "../common/utf.h"
 #include "display_attribute.h"
 #include "edit_session.h"
@@ -78,9 +77,7 @@ std::string focusedApplication(ITfThreadMgr *threadMgr, ITfContext *context) {
 }
 
 std::string candidateThemeApplication(ITfThreadMgr *threadMgr, ITfContext *context) {
-    const auto &config = EngineHost::instance().config();
-    if (!look::candidateThemeNeedsApplicationContext(config.value("CandidateTheme"),
-                                                     config.value("CandidateThemeApps"))) {
+    if (!EngineHost::instance().candidateThemeNeedsApplicationContext()) {
         return {};
     }
     return focusedApplication(threadMgr, context);

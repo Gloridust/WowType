@@ -54,10 +54,6 @@ bool candidateDark(const std::string &mode, const std::string &fallback,
                                         triState(applicationDark), triState(systemDark)) != 0;
 }
 
-bool candidateThemeNeedsApplicationContext(const std::string &mode, const std::string &overrides) {
-    return wowtype_theme_needs_application_context(mode.c_str(), overrides.c_str()) != 0;
-}
-
 uint32_t blend(uint32_t over, uint32_t under, double alpha) {
     uint32_t out = 0;
     for (int shift = 16; shift >= 0; shift -= 8) {

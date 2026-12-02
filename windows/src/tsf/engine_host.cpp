@@ -121,6 +121,10 @@ void EngineHost::loadConfig() {
     if (loaded != config_ || configGeneration_ == 0) {
         config_ = loaded;
         ++configGeneration_;
+        const std::string themeMode = config_.value("CandidateTheme");
+        const std::string themeOverrides = config_.value("CandidateThemeApps");
+        candidateThemeNeedsApplicationContext_ =
+            wowtype_theme_needs_application_context(themeMode.c_str(), themeOverrides.c_str()) != 0;
         applyTranslateSettings();
         voice_.configure(config_.flag("Voice"), config_.value("VoiceKey"), config_.flag("VoiceCopy"),
                          narrow(voiceModelDir()), config_.number("VoiceSilenceTimeout"));
