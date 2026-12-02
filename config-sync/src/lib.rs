@@ -647,7 +647,10 @@ impl BackupRepository {
         document.format_version = FORMAT_VERSION;
         document.validate()?;
         let bytes = serde_json::to_vec_pretty(&document)?;
-        fs::write(self.root.join(SNAPSHOT_PATH), &bytes)?;
+        let snapshot_path = self.root.join(SNAPSHOT_PATH);
+        let mut staged_snapshot = tempfile::NamedTempFile::new_in(&self.root)?;
+        staged_snapshot.write_all(&bytes)?;
+        staged_snapshot.as_file().sync_all()?;
         let blob_id = self.repo.blob(&bytes)?;
         let mut index = self.repo.index()?;
         index.add(&IndexEntry {
@@ -665,6 +668,9 @@ impl BackupRepository {
             path: SNAPSHOT_PATH.as_bytes().to_vec(),
         })?;
         index.write()?;
+        staged_snapshot
+            .persist(&snapshot_path)
+            .map_err(|error| error.error)?;
         let signature = signature()?;
         let parent = self
             .repo
@@ -1546,6 +1552,19 @@ mod tests {
             .get_path(Path::new("private-token.txt"))
             .is_err());
         assert!(pushed_tree.get_path(Path::new(SNAPSHOT_PATH)).is_ok());
+    }
+
+    #[test]
+    fn failed_index_write_does_not_replace_the_working_snapshot() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let snapshot_path = backup.root.join(SNAPSHOT_PATH);
+        let previous = b"previous local snapshot";
+        fs::write(&snapshot_path, previous).unwrap();
+        fs::create_dir(backup.repo.path().join("index.lock")).unwrap();
+
+        assert!(backup.snapshot(SyncDocument::empty(), "must fail").is_err());
+        assert_eq!(fs::read(snapshot_path).unwrap(), previous);
     }
 
     #[test]
