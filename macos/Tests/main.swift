@@ -2960,6 +2960,18 @@ func checkDevLog() {
           && DevLog.statusText(path: path, enabled: false).hasSuffix("（开发者模式关着，不再记新的）"),
           "打字记录的状态：有记录", DevLog.statusText(path: path, enabled: true))
 
+    let linkTarget = dir + "/linked-target.jsonl"
+    let linkPath = dir + "/linked.jsonl"
+    writeFile(linkTarget, "one\n")
+    let madeLink = (try? FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: linkTarget)) != nil
+    check(madeLink, "创建日志符号链接回归夹具")
+    if madeLink {
+        var linkedCache = DevLog.SummaryCache()
+        check(linkedCache.summary(linkPath).count == 1, "符号链接日志初次统计")
+        writeFile(linkTarget, "one\ntwo\n")
+        check(linkedCache.summary(linkPath).count == 2, "符号链接目标变化后重新统计")
+    }
+
     // 导出：旧的（.1）在前合成一个，只有自己能读
     writeFile(path + ".1", "{\"e\":\"commit\",\"text\":\"旧\"}\n")
     check(cache.summary(path).count == 3, "日志轮转后更新统计缓存")
@@ -2976,6 +2988,8 @@ func checkDevLog() {
     check(cache.summary(path).count == 0, "清空后更新统计缓存")
     DevLog.setApp("")
     unlink(out)
+    unlink(linkPath)
+    unlink(linkTarget)
     rmdir(dir)
 }
 checkDevLog()

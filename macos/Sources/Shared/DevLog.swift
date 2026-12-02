@@ -77,6 +77,7 @@ public enum DevLog {
             var result: [Signature] = []
             for file in DevLog.files(path) {
                 guard let attrs = try? FileManager.default.attributesOfItem(atPath: file),
+                      attrs[.type] as? FileAttributeType == .typeRegular,
                       let size = attrs[.size] as? NSNumber,
                       let modified = attrs[.modificationDate] as? Date,
                       let inode = attrs[.systemFileNumber] as? NSNumber else { return nil }
