@@ -234,7 +234,7 @@ fn load_stats() -> Result<StatsReport, String> {
     if active {
         if let Some(entries) = entries {
             for (date, data) in entries {
-                if date.len() != 10 { continue; }
+                if !valid_stats_date(date) { continue; }
                 let chars = data.get("chars").and_then(Value::as_u64).unwrap_or(0);
                 let time = data.get("activeMs").and_then(Value::as_u64).unwrap_or(0);
                 total_chars = total_chars.saturating_add(chars);
@@ -246,6 +246,26 @@ fn load_stats() -> Result<StatsReport, String> {
     days.sort_by(|a, b| b.date.cmp(&a.date));
     days.truncate(30);
     Ok(StatsReport { enabled, days, total_chars, active_ms })
+}
+
+fn valid_stats_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-'
+        || !bytes.iter().enumerate().all(|(i, byte)| matches!(i, 4 | 7) || byte.is_ascii_digit()) {
+        return false;
+    }
+    let year = value[0..4].parse::<u32>().ok();
+    let month = value[5..7].parse::<u32>().ok();
+    let day = value[8..10].parse::<u32>().ok();
+    let (Some(year), Some(month), Some(day)) = (year, month, day) else { return false; };
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days_in_month).contains(&day)
 }
 
 #[tauri::command]
@@ -284,15 +304,19 @@ fn load_custom_words() -> Result<Vec<CustomWord>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.to_string()),
     };
-    Ok(raw.lines().filter_map(|line| {
+    Ok(parse_custom_words(&raw))
+}
+
+fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
+    raw.lines().filter_map(|line| {
         if line.is_empty() || line.starts_with('#') { return None; }
-        let mut fields = line.splitn(3, '\t');
+        let mut fields = line.split('\t');
         let code = fields.next()?;
         let word = fields.next()?;
         let frequency = fields.next().map(str::to_owned);
         if code.trim().is_empty() || word.trim().is_empty() { return None; }
         Some(CustomWord { code: code.trim().to_owned(), word: word.trim().to_owned(), frequency })
-    }).collect())
+    }).collect()
 }
 
 #[tauri::command]
@@ -377,6 +401,23 @@ mod tests {
         assert_eq!(values.get("AutoSpace").map(String::as_str), Some("True"));
         assert_eq!(values.get("Existing").map(String::as_str), Some("False"));
         assert!(fs::read_to_string(path).unwrap().contains("[Section]\nAutoSpace=False"));
+    }
+
+    #[test]
+    fn stats_dates_are_calendar_dates() {
+        assert!(valid_stats_date("2024-02-29"));
+        assert!(valid_stats_date("2000-02-29"));
+        assert!(!valid_stats_date("2025-02-29"));
+        assert!(!valid_stats_date("2024-04-31"));
+        assert!(!valid_stats_date("2024-13-01"));
+        assert!(!valid_stats_date("2024-2-01"));
+    }
+
+    #[test]
+    fn custom_word_frequency_ignores_trailing_columns() {
+        let words = parse_custom_words("ni hao\t你好\t40\tlegacy-note\n");
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].frequency.as_deref(), Some("40"));
     }
 
     #[test]

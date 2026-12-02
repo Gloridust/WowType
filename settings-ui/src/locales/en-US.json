@@ -192,6 +192,7 @@
   "action.export": "Export",
   "status.importEmpty": "The file contains no usable words. Use one entry per line in code<TAB>word format.",
   "status.importFailed": "The file could not be imported. Check that it is a UTF-8 text file with code<TAB>word entries.",
+  "status.importFrequencyTooLong": "Line {line}: the frequency field must be 128 UTF-8 bytes or fewer.",
   "nav.stats": "Input statistics",
   "page.stats.title": "Input statistics",
   "page.stats.description": "Review your daily typing totals and active time.",

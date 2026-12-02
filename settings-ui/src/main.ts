@@ -873,15 +873,22 @@ function bind() {
     const file = input.files?.[0];
     if (!file) return;
     try {
-      const rows = (await file.text()).replace(/^\uFEFF/, "").split(/\r?\n/).flatMap((line) => {
-        if (!line.trim() || line.startsWith("#")) return [];
+      const rows = [] as { code: string; word: string; frequency: string | undefined }[];
+      const lines = (await file.text()).replace(/^\uFEFF/, "").split(/\r?\n/);
+      for (const [index, line] of lines.entries()) {
+        if (!line.trim() || line.startsWith("#")) continue;
         const fields = line.split("\t");
-        if (fields.length < 2 || fields.length > 3) return [];
+        if (fields.length < 2) continue;
         const [rawCode, rawWord, frequency] = fields;
         const code = rawCode.trim();
         const word = rawWord.trim();
-        return code && word ? [{ code, word, frequency }] : [];
-      });
+        if (!code || !word) continue;
+        if (frequency !== undefined && new TextEncoder().encode(frequency).length > 128) {
+          status(t("status.importFrequencyTooLong").replace("{line}", String(index + 1)));
+          return;
+        }
+        rows.push({ code, word, frequency });
+      }
       if (!rows.length) {
         status(t("status.importEmpty"));
         return;
@@ -948,7 +955,6 @@ async function persistCustomWords() {
       if (version === wordWriteVersion) {
         saveFailures.set("CustomWords", { value: "", reason: error instanceof Error ? error.message : String(error || "") });
         saveMessage = "";
-        refreshWordList();
       }
     }
   });
@@ -956,7 +962,6 @@ async function persistCustomWords() {
   await operation;
   if (version === wordWriteVersion) pending.delete("CustomWords");
   renderStatus();
-  refreshWordList();
 }
 
 async function start() {

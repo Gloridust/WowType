@@ -192,6 +192,7 @@
   "action.export": "导出",
   "status.importEmpty": "文件中没有可导入的词条。每行请使用“编码<TAB>词语”格式。",
   "status.importFailed": "无法导入文件。请使用 UTF-8 文本文件，并按“编码<TAB>词语”格式填写。",
+  "status.importFrequencyTooLong": "第 {line} 行：词频字段不得超过 128 个 UTF-8 字节。",
   "nav.stats": "输入统计",
   "page.stats.title": "输入统计",
   "page.stats.description": "查看每日输入字数和活跃时长。",

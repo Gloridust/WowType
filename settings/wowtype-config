@@ -5493,6 +5493,8 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.nav.append(row)
             self.nav_rows[name] = row
         self.nav.connect("row-selected", self.on_nav_selected)
+        self.nav.set_activate_on_single_click(True)
+        self.nav.connect("row-activated", self.on_nav_selected)
         self.stack.connect("notify::visible-child-name", self.on_page_changed)
 
         # 左边：顶栏放图标和名字（和右边的窗口按钮在同一行，不单独占一条），下面是导航
