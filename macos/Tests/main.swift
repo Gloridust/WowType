@@ -10,6 +10,7 @@ import Glibc
 #else
 import Darwin
 #endif
+import Foundation
 
 final class FakeClient: TextClient {
     var committed = ""
