@@ -48,7 +48,7 @@ let newCodeDraft = "";
 let wordPage = 0;
 let wordWriteQueue: Promise<void> = Promise.resolve();
 let wordImportsInFlight = 0;
-let wordWriteVersion = 0;
+let wordOperationVersion = 0;
 let saveMessage = "";
 const saveFailures = new Map<string, { value: string; reason: string }>();
 let closeGuardBusy = false;
@@ -872,12 +872,15 @@ function bind() {
     void persistCustomWords(() => {
       customWords = customWords.filter((entry) => entry.word !== word);
       customWords.push({ code, word });
+      return true;
     });
   });
   root.querySelectorAll<HTMLButtonElement>("[data-remove-word]").forEach((button) => button.addEventListener("click", () => {
     const word = button.dataset.removeWord;
     void persistCustomWords(() => {
+      if (!customWords.some((entry) => entry.word === word)) return false;
       customWords = customWords.filter((entry) => entry.word !== word);
+      return true;
     });
   }));
   root.querySelector<HTMLButtonElement>("#clear-stats")?.addEventListener("click", async () => {
@@ -901,7 +904,7 @@ function bind() {
     if (!file) return;
     wordImportsInFlight += 1;
     wordImportStatus("", version);
-    const versionWrite = ++wordWriteVersion;
+    const versionOperation = ++wordOperationVersion;
     pending.add("CustomWords");
     renderStatus();
     const operation = wordWriteQueue.then(async () => {
@@ -915,7 +918,7 @@ function bind() {
           words: customWords,
           contents: contents.replace(/^\uFEFF/, ""),
         });
-        await saveCustomWordsNow(versionWrite);
+        await saveCustomWordsNow();
       } catch (error) {
         const message = String(error || "");
         if (message.startsWith("frequency-too-long:")) {
@@ -930,7 +933,7 @@ function bind() {
       } finally {
         if (version === wordImportVersion) input.value = "";
         wordImportsInFlight -= 1;
-        if (versionWrite === wordWriteVersion) pending.delete("CustomWords");
+        if (versionOperation === wordOperationVersion) pending.delete("CustomWords");
         renderStatus();
       }
     });
@@ -969,38 +972,41 @@ function refreshWordList() {
     if (label) label.textContent = t("pagination.page").replace("{current}", String(wordPage + 1)).replace("{total}", String(pageCount));
   }
   root.querySelectorAll<HTMLButtonElement>("[data-remove-word]").forEach(button => button.addEventListener("click", () => {
-    customWords = customWords.filter(entry => entry.word !== button.dataset.removeWord);
-    void persistCustomWords();
+    const word = button.dataset.removeWord;
+    void persistCustomWords(() => {
+      if (!customWords.some((entry) => entry.word === word)) return false;
+      customWords = customWords.filter((entry) => entry.word !== word);
+      return true;
+    });
   }));
 }
 
-function persistCustomWords(update?: () => void) {
-  const version = ++wordWriteVersion;
+function persistCustomWords(update?: () => boolean | void) {
+  const versionOperation = ++wordOperationVersion;
   pending.add("CustomWords");
-  saveFailures.delete("CustomWords");
   renderStatus();
   const operation = wordWriteQueue.then(async () => {
-    update?.();
-    await saveCustomWordsNow(version);
+    const changed = update?.();
+    if (changed !== false) await saveCustomWordsNow();
+    else refreshWordList();
+    if (versionOperation === wordOperationVersion) pending.delete("CustomWords");
+    renderStatus();
   });
   wordWriteQueue = operation;
   return operation;
 }
 
-async function saveCustomWordsNow(version: number) {
+async function saveCustomWordsNow() {
   const snapshot = structuredClone(customWords);
-  saveFailures.delete("CustomWords");
   refreshWordList();
   try {
     await invoke("save_custom_words", { words: snapshot });
-    if (version === wordWriteVersion) saveMessage = t("status.saved");
+    saveFailures.delete("CustomWords");
+    saveMessage = t("status.saved");
   } catch (error) {
-    if (version === wordWriteVersion) {
-      saveFailures.set("CustomWords", { value: "", reason: error instanceof Error ? error.message : String(error || "") });
-      saveMessage = "";
-    }
+    saveFailures.set("CustomWords", { value: "", reason: error instanceof Error ? error.message : String(error || "") });
+    saveMessage = "";
   }
-  if (version === wordWriteVersion) pending.delete("CustomWords");
   renderStatus();
 }
 
