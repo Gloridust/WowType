@@ -1245,6 +1245,7 @@ impl BackupRepository {
             return Err(SyncError::ConcurrentHeadChange);
         }
         self.advance_head_if_unchanged(&head_target, local_head, oid, head_lock.as_mut())?;
+        drop(head_lock);
         self.checkout_snapshot_if_head_unchanged(&head_target, oid)?;
         Ok(Some(oid))
     }
