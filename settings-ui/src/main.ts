@@ -53,6 +53,7 @@ let wordOperationVersion = 0;
 let saveMessage = "";
 let customWordRetryPending = false;
 const saveFailures = new Map<string, { value: string; reason: string }>();
+let retryFocusTarget: string | null = null;
 let closeGuardBusy = false;
 let allowWindowClose = false;
 const writeQueues = new Map<string, Promise<boolean>>();
@@ -340,6 +341,7 @@ function syncSettingControl(key: string) {
 function renderStatus() {
   const node = root.querySelector<HTMLElement>("#save-status");
   if (!node) return;
+  const retryHadFocus = document.activeElement === node.querySelector(".status-retry");
   node.replaceChildren();
   node.textContent = saveFailures.size ? t("status.saveFailed") : pending.size ? t("status.saving") : saveMessage;
   if (saveFailures.size) {
@@ -365,12 +367,52 @@ function renderStatus() {
         });
         return;
       }
+      retryFocusTarget = key;
       applySettingValue(key, value);
-      if (!networkAllowed && ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"].includes(key)) render();
+      if (!networkAllowed && isNetworkSetting(key)) {
+        syncNetworkSettingHint(key);
+        applyNetworkPolicyLocks();
+      }
       void save(key, value);
     });
     node.append(" ", retry);
+    if (retryHadFocus) retry.focus({ preventScroll: true });
+  } else if (retryHadFocus) {
+    const row = retryFocusTarget
+      ? root.querySelector<HTMLElement>(`.setting-row[data-setting="${CSS.escape(retryFocusTarget)}"]`)
+      : null;
+    if (row) row.focus({ preventScroll: true });
+    else {
+      node.tabIndex = -1;
+      node.focus({ preventScroll: true });
+    }
+    retryFocusTarget = null;
   }
+}
+
+const networkSettingKeys = ["Translate", "TranslateTarget", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"];
+const networkToggleKeys = ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"];
+function isNetworkSetting(key: string) { return networkToggleKeys.includes(key); }
+
+function syncNetworkSettingHint(key: string) {
+  if (!networkToggleKeys.includes(key)) return;
+  const row = root.querySelector<HTMLElement>(`[data-setting="${CSS.escape(key)}"]`);
+  const checkbox = row?.querySelector<HTMLInputElement>("input[type=checkbox]");
+  const copy = row?.querySelector<HTMLElement>(".row-copy");
+  if (!row || !checkbox || !copy) return;
+  const paused = !networkAllowed && checkbox.checked;
+  let hint = row.querySelector<HTMLElement>(".offline-policy");
+  if (paused && !hint) {
+    hint = document.createElement("span");
+    hint.id = `setting-${key}-paused`;
+    hint.className = "row-help offline-policy";
+    hint.textContent = t("network.settingPaused");
+    copy.append(hint);
+  } else if (!paused && hint) {
+    hint.remove();
+  }
+  if (paused && hint) checkbox.setAttribute("aria-describedby", hint.id);
+  else checkbox.removeAttribute("aria-describedby");
 }
 
 const options = (values: Array<[string, string]>, selected: string) => values.map(([value, label]) =>
@@ -688,8 +730,7 @@ function render() {
 }
 
 function applyNetworkPolicyLocks() {
-  const lockedSettings = ["Translate", "TranslateTarget", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"];
-  for (const key of lockedSettings) {
+  for (const key of networkSettingKeys) {
     const row = root.querySelector<HTMLElement>(`[data-setting="${key}"]`);
     if (!row) continue;
     const checkbox = row.querySelector<HTMLInputElement>('input[type="checkbox"]');
@@ -730,7 +771,10 @@ function save(key: string, value: string, previousValue?: string) {
         const reason = error instanceof Error ? error.message : String(error || "");
         saveFailures.set(key, { value, reason });
         saveMessage = "";
-        if (!networkAllowed && ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"].includes(key)) render();
+        if (!networkAllowed && isNetworkSetting(key)) {
+          syncNetworkSettingHint(key);
+          applyNetworkPolicyLocks();
+        }
       }
       return false;
     }
@@ -840,9 +884,12 @@ function bind() {
     else if (property) (settings[property] as boolean) = element.checked;
     if (key === "Fuzzy") render();
     if (key === "TypingStats") { statsReport.enabled = element.checked; render(); }
-    const networkSetting = ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"].includes(key);
+    const networkSetting = isNetworkSetting(key);
     const nextValue = element.checked ? "True" : "False";
-    if (networkSetting && !networkAllowed) render();
+    if (networkSetting && !networkAllowed) {
+      syncNetworkSettingHint(key);
+      applyNetworkPolicyLocks();
+    }
     void save(key, nextValue, previous);
   }));
   root.querySelectorAll<HTMLButtonElement>("[data-step]").forEach((element) => element.addEventListener("click", () => {
