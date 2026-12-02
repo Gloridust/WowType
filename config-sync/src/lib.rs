@@ -1245,23 +1245,27 @@ impl BackupRepository {
             return Err(SyncError::ConcurrentHeadChange);
         }
         self.advance_head_if_unchanged(&head_target, local_head, oid, head_lock.as_mut())?;
-        if !self.head_is(&head_target, Some(oid))? {
-            return Err(SyncError::LocalRefAdvancedNotCheckedOut);
-        }
-        let _detached_checkout_lock = if head_target == "HEAD" {
-            let lock = HeadLock::acquire(&self.repo)?;
-            if !self.head_is(&head_target, Some(oid))? {
-                return Err(SyncError::LocalRefAdvancedNotCheckedOut);
-            }
-            Some(lock)
-        } else {
-            None
-        };
-        self.checkout_snapshot(oid)?;
-        if !self.head_is(&head_target, Some(oid))? {
-            return Err(SyncError::LocalRefAdvancedNotCheckedOut);
-        }
+        self.checkout_snapshot_if_head_unchanged(&head_target, oid)?;
         Ok(Some(oid))
+    }
+
+    fn checkout_snapshot_if_head_unchanged(
+        &self,
+        head_target: &str,
+        expected: git2::Oid,
+    ) -> Result<()> {
+        // Reacquire HEAD.lock for both symbolic and detached HEADs. The lock
+        // used to publish the ref has already been released, so verify the
+        // published identity again while protecting the worktree checkout.
+        let _head_lock = HeadLock::acquire(&self.repo)?;
+        if !self.head_is(head_target, Some(expected))? {
+            return Err(SyncError::LocalRefAdvancedNotCheckedOut);
+        }
+        self.checkout_snapshot(expected)?;
+        if !self.head_is(head_target, Some(expected))? {
+            return Err(SyncError::LocalRefAdvancedNotCheckedOut);
+        }
+        Ok(())
     }
 
     fn head_is(&self, target: &str, expected: Option<git2::Oid>) -> Result<bool> {
@@ -1975,6 +1979,29 @@ mod tests {
         backup.repo.set_head("refs/heads/other").unwrap();
         assert_eq!(original_oid, Some(oid));
         assert!(!backup.head_is(&original_target, original_oid).unwrap());
+    }
+
+    #[test]
+    fn checkout_does_not_write_published_snapshot_after_head_changes() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let published = backup
+            .snapshot(SyncDocument::empty(), "published snapshot")
+            .unwrap();
+        let target = backup.current_head().unwrap().0;
+        let changed = backup
+            .snapshot(SyncDocument::empty(), "concurrent snapshot")
+            .unwrap();
+        let path = backup.root.join(SNAPSHOT_PATH);
+        let concurrent_worktree = fs::read(&path).unwrap();
+
+        assert_ne!(published, changed);
+        assert!(matches!(
+            backup.checkout_snapshot_if_head_unchanged(&target, published),
+            Err(SyncError::LocalRefAdvancedNotCheckedOut)
+        ));
+        assert_eq!(backup.repo.head().unwrap().target(), Some(changed));
+        assert_eq!(fs::read(path).unwrap(), concurrent_worktree);
     }
 
     #[test]
