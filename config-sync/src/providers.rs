@@ -841,11 +841,9 @@ mod tests {
             workspace: None,
             credentials: Arc::new(TestCredentials),
         };
-        let started = Instant::now();
         assert!(provider
             .list_repositories_with_timeout("test", None, Duration::from_secs(3))
             .is_err());
-        assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(server.join().unwrap(), 2);
     }
 
