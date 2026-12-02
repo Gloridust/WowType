@@ -16,7 +16,7 @@
  * 删函数或改参数含义时升主版本。外壳启动时用 wowtype_abi_version() 比对主版本。
  * 规则见 docs/ABI.md。 */
 #define WOWTYPE_ABI_VERSION_MAJOR 1
-#define WOWTYPE_ABI_VERSION_MINOR 20
+#define WOWTYPE_ABI_VERSION_MINOR 21
 
 #ifdef __cplusplus
 extern "C" {
@@ -424,6 +424,9 @@ typedef struct {
 #define WOWTYPE_KEY_HINT_SURROUNDING (1u << 3)   /* 应用告诉了光标周围的文字：prev_char 为 0 是光标前确实没有字 */
 #define WOWTYPE_KEY_HINT_NO_LEARN (1u << 4)      /* 确定是密码框：选的词也不学（回车上屏的原始字母串本来就不学）（1.11） */
 #define WOWTYPE_KEY_HINT_NEXT_CHAR (1u << 5)     /* 应用告诉了光标后面的字：next_char 为 0 是光标后确实没有字；有选区时别带（1.12） */
+/* 1.21 起：普通中文输入中的 ASCII 大写直接交给应用；先上屏已选词和原始输入，保留配对状态，
+ * 收起联想并记下应用将打出的字。无 Ctrl/Alt/Super、action 为 NONE 时生效；不改变英文、互译和工具面板规则。 */
+#define WOWTYPE_KEY_HINT_UPPERCASE_PASSTHROUGH (1u << 6)
 
 /* 输入模式（1.10 起）。单按 Shift（Shift_L 0xffe1 / Shift_R 0xffe2 的按下、松开都交给会话）
  * 在中 → 英 →（WowtypeSessionConfig.translate_mode 时）译 → 中 之间切换，frame->mode_changed 为 1；

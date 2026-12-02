@@ -241,6 +241,7 @@ FCITX_CONFIGURATION(
     fcitx::Option<WowtypeShiftToggle, fcitx::NoConstrain<WowtypeShiftToggle>,
                   fcitx::DefaultMarshaller<WowtypeShiftToggle>, WowtypeShiftAnnotation>
         shiftToggle{this, "ShiftToggle", "单按 Shift 切换中英文", WowtypeShiftToggle::Both};
+    fcitx::Option<bool> uppercasePassthrough{this, "UppercasePassthrough", "大写字母直接上屏", false};
     fcitx::Option<WowtypeInitialMode, fcitx::NoConstrain<WowtypeInitialMode>,
                   fcitx::DefaultMarshaller<WowtypeInitialMode>, WowtypeInitialModeAnnotation>
         initialMode{this, "InitialMode", "切到 WowType 时", WowtypeInitialMode::Chinese};
@@ -596,7 +597,7 @@ private:
     /// 带上应用里光标前的字（prevChar）和输入框情况（密码框、互译时不自动补空格）。
     const WowtypeFrame *sessionKey(fcitx::InputContext *ic, WowtypeState *state,
                                    const fcitx::Key &key,
-                                   uint32_t action = WOWTYPE_KEY_ACTION_NONE);
+                                   uint32_t action = WOWTYPE_KEY_ACTION_NONE, uint32_t extraHints = 0);
     /// 应用里光标前一个字（Unicode 码位）：光标前没有字是 0，应用不报告周围文字时没有值。
     std::optional<uint32_t> prevChar(fcitx::InputContext *ic) const;
     /// 应用里光标后一个字。不报告周围文字、有选区、光标在报来的文字末尾（有的应用只报光标前的字）时没有值。
