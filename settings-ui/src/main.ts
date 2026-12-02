@@ -24,6 +24,7 @@ type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | 
 
 const root = document.querySelector<HTMLElement>("#app")!;
 const MAX_CUSTOM_WORD_IMPORT_BYTES = 80 * 1024 * 1024;
+const MAX_CUSTOM_WORDS = 100_000;
 const localeChoices: string[] = [
   "en-US", "zh-Hans", "zh-Hant", "zh-CN", "zh-Hant-CN", "zh-TW", "zh-Hans-TW",
   "zh-HK", "zh-Hans-HK", "zh-MO", "zh-Hans-MO", "zh-SG", "zh-Hant-SG", "zh-MY", "zh-Hant-MY",
@@ -899,8 +900,13 @@ function bind() {
         return;
       }
       const imported = new Map(rows.map((row) => [row.word, row]));
-      customWords = customWords.filter((entry) => !imported.has(entry.word));
-      customWords.push(...imported.values());
+      const merged = customWords.filter((entry) => !imported.has(entry.word));
+      if (merged.length + imported.size > MAX_CUSTOM_WORDS) {
+        status(t("status.importWordLimit"));
+        return;
+      }
+      for (const row of imported.values()) merged.push(row);
+      customWords = merged;
       await persistCustomWords();
     } catch {
       status(t("status.importFailed"));
