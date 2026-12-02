@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
-    io::{Seek, SeekFrom, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
     time::{SystemTime, UNIX_EPOCH},
@@ -576,21 +576,6 @@ impl HeadLock {
             owns_path: true,
         })
     }
-
-    fn publish_detached(&mut self, oid: git2::Oid) -> Result<()> {
-        let file = self
-            .file
-            .as_mut()
-            .ok_or_else(|| git2::Error::from_str("HEAD lock is no longer available"))?;
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        writeln!(file, "{oid}")?;
-        file.sync_all()?;
-        self.file.take();
-        fs::rename(&self.path, self.path.with_file_name("HEAD"))?;
-        self.owns_path = false;
-        Ok(())
-    }
 }
 
 impl Drop for HeadLock {
@@ -807,13 +792,20 @@ impl BackupRepository {
             .operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut head_lock = HeadLock::acquire(&self.repo)?;
         document.format_version = FORMAT_VERSION;
         document.validate()?;
         let bytes = serde_json::to_vec_pretty(&document)?;
         let snapshot_path = self.root.join(SNAPSHOT_PATH);
         let previous_file = SnapshotBackup::capture(&self.root, &snapshot_path)?;
         let (head_target, local_head) = self.current_head()?;
+        let mut head_lock = if head_target == "HEAD" {
+            None
+        } else {
+            Some(HeadLock::acquire(&self.repo)?)
+        };
+        if !self.head_is(&head_target, local_head)? {
+            return Err(SyncError::ConcurrentHeadChange);
+        }
         let previous_index_entry = self
             .repo
             .index()?
@@ -864,7 +856,7 @@ impl BackupRepository {
             return Err(error.into());
         }
         if let Err(error) =
-            self.advance_head_if_unchanged(&head_target, local_head, oid, &mut head_lock)
+            self.advance_head_if_unchanged(&head_target, local_head, oid, head_lock.as_mut())
         {
             if let Err(rollback_error) =
                 self.rollback_snapshot(&snapshot_path, previous_file, previous_index_entry)
@@ -1052,8 +1044,15 @@ impl BackupRepository {
             .operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let head_lock = HeadLock::acquire(&self.repo)?;
         let (head_target, local_head) = self.current_head()?;
+        let head_lock = if head_target == "HEAD" {
+            None
+        } else {
+            Some(HeadLock::acquire(&self.repo)?)
+        };
+        if !self.head_is(&head_target, local_head)? {
+            return Err(SyncError::ConcurrentHeadChange);
+        }
         let local = self
             .latest_at(local_head)?
             .unwrap_or_else(SyncDocument::empty);
@@ -1082,6 +1081,14 @@ impl BackupRepository {
         }
         if let Some(commit) = remote_commit.as_ref() {
             if merged == local && local_head == Some(commit.id()) {
+                if !self.head_is(&head_target, local_head)? {
+                    return Err(SyncError::ConcurrentHeadChange);
+                }
+                let _checkout_lock = if head_target == "HEAD" {
+                    Some(HeadLock::acquire(&self.repo)?)
+                } else {
+                    None
+                };
                 if !self.head_is(&head_target, local_head)? {
                     return Err(SyncError::ConcurrentHeadChange);
                 }
@@ -1128,14 +1135,27 @@ impl BackupRepository {
             .operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut head_lock = HeadLock::acquire(&self.repo)?;
+        let mut head_lock = if head_target == "HEAD" {
+            None
+        } else {
+            Some(HeadLock::acquire(&self.repo)?)
+        };
         if !self.head_is(&head_target, local_head)? {
             return Err(SyncError::ConcurrentHeadChange);
         }
-        self.advance_head_if_unchanged(&head_target, local_head, oid, &mut head_lock)?;
+        self.advance_head_if_unchanged(&head_target, local_head, oid, head_lock.as_mut())?;
         if !self.head_is(&head_target, Some(oid))? {
             return Err(SyncError::LocalRefAdvancedNotCheckedOut);
         }
+        let _detached_checkout_lock = if head_target == "HEAD" {
+            let lock = HeadLock::acquire(&self.repo)?;
+            if !self.head_is(&head_target, Some(oid))? {
+                return Err(SyncError::LocalRefAdvancedNotCheckedOut);
+            }
+            Some(lock)
+        } else {
+            None
+        };
         self.checkout_snapshot(oid)?;
         if !self.head_is(&head_target, Some(oid))? {
             return Err(SyncError::LocalRefAdvancedNotCheckedOut);
@@ -1164,14 +1184,19 @@ impl BackupRepository {
         target: &str,
         expected: Option<git2::Oid>,
         oid: git2::Oid,
-        head_lock: &mut HeadLock,
+        mut head_lock: Option<&mut HeadLock>,
     ) -> Result<()> {
         if target == "HEAD" {
+            let mut transaction = self.repo.transaction()?;
+            transaction.lock_ref("HEAD")?;
             if !self.head_is(target, expected)? {
                 return Err(SyncError::ConcurrentHeadChange);
             }
-            return head_lock.publish_detached(oid);
+            let signature = signature()?;
+            transaction.set_target("HEAD", oid, Some(&signature), "Synchronize WowType backup")?;
+            return Ok(transaction.commit()?);
         }
+        let _head_lock = head_lock.take().ok_or(SyncError::ConcurrentHeadChange)?;
         match expected {
             Some(previous) => {
                 self.repo.reference_matching(
@@ -1809,7 +1834,7 @@ mod tests {
                 &target,
                 expected,
                 original,
-                &mut HeadLock::acquire(&backup.repo).unwrap(),
+                Some(&mut HeadLock::acquire(&backup.repo).unwrap()),
             )
             .is_err());
         assert_eq!(backup.repo.head().unwrap().target(), Some(concurrent));
@@ -1935,6 +1960,12 @@ mod tests {
         let backup = BackupRepository::open(dir.0.join("local")).unwrap();
         let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
         remote.set_head("refs/heads/main").unwrap();
+        backup
+            .repo
+            .config()
+            .unwrap()
+            .set_bool("core.logAllRefUpdates", true)
+            .unwrap();
         let first = backup
             .snapshot(SyncDocument::empty(), "first snapshot")
             .unwrap();
@@ -1945,6 +1976,13 @@ mod tests {
             .unwrap();
         assert!(backup.repo.head_detached().unwrap());
         assert_eq!(backup.repo.head().unwrap().target(), Some(offline));
+        assert!(backup
+            .repo
+            .reflog("HEAD")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.id_new() == offline
+                && entry.message().unwrap_or_default() == "Synchronize WowType backup"));
 
         backup
             .add_remote("origin", remote.path().to_str().unwrap(), true)
@@ -1953,6 +1991,13 @@ mod tests {
         assert!(backup.repo.head_detached().unwrap());
         assert_eq!(backup.repo.head().unwrap().target(), Some(synchronized));
         assert_eq!(remote.head().unwrap().target(), Some(synchronized));
+        assert!(backup
+            .repo
+            .reflog("HEAD")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.id_new() == synchronized
+                && entry.message().unwrap_or_default() == "Synchronize WowType backup"));
     }
 
     #[test]
