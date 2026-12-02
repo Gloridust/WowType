@@ -47,7 +47,6 @@ let newWordDraft = "";
 let newCodeDraft = "";
 let wordPage = 0;
 let wordWriteQueue: Promise<void> = Promise.resolve();
-let wordImportQueue: Promise<void> = Promise.resolve();
 let wordImportsInFlight = 0;
 let wordWriteVersion = 0;
 let saveMessage = "";
@@ -867,16 +866,19 @@ function bind() {
       status(t("status.wordRequired"));
       return;
     }
-    customWords = customWords.filter((entry) => entry.word !== word);
-    customWords.push({ code, word });
     newWordDraft = ""; newCodeDraft = ""; wordPage = 0;
     root.querySelector<HTMLInputElement>("#new-word")!.value = "";
     root.querySelector<HTMLInputElement>("#new-code")!.value = "";
-    void persistCustomWords();
+    void persistCustomWords(() => {
+      customWords = customWords.filter((entry) => entry.word !== word);
+      customWords.push({ code, word });
+    });
   });
   root.querySelectorAll<HTMLButtonElement>("[data-remove-word]").forEach((button) => button.addEventListener("click", () => {
-    customWords = customWords.filter((entry) => entry.word !== button.dataset.removeWord);
-    void persistCustomWords();
+    const word = button.dataset.removeWord;
+    void persistCustomWords(() => {
+      customWords = customWords.filter((entry) => entry.word !== word);
+    });
   }));
   root.querySelector<HTMLButtonElement>("#clear-stats")?.addEventListener("click", async () => {
     if (!await confirmAction(t("confirm.clearStats"))) return;
@@ -899,7 +901,10 @@ function bind() {
     if (!file) return;
     wordImportsInFlight += 1;
     wordImportStatus("", version);
-    const operation = wordImportQueue.then(async () => {
+    const versionWrite = ++wordWriteVersion;
+    pending.add("CustomWords");
+    renderStatus();
+    const operation = wordWriteQueue.then(async () => {
       try {
         if (file.size > MAX_CUSTOM_WORD_IMPORT_BYTES) {
           wordImportStatus(t("status.importTooLarge"), version);
@@ -910,7 +915,7 @@ function bind() {
           words: customWords,
           contents: contents.replace(/^\uFEFF/, ""),
         });
-        await persistCustomWords();
+        await saveCustomWordsNow(versionWrite);
       } catch (error) {
         const message = String(error || "");
         if (message.startsWith("frequency-too-long:")) {
@@ -925,9 +930,11 @@ function bind() {
       } finally {
         if (version === wordImportVersion) input.value = "";
         wordImportsInFlight -= 1;
+        if (versionWrite === wordWriteVersion) pending.delete("CustomWords");
+        renderStatus();
       }
     });
-    wordImportQueue = operation;
+    wordWriteQueue = operation;
     await operation;
   });
   root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => {
@@ -967,26 +974,32 @@ function refreshWordList() {
   }));
 }
 
-async function persistCustomWords() {
+function persistCustomWords(update?: () => void) {
   const version = ++wordWriteVersion;
-  const snapshot = structuredClone(customWords);
   pending.add("CustomWords");
   saveFailures.delete("CustomWords");
   renderStatus();
-  refreshWordList();
   const operation = wordWriteQueue.then(async () => {
-    try {
-      await invoke("save_custom_words", { words: snapshot });
-      if (version === wordWriteVersion) saveMessage = t("status.saved");
-    } catch (error) {
-      if (version === wordWriteVersion) {
-        saveFailures.set("CustomWords", { value: "", reason: error instanceof Error ? error.message : String(error || "") });
-        saveMessage = "";
-      }
-    }
+    update?.();
+    await saveCustomWordsNow(version);
   });
   wordWriteQueue = operation;
-  await operation;
+  return operation;
+}
+
+async function saveCustomWordsNow(version: number) {
+  const snapshot = structuredClone(customWords);
+  saveFailures.delete("CustomWords");
+  refreshWordList();
+  try {
+    await invoke("save_custom_words", { words: snapshot });
+    if (version === wordWriteVersion) saveMessage = t("status.saved");
+  } catch (error) {
+    if (version === wordWriteVersion) {
+      saveFailures.set("CustomWords", { value: "", reason: error instanceof Error ? error.message : String(error || "") });
+      saveMessage = "";
+    }
+  }
   if (version === wordWriteVersion) pending.delete("CustomWords");
   renderStatus();
 }
@@ -1021,7 +1034,7 @@ function installCloseGuard() {
     const importFailuresAtClose = wordImportFailureVersion;
     const drain = async () => {
       while (pending.size || wordImportsInFlight > 0) {
-        await Promise.all([...writeQueues.values(), wordWriteQueue, wordImportQueue]);
+        await Promise.all([...writeQueues.values(), wordWriteQueue]);
       }
       if (wordImportFailureVersion > importFailuresAtClose && wordImportMessage &&
           !(await confirmAction(t("confirm.closeAfterImportError")))) {
