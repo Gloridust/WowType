@@ -48,6 +48,8 @@ bool dark(const std::string &theme, bool systemDark) {
 bool candidateDark(const std::string &mode, const std::string &fallback,
                    const std::string &overrides, const std::string &application,
                    std::optional<bool> applicationDark, std::optional<bool> systemDark) {
+    auto isLight = [](std::string_view value) { return value == "Light" || value == "浅色" || value == "淺色"; };
+    auto isDark = [](std::string_view value) { return value == "Dark" || value == "深色"; };
     if (mode == "Light") return false;
     if (mode == "Dark") return true;
     if (mode == "Auto") {
@@ -67,8 +69,8 @@ bool candidateDark(const std::string &mode, const std::string &fallback,
             const auto eq = item.find('=');
             if (eq != std::string_view::npos && lower(std::string(trim(item.substr(0, eq)))) == lower(application)) {
                 const auto value = trim(item.substr(eq + 1));
-                if (value == "Light") return false;
-                if (value == "Dark") return true;
+                if (isLight(value)) return false;
+                if (isDark(value)) return true;
             }
             if (end == std::string_view::npos) break;
             remaining.remove_prefix(end + 1);

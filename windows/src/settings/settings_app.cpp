@@ -167,7 +167,7 @@ const std::vector<Page> &pages() {
                    // 默认状态（和 Linux、macOS 设置一样，#254）：换窗口时的中 / 英、全角还是半角标点
                    "WindowMode", "PunctuationStyle", "InitialMode", "ShiftToggle", "ToggleKey", "Traditional",
                    "Lexicon", "TypingStats", "SettingsTheme", "SettingsAccent"}},
-        {L"候选", {"CandidateLayout", "PageSize", "CandidateFontSize", "ArrowKeys", "PageKeysMinusEqual",
+        {L"候选", {"CandidateTheme", "CandidateThemeFallback", "CandidateThemeApps", "CandidateLayout", "PageSize", "CandidateFontSize", "ArrowKeys", "PageKeysMinusEqual",
                    "PageKeysBracket", "PageKeysCommaPeriod", "PageKeysTab", "SelectKeys", "PickChar", "Association"}},
         {L"输入", {"TypoCorrection", "RareExtChars", "InlineSpaceSeparator", "DateTime", "Calculator", "AutoSpace", "AutoSpaceLetters",
                    "AutoSpaceDigits", "EmojiSuggest",
@@ -207,6 +207,9 @@ const std::map<std::string, std::wstring> &labels() {
         {"DeveloperMode", L"开发者模式（把打的字、候选和选了第几个明文记在本机，调试用）"},
         // 主题、强调色两个下拉框排在同一行（layout），强调色那一行不另写名字
         {"SettingsTheme", L"设置窗口的主题、强调色"},
+        {"CandidateTheme", L"候选窗主题"},
+        {"CandidateThemeFallback", L"系统主题无法识别时"},
+        {"CandidateThemeApps", L"应用主题覆盖规则"},
         {"CandidateLayout", L"候选排列"},
         {"PageSize", L"每页候选个数（3–9）"},
         {"CandidateFontSize", L"候选字号（10–40）"},
@@ -283,6 +286,9 @@ std::wstring valueName(const std::string &key, const std::string &value) {
         return widen(look::accent(value).name);
     }
     static const std::map<std::string, std::wstring> names = {
+        {"CandidateTheme/System", L"跟随系统"}, {"CandidateTheme/Auto", L"跟随当前应用"},
+        {"CandidateTheme/Light", L"浅色"}, {"CandidateTheme/Dark", L"深色"},
+        {"CandidateThemeFallback/Light", L"浅色"}, {"CandidateThemeFallback/Dark", L"深色"},
         {"InputScheme/Quanpin", L"拼音输入"},     {"InputScheme/Shuangpin", L"双拼输入"},
         {"InputScheme/Wubi86", L"五笔输入"},      {"ShuangpinScheme/Ziranma", L"自然码"},
         {"ShuangpinScheme/Xiaohe", L"小鹤双拼"},  {"ShuangpinScheme/Microsoft", L"微软双拼"},
@@ -308,6 +314,14 @@ std::wstring valueName(const std::string &key, const std::string &value) {
     };
     const auto it = names.find(key + "/" + value);
     return it == names.end() ? widen(value) : it->second;
+}
+
+// 配置枚举顺序用于持久化兼容；这里只调整显示顺序，并将原枚举序号存入选项数据。
+std::vector<std::string> enumDisplayValues(const std::string &key, const SettingDef &def) {
+    if (key == "CandidateTheme") {
+        return {"System", "Auto", "Light", "Dark"};
+    }
+    return def.values;
 }
 
 /// 设置窗口在安装目录里，词库在旁边的 data\（猜拼音用）。
@@ -767,8 +781,14 @@ void SettingsWindow::build() {
                     row.label = child(L"STATIC", label.c_str(), SS_LEFT, 0);
                 }
                 row.control = child(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, id++);
-                for (const auto &value : def->values) {
-                    SendMessageW(row.control, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(valueName(key, value).c_str()));
+                for (const auto &value : enumDisplayValues(key, *def)) {
+                    const auto it = std::find(def->values.begin(), def->values.end(), value);
+                    if (it == def->values.end()) {
+                        continue;
+                    }
+                    const LRESULT index = SendMessageW(row.control, CB_ADDSTRING, 0,
+                                                       reinterpret_cast<LPARAM>(valueName(key, value).c_str()));
+                    SendMessageW(row.control, CB_SETITEMDATA, index, it - def->values.begin());
                 }
                 break;
             default:
@@ -777,6 +797,11 @@ void SettingsWindow::build() {
                                                       (def->type == SettingType::Int ? ES_NUMBER : 0),
                                     id++);
                 break;
+            }
+            if (std::string(key) == "CandidateThemeApps") {
+                row.note = child(L"STATIC",
+                                 L"每项填写“程序完整路径=浅色或深色”，多项用分号分隔。仅在“跟随当前应用”时使用。",
+                                 SS_LEFT, 0);
             }
             rows_.push_back(row);
         }
@@ -1116,7 +1141,14 @@ void SettingsWindow::load() {
         case SettingType::Enum: {
             const auto &values = row.def->values;
             const auto it = std::find(values.begin(), values.end(), value);
-            SendMessageW(row.control, CB_SETCURSEL, it == values.end() ? 0 : it - values.begin(), 0);
+            const LRESULT enumIndex = it == values.end() ? 0 : it - values.begin();
+            const LRESULT count = SendMessageW(row.control, CB_GETCOUNT, 0, 0);
+            for (LRESULT i = 0; i < count; ++i) {
+                if (SendMessageW(row.control, CB_GETITEMDATA, i, 0) == enumIndex) {
+                    SendMessageW(row.control, CB_SETCURSEL, i, 0);
+                    break;
+                }
+            }
             break;
         }
         default:
@@ -1159,8 +1191,9 @@ Config SettingsWindow::fromControls() const {
             break;
         case SettingType::Enum: {
             const LRESULT i = SendMessageW(row.control, CB_GETCURSEL, 0, 0);
-            if (i >= 0 && static_cast<std::size_t>(i) < row.def->values.size()) {
-                config.setValue(row.def->key, row.def->values[static_cast<std::size_t>(i)]);
+            const LRESULT enumIndex = i < 0 ? CB_ERR : SendMessageW(row.control, CB_GETITEMDATA, i, 0);
+            if (enumIndex >= 0 && static_cast<std::size_t>(enumIndex) < row.def->values.size()) {
+                config.setValue(row.def->key, row.def->values[static_cast<std::size_t>(enumIndex)]);
             }
             break;
         }

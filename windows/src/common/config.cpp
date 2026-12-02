@@ -106,7 +106,9 @@ const std::vector<SettingDef> &settingDefs() {
         {"ArrowKeys", T::Enum, "Candidates", 0, 0, {"Candidates", "Caret"}},
         {"PageSize", T::Int, "9", 3, 9},
         {"CandidateFontSize", T::Int, "17", 10, 40},
-        {"CandidateTheme", T::Enum, "Auto", 0, 0, {"Auto", "System", "Light", "Dark"}},
+        // Keep the persisted enum order stable: existing numeric enum entries
+        // map to Auto/System/Light/Dark. The settings UI presents its own order.
+        {"CandidateTheme", T::Enum, "System", 0, 0, {"Auto", "System", "Light", "Dark"}},
         {"CandidateThemeFallback", T::Enum, "Light", 0, 0, {"Light", "Dark"}},
         {"CandidateThemeApps", T::String, ""},
         {"PageKeysMinusEqual", T::Bool, "True"},
