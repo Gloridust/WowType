@@ -659,6 +659,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::mpsc;
 
     #[test]
     fn provider_keeps_username_separate_from_clone_url() {
@@ -810,6 +811,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
+        let (second_page_tx, second_page_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(8);
             let mut served = 0;
@@ -827,9 +830,20 @@ mod tests {
                     }
                 };
                 let mut buffer = [0; 8192];
-                let _ = stream.read(&mut buffer);
-                let delay = if served == 0 { 20 } else { 3500 };
-                std::thread::sleep(Duration::from_millis(delay));
+                let Ok(read) = stream.read(&mut buffer) else {
+                    return served;
+                };
+                if served == 1 {
+                    let request = String::from_utf8_lossy(&buffer[..read])
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let _ = second_page_tx.send(request);
+                    if release_rx.recv_timeout(Duration::from_secs(7)).is_err() {
+                        return served;
+                    }
+                }
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                 served += 1;
             }
@@ -841,10 +855,34 @@ mod tests {
             workspace: None,
             credentials: Arc::new(TestCredentials),
         };
-        assert!(provider
-            .list_repositories_with_timeout("test", None, Duration::from_secs(3))
-            .is_err());
-        assert_eq!(server.join().unwrap(), 2);
+        let (result_tx, result_rx) = mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let _ = result_tx.send(provider.list_repositories_with_timeout(
+                "test",
+                None,
+                Duration::from_secs(5),
+            ));
+        });
+        let second_page_request = second_page_rx.recv_timeout(Duration::from_secs(6));
+        let result_before_response = result_rx.recv_timeout(Duration::from_secs(6)).ok();
+        let completed_before_response = result_before_response.is_some();
+        let _ = release_tx.send(());
+        let served = server.join().unwrap();
+        let final_result =
+            result_before_response.or_else(|| result_rx.recv_timeout(Duration::from_secs(1)).ok());
+        client.join().unwrap();
+
+        let request = second_page_request.expect("the second page request was not received");
+        assert!(
+            request.starts_with("GET /user/repos"),
+            "unexpected request: {request}"
+        );
+        assert!(
+            completed_before_response,
+            "the client did not time out before the server released the second page"
+        );
+        assert!(final_result.unwrap().is_err());
+        assert_eq!(served, 2);
     }
 
     #[test]
@@ -852,8 +890,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let (request_tx, request_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(7);
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
@@ -875,7 +915,10 @@ mod tests {
             };
             let request = String::from_utf8_lossy(&buffer[..read]);
             let request_line = request.lines().next().unwrap_or_default().to_owned();
-            std::thread::sleep(Duration::from_millis(2500));
+            let _ = request_tx.send(request_line.clone());
+            if release_rx.recv_timeout(Duration::from_secs(6)).is_err() {
+                return Some(request_line);
+            }
             let body = r#"{"id":77}"#;
             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
             Some(request_line)
@@ -886,15 +929,30 @@ mod tests {
             workspace: None,
             credentials: Arc::new(TestCredentials),
         };
-        let started = Instant::now();
-        assert!(provider
-            .list_repositories_with_timeout("test", Some("team"), Duration::from_secs(2))
-            .is_err());
-        assert!(started.elapsed() < Duration::from_secs(3));
-        let request = server
-            .join()
-            .unwrap()
-            .expect("the GitLab group request was not received");
+        let (result_tx, result_rx) = mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let _ = result_tx.send(provider.list_repositories_with_timeout(
+                "test",
+                Some("team"),
+                Duration::from_secs(2),
+            ));
+        });
+        let observed_request = request_rx.recv_timeout(Duration::from_secs(5));
+        let result_before_response = result_rx.recv_timeout(Duration::from_secs(5)).ok();
+        let completed_before_response = result_before_response.is_some();
+        let _ = release_tx.send(());
+        let server_request = server.join().unwrap();
+        let final_result =
+            result_before_response.or_else(|| result_rx.recv_timeout(Duration::from_secs(1)).ok());
+        client.join().unwrap();
+
+        let request = observed_request.expect("the GitLab group request was not received");
+        assert!(
+            completed_before_response,
+            "the client did not time out before the server released the group response"
+        );
+        assert!(final_result.unwrap().is_err());
+        assert_eq!(server_request.as_deref(), Some(request.as_str()));
         assert!(
             request.starts_with("GET /groups/"),
             "unexpected request: {request}"
