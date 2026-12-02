@@ -13,8 +13,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs,
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
     time::{SystemTime, UNIX_EPOCH},
@@ -56,6 +56,8 @@ pub enum SyncError {
     LocalRefAdvancedNotCheckedOut,
     #[error("snapshot publication failed and local state could not be fully rolled back: {0}")]
     SnapshotRollback(String),
+    #[error("the backup snapshot path must be a regular file")]
+    SnapshotPathNotRegular,
     #[error("remote repository must be confirmed private before it can be used")]
     PrivateRemoteNotConfirmed,
     #[error("selected directory already contains a repository not managed by WowType")]
@@ -548,6 +550,72 @@ fn repository_operation_lock(root: &Path) -> Arc<Mutex<()>> {
     lock
 }
 
+struct HeadLock {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl HeadLock {
+    fn acquire(repository: &Repository) -> Result<Self> {
+        let path = repository.path().join("HEAD.lock");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    SyncError::ConcurrentHeadChange
+                } else {
+                    error.into()
+                }
+            })?;
+        Ok(Self {
+            path,
+            file: Some(file),
+        })
+    }
+}
+
+impl Drop for HeadLock {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct SnapshotBackup(Option<tempfile::NamedTempFile>);
+
+impl SnapshotBackup {
+    fn capture(root: &Path, path: &Path) -> Result<Self> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                let mut source = File::open(path)?;
+                let mut backup = tempfile::NamedTempFile::new_in(root)?;
+                io::copy(&mut source, backup.as_file_mut())?;
+                backup.as_file().sync_all()?;
+                Ok(Self(Some(backup)))
+            }
+            Ok(_) => Err(SyncError::SnapshotPathNotRegular),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self(None)),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn restore(self, path: &Path) -> Result<()> {
+        match self.0 {
+            Some(backup) => {
+                backup.persist(path).map_err(|error| error.error)?;
+            }
+            None => match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            },
+        }
+        Ok(())
+    }
+}
+
 /// A small embedded-libgit2 repository for local backups and remote sync.
 /// Call network methods only after the user has enabled network sync.
 pub struct BackupRepository {
@@ -693,15 +761,12 @@ impl BackupRepository {
             .operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _head_lock = HeadLock::acquire(&self.repo)?;
         document.format_version = FORMAT_VERSION;
         document.validate()?;
         let bytes = serde_json::to_vec_pretty(&document)?;
         let snapshot_path = self.root.join(SNAPSHOT_PATH);
-        let previous_file = match fs::read(&snapshot_path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
+        let previous_file = SnapshotBackup::capture(&self.root, &snapshot_path)?;
         let (head_target, local_head) = self.current_head()?;
         let previous_index_entry = self
             .repo
@@ -722,9 +787,7 @@ impl BackupRepository {
         let mut index = match self.repo.index() {
             Ok(index) => index,
             Err(error) => {
-                if let Err(rollback_error) =
-                    self.restore_snapshot_file(&snapshot_path, previous_file.as_deref())
-                {
+                if let Err(rollback_error) = previous_file.restore(&snapshot_path) {
                     return Err(SyncError::SnapshotRollback(format!(
                         "index open error: {error}; working file rollback error: {rollback_error}"
                     )));
@@ -747,9 +810,7 @@ impl BackupRepository {
             path: SNAPSHOT_PATH.as_bytes().to_vec(),
         };
         if let Err(error) = index.add(&entry).and_then(|()| index.write()) {
-            if let Err(rollback_error) =
-                self.restore_snapshot_file(&snapshot_path, previous_file.as_deref())
-            {
+            if let Err(rollback_error) = previous_file.restore(&snapshot_path) {
                 return Err(SyncError::SnapshotRollback(format!(
                     "index write error: {error}; working file rollback error: {rollback_error}"
                 )));
@@ -757,11 +818,9 @@ impl BackupRepository {
             return Err(error.into());
         }
         if let Err(error) = self.advance_head_if_unchanged(&head_target, local_head, oid) {
-            if let Err(rollback_error) = self.rollback_snapshot(
-                &snapshot_path,
-                previous_file.as_deref(),
-                previous_index_entry,
-            ) {
+            if let Err(rollback_error) =
+                self.rollback_snapshot(&snapshot_path, previous_file, previous_index_entry)
+            {
                 return Err(SyncError::SnapshotRollback(format!(
                     "publication error: {error}; rollback error: {rollback_error}"
                 )));
@@ -771,30 +830,13 @@ impl BackupRepository {
         Ok(oid)
     }
 
-    fn restore_snapshot_file(&self, path: &Path, previous: Option<&[u8]>) -> Result<()> {
-        match previous {
-            Some(bytes) => {
-                let mut staged = tempfile::NamedTempFile::new_in(&self.root)?;
-                staged.write_all(bytes)?;
-                staged.as_file().sync_all()?;
-                staged.persist(path).map_err(|error| error.error)?;
-            }
-            None => match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            },
-        }
-        Ok(())
-    }
-
     fn rollback_snapshot(
         &self,
         path: &Path,
-        previous_file: Option<&[u8]>,
+        previous_file: SnapshotBackup,
         previous_index_entry: Option<IndexEntry>,
     ) -> Result<()> {
-        self.restore_snapshot_file(path, previous_file)?;
+        previous_file.restore(path)?;
         let mut index = self.repo.index()?;
         if let Some(entry) = previous_index_entry {
             index.add(&entry)?;
@@ -920,13 +962,7 @@ impl BackupRepository {
             .and_then(|name| std::str::from_utf8(name.as_ref()).ok().map(str::to_owned))
             .and_then(|name| name.strip_prefix("refs/heads/").map(str::to_owned));
         drop(connection);
-        let stale_refs = self
-            .repo
-            .references_glob("refs/remotes/wowtype-sync/*")?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for mut reference in stale_refs {
-            reference.delete()?;
-        }
+        let fetch_namespace = format!("refs/remotes/wowtype-sync/{}", Uuid::new_v4());
         let mut fetch = FetchOptions::new();
         fetch.remote_callbacks(self.remote_callbacks(
             remote_name,
@@ -935,20 +971,20 @@ impl BackupRepository {
             git_username.as_deref(),
         ));
         remote.fetch(
-            &["+refs/heads/*:refs/remotes/wowtype-sync/*"],
+            &[&format!("+refs/heads/*:{fetch_namespace}/*")],
             Some(&mut fetch),
             None,
         )?;
 
         let fetched_refs = self
             .repo
-            .references_glob("refs/remotes/wowtype-sync/*")?
+            .references_glob(&format!("{fetch_namespace}/*"))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let fetched_branches = fetched_refs
             .iter()
             .filter_map(|reference| reference.name())
             .filter_map(|name| {
-                name.strip_prefix("refs/remotes/wowtype-sync/")
+                name.strip_prefix(&format!("{fetch_namespace}/"))
                     .map(str::to_owned)
             })
             .collect::<Vec<_>>();
@@ -967,11 +1003,12 @@ impl BackupRepository {
             .operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let head_lock = HeadLock::acquire(&self.repo)?;
         let (head_target, local_head) = self.current_head()?;
         let local = self
             .latest_at(local_head)?
             .unwrap_or_else(SyncDocument::empty);
-        let remote_ref = format!("refs/remotes/wowtype-sync/{branch}");
+        let remote_ref = format!("{fetch_namespace}/{branch}");
         let remote_commit = if remote_has_branch {
             let reference = self.repo.find_reference(&remote_ref)?;
             let oid = reference
@@ -981,6 +1018,14 @@ impl BackupRepository {
         } else {
             None
         };
+        for reference in fetched_refs {
+            if let Some(name) = reference.name().map(str::to_owned) {
+                drop(reference);
+                if let Ok(mut reference) = self.repo.find_reference(&name) {
+                    let _ = reference.delete();
+                }
+            }
+        }
         let incoming = if let Some(commit) = remote_commit.as_ref() {
             let tree = commit.tree()?;
             let entry = tree.get_path(Path::new(SNAPSHOT_PATH)).map_err(|_| {
@@ -1013,6 +1058,7 @@ impl BackupRepository {
             remote_commit.as_ref().map(|commit| commit.id()),
         )?;
         drop(operation);
+        drop(head_lock);
 
         let mut push = PushOptions::new();
         push.remote_callbacks(self.remote_callbacks(
@@ -1041,6 +1087,7 @@ impl BackupRepository {
             .operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _head_lock = HeadLock::acquire(&self.repo)?;
         if !self.head_is(&head_target, local_head)? {
             return Err(SyncError::ConcurrentHeadChange);
         }
@@ -1792,6 +1839,41 @@ mod tests {
 
         assert!(backup.snapshot(SyncDocument::empty(), "must fail").is_err());
         assert_eq!(fs::read(snapshot_path).unwrap(), previous);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_rejects_symlink_without_replacing_it() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let snapshot_path = backup.root.join(SNAPSHOT_PATH);
+        let target_path = dir.0.join("outside.json");
+        fs::write(&target_path, b"outside data").unwrap();
+        symlink(&target_path, &snapshot_path).unwrap();
+
+        assert!(matches!(
+            backup.snapshot(SyncDocument::empty(), "must reject symlink"),
+            Err(SyncError::SnapshotPathNotRegular)
+        ));
+        assert!(fs::symlink_metadata(&snapshot_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target_path).unwrap(), b"outside data");
+    }
+
+    #[test]
+    fn snapshot_respects_external_head_lock() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let _external_git_lock = HeadLock::acquire(&backup.repo).unwrap();
+
+        assert!(matches!(
+            backup.snapshot(SyncDocument::empty(), "must wait for git"),
+            Err(SyncError::ConcurrentHeadChange)
+        ));
     }
 
     #[test]
