@@ -621,6 +621,9 @@ jobs:
           grep -qx 'Icon=wowtype' /usr/share/fcitx5/inputmethod/wowtype.conf
           # 插件清单要求编译时 fcitx5 的「主.次.0」（22.04 是 5.0.0），fcitx5 小版本落后一点的系统也能加载
           grep -qx "0=core:$(pkg-config --modversion Fcitx5Core | cut -d. -f1,2).0" /usr/share/fcitx5/addon/wowtype.conf
+      - name: 安装 Ubuntu 24.04 构建包（供新版原生对话框验收）
+        if: matrix.distro == 'ubuntu24.04' && matrix.arch == 'amd64'
+        run: apt-get install -y --no-install-recommends ./dist/pkg/wowtype_*.deb
       - name: 设置界面：旧版替身与新版原生对话框（无头；各一代表版本）
         if: (matrix.distro == 'ubuntu22.04' || matrix.distro == 'ubuntu24.04') && matrix.arch == 'amd64'
         run: timeout 300 dbus-run-session -- xvfb-run -a python3 scripts/test-settings-gui.py /usr/bin/wowtype-config
