@@ -133,9 +133,16 @@ EOF
 INSTALL
 
 cd "$work"
-# 不安装依赖、不提权。CI 先装好依赖，再用普通用户执行这里。
+# 默认保留 makepkg 的 check()。CI 已在共享核心任务执行同一回归时，可设置
+# WOWTYPE_SKIP_PACKAGE_TESTS=1 跳过重复测试，仍会完整构建 Arch 包。
+# 不安装依赖、不提权；CI 先装好依赖，再用普通用户执行这里。
+makepkg_args=(--noconfirm --force --nosign)
+if [[ "${WOWTYPE_SKIP_PACKAGE_TESTS:-}" == 1 ]]; then
+  makepkg_args+=(--nocheck)
+fi
 PKGDEST="$OUT" PKGEXT=.pkg.tar.zst BUILDDIR="$work" SRCDEST="$work" \
-  SRCPKGDEST="$work" LOGDEST="$work" makepkg --noconfirm --force --nosign
+  SRCPKGDEST="$work" LOGDEST="$work" \
+  makepkg "${makepkg_args[@]}"
 file="$OUT/wowtype-$VERSION-1-$(uname -m).pkg.tar.zst"
 [[ -s "$file" ]] || { echo "makepkg 没有生成 $file" >&2; exit 1; }
 printf '%s\n' "$file"

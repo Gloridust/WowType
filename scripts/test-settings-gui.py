@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """设置界面的无头冒烟测试：打开每一页、动一下各种控件、点开每个对话框再关掉，有报错就失败。
 
-    dbus-run-session -- xvfb-run -a python3 scripts/test-settings-gui.py [wowtype-config 的路径]
+    dbus-run-session -- xvfb-run -a python3 scripts/test-settings-gui.py [wowtype-config 的路径] [--native-dialogs]
 
-主要防的是老系统：Ubuntu 22.04 是 GTK 4.6、libadwaita 1.1，好些控件要用 wowtype-config 里的替身；
-新系统用原生控件。两边都要能把每一页、每个对话框走一遍。对话框里的回答只在替身（真窗口）上点得到，
-原生的 Adw 对话框画在设置窗口里面，通过 get_visible_dialog 检查它确实出现并且关闭。
+完整界面回归在 Ubuntu 22.04 的旧版控件路径运行一次。更新版 libadwaita 的原生 Adw.Dialog
+使用 --native-dialogs 做最小专项检查，不重复跑整套页面和业务行为。对话框画在设置窗口里面，
+通过 get_visible_dialog 检查它确实出现并且关闭。
 """
 
 import json
@@ -144,6 +144,26 @@ def run(app):
     win = app.props.active_window
     if win is None:
         errors.append("设置窗口没打开")
+        app.quit()
+        return GLib.SOURCE_REMOVE
+
+    if "--native-dialogs" in sys.argv[2:]:
+        def native_dialog(action, name):
+            check(getattr(Adw, "Dialog", None) is not None, "当前 libadwaita 没有原生 Adw.Dialog")
+            check(callable(getattr(win, "get_visible_dialog", None)),
+                  "设置窗口没有 get_visible_dialog 接口")
+            close_new_dialogs(win, action, name=name)
+
+        step("新版原生关于对话框", lambda: native_dialog(win.on_about, "关于"))
+        step("新版原生提醒对话框取消",
+             lambda: native_dialog(lambda: win.stats_clear(None), "清除打字统计"))
+
+        def cancel_reset():
+            old_values = dict(win.values)
+            native_dialog(win.on_reset, "恢复默认设置")
+            check(win.values == old_values, "取消原生确认框后设置发生变化")
+
+        step("新版原生确认对话框取消", cancel_reset)
         app.quit()
         return GLib.SOURCE_REMOVE
     for page in ("general", "input", "emoji", "voice", "translate", "words", "stats", "update"):

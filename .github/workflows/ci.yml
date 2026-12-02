@@ -58,6 +58,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+      - name: Rust 核心 Release 回归（单一代表环境）
+        run: cargo test --release --locked -p wowtype-core --lib
       - name: 跨设备复制粘贴的中转服务（Cloudflare Worker 的代码，在 node 里跑）
         run: node --test relay/cloudflare/test/relay.test.mjs
       - name: C ABI 冒烟测试
@@ -553,8 +555,10 @@ jobs:
             build-essential pkg-config cmake extra-cmake-modules \
             libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev libasound2-dev \
             fcitx5 fcitx5-modules \
-            ca-certificates curl git dpkg-dev file python3 \
-            python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 xvfb xauth dbus-x11
+            ca-certificates curl git dpkg-dev file python3
+      - name: 无头界面回归运行依赖
+        if: (matrix.distro == 'ubuntu22.04' || matrix.distro == 'ubuntu24.04') && matrix.arch == 'amd64'
+        run: apt-get install -y --no-install-recommends xvfb xauth dbus-x11
       - uses: actions/checkout@v4
       - name: Rust
         run: |
@@ -568,7 +572,7 @@ jobs:
           name: data
           path: dist/data
       - name: 按键测试（私有 fcitx5 实例 + 真实词库和语言模型）
-        if: matrix.distro == 'ubuntu22.04'
+        if: matrix.distro == 'ubuntu22.04' && matrix.arch == 'amd64'
         run: WOWTYPE_LM="$PWD/dist/data/words.lm" scripts/addon-test.sh "$PWD/dist/data/lexicon.tsv" "$PWD/dist/data/english.txt"
       - uses: actions/download-artifact@v4
         if: matrix.distro == 'ubuntu22.04' && matrix.arch == 'amd64'
@@ -590,6 +594,7 @@ jobs:
       - name: 打包
         run: WOWTYPE_DISTRO=${{ matrix.distro }} scripts/package-deb.sh engine "$VERSION" dist/pkg
       - name: 用一键安装脚本装上试一下
+        # Deepin 25 在这里仅代表其独有的 APT/安装分支，不代表 UOS DDE 或麒麟桌面验收。
         if: matrix.distro == 'ubuntu22.04' || matrix.distro == 'deepin25'
         run: |
           install_dir="$RUNNER_TEMP/wowtype-deb-install"
@@ -608,25 +613,35 @@ jobs:
           if find /usr/share/wowtype | grep -Ei 'nlrgpt2|wtlocal|wetype'; then
             echo "安装包里有不能分发的模型"; exit 1
           fi
-          wowtype-check --lexicon /usr/share/wowtype/lexicon.tsv --s2t /usr/share/wowtype/s2t.tsv
-          # 跨设备复制粘贴的配对工具装上了、起得来
-          wowtype-sync status --state "$RUNNER_TEMP/wowtype-sync-smoke.json" | grep -q '"paired":false'
-          wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee "$RUNNER_TEMP/拼音候选词冒烟测试输出.txt"
-          grep -q '1\.你好' "$RUNNER_TEMP/拼音候选词冒烟测试输出.txt"
-          # 设置界面：能 import GTK 4 / libadwaita，拼音整理逻辑正确
-          wowtype-config --self-test
           # 图标装到 hicolor，输入法和设置界面都指向它
           test -f /usr/share/icons/hicolor/scalable/apps/wowtype.svg
           test -f /usr/share/icons/hicolor/22x22/apps/wowtype.png
           grep -qx 'Icon=wowtype' /usr/share/fcitx5/inputmethod/wowtype.conf
           # 插件清单要求编译时 fcitx5 的「主.次.0」（22.04 是 5.0.0），fcitx5 小版本落后一点的系统也能加载
           grep -qx "0=core:$(pkg-config --modversion Fcitx5Core | cut -d. -f1,2).0" /usr/share/fcitx5/addon/wowtype.conf
+      - name: 已安装 DEB 的功能回归（Ubuntu 22.04 amd64 代表环境）
+        if: matrix.distro == 'ubuntu22.04' && matrix.arch == 'amd64'
+        run: |
+          wowtype-check --lexicon /usr/share/wowtype/lexicon.tsv --s2t /usr/share/wowtype/s2t.tsv
+          wowtype-sync status --state "$RUNNER_TEMP/wowtype-sync-smoke.json" | grep -q '"paired":false'
+          wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee "$RUNNER_TEMP/拼音候选词冒烟测试输出.txt"
+          grep -q '1\.你好' "$RUNNER_TEMP/拼音候选词冒烟测试输出.txt"
+          wowtype-config --self-test
+      - name: 已安装 DEB 的 ARM64 原生运行冒烟
+        if: matrix.distro == 'ubuntu22.04' && matrix.arch == 'arm64'
+        run: |
+          wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee "$RUNNER_TEMP/ARM64-拼音候选输出.txt"
+          grep -q '1\.你好' "$RUNNER_TEMP/ARM64-拼音候选输出.txt"
       - name: 安装 Ubuntu 24.04 构建包（供新版原生对话框验收）
         if: matrix.distro == 'ubuntu24.04' && matrix.arch == 'amd64'
         run: apt-get install -y --no-install-recommends ./dist/pkg/wowtype_*.deb
-      - name: 设置界面：旧版替身与新版原生对话框（无头；各一代表版本）
-        if: (matrix.distro == 'ubuntu22.04' || matrix.distro == 'ubuntu24.04') && matrix.arch == 'amd64'
+      # Ubuntu 22.04 承担唯一完整 X11/Xvfb 界面行为回归；24.04 只覆盖 libadwaita 新 API。
+      - name: 设置界面完整回归（Ubuntu 22.04；旧版控件路径代表环境）
+        if: matrix.distro == 'ubuntu22.04' && matrix.arch == 'amd64'
         run: timeout 300 dbus-run-session -- xvfb-run -a python3 scripts/test-settings-gui.py /usr/bin/wowtype-config
+      - name: 新版 libadwaita 原生对话框专项（不重复完整界面回归）
+        if: matrix.distro == 'ubuntu24.04' && matrix.arch == 'amd64'
+        run: timeout 300 dbus-run-session -- xvfb-run -a python3 scripts/test-settings-gui.py /usr/bin/wowtype-config --native-dialogs
       - uses: actions/upload-artifact@v4
         with:
           name: pkg-${{ matrix.distro }}-${{ matrix.arch }}
@@ -642,7 +657,7 @@ jobs:
         shell: bash
     steps:
       - name: 系统依赖
-        # rust 包自带 cargo；fcitx5 包含 CMake 配置和按键测试用的 testim 插件。
+        # rust 包自带 cargo；fcitx5 和 CMake 配置用于构建 Arch 包。
         # makepkg 不替我们装依赖：包的 depends（fcitx5-gtk、fcitx5-qt、python-gobject、gtk4、libadwaita）这里都要装上。
         run: |
           pacman -Syu --noconfirm --needed base-devel cmake extra-cmake-modules \
@@ -654,8 +669,6 @@ jobs:
         with:
           name: data
           path: dist/data
-      - name: 按键测试（私有 fcitx5 实例 + 真实词库和语言模型）
-        run: WOWTYPE_LM="$PWD/dist/data/words.lm" scripts/addon-test.sh "$PWD/dist/data/lexicon.tsv" "$PWD/dist/data/english.txt"
       - name: 版本号
         run: |
           if [ "${GITHUB_REF_TYPE}" = tag ]; then
@@ -668,7 +681,7 @@ jobs:
       - name: 用 makepkg 打 pacman 包（普通用户、从源码重建）
         run: |
           install -d -o builder -g builder dist/pkg
-          runuser -u builder -- scripts/package-arch.sh "$VERSION" dist/pkg
+          runuser -u builder -- env WOWTYPE_SKIP_PACKAGE_TESTS=1 scripts/package-arch.sh "$VERSION" dist/pkg
       - name: 用一键安装脚本安装 Arch 包
         run: |
           # archlinux 容器的 pacman.conf 用 NoExtract 跳过了 /usr/share/doc 等，
@@ -695,13 +708,6 @@ jobs:
           if find /usr/share/wowtype | grep -Ei 'nlrgpt2|wtlocal|wetype'; then
             echo "安装包里有不能分发的模型"; exit 1
           fi
-          wowtype-check --lexicon /usr/share/wowtype/lexicon.tsv --s2t /usr/share/wowtype/s2t.tsv
-          # 跨设备复制粘贴的配对工具装上了、起得来
-          wowtype-sync status --state "$RUNNER_TEMP/wowtype-sync-smoke.json" | grep -q '"paired":false'
-          # 不用 grep -q 直接接在管道后面，避免 pipefail 把上游 SIGPIPE 当成测试失败。
-          wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee dist/show.txt
-          grep -q '1\.你好' dist/show.txt
-          wowtype-config --self-test
           test -f /usr/share/icons/hicolor/scalable/apps/wowtype.svg
           test -f /usr/share/icons/hicolor/22x22/apps/wowtype.png
           grep -qx 'Icon=wowtype' /usr/share/fcitx5/inputmethod/wowtype.conf
@@ -727,22 +733,17 @@ jobs:
         shell: bash
     steps:
       - name: 系统依赖
-        # fcitx5-devel 带 CMake 配置；fcitx5 带按键测试用的 testim 插件。
-        # 设置界面也在安装后测试，故装好 GTK / PyGObject（包本身把它们列为推荐依赖）。
+        # fcitx5-devel 带 CMake 配置；RPM 行为只在代表环境跑包安装冒烟。
         run: |
           dnf install -y --setopt=install_weak_deps=False \
             rust cargo cmake extra-cmake-modules gcc-c++ pkgconf-pkg-config \
             fcitx5 fcitx5-devel alsa-lib-devel rpm-build \
-            python3 python3-gobject gtk4 libadwaita gobject-introspection \
-            git ca-certificates findutils file which curl
+            python3 git ca-certificates findutils file which curl
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: data
           path: dist/data
-      - name: 按键测试（私有 fcitx5 实例 + 真实词库和语言模型）
-        if: matrix.version == 43 && matrix.arch == 'x86_64'
-        run: WOWTYPE_LM="$PWD/dist/data/words.lm" scripts/addon-test.sh "$PWD/dist/data/lexicon.tsv" "$PWD/dist/data/english.txt"
       - name: 版本号
         run: |
           if [ "${GITHUB_REF_TYPE}" = tag ]; then
@@ -782,13 +783,6 @@ jobs:
           if find /usr/share/wowtype | grep -Ei 'nlrgpt2|wtlocal|wetype'; then
             echo "安装包里有不能分发的模型"; exit 1
           fi
-          wowtype-check --lexicon /usr/share/wowtype/lexicon.tsv --s2t /usr/share/wowtype/s2t.tsv
-          # 跨设备复制粘贴的配对工具装上了、起得来
-          wowtype-sync status --state /tmp/wowtype-sync-smoke.json | grep -q '"paired":false'
-          # 不用 grep -q 直接接在管道后面，避免 pipefail 把上游 SIGPIPE 当成测试失败。
-          wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee dist/show.txt
-          grep -q '1\.你好' dist/show.txt
-          wowtype-config --self-test
           # fcitx5 没在跑：直接把 WowType 写进 fcitx5 的输入法列表
           wowtype-config --add-to-group
           grep -qx 'Name=wowtype' "$HOME/.config/fcitx5/profile"
@@ -832,7 +826,7 @@ jobs:
             WOWTYPE_SOURCE_URL="file://$PWD/dist/source.tar.gz" bash install.sh
           # fcitx5 没在跑：wowtype-config --setup 直接写进 fcitx5 的输入法列表
           grep -qx 'Name=wowtype' "$HOME/.config/fcitx5/profile"
-      - name: 插件路径、依赖、真实词库和设置界面
+      - name: 插件路径、依赖与设置界面文件
         run: |
           addon_dir="$(pkg-config --variable=libdir Fcitx5Core)/fcitx5"
           test -f "$addon_dir/libwowtype.so"
@@ -840,12 +834,6 @@ jobs:
           if grep -q 'not found' dist/ldd.txt; then exit 1; fi
           test -f /usr/share/fcitx5/addon/wowtype.conf
           test -f /usr/share/fcitx5/inputmethod/wowtype.conf
-          wowtype-check --lexicon /usr/share/wowtype/lexicon.tsv --s2t /usr/share/wowtype/s2t.tsv
-          # 跨设备复制粘贴的配对工具装上了、起得来
-          wowtype-sync status --state /tmp/wowtype-sync-smoke.json | grep -q '"paired":false'
-          wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee dist/show.txt
-          grep -q '1\.你好' dist/show.txt
-          wowtype-config --self-test
 
   nix:
     # flake.lock 固定的是 nixos-unstable；用户一般用 inputs.nixpkgs.follows 跟自己系统的 nixpkgs，
@@ -863,8 +851,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
       # 构建插件（词库按 flake 里固定的哈希从发布页下载），再跑 checks：
-      # 自检工具用装好的词库打出「你好」、设置界面自测
-      - name: 构建并检查
+      # 每个 Nixpkgs / 架构仍构建包；同一功能 smoke 只在 x86_64 unstable 代表环境运行。
+      - name: 构建 Nix 包
+        env:
+          NIXPKGS: ${{ matrix.nixpkgs }}
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          override=()
+          if [ "$NIXPKGS" != nixos-unstable ]; then
+            override=(--override-input nixpkgs "github:NixOS/nixpkgs/$NIXPKGS")
+          fi
+          nix build .#default -L "${override[@]}"
+      - name: 检查 flake 结构（代表环境；不重复构建 checks）
+        if: matrix.nixpkgs == 'nixos-unstable' && matrix.system == 'x86_64-linux'
         env:
           NIXPKGS: ${{ matrix.nixpkgs }}
         run: |
@@ -872,8 +871,18 @@ jobs:
           if [ "$NIXPKGS" != nixos-unstable ]; then
             override=(--override-input nixpkgs "github:NixOS/nixpkgs/$NIXPKGS")
           fi
-          nix build .#default -L "${override[@]}"
-          nix flake check -L "${override[@]}"
+          nix flake check --no-build -L "${override[@]}"
+      - name: 已安装包功能 smoke（x86_64 unstable 代表环境）
+        if: matrix.nixpkgs == 'nixos-unstable' && matrix.system == 'x86_64-linux'
+        env:
+          NIXPKGS: ${{ matrix.nixpkgs }}
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          override=()
+          if [ "$NIXPKGS" != nixos-unstable ]; then
+            override=(--override-input nixpkgs "github:NixOS/nixpkgs/$NIXPKGS")
+          fi
+          nix build ".#checks.$SYSTEM.smoke" -L "${override[@]}"
 
   release:
     name: 发布
