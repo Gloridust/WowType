@@ -149,20 +149,31 @@ try {
             $tag = $null
             $base = $null
             foreach ($candidateTag in $tagCandidates) {
-                $candidateBase = "https://github.com/$repo/releases/download/$candidateTag"
-                try {
-                    Invoke-WebRequest -UseBasicParsing -Uri "$candidateBase/SHA256SUMS" -OutFile $sums -TimeoutSec 60 -ErrorAction Stop
-                    $tag = $candidateTag
-                    $base = $candidateBase
-                    break
-                } catch {
-                    $statusCode = 0
-                    if ($_.Exception.Response -and $_.Exception.Response.StatusCode) { $statusCode = [int]$_.Exception.Response.StatusCode }
-                    if (-not $latest -and $statusCode -eq 404) { continue }
-                    throw
+                if (-not $latest) {
+                    $encodedTag = [Uri]::EscapeDataString($candidateTag)
+                    $releaseRequest = [Net.HttpWebRequest]::Create("https://api.github.com/repos/$repo/releases/tags/$encodedTag")
+                    $releaseRequest.Timeout = 60000
+                    $releaseRequest.UserAgent = 'WowType-installer'
+                    try {
+                        $releaseResponse = $releaseRequest.GetResponse()
+                        $releaseResponse.Close()
+                    } catch [Net.WebException] {
+                        $statusCode = 0
+                        if ($_.Exception.Response) {
+                            $statusCode = [int]$_.Exception.Response.StatusCode
+                            $_.Exception.Response.Close()
+                        }
+                        if ($statusCode -eq 404) { continue }
+                        throw
+                    }
                 }
+                $candidateBase = "https://github.com/$repo/releases/download/$candidateTag"
+                $tag = $candidateTag
+                $base = $candidateBase
+                break
             }
             if (-not $base) { throw "No published release tag matched '$version'." }
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $sums -TimeoutSec 60 -ErrorAction Stop
             $number = $tag -replace '^[vV]', ''
             $package = "WowType-$number-windows-x64-setup.exe"
             $setup = Join-Path $temp $package

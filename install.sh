@@ -435,12 +435,12 @@ from_tty() {
   fi
 }
 
-# 包管理器必须能读取完整事务确认；curl | bash 时，显式从控制终端接收输入。
+# 包管理器必须能读取完整事务确认；没有控制终端时拒绝卸载，避免误用管道输入。
 from_control_tty() {
   if { : < /dev/tty; } 2>/dev/null; then
     "$@" < /dev/tty
   else
-    "$@"
+    die "卸载需要交互式控制终端；请在终端中重新运行卸载命令"
   fi
 }
 
@@ -504,7 +504,13 @@ install_packages() {
       "${SUDO[@]}" cmake --install "$src/build"
       [[ -s "$src/build/install_manifest.txt" ]] || die "安装成功但 CMake 未生成卸载清单，无法安全登记源码安装文件"
       "${SUDO[@]}" install -d -m 0755 /var/lib/wowtype
-      "${SUDO[@]}" install -m 0644 "$src/build/install_manifest.txt" "/var/lib/wowtype/install_manifest.txt.$$"
+      local manifest_tmp="$tmp/install_manifest.txt"
+      cat "$src/build/install_manifest.txt" > "$manifest_tmp"
+      if "${SUDO[@]}" test -f /var/lib/wowtype/install_manifest.txt; then
+        "${SUDO[@]}" cat /var/lib/wowtype/install_manifest.txt >> "$manifest_tmp"
+      fi
+      sort -u "$manifest_tmp" -o "$manifest_tmp"
+      "${SUDO[@]}" install -m 0644 "$manifest_tmp" "/var/lib/wowtype/install_manifest.txt.$$"
       "${SUDO[@]}" mv -f "/var/lib/wowtype/install_manifest.txt.$$" /var/lib/wowtype/install_manifest.txt
       say "已保存源码卸载清单：/var/lib/wowtype/install_manifest.txt"
       ;;

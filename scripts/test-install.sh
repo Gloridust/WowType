@@ -14,10 +14,23 @@ name=${0##*/}
 case "$name" in
   sudo)
     case "${1:-}" in
+      test)
+        [[ "${2:-}" == -f && "${3:-}" == /var/lib/wowtype/install_manifest.txt && -n "${FIXTURE_OLD_MANIFEST:-}" ]]
+        exit
+        ;;
+      cat)
+        if [[ "${2:-}" == /var/lib/wowtype/install_manifest.txt && -n "${FIXTURE_OLD_MANIFEST:-}" ]]; then
+          cat "$FIXTURE_OLD_MANIFEST"
+          exit
+        fi
+        ;;
       install|mv|rm|rmdir)
         printf '%s' "$1" >> "$FIXTURE_LOG"
         printf ' %q' "${@:2}" >> "$FIXTURE_LOG"
         printf '\n' >> "$FIXTURE_LOG"
+        if [[ "$1" == install && "${*: -1}" == /var/lib/wowtype/install_manifest.txt.* && -n "${FIXTURE_CAPTURE_MANIFEST:-}" ]]; then
+          cp -- "${@: -2:1}" "$FIXTURE_CAPTURE_MANIFEST"
+        fi
         exit 0
         ;;
     esac
@@ -58,6 +71,7 @@ case "$name" in
     esac
     ;;
   pgrep) exit 1 ;;
+  shasum) [[ "${1:-}" == -a && "${2:-}" == 256 ]] && shift 2; sha256sum "$@" ;;
   dpkg-query)
     [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]] || exit 1
     printf 'installed\n'
@@ -107,7 +121,7 @@ case "$name" in
 esac
 MOCK
 chmod +x "$work/bin/mock"
-for name in sudo curl apt-get pacman dnf zypper cargo cmake pgrep im-config wowtype-config installer gnome-extensions apt-cache gsettings dpkg-query rpm; do
+for name in sudo curl apt-get pacman dnf zypper cargo cmake pgrep shasum im-config wowtype-config installer gnome-extensions apt-cache gsettings dpkg-query rpm; do
   ln -s mock "$work/bin/$name"
 done
 
@@ -136,6 +150,7 @@ run() {
     WOWTYPE_BASE_URL="$test_base" WOWTYPE_SOURCE_URL="$test_source" WOWTYPE_YES=1 \
     WOWTYPE_GITHUB_MIRROR="$test_mirror" FIXTURE_MIRROR=https://mirror.test/ \
     FIXTURE_ASSETS="$work/assets" FIXTURE_SOURCE="$work/source.tar.gz" \
+    FIXTURE_OLD_MANIFEST="${FIXTURE_OLD_MANIFEST:-}" FIXTURE_CAPTURE_MANIFEST="${FIXTURE_CAPTURE_MANIFEST:-}" \
     WOWTYPE_NO_IM_CONFIG="$test_no_switch" WOWTYPE_NO_RESTART="$test_no_switch" XDG_CURRENT_DESKTOP="$test_desktop" \
     HOME="$work/home" \
     bash "$root/install.sh" "$@"
@@ -154,7 +169,7 @@ reset() {
   test_mirror=
   unset FIXTURE_SETUP_EXIT FIXTURE_EXTENSIONS FIXTURE_ENABLED FIXTURE_KIMPANEL FIXTURE_ENABLE_EXIT FIXTURE_GSETTINGS
   unset FIXTURE_DIRECT_DOWN FIXTURE_MIRROR_FOLLOWS
-  unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE
+  unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE FIXTURE_OLD_MANIFEST FIXTURE_CAPTURE_MANIFEST
   rm -f "$work/removed"
   printf '%s\n' "$1" > "$work/os-release"
 }
@@ -367,32 +382,27 @@ assert_log 'wowtype-0.3.8-1.fc43.x86_64.rpm'
 assert_log 'fcitx5-gtk3 fcitx5-gtk4 fcitx5-qt5 fcitx5-qt6'
 pass 'DNF installs exact Fedora RPM and GTK/Qt frontends'
 
-# --uninstall removes only the app package; no dependencies or user data are removed.
+# --uninstall requires a control TTY; piped input must never confirm a package removal.
 reset $'ID=ubuntu\nVERSION_ID=24.04'
-run --uninstall > "$work/output" 2>&1 || fail "APT uninstall: $(cat "$work/output")"
-assert_log 'apt-get -o APT::Get::Assume-Yes=false remove wowtype'
-pass 'APT uninstall leaves the full transaction confirmation to apt'
+if printf 'y\n' | run --uninstall > "$work/output" 2>&1; then fail 'APT uninstall accepted piped confirmation without a control TTY'; fi
+grep -Fq '需要交互式控制终端' "$work/output" || fail "APT uninstall did not explain the TTY requirement: $(cat "$work/output")"
+[[ ! -s "$work/commands" ]] || fail 'APT uninstall invoked the package manager without a TTY'
+pass 'APT uninstall rejects piped confirmation without a control TTY'
 
 reset $'ID=fedora\nVERSION_ID=45'
-run --uninstall > "$work/output" 2>&1 || fail "DNF uninstall: $(cat "$work/output")"
-assert_log 'dnf --setopt=assumeyes=False remove --noautoremove wowtype'
-pass 'DNF uninstall displays the full transaction for confirmation'
+if run --uninstall > "$work/output" 2>&1; then fail 'DNF uninstall proceeded without a control TTY'; fi
+[[ ! -s "$work/commands" ]] || fail 'DNF uninstall invoked the package manager without a TTY'
+pass 'DNF uninstall rejects non-interactive package removal'
 
 reset 'ID=arch'
-run --uninstall > "$work/output" 2>&1 || fail "Pacman uninstall: $(cat "$work/output")"
-assert_log 'pacman -R wowtype'
-pass 'Pacman uninstall leaves package confirmation to pacman'
-
-reset 'ID=arch'
-export FIXTURE_REFUSE_REMOVE=1
-if run --uninstall > "$work/output" 2>&1; then fail 'Pacman refusal reported a successful uninstall'; fi
-grep -Fq '仍显示为已安装' "$work/output" || fail "拒绝卸载后缺少准确状态：$(cat "$work/output")"
-pass 'Pacman refusal is not reported as a successful uninstall'
+if run --uninstall > "$work/output" 2>&1; then fail 'Pacman uninstall proceeded without a control TTY'; fi
+[[ ! -s "$work/commands" ]] || fail 'Pacman uninstall invoked the package manager without a TTY'
+pass 'Pacman uninstall rejects non-interactive package removal'
 
 reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
-run --uninstall > "$work/output" 2>&1 || fail "Zypper uninstall: $(cat "$work/output")"
-assert_log 'zypper remove wowtype'
-pass 'Zypper uninstall displays the full transaction for confirmation'
+if run --uninstall > "$work/output" 2>&1; then fail 'Zypper uninstall proceeded without a control TTY'; fi
+[[ ! -s "$work/commands" ]] || fail 'Zypper uninstall invoked the package manager without a TTY'
+pass 'Zypper uninstall rejects non-interactive package removal'
 
 reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
 export FIXTURE_INSTALLED=0
@@ -583,6 +593,8 @@ reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
 test_base=
 test_source=
 test_mirror=https://mirror.test/
+printf '/usr/share/wowtype/old-file\n/usr/share/wowtype/shared-file\n' > "$work/old-manifest"
+export FIXTURE_OLD_MANIFEST="$work/old-manifest" FIXTURE_CAPTURE_MANIFEST="$work/captured-manifest"
 opensuse_assets
 run > "$work/output" 2>&1 || fail "openSUSE mirror: $(cat "$work/output")"
 grep -Fxq 'curl https://mirror.test/https://github.com/Gloridust/WowType/archive/refs/tags/v0.3.8.tar.gz' "$work/fetches" ||
@@ -594,7 +606,10 @@ assert_log 'install -d -m 0755 /var/lib/wowtype'
 grep -Eq '^install -m 0644 .*/install_manifest[.]txt /var/lib/wowtype/install_manifest[.]txt[.][0-9]+$' "$work/commands" ||
   fail "openSUSE source install did not persist its uninstall manifest: $(cat "$work/commands")"
 assert_log 'mv -f /var/lib/wowtype/install_manifest.txt.'
-pass 'openSUSE source and lexicon tarballs go through the mirror'
+grep -Fxq '/usr/share/wowtype/old-file' "$work/captured-manifest" || fail 'source upgrade dropped an old uninstall manifest entry'
+grep -Fxq '/usr/share/wowtype/shared-file' "$work/captured-manifest" || fail 'source upgrade dropped a shared uninstall manifest entry'
+[[ $(grep -Fxc '/usr/share/wowtype/shared-file' "$work/captured-manifest") == 1 ]] || fail 'source upgrade did not deduplicate its uninstall manifest'
+pass 'openSUSE source upgrade preserves and deduplicates old uninstall manifest entries'
 
 reset 'ID=unused'
 test_system=Darwin
