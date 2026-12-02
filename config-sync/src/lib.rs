@@ -596,10 +596,8 @@ impl BackupRepository {
         document.format_version = FORMAT_VERSION;
         document.validate()?;
         let bytes = serde_json::to_vec_pretty(&document)?;
-        fs::write(self.root.join(SNAPSHOT_PATH), bytes)?;
-        let mut index = self.repo.index()?;
-        index.add_path(Path::new(SNAPSHOT_PATH))?;
-        index.write()?;
+        fs::write(self.root.join(SNAPSHOT_PATH), &bytes)?;
+        let blob_id = self.repo.blob(&bytes)?;
         let signature = signature()?;
         let parent = self
             .repo
@@ -609,11 +607,8 @@ impl BackupRepository {
             .and_then(|id| self.repo.find_commit(id).ok());
         let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
         let parent_tree = parent.as_ref().map(|commit| commit.tree()).transpose()?;
-        let snapshot_entry = index
-            .get_path(Path::new(SNAPSHOT_PATH), 0)
-            .ok_or_else(|| git2::Error::from_str("snapshot missing from index"))?;
         let mut tree_builder = self.repo.treebuilder(parent_tree.as_ref())?;
-        tree_builder.insert(SNAPSHOT_PATH, snapshot_entry.id, snapshot_entry.mode)?;
+        tree_builder.insert(SNAPSHOT_PATH, blob_id, 0o100644)?;
         let tree_id = tree_builder.write()?;
         let tree = self.repo.find_tree(tree_id)?;
         Ok(self.repo.commit(
@@ -1264,6 +1259,12 @@ mod tests {
             .unwrap()
             .get_path(Path::new("private-token.txt"), 0)
             .is_some());
+        assert!(backup
+            .repo
+            .index()
+            .unwrap()
+            .get_path(Path::new(SNAPSHOT_PATH), 0)
+            .is_none());
 
         backup
             .add_remote("origin", remote.path().to_str().unwrap(), true)
