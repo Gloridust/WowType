@@ -50,6 +50,7 @@ let wordWriteQueue: Promise<void> = Promise.resolve();
 let wordImportsInFlight = 0;
 let wordOperationVersion = 0;
 let saveMessage = "";
+let customWordRetryPending = false;
 const saveFailures = new Map<string, { value: string; reason: string }>();
 let closeGuardBusy = false;
 let allowWindowClose = false;
@@ -346,12 +347,19 @@ function renderStatus() {
     retry.type = "button";
     retry.textContent = t("action.retry");
     retry.title = saveFailures.values().next().value?.reason ?? "";
+    retry.disabled = saveFailures.keys().next().value === "CustomWords" && customWordRetryPending;
     retry.addEventListener("click", () => {
       const first = saveFailures.entries().next().value as [string, { value: string; reason: string }] | undefined;
       if (!first) return;
       const [key, { value }] = first;
       if (key === "CustomWords") {
-        void persistCustomWords();
+        if (customWordRetryPending) return;
+        customWordRetryPending = true;
+        renderStatus();
+        void persistCustomWords().finally(() => {
+          customWordRetryPending = false;
+          renderStatus();
+        });
         return;
       }
       applySettingValue(key, value);
