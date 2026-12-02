@@ -269,6 +269,26 @@ class ThemeTests(unittest.TestCase):
         self.assertIn("已保留当前 Fcitx 主题", self.win.messages[-1])
         self.assertFalse(os.path.exists(env["THEME_BACKUP"]))
 
+    def test_recorded_conflict_returned_to_original_is_reported_as_restored(self):
+        self.win.change(True)
+        self.win.fcitx.config["Theme"] = self.original["Theme"]
+        def change_before_final_read(count):
+            if count == 6:
+                self.win.fcitx.config["Theme"] = "wowtype"
+        self.win.fcitx.before_get = change_before_final_read
+        self.win.change(False)
+        self.win.confirmed()
+        self.assertEqual(env["read_theme_backup"]()["conflicts"], {"Theme": "wowtype"})
+
+        self.win.fcitx.config["Theme"] = self.original["Theme"]
+        self.win.fcitx.before_get = None
+        self.win.change(False)
+        self.win.confirmed()
+
+        self.assertEqual(self.win.fcitx.config, self.original)
+        self.assertIn("已恢复原 Fcitx 主题", self.win.messages[-1])
+        self.assertFalse(os.path.exists(env["THEME_BACKUP"]))
+
     def test_pending_write_excludes_another_window(self):
         class DeferredFcitx(FakeFcitx):
             def set_config(self, uri, values, done):
