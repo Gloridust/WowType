@@ -9,6 +9,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepositoryChoice {
     pub name: String,
@@ -363,7 +365,7 @@ impl ApiProvider {
         }
         let mut request = client.get(format!("{}/user", self.api_base));
         if let Some(deadline) = deadline {
-            request = request.timeout(Self::remaining(deadline)?);
+            request = request.timeout(Self::remaining(deadline)?.min(PROVIDER_REQUEST_TIMEOUT));
         }
         let account = self.send_json(request, token)?;
         account
@@ -488,7 +490,9 @@ impl ApiProvider {
                 return Err(SyncError::Provider("provider pagination loop".into()));
             }
             let value = self.send_json(
-                client.get(url.clone()).timeout(Self::remaining(deadline)?),
+                client
+                    .get(url.clone())
+                    .timeout(Self::remaining(deadline)?.min(PROVIDER_REQUEST_TIMEOUT)),
                 &token,
             )?;
             let values = if self.kind == ProviderKind::Bitbucket {
@@ -783,7 +787,7 @@ mod tests {
                 };
                 let mut buffer = [0; 8192];
                 let _ = stream.read(&mut buffer);
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(700));
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                 served += 1;
             }
@@ -797,9 +801,9 @@ mod tests {
         };
         let started = Instant::now();
         assert!(provider
-            .list_repositories_with_timeout("test", None, Duration::from_millis(170))
+            .list_repositories_with_timeout("test", None, Duration::from_millis(1200))
             .is_err());
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(3));
         assert_eq!(server.join().unwrap(), 2);
     }
 
