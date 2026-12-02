@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
@@ -52,6 +52,10 @@ pub enum SyncError {
     NetworkSyncDisabled,
     #[error("the local Git branch changed during synchronization; the remote was updated but the local snapshot was left untouched")]
     ConcurrentHeadChange,
+    #[error("the remote and local backup reference were updated, but the active branch changed before the working snapshot could be checked out")]
+    LocalRefAdvancedNotCheckedOut,
+    #[error("snapshot publication failed and local state could not be fully rolled back: {0}")]
+    SnapshotRollback(String),
     #[error("remote repository must be confirmed private before it can be used")]
     PrivateRemoteNotConfirmed,
     #[error("selected directory already contains a repository not managed by WowType")]
@@ -157,6 +161,19 @@ impl SyncDocument {
     pub fn validate(&self) -> Result<()> {
         if !matches!(self.format_version, LEGACY_FORMAT_VERSION | FORMAT_VERSION) {
             return Err(SyncError::UnsupportedFormat(self.format_version));
+        }
+        if self
+            .settings
+            .values()
+            .any(|entry| entry.changed_at_ms == u64::MAX)
+            || self
+                .words
+                .values()
+                .any(|entry| entry.changed_at_ms == u64::MAX)
+        {
+            return Err(SyncError::UnrelatedHistory(
+                "sync revision exhausted".into(),
+            ));
         }
         Ok(())
     }
@@ -291,14 +308,20 @@ impl SyncDocument {
 }
 
 fn next_local_revision(previous: Option<u64>, requested: u64) -> Result<u64> {
-    match previous {
-        Some(previous) => Ok(requested.max(
+    let revision = match previous {
+        Some(previous) => requested.max(
             previous
                 .checked_add(1)
                 .ok_or_else(|| SyncError::UnrelatedHistory("sync revision exhausted".into()))?,
-        )),
-        None => Ok(requested),
+        ),
+        None => requested,
+    };
+    if revision == u64::MAX {
+        return Err(SyncError::UnrelatedHistory(
+            "sync revision exhausted".into(),
+        ));
     }
+    Ok(revision)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -508,6 +531,23 @@ pub fn default_git_authenticator() -> Arc<dyn GitAuthenticator> {
     Arc::new(NativeGitAuthenticator)
 }
 
+static REPOSITORY_OPERATION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+    OnceLock::new();
+
+fn repository_operation_lock(root: &Path) -> Arc<Mutex<()>> {
+    let locks = REPOSITORY_OPERATION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(root).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(root.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
 /// A small embedded-libgit2 repository for local backups and remote sync.
 /// Call network methods only after the user has enabled network sync.
 pub struct BackupRepository {
@@ -516,6 +556,7 @@ pub struct BackupRepository {
     device_id: String,
     credential_provider: Arc<dyn CredentialProvider>,
     git_authenticator: Arc<dyn GitAuthenticator>,
+    operation_lock: Arc<Mutex<()>>,
 }
 
 impl BackupRepository {
@@ -534,6 +575,8 @@ impl BackupRepository {
     ) -> Result<Self> {
         let root = path.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
+        let root = fs::canonicalize(root)?;
+        let operation_lock = repository_operation_lock(&root);
         let is_new = !root.join(".git").exists();
         if is_new && fs::read_dir(&root)?.next().is_some() {
             return Err(SyncError::RepositoryNotDedicated);
@@ -566,6 +609,7 @@ impl BackupRepository {
             device_id,
             credential_provider,
             git_authenticator,
+            operation_lock,
         })
     }
 
@@ -645,16 +689,50 @@ impl BackupRepository {
     }
 
     pub fn snapshot(&self, mut document: SyncDocument, message: &str) -> Result<git2::Oid> {
+        let _operation = self
+            .operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         document.format_version = FORMAT_VERSION;
         document.validate()?;
         let bytes = serde_json::to_vec_pretty(&document)?;
         let snapshot_path = self.root.join(SNAPSHOT_PATH);
+        let previous_file = match fs::read(&snapshot_path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let (head_target, local_head) = self.current_head()?;
+        let previous_index_entry = self
+            .repo
+            .index()?
+            .get_path(Path::new(SNAPSHOT_PATH), 0)
+            .map(|entry| copy_index_entry(&entry));
+        let oid = self.snapshot_with_parent(document, message, local_head, None)?;
+        let commit = self.repo.find_commit(oid)?;
+        let blob_id = commit.tree()?.get_path(Path::new(SNAPSHOT_PATH))?.id();
+
         let mut staged_snapshot = tempfile::NamedTempFile::new_in(&self.root)?;
         staged_snapshot.write_all(&bytes)?;
         staged_snapshot.as_file().sync_all()?;
-        let blob_id = self.repo.blob(&bytes)?;
-        let mut index = self.repo.index()?;
-        index.add(&IndexEntry {
+        staged_snapshot
+            .persist(&snapshot_path)
+            .map_err(|error| error.error)?;
+
+        let mut index = match self.repo.index() {
+            Ok(index) => index,
+            Err(error) => {
+                if let Err(rollback_error) =
+                    self.restore_snapshot_file(&snapshot_path, previous_file.as_deref())
+                {
+                    return Err(SyncError::SnapshotRollback(format!(
+                        "index open error: {error}; working file rollback error: {rollback_error}"
+                    )));
+                }
+                return Err(error.into());
+            }
+        };
+        let entry = IndexEntry {
             ctime: IndexTime::new(0, 0),
             mtime: IndexTime::new(0, 0),
             dev: 0,
@@ -667,32 +745,64 @@ impl BackupRepository {
             flags: 0,
             flags_extended: 0,
             path: SNAPSHOT_PATH.as_bytes().to_vec(),
-        })?;
+        };
+        if let Err(error) = index.add(&entry).and_then(|()| index.write()) {
+            if let Err(rollback_error) =
+                self.restore_snapshot_file(&snapshot_path, previous_file.as_deref())
+            {
+                return Err(SyncError::SnapshotRollback(format!(
+                    "index write error: {error}; working file rollback error: {rollback_error}"
+                )));
+            }
+            return Err(error.into());
+        }
+        if let Err(error) = self.advance_head_if_unchanged(&head_target, local_head, oid) {
+            if let Err(rollback_error) = self.rollback_snapshot(
+                &snapshot_path,
+                previous_file.as_deref(),
+                previous_index_entry,
+            ) {
+                return Err(SyncError::SnapshotRollback(format!(
+                    "publication error: {error}; rollback error: {rollback_error}"
+                )));
+            }
+            return Err(error);
+        }
+        Ok(oid)
+    }
+
+    fn restore_snapshot_file(&self, path: &Path, previous: Option<&[u8]>) -> Result<()> {
+        match previous {
+            Some(bytes) => {
+                let mut staged = tempfile::NamedTempFile::new_in(&self.root)?;
+                staged.write_all(bytes)?;
+                staged.as_file().sync_all()?;
+                staged.persist(path).map_err(|error| error.error)?;
+            }
+            None => match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            },
+        }
+        Ok(())
+    }
+
+    fn rollback_snapshot(
+        &self,
+        path: &Path,
+        previous_file: Option<&[u8]>,
+        previous_index_entry: Option<IndexEntry>,
+    ) -> Result<()> {
+        self.restore_snapshot_file(path, previous_file)?;
+        let mut index = self.repo.index()?;
+        if let Some(entry) = previous_index_entry {
+            index.add(&entry)?;
+        } else if index.get_path(Path::new(SNAPSHOT_PATH), 0).is_some() {
+            index.remove_path(Path::new(SNAPSHOT_PATH))?;
+        }
         index.write()?;
-        staged_snapshot
-            .persist(&snapshot_path)
-            .map_err(|error| error.error)?;
-        let signature = signature()?;
-        let parent = self
-            .repo
-            .head()
-            .ok()
-            .and_then(|head| head.target())
-            .and_then(|id| self.repo.find_commit(id).ok());
-        let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
-        let parent_tree = parent.as_ref().map(|commit| commit.tree()).transpose()?;
-        let mut tree_builder = self.repo.treebuilder(parent_tree.as_ref())?;
-        tree_builder.insert(SNAPSHOT_PATH, blob_id, 0o100644)?;
-        let tree_id = tree_builder.write()?;
-        let tree = self.repo.find_tree(tree_id)?;
-        Ok(self.repo.commit(
-            Some("HEAD"),
-            &signature,
-            &signature,
-            message,
-            &tree,
-            &parents,
-        )?)
+        Ok(())
     }
 
     pub fn latest(&self) -> Result<Option<SyncDocument>> {
@@ -853,6 +963,10 @@ impl BackupRepository {
         };
         let remote_has_branch = fetched_branches.contains(&branch);
 
+        let operation = self
+            .operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (head_target, local_head) = self.current_head()?;
         let local = self
             .latest_at(local_head)?
@@ -882,7 +996,13 @@ impl BackupRepository {
         }
         if let Some(commit) = remote_commit.as_ref() {
             if merged == local && local_head == Some(commit.id()) {
+                if !self.head_is(&head_target, local_head)? {
+                    return Err(SyncError::ConcurrentHeadChange);
+                }
                 self.checkout_snapshot(commit.id())?;
+                if !self.head_is(&head_target, local_head)? {
+                    return Err(SyncError::ConcurrentHeadChange);
+                }
                 return Ok(Some(commit.id()));
             }
         }
@@ -892,6 +1012,7 @@ impl BackupRepository {
             local_head,
             remote_commit.as_ref().map(|commit| commit.id()),
         )?;
+        drop(operation);
 
         let mut push = PushOptions::new();
         push.remote_callbacks(self.remote_callbacks(
@@ -916,14 +1037,21 @@ impl BackupRepository {
         // harmless; do not report sync failure before publishing the accepted
         // snapshot locally just because ref cleanup failed.
         let _ = cleanup_result;
+        let _operation = self
+            .operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !self.head_is(&head_target, local_head)? {
             return Err(SyncError::ConcurrentHeadChange);
         }
         self.advance_head_if_unchanged(&head_target, local_head, oid)?;
         if !self.head_is(&head_target, Some(oid))? {
-            return Err(SyncError::ConcurrentHeadChange);
+            return Err(SyncError::LocalRefAdvancedNotCheckedOut);
         }
         self.checkout_snapshot(oid)?;
+        if !self.head_is(&head_target, Some(oid))? {
+            return Err(SyncError::LocalRefAdvancedNotCheckedOut);
+        }
         Ok(Some(oid))
     }
 
@@ -935,7 +1063,7 @@ impl BackupRepository {
     fn current_head(&self) -> Result<(String, Option<git2::Oid>)> {
         let head = self.repo.find_reference("HEAD")?;
         let target = head.symbolic_target().unwrap_or("HEAD").to_owned();
-        let oid = match head.resolve() {
+        let oid = match self.repo.head() {
             Ok(reference) => reference.target(),
             Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
             Err(error) => return Err(error.into()),
@@ -1086,6 +1214,23 @@ fn signature() -> Result<Signature<'static>> {
     Ok(Signature::now("WowType", "backup@wowtype.invalid")?)
 }
 
+fn copy_index_entry(entry: &IndexEntry) -> IndexEntry {
+    IndexEntry {
+        ctime: entry.ctime,
+        mtime: entry.mtime,
+        dev: entry.dev,
+        ino: entry.ino,
+        mode: entry.mode,
+        uid: entry.uid,
+        gid: entry.gid,
+        file_size: entry.file_size,
+        id: entry.id,
+        flags: entry.flags,
+        flags_extended: entry.flags_extended,
+        path: entry.path.clone(),
+    }
+}
+
 fn validate_remote_url(url: &str) -> Result<()> {
     if let Some((scheme, rest)) = url.split_once("://") {
         let authority = rest.split('/').next().unwrap_or_default();
@@ -1144,7 +1289,7 @@ pub fn now_ms() -> Result<u64> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::Mutex as TestMutex;
 
     #[test]
     fn configured_https_username_does_not_override_ssh_username() {
@@ -1159,7 +1304,7 @@ mod tests {
     }
 
     #[derive(Debug, Default)]
-    struct MemoryCredentials(Mutex<BTreeMap<String, String>>);
+    struct MemoryCredentials(TestMutex<BTreeMap<String, String>>);
     impl CredentialProvider for MemoryCredentials {
         fn get(&self, entry: &str) -> Result<String> {
             self.0
@@ -1437,6 +1582,84 @@ mod tests {
     }
 
     #[test]
+    fn remote_snapshot_can_initialize_a_local_unborn_branch() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        let document = SyncDocument::empty();
+        let bytes = serde_json::to_vec_pretty(&document).unwrap();
+        let blob = remote.blob(&bytes).unwrap();
+        let mut builder = remote.treebuilder(None).unwrap();
+        builder.insert(SNAPSHOT_PATH, blob, 0o100644).unwrap();
+        let tree = remote.find_tree(builder.write().unwrap()).unwrap();
+        let signature = signature().unwrap();
+        let remote_head = remote
+            .commit(
+                Some("refs/heads/main"),
+                &signature,
+                &signature,
+                "remote snapshot",
+                &tree,
+                &[],
+            )
+            .unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+
+        let (target, local_head) = backup.current_head().unwrap();
+        assert_eq!(target, "refs/heads/main");
+        assert_eq!(local_head, None);
+        let synchronized = backup.synchronize("origin", true).unwrap().unwrap();
+        assert_eq!(backup.latest().unwrap(), Some(document));
+        assert_eq!(
+            remote
+                .find_branch("main", git2::BranchType::Local)
+                .unwrap()
+                .get()
+                .target(),
+            Some(synchronized)
+        );
+        assert_eq!(
+            backup
+                .repo
+                .find_commit(synchronized)
+                .unwrap()
+                .parent_id(0)
+                .unwrap(),
+            remote_head
+        );
+    }
+
+    #[test]
+    fn sync_revisions_reject_values_that_cannot_be_incremented() {
+        let mut document = SyncDocument::empty();
+        document.settings.insert(
+            "theme".into(),
+            VersionedSetting {
+                value: serde_json::json!("dark"),
+                changed_at_ms: u64::MAX,
+                device_id: "remote".into(),
+                deleted: false,
+            },
+        );
+        assert!(matches!(
+            document.validate(),
+            Err(SyncError::UnrelatedHistory(_))
+        ));
+        assert!(matches!(
+            SyncDocument::empty().reconcile_local(
+                BTreeMap::from([("theme".into(), serde_json::json!("dark"))]),
+                &[],
+                "local",
+                u64::MAX,
+            ),
+            Err(SyncError::UnrelatedHistory(_))
+        ));
+    }
+
+    #[test]
     fn synchronized_unchanged_head_does_not_create_another_commit() {
         let dir = TestDir::new();
         let backup = BackupRepository::open(dir.0.join("local")).unwrap();
@@ -1569,6 +1792,30 @@ mod tests {
 
         assert!(backup.snapshot(SyncDocument::empty(), "must fail").is_err());
         assert_eq!(fs::read(snapshot_path).unwrap(), previous);
+    }
+
+    #[test]
+    fn failed_head_update_rolls_back_snapshot_file_and_index_entry() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let snapshot_path = backup.root.join(SNAPSHOT_PATH);
+        let previous = b"previous working snapshot";
+        fs::write(&snapshot_path, previous).unwrap();
+        let reference_lock = backup.repo.path().join("refs/heads/main.lock");
+        fs::create_dir_all(reference_lock.parent().unwrap()).unwrap();
+        fs::write(&reference_lock, "locked").unwrap();
+
+        assert!(backup
+            .snapshot(SyncDocument::empty(), "must roll back")
+            .is_err());
+        assert!(backup.repo.head().is_err());
+        assert_eq!(fs::read(snapshot_path).unwrap(), previous);
+        assert!(backup
+            .repo
+            .index()
+            .unwrap()
+            .get_path(Path::new(SNAPSHOT_PATH), 0)
+            .is_none());
     }
 
     #[test]

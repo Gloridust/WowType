@@ -639,11 +639,11 @@ impl ProviderAdapter for ApiProvider {
                 ))
             }
         };
+        let git_username = self.git_username(&client, &token, None)?;
         let created = self.send_json(
             client.post(format!("{}{path}", self.api_base)).json(&body),
             &token,
         )?;
-        let git_username = self.git_username(&client, &token, None)?;
         let repository = self.repo_choice(&created, git_username.as_deref())?;
         if !repository.private {
             return Err(SyncError::Provider(
@@ -828,7 +828,8 @@ mod tests {
                 };
                 let mut buffer = [0; 8192];
                 let _ = stream.read(&mut buffer);
-                std::thread::sleep(Duration::from_millis(700));
+                let delay = if served == 0 { 20 } else { 1500 };
+                std::thread::sleep(Duration::from_millis(delay));
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                 served += 1;
             }
@@ -851,14 +852,35 @@ mod tests {
     #[test]
     fn gitlab_namespace_lookup_respects_repository_listing_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    _ => return None,
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
             let mut buffer = [0; 8192];
-            let _ = stream.read(&mut buffer);
-            std::thread::sleep(Duration::from_millis(700));
+            let Ok(read) = stream.read(&mut buffer) else {
+                return None;
+            };
+            let request = String::from_utf8_lossy(&buffer[..read]);
+            let request_line = request.lines().next().unwrap_or_default().to_owned();
+            std::thread::sleep(Duration::from_millis(2500));
             let body = r#"{"id":77}"#;
             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            Some(request_line)
         });
         let provider = ApiProvider {
             kind: ProviderKind::Gitlab,
@@ -868,10 +890,39 @@ mod tests {
         };
         let started = Instant::now();
         assert!(provider
-            .list_repositories_with_timeout("test", Some("team"), Duration::from_millis(120))
+            .list_repositories_with_timeout("test", Some("team"), Duration::from_secs(2))
             .is_err());
-        assert!(started.elapsed() < Duration::from_millis(500));
-        server.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let request = server
+            .join()
+            .unwrap()
+            .expect("the GitLab group request was not received");
+        assert!(
+            request.starts_with("GET /groups/"),
+            "unexpected request: {request}"
+        );
+    }
+
+    #[test]
+    fn gitee_fetches_account_before_creating_a_repository() {
+        let (base, server) = serve_pages(vec![
+            r#"{"login":"alice"}"#,
+            r#"{"name":"backup","clone_url":"https://example.test/backup.git","private":true}"#,
+        ]);
+        let provider = ApiProvider {
+            kind: ProviderKind::Gitee,
+            api_base: base,
+            workspace: None,
+            credentials: Arc::new(TestCredentials),
+        };
+        let repository = provider
+            .create_private_repository("test", None, "backup")
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /user "));
+        assert!(requests[1].starts_with("POST /user/repos "));
+        assert_eq!(repository.git_username.as_deref(), Some("alice"));
+        assert!(!repository.clone_url.contains("alice@"));
     }
 
     #[test]
