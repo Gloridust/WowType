@@ -12,6 +12,25 @@ use tauri::Manager;
 
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkPolicyStatus {
+    network_allowed: bool,
+    message: Option<&'static str>,
+}
+
+fn check_network_setting(
+    key: &str,
+    value: &str,
+    policy: wowtype_platform_policy::NetworkPolicy,
+) -> Result<(), String> {
+    let network_setting = matches!(key, "Translate" | "TranslateFormal" | "TranslateOneShot" | "CheckUpdate" | "BetaUpdates");
+    if network_setting && value == "True" && !policy.allows_network() {
+        return Err(wowtype_platform_policy::OFFLINE_MODE_MESSAGE.into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CandidateSettings {
@@ -478,6 +497,17 @@ mod tests {
     }
 
     #[test]
+    fn offline_policy_rejects_enabling_network_settings_but_preserves_disabling() {
+        let policy = wowtype_platform_policy::NetworkPolicy::OfflineRequired;
+        for key in ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"] {
+            assert!(check_network_setting(key, "True", policy).is_err(), "{key}");
+            assert!(check_network_setting(key, "False", policy).is_ok(), "{key}");
+        }
+        assert!(check_network_setting("TypingStats", "True", policy).is_ok());
+        assert!(check_network_setting("Voice", "True", policy).is_ok());
+    }
+
+    #[test]
     fn check_update_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         env::set_var("WOWTYPE_DATA_DIR", dir.path());
@@ -657,6 +687,11 @@ fn default_settings() -> CandidateSettings {
 
 #[tauri::command]
 fn save_setting(key: String, value: String) -> Result<(), String> {
+    check_network_setting(
+        &key,
+        &value,
+        wowtype_platform_policy::NetworkPolicy::current(),
+    )?;
     let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
     let mut allowed = BTreeMap::new();
     allowed.insert("CandidateLayout", BTreeSet::from(["Horizontal", "Vertical"]));
@@ -800,7 +835,18 @@ fn platform_name() -> &'static str {
 }
 
 #[tauri::command]
+fn network_policy() -> NetworkPolicyStatus {
+    let policy = wowtype_platform_policy::NetworkPolicy::current();
+    NetworkPolicyStatus {
+        network_allowed: policy.allows_network(),
+        message: (!policy.allows_network())
+            .then_some(wowtype_platform_policy::OFFLINE_MODE_MESSAGE),
+    }
+}
+
+#[tauri::command]
 fn open_legacy_update() -> Result<(), String> {
+    wowtype_platform_policy::ensure_network_allowed().map_err(|error| error.to_string())?;
     #[cfg(target_os = "linux")]
     {
         std::process::Command::new("/usr/bin/wowtype-config")
@@ -834,7 +880,8 @@ fn main() {
             load_stats,
             clear_stats,
             open_legacy_update,
-            platform_name
+            platform_name,
+            network_policy
         ])
         .run(tauri::generate_context!())
         .expect("failed to start WowType Settings");

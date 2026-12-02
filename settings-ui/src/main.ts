@@ -33,6 +33,7 @@ let manualLanguage = savedLanguage === "zh" ? "zh-Hans" : savedLanguage === "sys
 let locale = manualLanguage === "system" ? systemLocale() : manualLanguage;
 let text = messagesFor(locale);
 let settings: Settings;
+let networkAllowed = false;
 let pending = new Set<string>();
 let currentPage: SettingsPage = "candidates";
 let customWords: CustomWord[] = [];
@@ -504,6 +505,7 @@ function appearancePage() {
 
 function updatePage() {
   return `<section class="card"><h2>${icon("update")}<span>${t("group.updates")}</span></h2>
+    ${networkAllowed ? "" : `<p class="row-help offline-policy" role="status">${t("network.offlineNotice")}</p>`}
     ${switchRow("CheckUpdate", "switch.checkUpdate", settings.checkUpdate, "help.checkUpdate")}
     ${switchRow("BetaUpdates", "switch.betaUpdates", settings.betaUpdates, "help.betaUpdates")}
     ${settings.platform === "linux" ? `<div class="setting-row"><span class="row-copy"><span class="row-title">${t("update.manage")}</span><span class="row-help">${t("update.legacyHelp")}</span></span><span class="word-actions"><button type="button" id="open-legacy-update">${icon("open_in_new")}${t("update.open")}</button></span></div><p id="update-error" role="alert" hidden></p>` : ""}
@@ -555,6 +557,7 @@ function translatePage() {
   const names = new Intl.DisplayNames([locale], { type: "language" });
   const languages: Array<[string, string]> = ["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "vi", "th", "id", "ar"].map((code) => [code, names.of(code) ?? code]);
   return `<section class="card"><h2>${icon("translate")}<span>${t("page.translate.title")}</span></h2>
+    ${networkAllowed ? "" : `<p class="row-help offline-policy" role="status">${t("network.offlineNotice")}</p>`}
     ${switchRow("Translate", "switch.translate", settings.translate)}
     ${selectRow("TranslateTarget", "field.translateTarget", "", languages, settings.translateTarget)}
     ${switchRow("TranslateFormal", "switch.translateFormal", settings.translateFormal)}
@@ -665,6 +668,7 @@ function render() {
   document.documentElement.dataset.accent = settings.settingsAccent.toLowerCase();
   root.classList.toggle("mac-shell", isMac);
   bind();
+  applyNetworkPolicyLocks();
   const content = root.querySelector<HTMLElement>(".content");
   if (content) content.scrollTop = oldScrollTop;
   if (oldActiveId) {
@@ -674,6 +678,19 @@ function render() {
   }
   void refreshMaximizeButton();
   renderStatus();
+}
+
+function applyNetworkPolicyLocks() {
+  const lockedSettings = ["Translate", "TranslateTarget", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"];
+  for (const key of lockedSettings) {
+    const row = root.querySelector<HTMLElement>(`[data-setting="${key}"]`);
+    if (!row) continue;
+    row.setAttribute("aria-disabled", String(!networkAllowed));
+    row.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>("input, select, button")
+      .forEach((control) => { control.disabled = !networkAllowed; });
+  }
+  const legacyUpdate = root.querySelector<HTMLButtonElement>("#open-legacy-update");
+  if (legacyUpdate) legacyUpdate.disabled = !networkAllowed;
 }
 
 function save(key: string, value: string, previousValue?: string) {
@@ -1020,11 +1037,13 @@ async function saveCustomWordsNow() {
 
 async function start() {
   try {
-    const [settingsResult, wordsResult, statsResult] = await Promise.allSettled([
+    const [settingsResult, wordsResult, statsResult, policyResult] = await Promise.allSettled([
       invoke<Settings>("load_settings"),
       invoke<CustomWord[]>("load_custom_words"),
       invoke<StatsReport>("load_stats"),
+      invoke<{ networkAllowed: boolean }>("network_policy"),
     ]);
+    networkAllowed = policyResult.status === "fulfilled" && policyResult.value.networkAllowed;
     if (settingsResult.status === "fulfilled") settings = settingsResult.value;
     else settings = await invoke<Settings>("default_settings");
     if (wordsResult.status === "fulfilled") customWords = wordsResult.value;

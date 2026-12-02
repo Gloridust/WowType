@@ -146,6 +146,7 @@
   "nav.voice": "Voice",
   "page.translate.title": "Translation",
   "page.translate.description": "Choose the target language and translation behavior.",
+  "network.offlineNotice": "This operating system requires WowType to stay offline. Online translation and update checks are unavailable; your saved settings are preserved.",
   "switch.translate": "Enable translation",
   "field.translateTarget": "Translate to",
   "switch.translateFormal": "Formal tone",

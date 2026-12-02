@@ -146,6 +146,7 @@
   "nav.voice": "语音",
   "page.translate.title": "翻译",
   "page.translate.description": "设置互译语言和使用方式。",
+  "network.offlineNotice": "此操作系统要求 WowType 保持离线，在线翻译和更新检查不可用；已保存的设置会保留。",
   "switch.translate": "启用互译",
   "field.translateTarget": "翻译成",
   "switch.translateFormal": "正式语气",
