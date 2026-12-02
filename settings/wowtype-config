@@ -2593,7 +2593,9 @@ def apply_saved_gnome_theme(backup):
         if desired:
             values.append(GNOME_THEME_EXT)
         if not shell.set_strv(name, values):
-            raise OSError("GNOME extension write failed")
+            del gnome["writes"][key]
+            write_theme_backup(backup)
+            return "Fcitx 主题已启用，但 GNOME 扩展设置被拒绝；备份已保留"
         gnome["writes"][key] = "applied"
         write_theme_backup(backup)
     if KIMPANEL_EXT not in shell.get_strv("enabled-extensions"):
@@ -7313,7 +7315,7 @@ class SettingsWindow(Adw.ApplicationWindow):
                 return
             original = backup["classicui"]
             conflict = current != THEME_VALUES and current != original
-            if backup["classicui_write"] == "restoring":
+            if backup["classicui_write"] == "restoring" and current != original:
                 finish("Fcitx 恢复结果未知，请手动检查主题；备份已保留")
                 return
             def restored(ok):
@@ -7407,7 +7409,22 @@ class SettingsWindow(Adw.ApplicationWindow):
                     if changed:
                         backup["classicui_write"] = "restoring"
                         write_theme_backup(backup)
-                        self.fcitx.set_config(CLASSICUI_URI, changed, guarded(restored))
+                        def got_rechecked(config):
+                            nonlocal conflict
+                            confirmed_latest = theme_snapshot(config)
+                            if confirmed_latest is None:
+                                restored(False)
+                                return
+                            conflict = any(confirmed_latest[key] not in (THEME_VALUES[key], original[key])
+                                           for key in THEME_VALUES)
+                            safe_to_restore = {key: original[key] for key in changed
+                                               if confirmed_latest[key] == THEME_VALUES[key]
+                                               and confirmed_latest[key] != original[key]}
+                            if safe_to_restore:
+                                self.fcitx.set_config(CLASSICUI_URI, safe_to_restore, guarded(restored))
+                            else:
+                                restored(True)
+                        self.fcitx.get_config(CLASSICUI_URI, guarded(got_rechecked))
                     else:
                         restored(True)
                 self.fcitx.get_config(CLASSICUI_URI, guarded(got_latest))

@@ -29,8 +29,13 @@ class FakeFcitx:
         self.config = config.copy()
         self.calls = []
         self.ok = True
+        self.get_count = 0
+        self.before_get = None
 
     def get_config(self, uri, done):
+        self.get_count += 1
+        if self.before_get is not None:
+            self.before_get(self.get_count)
         done(self.config)
 
     def set_config(self, uri, values, done):
@@ -192,6 +197,40 @@ class ThemeTests(unittest.TestCase):
         self.assertEqual(shell.lists["disabled-extensions"], ["wowtype-ext"])
         self.assertEqual(shell.lists["enabled-extensions"], [])
         self.assertFalse(os.path.exists(env["THEME_BACKUP"]))
+
+    def test_rejected_gnome_enable_clears_pending_write(self):
+        class RejectEnable(Shell):
+            def set_strv(self, key, values):
+                return False
+        shell = RejectEnable()
+        with patch.dict(env, gnome_shell_settings=lambda: shell):
+            self.win.change(True)
+        self.assertEqual(env["read_theme_backup"]()["gnome"]["writes"], {})
+        self.assertIn("被拒绝", self.win.messages[-1])
+
+    def test_fcitx_external_change_after_backup_is_preserved(self):
+        self.win.change(True)
+        def change_between_persist_and_write(read_count):
+            if read_count == 5:
+                self.win.fcitx.config["Theme"] = "newer"
+        self.win.fcitx.before_get = change_between_persist_and_write
+        self.win.change(False)
+        self.assertEqual(self.win.fcitx.config["Theme"], "newer")
+        self.assertEqual(self.win.fcitx.config["DarkTheme"], self.original["DarkTheme"])
+        self.assertEqual(self.win.fcitx.config["UseDarkTheme"], self.original["UseDarkTheme"])
+        self.assertFalse(os.path.exists(env["THEME_BACKUP"]))
+
+    def test_restore_retry_finishes_when_fcitx_already_has_original(self):
+        self.win.change(True)
+        backup = env["read_theme_backup"]()
+        backup["classicui_write"] = "restoring"
+        env["write_theme_backup"](backup)
+        self.win.fcitx.config = self.original.copy()
+        calls = len(self.win.fcitx.calls)
+        self.win.change(False)
+        self.assertEqual(len(self.win.fcitx.calls), calls)
+        self.assertFalse(os.path.exists(env["THEME_BACKUP"]))
+        self.assertIn("已恢复原 Fcitx 主题", self.win.messages[-1])
 
     def test_pending_write_excludes_another_window(self):
         class DeferredFcitx(FakeFcitx):
