@@ -452,9 +452,9 @@ asset wowtype-data-rime-ice_0.3.3_all.deb
 test_offline_dir="$work/assets"
 run > "$work/output" 2>&1 || fail "UOS offline install: $(cat "$work/output")"
 assert_log 'wowtype-data-rime-ice_0.3.3_all.deb'
-assert_log 'apt-get --no-download install -y'
+assert_log 'apt-get --no-download --no-install-recommends install -y'
 assert_log 'wowtype_0.3.8_uos25_amd64.deb'
-assert_log 'unshare --net -- env DEBIAN_FRONTEND=noninteractive apt-get --no-download install -y'
+assert_log 'unshare --net -- env DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends install -y'
 if grep -Eq '^(curl|wget) |apt-get update|https?://' "$work/commands" "$work/fetches"; then fail '国产系统离线安装触发了网络操作'; fi
 pass 'UOS V25 installs a checksummed local DEB without refreshing or downloading dependencies'
 reset $'ID=uos\nVERSION_ID="25"'
@@ -581,7 +581,7 @@ reset $'ID=deepin\nVERSION_ID=25\nVERSION_CODENAME=crimson'
 asset wowtype_0.3.8_deepin25_amd64.deb
 test_offline_dir="$work/assets"
 run > "$work/output" 2>&1 || fail "apt install deepin: $(cat "$work/output")"
-assert_log 'apt-get --no-download install -y'
+assert_log 'apt-get --no-download --no-install-recommends install -y'
 assert_log 'wowtype_0.3.8_deepin25_amd64.deb'
 assert_log 'wowtype-config --setup --yes --no-im-config --no-restart'
 [[ ! -s "$work/fetches" ]] || fail 'deepin offline install attempted a download'

@@ -587,7 +587,7 @@ install_packages() {
     command -v unshare >/dev/null || die "国产系统离线安装需要 unshare 提供网络隔离；请先准备该系统组件后重试"
     case "$manager" in
       apt-get)
-        from_tty "${SUDO[@]}" unshare --net -- env DEBIAN_FRONTEND=noninteractive apt-get --no-download install -y "${paths[@]}" ;;
+        from_tty "${SUDO[@]}" unshare --net -- env DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends install -y "${paths[@]}" ;;
       dnf)
         "${SUDO[@]}" unshare --net -- dnf --disablerepo='*' install -y "${paths[@]}" ;;
       pacman)
