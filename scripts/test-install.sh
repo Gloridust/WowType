@@ -4,6 +4,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 real_dpkg_deb=$(command -v dpkg-deb || true)
+real_dpkg=$(command -v dpkg || true)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/assets"
 
@@ -113,6 +114,7 @@ case "$name" in
   dpkg)
     printf 'dpkg %s\n' "$*" >> "$FIXTURE_LOG"
     if [[ "${1:-}" == --compare-versions ]]; then
+      [[ -z "${FIXTURE_REAL_DPKG:-}" ]] || exec "$FIXTURE_REAL_DPKG" "$@"
       [[ "$#" == 4 && "${3:-}" == lt ]] || { echo "unexpected version comparison: $*" >&2; exit 2; }
       [[ "$(printf '%s\n' "$2" "$4" | sort -V | head -n 1)" == "$2" && "$2" != "$4" ]]
       exit
@@ -236,6 +238,10 @@ case "$name" in
       printf '%s' "$name" >> "$FIXTURE_LOG"
       printf ' %q' "$@" >> "$FIXTURE_LOG"
       printf '\n' >> "$FIXTURE_LOG"
+      if [[ -n "${FIXTURE_APT_DEB_ARGS_LOG:-}" ]]; then
+        for arg in "$@"; do case "$arg" in *.deb) printf '%s\0' "$arg" >> "$FIXTURE_APT_DEB_ARGS_LOG" ;; esac; done
+        printf '\0' >> "$FIXTURE_APT_DEB_ARGS_LOG"
+      fi
       for arg in "$@"; do
         case "${arg##*/}" in
           wowtype-data-rime-ice_*.deb) printf 'Inst wowtype-data-rime-ice (local)\nConf wowtype-data-rime-ice (local)\n' ;;
@@ -271,9 +277,26 @@ test_desktop=
 test_base="file://$work/assets"
 test_source="file://$work/source.tar.gz"
 test_mirror=
+test_tmp=
+export FIXTURE_REAL_DPKG="$real_dpkg" FIXTURE_APT_DEB_ARGS_LOG="$work/apt-deb-args.log"
 count=0
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 pass() { count=$((count + 1)); printf 'ok %s - %s\n' "$count" "$*"; }
+assert_apt_deb_args() {
+  python3 - "$FIXTURE_APT_DEB_ARGS_LOG" "$@" <<'PY'
+import os
+import sys
+
+data = open(sys.argv[1], "rb").read()
+expected = set(sys.argv[2:])
+for record in data.split(b"\0\0"):
+    paths = [arg.decode() for arg in record.split(b"\0") if arg]
+    if len(paths) == len(expected) and all(path.startswith("/") for path in paths):
+        if {os.path.basename(path) for path in paths} == expected:
+            raise SystemExit(0)
+raise SystemExit(f"APT did not receive the expected local DEBs as separate absolute arguments: {data!r}")
+PY
+}
 if env PATH="$work/bin:$PATH" FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work" \
   "$work/bin/rm" -f -- /usr/local/bin/wowtype-test-guard > "$work/output" 2>&1; then
   fail 'test rm wrapper allowed deletion outside its fixture'
@@ -289,7 +312,7 @@ $bad"
 run() {
   local -a session=()
   if [[ "${test_session:-}" == 1 ]]; then session=(setsid --wait); fi
-  "${session[@]}" env -u SUDO_USER TMPDIR="$work" PATH="$work/bin:$PATH" \
+  "${session[@]}" env -u SUDO_USER TMPDIR="${test_tmp:-$work}" PATH="$work/bin:$PATH" \
     FIXTURE_LOG="$work/commands" FIXTURE_FETCH_LOG="$work/fetches" FIXTURE_STATE="$work" FIXTURE_SYSROOT="$work/sysroot" \
     WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_LSB_RELEASE="$work/lsb-release" WOWTYPE_ARCH="$test_arch" \
     WOWTYPE_VERSION="$test_version" WOWTYPE_REPO=Gloridust/WowType \
@@ -382,13 +405,14 @@ reset() {
   test_base="file://$work/assets"
   test_source="file://$work/source.tar.gz"
   test_mirror=
+  test_tmp=
   test_offline_dir=
   unset FIXTURE_SETUP_EXIT FIXTURE_EXTENSIONS FIXTURE_ENABLED FIXTURE_KIMPANEL FIXTURE_ENABLE_EXIT FIXTURE_GSETTINGS
   unset FIXTURE_DIRECT_DOWN FIXTURE_MIRROR_FOLLOWS
   unset FIXTURE_UNSHARE_FAIL FIXTURE_MISSING_DEPENDENCY FIXTURE_UNCONFIGURED_DEPENDENCY
   unset FIXTURE_SUDO_RUNCWD FIXTURE_SUDO_LOG
   unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE FIXTURE_OLD_MANIFEST FIXTURE_CAPTURE_MANIFEST
-  rm -f "$work/removed" "$work/transaction-ready" "$work/rpm-queries"
+  rm -f "$work/removed" "$work/transaction-ready" "$work/rpm-queries" "$work/apt-deb-args.log"
   : > "$work/lsb-release"
   printf '%s\n' "$1" > "$work/os-release"
 }
@@ -506,16 +530,29 @@ test_offline_dir="$work/assets"
 mkdir -p "$work/sudo-runcwd"
 export FIXTURE_SUDO_RUNCWD="$work/sudo-runcwd" FIXTURE_SUDO_LOG="$work/sudo.log"
 run > "$work/output" 2>&1 || fail "UOS offline install: $(cat "$work/output")"
-grep -Fq 'unshare --net -- env DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends --simulate install' "$work/sudo.log" || fail 'UOS 离线依赖预检没有通过 sudo 启动隔离事务'
+if ((EUID == 0)); then
+  grep -Fq 'unshare --net -- env DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends --simulate install' "$work/commands" || fail 'UOS 离线依赖预检没有启动隔离事务'
+else
+  grep -Fq 'unshare --net -- env DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends --simulate install' "$work/sudo.log" || fail 'UOS 离线依赖预检没有通过 sudo 启动隔离事务'
+fi
 unset FIXTURE_SUDO_RUNCWD FIXTURE_SUDO_LOG
 assert_log 'wowtype-data-rime-ice_0.3.3_all.deb'
 assert_log 'apt-get --no-download --no-install-recommends --simulate install'
 assert_log 'wowtype_0.3.8_uos25_amd64.deb'
 assert_log 'unshare --net -- dpkg --install'
-grep -Eq '^apt-get .*--no-download.*--simulate install.* /[^ ]+/wowtype_0\.3\.8_uos25_amd64\.deb /[^ ]+/wowtype-data-rime-ice_0\.3\.3_all\.deb$' "$work/commands" || fail "UOS 主包和词库包未以绝对路径预演离线依赖事务：$(cat "$work/commands")"
+assert_apt_deb_args wowtype_0.3.8_uos25_amd64.deb wowtype-data-rime-ice_0.3.3_all.deb || fail 'UOS APT 依赖预检未收到绝对路径的主包和词库包'
 grep -Eq '^dpkg --install /[^ ]+/wowtype_0\.3\.8_uos25_amd64\.deb /[^ ]+/wowtype-data-rime-ice_0\.3\.3_all\.deb$' "$work/commands" || fail 'UOS 未用 dpkg 安装已校验的本地包'
 if grep -Eq '^(curl|wget) |apt-get update|https?://' "$work/commands" "$work/fetches"; then fail '国产系统离线安装触发了网络操作'; fi
 pass 'UOS V25 preflights dependencies and installs checksummed local DEBs without network access'
+reset $'ID=uos\nVERSION_ID="25"'
+asset wowtype_0.3.8_uos25_amd64.deb
+asset wowtype-data-rime-ice_0.3.3_all.deb
+test_offline_dir="$work/assets"
+test_tmp="$work/temp directory with spaces"
+mkdir -p "$test_tmp"
+run > "$work/output" 2>&1 || fail "UOS offline install with spaces in TMPDIR: $(cat "$work/output")"
+assert_apt_deb_args wowtype_0.3.8_uos25_amd64.deb wowtype-data-rime-ice_0.3.3_all.deb || fail 'APT paths containing spaces were not preserved as separate arguments'
+pass 'UOS offline APT receives both local DEBs when the temporary directory contains spaces'
 reset $'ID=uos\nVERSION_ID="25"'
 asset wowtype_0.3.8_uos25_amd64.deb
 asset wowtype-data-rime-ice_0.3.3_all.deb
@@ -543,6 +580,7 @@ if [[ -n "$real_dpkg_deb" ]]; then
 Package: wowtype
 Version: 0.3.8
 Architecture: amd64
+Maintainer: WowType Test Fixture <fixture@example.invalid>
 Depends: libgtk-4-1
 Description: installer regression fixture
 CONTROL
@@ -694,7 +732,7 @@ test_offline_dir="$work/assets"
 run > "$work/output" 2>&1 || fail "apt install deepin: $(cat "$work/output")"
 assert_log 'apt-get --no-download --no-install-recommends --simulate install'
 assert_log 'wowtype_0.3.8_deepin25_amd64.deb'
-grep -Eq '^apt-get .*--no-download.*--simulate install.* /[^ ]+/wowtype_0\.3\.8_deepin25_amd64\.deb$' "$work/commands" || fail 'Deepin 离线安装未以绝对路径预演本地包依赖'
+assert_apt_deb_args wowtype_0.3.8_deepin25_amd64.deb || fail 'Deepin APT 依赖预检未收到绝对路径的本地包'
 grep -Eq '^dpkg --install /[^ ]+/wowtype_0\.3\.8_deepin25_amd64\.deb$' "$work/commands" || fail 'Deepin 未用 dpkg 安装已校验的本地包'
 assert_log 'wowtype-config --setup --yes --no-im-config --no-restart'
 [[ ! -s "$work/fetches" ]] || fail 'deepin offline install attempted a download'
