@@ -50,6 +50,7 @@ case "$name" in
         exit 0
         ;;
     esac
+    if [[ -n "${FIXTURE_SUDO_RUNCWD:-}" ]]; then cd -- "$FIXTURE_SUDO_RUNCWD"; fi
     exec "$@"
     ;;
   # GitHub 的地址从本地夹具取：FIXTURE_MIRROR 是测试里的代理前缀（去掉前缀再认地址），
@@ -341,6 +342,7 @@ reset() {
   unset FIXTURE_SETUP_EXIT FIXTURE_EXTENSIONS FIXTURE_ENABLED FIXTURE_KIMPANEL FIXTURE_ENABLE_EXIT FIXTURE_GSETTINGS
   unset FIXTURE_DIRECT_DOWN FIXTURE_MIRROR_FOLLOWS
   unset FIXTURE_UNSHARE_FAIL
+  unset FIXTURE_SUDO_RUNCWD FIXTURE_SUDO_LOG
   unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE FIXTURE_OLD_MANIFEST FIXTURE_CAPTURE_MANIFEST
   rm -f "$work/removed" "$work/transaction-ready" "$work/rpm-queries"
   : > "$work/lsb-release"
@@ -457,7 +459,11 @@ reset $'ID=uos\nVERSION_ID="25"'
 asset wowtype_0.3.8_uos25_amd64.deb
 asset wowtype-data-rime-ice_0.3.3_all.deb
 test_offline_dir="$work/assets"
+mkdir -p "$work/sudo-runcwd"
+export FIXTURE_SUDO_RUNCWD="$work/sudo-runcwd" FIXTURE_SUDO_LOG="$work/sudo.log"
 run > "$work/output" 2>&1 || fail "UOS offline install: $(cat "$work/output")"
+grep -Fq 'unshare --net -- sh -c' "$work/sudo.log" || fail 'UOS 离线安装没有通过 sudo 启动隔离事务'
+unset FIXTURE_SUDO_RUNCWD FIXTURE_SUDO_LOG
 assert_log 'wowtype-data-rime-ice_0.3.3_all.deb'
 assert_log 'apt --no-download --no-install-recommends install -y'
 assert_log 'wowtype_0.3.8_uos25_amd64.deb'
