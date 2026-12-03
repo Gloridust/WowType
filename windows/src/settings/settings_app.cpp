@@ -286,7 +286,7 @@ std::wstring valueName(const std::string &key, const std::string &value) {
         return widen(look::accent(value).name);
     }
     static const std::map<std::string, std::wstring> names = {
-        {"CandidateTheme/System", L"跟随系统"}, {"CandidateTheme/Auto", L"跟随当前应用"},
+        {"CandidateTheme/System", L"跟随系统（默认）"}, {"CandidateTheme/Auto", L"跟随当前应用"},
         {"CandidateTheme/Light", L"浅色"}, {"CandidateTheme/Dark", L"深色"},
         {"CandidateThemeFallback/Light", L"浅色"}, {"CandidateThemeFallback/Dark", L"深色"},
         {"InputScheme/Quanpin", L"拼音输入"},     {"InputScheme/Shuangpin", L"双拼输入"},

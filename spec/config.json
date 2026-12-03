@@ -66,9 +66,9 @@
     {"key": "CandidateTheme", "type": "enum", "default": "System", "values": ["Auto", "System", "Light", "Dark"],
      "displayOrder": ["System", "Auto", "Light", "Dark"],
      "displayNames": {
-       "zh-Hans": {"System": "跟随系统", "Auto": "跟随当前应用", "Light": "浅色", "Dark": "深色"},
-       "zh-Hant": {"System": "跟隨系統", "Auto": "跟隨目前應用程式", "Light": "淺色", "Dark": "深色"},
-       "en": {"System": "Follow system", "Auto": "Follow current app", "Light": "Light", "Dark": "Dark"}
+       "zh-Hans": {"System": "跟随系统（默认）", "Auto": "跟随当前应用", "Light": "浅色", "Dark": "深色"},
+       "zh-Hant": {"System": "跟隨系統（預設）", "Auto": "跟隨目前應用程式", "Light": "淺色", "Dark": "深色"},
+       "en": {"System": "Follow system (default)", "Auto": "Follow current app", "Light": "Light", "Dark": "Dark"}
      },
      "platforms": ["windows"], "note": "Windows 候选窗主题：System 跟随系统；Auto（兼容值）优先按应用覆盖并读取宿主应用主题，无法识别时回退系统主题；Light、Dark 强制。values 顺序保持稳定，displayOrder 仅控制界面顺序。"},
     {"key": "CandidateThemeFallback", "type": "enum", "default": "Light", "values": ["Light", "Dark"],
