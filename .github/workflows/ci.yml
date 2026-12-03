@@ -530,18 +530,12 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        distro: [ubuntu22.04, ubuntu24.04, ubuntu26.04, debian13, deepin23, deepin25]
+        distro: [ubuntu22.04, ubuntu24.04, ubuntu26.04, debian13]
         include:
           - { distro: ubuntu22.04, image: "ubuntu:22.04" }
           - { distro: ubuntu24.04, image: "ubuntu:24.04" }
           - { distro: ubuntu26.04, image: "ubuntu:26.04" }
           - { distro: debian13, image: "debian:trixie" }
-          - { distro: deepin23, image: "linuxdeepin/deepin:23" }
-          - { distro: deepin25, image: "linuxdeepin/deepin:25" }
-        exclude:
-          # deepin 的容器镜像只有 amd64
-          - { distro: deepin23, arch: arm64 }
-          - { distro: deepin25, arch: arm64 }
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
@@ -588,7 +582,6 @@ jobs:
       - name: 打包
         run: WOWTYPE_DISTRO=${{ matrix.distro }} scripts/package-deb.sh engine "$VERSION" dist/pkg
       - name: 用一键安装脚本装上试一下
-        if: matrix.distro != 'deepin23' && matrix.distro != 'deepin25'
         run: |
           mkdir -p /tmp/inst && cp dist/pkg/wowtype_*.deb /tmp/inst/
           (cd /tmp/inst && sha256sum -- *.deb > SHA256SUMS)
@@ -619,16 +612,67 @@ jobs:
           # 插件清单要求编译时 fcitx5 的「主.次.0」（22.04 是 5.0.0），fcitx5 小版本落后一点的系统也能加载
           grep -qx "0=core:$(pkg-config --modversion Fcitx5Core | cut -d. -f1,2).0" /usr/share/fcitx5/addon/wowtype.conf
       - name: 设置界面：每页、每个对话框点一遍（无头；22.04 的老 libadwaita 用替身控件）
-        if: matrix.distro != 'deepin23' && matrix.distro != 'deepin25'
         run: timeout 300 dbus-run-session -- xvfb-run -a python3 scripts/test-settings-gui.py /usr/bin/wowtype-config
       - uses: actions/upload-artifact@v4
         with:
           name: pkg-${{ matrix.distro }}-${{ matrix.arch }}
           path: dist/pkg
 
+  deepin-package:
+    name: 深度构建与按键测试 · ${{ matrix.distro }}
+    needs: data
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { distro: deepin23, image: "linuxdeepin/deepin:23" }
+          - { distro: deepin25, image: "linuxdeepin/deepin:25" }
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: 系统依赖
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake extra-cmake-modules \
+            libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev libasound2-dev \
+            fcitx5 fcitx5-modules ca-certificates curl dpkg-dev file python3 \
+            python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 xvfb xauth dbus-x11
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.distro }}-amd64
+      - uses: actions/download-artifact@v4
+        with:
+          name: data
+          path: dist/data
+      - name: 按键测试（私有 fcitx5 实例 + 真实词库和语言模型）
+        run: WOWTYPE_LM="$PWD/dist/data/words.lm" scripts/addon-test.sh "$PWD/dist/data/lexicon.tsv" "$PWD/dist/data/english.txt"
+      - name: 版本号
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            version=${GITHUB_REF_NAME#v}
+          else
+            base=$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)
+            version="${base}~git$(date -u +%Y%m%d).$(echo "$GITHUB_SHA" | cut -c1-7)"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: 打包
+        run: WOWTYPE_DISTRO=${{ matrix.distro }} scripts/package-deb.sh engine "$VERSION" dist/pkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.distro }}-amd64
+          path: dist/pkg
+
   deepin-offline-install:
     name: 深度离线安装 · ${{ matrix.distro }}
-    needs: [addon, data]
+    needs: [deepin-package, data]
     runs-on: ubuntu-24.04
     container:
       image: ${{ matrix.image }}
