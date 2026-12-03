@@ -663,6 +663,7 @@ private struct DeveloperGroup: View {
     @State private var logSummaryReader = DevLog.SummaryReader()
     @State private var summaryReadInFlight = false
     @State private var summaryReloadPending = false
+    @State private var summaryGeneration = 0
     private let tick = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
     private var path: String {
@@ -717,12 +718,15 @@ private struct DeveloperGroup: View {
         summaryReadInFlight = true
         summaryReloadPending = false
         let path = path
-        let enabled = model.config.developerMode
+        let generation = summaryGeneration
         Task { @MainActor in
             let summary = await logSummaryReader.read(path)
-            status = DevLog.statusText(summary: (count: summary.count, bytes: summary.bytes), enabled: enabled)
-            hasRecords = summary.count > 0
-            hasFiles = summary.hasFiles
+            if generation == summaryGeneration {
+                status = DevLog.statusText(summary: (count: summary.count, bytes: summary.bytes),
+                                           enabled: model.config.developerMode)
+                hasRecords = summary.count > 0
+                hasFiles = summary.hasFiles
+            }
             summaryReadInFlight = false
             if summaryReloadPending {
                 summaryReloadPending = false
@@ -732,7 +736,15 @@ private struct DeveloperGroup: View {
     }
 
     private func clear() {
-        model.showToast(DevLog.clear(path: path) ? "打字记录已清空" : "清空失败")
+        let cleared = DevLog.clear(path: path)
+        if cleared {
+            summaryGeneration &+= 1
+            status = DevLog.statusText(summary: (count: 0, bytes: 0),
+                                       enabled: model.config.developerMode)
+            hasRecords = false
+            hasFiles = false
+        }
+        model.showToast(cleared ? "打字记录已清空" : "清空失败")
         reload()
     }
 
