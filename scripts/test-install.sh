@@ -288,12 +288,17 @@ import os
 import sys
 
 data = open(sys.argv[1], "rb").read()
-base = os.path.abspath(sys.argv[2])
+base = os.path.normpath(os.path.abspath(sys.argv[2]))
 expected = set(sys.argv[3:])
 for record in data.split(b"\0\0"):
-    paths = [arg.decode() for arg in record.split(b"\0") if arg]
-    if len(paths) == len(expected) and all(path.startswith(base + os.sep) for path in paths):
-        if {os.path.basename(path) for path in paths} == expected:
+    paths = [os.fsdecode(arg) for arg in record.split(b"\0") if arg]
+    if len(paths) == len(expected) and all(os.path.isabs(path) for path in paths):
+        normalized = [os.path.normpath(path) for path in paths]
+        try:
+            under_base = all(os.path.commonpath((base, path)) == base for path in normalized)
+        except ValueError:
+            under_base = False
+        if under_base and {os.path.basename(path) for path in normalized} == expected:
             raise SystemExit(0)
 raise SystemExit(f"APT did not receive the expected local DEBs as separate absolute arguments: {data!r}")
 PY
