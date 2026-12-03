@@ -664,7 +664,9 @@ jobs:
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: 打包
-        run: WOWTYPE_DISTRO=${{ matrix.distro }} scripts/package-deb.sh engine "$VERSION" dist/pkg
+        run: |
+          WOWTYPE_DISTRO=${{ matrix.distro }} scripts/package-deb.sh engine "$VERSION" dist/pkg
+          printf '%s\n' "$VERSION" > dist/pkg/WOWTYPE_VERSION.txt
       - uses: actions/upload-artifact@v4
         with:
           name: pkg-${{ matrix.distro }}-amd64
@@ -710,7 +712,7 @@ jobs:
           mkdir -p "$inst"
           cp dist/pkg/wowtype_*.deb "$inst/"
           (cd "$inst" && sha256sum -- *.deb > SHA256SUMS)
-          version=$(dpkg-deb -f dist/pkg/wowtype_*.deb Version)
+          version=$(<dist/pkg/WOWTYPE_VERSION.txt)
           WOWTYPE_VERSION="$version" WOWTYPE_YES=1 ./install.sh --offline-dir "$inst"
           grep -qx 'Name=wowtype' "$HOME/.config/fcitx5/profile"
           ls /usr/lib/*/fcitx5/libwowtype.so
@@ -723,8 +725,8 @@ jobs:
           fi
           wowtype-check --lexicon /usr/share/wowtype/lexicon.tsv --s2t /usr/share/wowtype/s2t.tsv
           wowtype-sync status --state "$RUNNER_TEMP/wowtype-sync-smoke.json" | grep -q '"paired":false'
-          wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee "$RUNNER_TEMP/show.txt"
-          grep -q '1\.你好' "$RUNNER_TEMP/show.txt"
+          wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee "$RUNNER_TEMP/拼音候选词冒烟测试输出.txt"
+          grep -q '1\.你好' "$RUNNER_TEMP/拼音候选词冒烟测试输出.txt"
           wowtype-config --self-test
           test -f /usr/share/icons/hicolor/scalable/apps/wowtype.svg
           test -f /usr/share/icons/hicolor/22x22/apps/wowtype.png
