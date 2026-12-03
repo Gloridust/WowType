@@ -278,7 +278,7 @@ test_base="file://$work/assets"
 test_source="file://$work/source.tar.gz"
 test_mirror=
 test_tmp=
-export FIXTURE_REAL_DPKG="$real_dpkg" FIXTURE_APT_DEB_ARGS_LOG="$work/apt-deb-args.log"
+export FIXTURE_REAL_DPKG="$real_dpkg" FIXTURE_APT_DEB_ARGS_LOG="$work/APT本地DEB参数记录.log"
 count=0
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 pass() { count=$((count + 1)); printf 'ok %s - %s\n' "$count" "$*"; }
@@ -288,10 +288,11 @@ import os
 import sys
 
 data = open(sys.argv[1], "rb").read()
-expected = set(sys.argv[2:])
+base = os.path.abspath(sys.argv[2])
+expected = set(sys.argv[3:])
 for record in data.split(b"\0\0"):
     paths = [arg.decode() for arg in record.split(b"\0") if arg]
-    if len(paths) == len(expected) and all(path.startswith("/") for path in paths):
+    if len(paths) == len(expected) and all(path.startswith(base + os.sep) for path in paths):
         if {os.path.basename(path) for path in paths} == expected:
             raise SystemExit(0)
 raise SystemExit(f"APT did not receive the expected local DEBs as separate absolute arguments: {data!r}")
@@ -412,7 +413,7 @@ reset() {
   unset FIXTURE_UNSHARE_FAIL FIXTURE_MISSING_DEPENDENCY FIXTURE_UNCONFIGURED_DEPENDENCY
   unset FIXTURE_SUDO_RUNCWD FIXTURE_SUDO_LOG
   unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE FIXTURE_OLD_MANIFEST FIXTURE_CAPTURE_MANIFEST
-  rm -f "$work/removed" "$work/transaction-ready" "$work/rpm-queries" "$work/apt-deb-args.log"
+  rm -f "$work/removed" "$work/transaction-ready" "$work/rpm-queries" "$work/APT本地DEB参数记录.log"
   : > "$work/lsb-release"
   printf '%s\n' "$1" > "$work/os-release"
 }
@@ -540,7 +541,7 @@ assert_log 'wowtype-data-rime-ice_0.3.3_all.deb'
 assert_log 'apt-get --no-download --no-install-recommends --simulate install'
 assert_log 'wowtype_0.3.8_uos25_amd64.deb'
 assert_log 'unshare --net -- dpkg --install'
-assert_apt_deb_args wowtype_0.3.8_uos25_amd64.deb wowtype-data-rime-ice_0.3.3_all.deb || fail 'UOS APT 依赖预检未收到绝对路径的主包和词库包'
+assert_apt_deb_args "${test_tmp:-$work}" wowtype_0.3.8_uos25_amd64.deb wowtype-data-rime-ice_0.3.3_all.deb || fail 'UOS APT 依赖预检未从指定临时目录收到主包和词库包'
 grep -Eq '^dpkg --install /[^ ]+/wowtype_0\.3\.8_uos25_amd64\.deb /[^ ]+/wowtype-data-rime-ice_0\.3\.3_all\.deb$' "$work/commands" || fail 'UOS 未用 dpkg 安装已校验的本地包'
 if grep -Eq '^(curl|wget) |apt-get update|https?://' "$work/commands" "$work/fetches"; then fail '国产系统离线安装触发了网络操作'; fi
 pass 'UOS V25 preflights dependencies and installs checksummed local DEBs without network access'
@@ -551,7 +552,7 @@ test_offline_dir="$work/assets"
 test_tmp="$work/temp directory with spaces"
 mkdir -p "$test_tmp"
 run > "$work/output" 2>&1 || fail "UOS offline install with spaces in TMPDIR: $(cat "$work/output")"
-assert_apt_deb_args wowtype_0.3.8_uos25_amd64.deb wowtype-data-rime-ice_0.3.3_all.deb || fail 'APT paths containing spaces were not preserved as separate arguments'
+assert_apt_deb_args "$test_tmp" wowtype_0.3.8_uos25_amd64.deb wowtype-data-rime-ice_0.3.3_all.deb || fail 'APT did not preserve both DEB arguments under TMPDIR containing spaces'
 pass 'UOS offline APT receives both local DEBs when the temporary directory contains spaces'
 reset $'ID=uos\nVERSION_ID="25"'
 asset wowtype_0.3.8_uos25_amd64.deb
@@ -732,7 +733,7 @@ test_offline_dir="$work/assets"
 run > "$work/output" 2>&1 || fail "apt install deepin: $(cat "$work/output")"
 assert_log 'apt-get --no-download --no-install-recommends --simulate install'
 assert_log 'wowtype_0.3.8_deepin25_amd64.deb'
-assert_apt_deb_args wowtype_0.3.8_deepin25_amd64.deb || fail 'Deepin APT 依赖预检未收到绝对路径的本地包'
+assert_apt_deb_args "${test_tmp:-$work}" wowtype_0.3.8_deepin25_amd64.deb || fail 'Deepin APT 依赖预检未从指定临时目录收到本地包'
 grep -Eq '^dpkg --install /[^ ]+/wowtype_0\.3\.8_deepin25_amd64\.deb$' "$work/commands" || fail 'Deepin 未用 dpkg 安装已校验的本地包'
 assert_log 'wowtype-config --setup --yes --no-im-config --no-restart'
 [[ ! -s "$work/fetches" ]] || fail 'deepin offline install attempted a download'
