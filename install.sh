@@ -590,15 +590,29 @@ install_packages() {
     command -v unshare >/dev/null || die "国产系统离线安装需要 unshare 提供网络隔离；请先准备该系统组件后重试"
     case "$manager" in
       apt-get)
-        local apt_tmp="$tmp"
-        [[ "$apt_tmp" == /* ]] || apt_tmp="$PWD/$apt_tmp"
-        offline_apt_paths=()
-        for f in "${files[@]}"; do offline_apt_paths+=("$apt_tmp/$f"); done
-        from_tty "${SUDO[@]}" unshare --net -- sh -c '
-          cd -- "$1" || exit 1
-          shift
-          exec env DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends install -y "$@"
-        ' sh "$apt_tmp" "${offline_apt_paths[@]}" ;;
+        local -a local_packages=()
+        local plan operation package
+        for f in "${paths[@]}"; do
+          package=$(dpkg-deb -f "$f" Package) || die "无法读取本地 DEB 包信息：$f"
+          local_packages+=("${package%%:*}")
+        done
+        # APT in Deepin can turn a local archive into a relative Filename and fail
+        # while preparing dpkg's arguments. Simulate its offline dependency plan
+        # first, then let dpkg install the already-validated local archives.
+        plan=$(from_tty "${SUDO[@]}" unshare --net -- env DEBIAN_FRONTEND=noninteractive \
+          apt-get --no-download --no-install-recommends --simulate install "${paths[@]}") ||
+          die "无法在离线条件下解析本地 DEB 及依赖；请通过授权离线介质准备缺少的依赖"
+        while read -r operation package _; do
+          case "$operation" in
+            Inst)
+              package=${package%%:*}
+              [[ " ${local_packages[*]} " == *" $package "* ]] ||
+                die "缺少离线依赖：${package}；请先通过授权离线介质准备依赖，再重试" ;;
+            Remv)
+              die "本地包事务将移除现有软件包：${package}；已停止安装以保护系统" ;;
+          esac
+        done <<< "$plan"
+        from_tty "${SUDO[@]}" unshare --net -- dpkg --install "${paths[@]}" ;;
       dnf)
         "${SUDO[@]}" unshare --net -- dnf --disablerepo='*' install -y "${paths[@]}" ;;
       pacman)

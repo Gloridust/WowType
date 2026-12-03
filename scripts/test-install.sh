@@ -94,6 +94,23 @@ case "$name" in
     [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]] || exit 1
     printf 'installed\n'
     ;;
+  dpkg-deb)
+    [[ "${1:-}" == -f ]] || { echo "unexpected dpkg-deb command: $*" >&2; exit 1; }
+    case "${2##*/}" in
+      wowtype-data-rime-ice_*) printf 'wowtype-data-rime-ice\n' ;;
+      wowtype_*) printf 'wowtype\n' ;;
+      *) echo "unexpected local package: ${2##*/}" >&2; exit 1 ;;
+    esac
+    ;;
+  dpkg)
+    printf 'dpkg %s\n' "$*" >> "$FIXTURE_LOG"
+    [[ "${1:-}" == --install ]] || { echo "unexpected dpkg command: $*" >&2; exit 1; }
+    for arg in "${@:2}"; do
+      case "$arg" in
+        *.deb) [[ "$arg" == /* && -r "$arg" ]] || { echo "offline package path must be absolute and readable: $arg" >&2; exit 1; } ;;
+      esac
+    done
+    ;;
   rpm)
     if [[ "${1:-}" == -qf ]]; then
       if [[ -n "${FIXTURE_RPM_QUERY_LOG:-}" ]]; then printf '%s\n' "${5:-}" >> "$FIXTURE_RPM_QUERY_LOG"; fi
@@ -202,6 +219,19 @@ case "$name" in
         esac
       done
     fi
+    if [[ "$name" == apt-get && "$*" == *'--simulate'* ]]; then
+      printf '%s' "$name" >> "$FIXTURE_LOG"
+      printf ' %q' "$@" >> "$FIXTURE_LOG"
+      printf '\n' >> "$FIXTURE_LOG"
+      for arg in "$@"; do
+        case "${arg##*/}" in
+          wowtype-data-rime-ice_*.deb) printf 'Inst wowtype-data-rime-ice (local)\n' ;;
+          wowtype_*.deb) printf 'Inst wowtype (local)\n' ;;
+        esac
+      done
+      [[ -z "${FIXTURE_MISSING_DEPENDENCY:-}" ]] || printf 'Inst %s (offline cache)\n' "$FIXTURE_MISSING_DEPENDENCY"
+      exit 0
+    fi
     printf '%s' "$name" >> "$FIXTURE_LOG"
     printf ' %q' "$@" >> "$FIXTURE_LOG"
     printf '\n' >> "$FIXTURE_LOG"
@@ -215,7 +245,7 @@ case "$name" in
 esac
 MOCK
 chmod +x "$work/bin/mock"
-for name in sudo curl apt apt-get pacman dnf zypper cargo cmake pgrep shasum im-config wowtype-config installer gnome-extensions apt-cache gsettings dpkg-query rpm stat rm rmdir unshare; do
+for name in sudo curl apt apt-get pacman dnf zypper cargo cmake pgrep shasum im-config wowtype-config installer gnome-extensions apt-cache gsettings dpkg-query dpkg-deb dpkg rpm stat rm rmdir unshare; do
   ln -s mock "$work/bin/$name"
 done
 
@@ -341,7 +371,7 @@ reset() {
   test_offline_dir=
   unset FIXTURE_SETUP_EXIT FIXTURE_EXTENSIONS FIXTURE_ENABLED FIXTURE_KIMPANEL FIXTURE_ENABLE_EXIT FIXTURE_GSETTINGS
   unset FIXTURE_DIRECT_DOWN FIXTURE_MIRROR_FOLLOWS
-  unset FIXTURE_UNSHARE_FAIL
+  unset FIXTURE_UNSHARE_FAIL FIXTURE_MISSING_DEPENDENCY
   unset FIXTURE_SUDO_RUNCWD FIXTURE_SUDO_LOG
   unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE FIXTURE_OLD_MANIFEST FIXTURE_CAPTURE_MANIFEST
   rm -f "$work/removed" "$work/transaction-ready" "$work/rpm-queries"
@@ -462,15 +492,26 @@ test_offline_dir="$work/assets"
 mkdir -p "$work/sudo-runcwd"
 export FIXTURE_SUDO_RUNCWD="$work/sudo-runcwd" FIXTURE_SUDO_LOG="$work/sudo.log"
 run > "$work/output" 2>&1 || fail "UOS offline install: $(cat "$work/output")"
-grep -Fq 'unshare --net -- sh -c' "$work/sudo.log" || fail 'UOS 离线安装没有通过 sudo 启动隔离事务'
+grep -Fq 'unshare --net -- env DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends --simulate install' "$work/sudo.log" || fail 'UOS 离线依赖预检没有通过 sudo 启动隔离事务'
 unset FIXTURE_SUDO_RUNCWD FIXTURE_SUDO_LOG
 assert_log 'wowtype-data-rime-ice_0.3.3_all.deb'
-assert_log 'apt-get --no-download --no-install-recommends install -y'
+assert_log 'apt-get --no-download --no-install-recommends --simulate install'
 assert_log 'wowtype_0.3.8_uos25_amd64.deb'
-assert_log 'unshare --net -- sh -c'
-grep -Eq '^apt-get .*--no-download.* /[^ ]+/wowtype_0\.3\.8_uos25_amd64\.deb /[^ ]+/wowtype-data-rime-ice_0\.3\.3_all\.deb$' "$work/commands" || fail 'UOS 主包和词库包未以绝对路径进入同一 APT 事务'
+assert_log 'unshare --net -- dpkg --install'
+grep -Eq '^apt-get .*--no-download.*--simulate install.* /[^ ]+/wowtype_0\.3\.8_uos25_amd64\.deb /[^ ]+/wowtype-data-rime-ice_0\.3\.3_all\.deb$' "$work/commands" || fail "UOS 主包和词库包未以绝对路径预演离线依赖事务：$(cat "$work/commands")"
+grep -Eq '^dpkg --install /[^ ]+/wowtype_0\.3\.8_uos25_amd64\.deb /[^ ]+/wowtype-data-rime-ice_0\.3\.3_all\.deb$' "$work/commands" || fail 'UOS 未用 dpkg 安装已校验的本地包'
 if grep -Eq '^(curl|wget) |apt-get update|https?://' "$work/commands" "$work/fetches"; then fail '国产系统离线安装触发了网络操作'; fi
-pass 'UOS V25 installs a checksummed local DEB without refreshing or downloading dependencies'
+pass 'UOS V25 preflights dependencies and installs checksummed local DEBs without network access'
+reset $'ID=uos\nVERSION_ID="25"'
+asset wowtype_0.3.8_uos25_amd64.deb
+asset wowtype-data-rime-ice_0.3.3_all.deb
+test_offline_dir="$work/assets"
+export FIXTURE_MISSING_DEPENDENCY=libgtk-4-1
+if run > "$work/output" 2>&1; then fail 'UOS install proceeded with a missing offline dependency'; fi
+unset FIXTURE_MISSING_DEPENDENCY
+grep -Fq '缺少离线依赖：libgtk-4-1' "$work/output" || fail "缺少离线依赖时提示错误：$(cat "$work/output")"
+if grep -Eq '^dpkg --install ' "$work/commands"; then fail 'UOS changed package state before dependency preflight passed'; fi
+pass 'UOS offline install stops before dpkg when a dependency is unavailable'
 reset $'ID=uos\nVERSION_ID="25"'
 asset wowtype_0.3.8_uos25_amd64.deb
 test_offline_dir="$work/assets"
@@ -595,12 +636,13 @@ reset $'ID=deepin\nVERSION_ID=25\nVERSION_CODENAME=crimson'
 asset wowtype_0.3.8_deepin25_amd64.deb
 test_offline_dir="$work/assets"
 run > "$work/output" 2>&1 || fail "apt install deepin: $(cat "$work/output")"
-assert_log 'apt-get --no-download --no-install-recommends install -y'
+assert_log 'apt-get --no-download --no-install-recommends --simulate install'
 assert_log 'wowtype_0.3.8_deepin25_amd64.deb'
-grep -Eq '^apt-get .*--no-download.* /[^ ]+/wowtype_0\.3\.8_deepin25_amd64\.deb$' "$work/commands" || fail 'Deepin 离线安装未以绝对路径传入已校验本地包'
+grep -Eq '^apt-get .*--no-download.*--simulate install.* /[^ ]+/wowtype_0\.3\.8_deepin25_amd64\.deb$' "$work/commands" || fail 'Deepin 离线安装未以绝对路径预演本地包依赖'
+grep -Eq '^dpkg --install /[^ ]+/wowtype_0\.3\.8_deepin25_amd64\.deb$' "$work/commands" || fail 'Deepin 未用 dpkg 安装已校验的本地包'
 assert_log 'wowtype-config --setup --yes --no-im-config --no-restart'
 [[ ! -s "$work/fetches" ]] || fail 'deepin offline install attempted a download'
-pass 'deepin installs only its checksummed local package and retains its own IM setup'
+pass 'deepin preflights dependencies, installs its checksummed local package, and retains its IM setup'
 
 # 输入法框架、输入法列表交给 wowtype-config --setup：不设 WOWTYPE_NO_* 时不带对应的选项，退出码决定最后的提示
 reset $'ID=ubuntu\nVERSION_ID=24.04'
