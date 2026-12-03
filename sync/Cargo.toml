@@ -7,6 +7,7 @@ description = "WowType 跨设备剪贴板：配对、端到端加密、局域网
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+wowtype-platform-policy = { path = "../platform-policy" }
 # 配对码换密钥（SPAKE2）。纯 Rust，没有 C 依赖
 spake2 = "0.4"
 # 剪贴板内容的加密（XChaCha20-Poly1305）

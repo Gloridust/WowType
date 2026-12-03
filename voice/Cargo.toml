@@ -5,6 +5,7 @@ edition = "2021"
 description = "语音输入：热键状态机、音频帧、VAD、ASR 抽象、上屏"
 
 [dependencies]
+wowtype-platform-policy = { path = "../platform-policy" }
 anyhow = "1"
 # 采集默认不开，避免在无音频开发环境里也要装 ALSA 头文件
 cpal = { version = "0.15", optional = true }

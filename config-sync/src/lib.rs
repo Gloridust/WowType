@@ -1,0 +1,2404 @@
+//! Provider-independent Git backup and synchronization.
+//!
+//! The on-repository format deliberately contains no provider identity, access
+//! token, SSH key, input history, or machine-specific paths. Network access is
+//! opt-in at the application layer; [`BackupRepository`] works fully offline.
+
+use git2::{
+    Cred, Direction, FetchOptions, Index, IndexEntry, IndexTime, PushOptions, RemoteCallbacks,
+    Repository, Signature,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use thiserror::Error;
+use uuid::Uuid;
+
+pub mod providers;
+
+const FORMAT_VERSION: u32 = 2;
+const LEGACY_FORMAT_VERSION: u32 = 1;
+const SNAPSHOT_PATH: &str = "wowtype-sync.json";
+#[cfg(feature = "native-credentials")]
+const KEYRING_SERVICE: &str = "com.wowtype.git-sync";
+
+#[derive(Debug, Error)]
+pub enum SyncError {
+    #[error("Git operation failed: {0}")]
+    Git(#[from] git2::Error),
+    #[error("secure credential storage is unavailable: {0}")]
+    CredentialStore(String),
+    #[error(
+        "invalid remote URL: credentials must be stored in the operating system credential store"
+    )]
+    CredentialsInUrl,
+    #[error("unsupported sync format version {0}")]
+    UnsupportedFormat(u32),
+    #[error("remote and local histories cannot be reconciled safely: {0}")]
+    UnrelatedHistory(String),
+    #[error("data operation failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("provider operation failed: {0}")]
+    Provider(String),
+    #[error("network synchronization is turned off")]
+    NetworkSyncDisabled,
+    #[error("network features are unavailable on this operating system")]
+    PlatformOffline,
+    #[error("the local Git branch changed during synchronization; the remote was updated but the local snapshot was left untouched")]
+    ConcurrentHeadChange,
+    #[error("the remote and local backup reference were updated, but the active branch changed before the working snapshot could be checked out")]
+    LocalRefAdvancedNotCheckedOut,
+    #[error("snapshot publication failed and local state could not be fully rolled back: {0}")]
+    SnapshotRollback(String),
+    #[error("the backup snapshot path must be a regular file")]
+    SnapshotPathNotRegular,
+    #[error("remote repository must be confirmed private before it can be used")]
+    PrivateRemoteNotConfirmed,
+    #[error("selected directory already contains a repository not managed by WowType")]
+    RepositoryNotDedicated,
+    #[error("sync data is invalid: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("system clock is before the Unix epoch")]
+    Clock,
+}
+
+pub type Result<T> = std::result::Result<T, SyncError>;
+
+/// Describes an account/service adapter, never the portable data format.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    Github,
+    Gitee,
+    Gitlab,
+    Gitea,
+    Forgejo,
+    Bitbucket,
+    CustomGit,
+    LocalOnly,
+}
+
+impl ProviderKind {
+    pub fn supports_api_repository_management(self) -> bool {
+        matches!(
+            self,
+            Self::Github
+                | Self::Gitee
+                | Self::Gitlab
+                | Self::Gitea
+                | Self::Forgejo
+                | Self::Bitbucket
+        )
+    }
+
+    pub fn supports_git_remote(self) -> bool {
+        self != Self::LocalOnly
+    }
+}
+
+/// Separate provider adapters own login/repository UX. All return a standard
+/// Git URL consumed by the same engine. `api_base` supports self-hosted services.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteProfile {
+    pub provider: ProviderKind,
+    pub display_name: String,
+    pub api_base: Option<String>,
+    pub remote_name: String,
+    pub remote_url: String,
+    pub private_repository: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct VersionedSetting {
+    pub value: Value,
+    pub changed_at_ms: u64,
+    pub device_id: String,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WordRecord {
+    pub code: String,
+    pub word: String,
+    pub frequency: u32,
+    pub deleted: bool,
+    pub changed_at_ms: u64,
+    pub device_id: String,
+}
+
+impl WordRecord {
+    pub fn stable_id(code: &str, word: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(code.as_bytes());
+        hash.update([0]);
+        hash.update(word.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+}
+
+/// Portable, provider-neutral state. Deliberately excludes raw input history,
+/// statistics, credentials, device paths, and platform registration settings.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SyncDocument {
+    pub format_version: u32,
+    pub settings: BTreeMap<String, VersionedSetting>,
+    pub words: BTreeMap<String, WordRecord>,
+}
+
+impl SyncDocument {
+    pub fn empty() -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            ..Self::default()
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !matches!(self.format_version, LEGACY_FORMAT_VERSION | FORMAT_VERSION) {
+            return Err(SyncError::UnsupportedFormat(self.format_version));
+        }
+        if self
+            .settings
+            .values()
+            .any(|entry| entry.changed_at_ms == u64::MAX)
+            || self
+                .words
+                .values()
+                .any(|entry| entry.changed_at_ms == u64::MAX)
+        {
+            return Err(SyncError::UnrelatedHistory(
+                "sync revision exhausted".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Merge each setting and each word independently, preserving unrelated
+    /// concurrent edits and deletion tombstones. Ties are deterministic.
+    pub fn merge(&self, other: &Self) -> Result<Self> {
+        self.validate()?;
+        other.validate()?;
+        let mut merged = self.clone();
+        merged.format_version = FORMAT_VERSION;
+        for (key, incoming) in &other.settings {
+            if merged
+                .settings
+                .get(key)
+                .map(|current| setting_order(incoming) > setting_order(current))
+                .unwrap_or(true)
+            {
+                merged.settings.insert(key.clone(), incoming.clone());
+            }
+        }
+        for (id, incoming) in &other.words {
+            if merged
+                .words
+                .get(id)
+                .map(|current| word_order(incoming) > word_order(current))
+                .unwrap_or(true)
+            {
+                merged.words.insert(id.clone(), incoming.clone());
+            }
+        }
+        Ok(merged)
+    }
+
+    pub fn active_settings(&self) -> BTreeMap<String, Value> {
+        self.settings
+            .iter()
+            .filter(|(_, setting)| !setting.deleted)
+            .map(|(key, setting)| (key.clone(), setting.value.clone()))
+            .collect()
+    }
+
+    /// Compare the current local settings and dictionary with the last synced
+    /// document. Only changed fields receive a new revision, and removed words
+    /// become tombstones so another device cannot silently resurrect them.
+    pub fn reconcile_local(
+        &self,
+        settings: BTreeMap<String, Value>,
+        words: &[LocalWord],
+        device_id: &str,
+        changed_at_ms: u64,
+    ) -> Result<Self> {
+        self.validate()?;
+        let mut next = self.clone();
+        let local_setting_keys = settings
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        for (key, value) in settings {
+            let changed = next
+                .settings
+                .get(&key)
+                .map(|current| current.deleted || current.value != value)
+                .unwrap_or(true);
+            if changed {
+                let revision = next_local_revision(
+                    next.settings.get(&key).map(|current| current.changed_at_ms),
+                    changed_at_ms,
+                )?;
+                next.settings.insert(
+                    key,
+                    VersionedSetting {
+                        value,
+                        changed_at_ms: revision,
+                        device_id: device_id.to_owned(),
+                        deleted: false,
+                    },
+                );
+            }
+        }
+        for (key, current) in &mut next.settings {
+            if !local_setting_keys.contains(key) && !current.deleted {
+                current.deleted = true;
+                current.changed_at_ms =
+                    next_local_revision(Some(current.changed_at_ms), changed_at_ms)?;
+                current.device_id = device_id.to_owned();
+            }
+        }
+        let mut local_ids = std::collections::BTreeSet::new();
+        for word in words {
+            let id = WordRecord::stable_id(&word.code, &word.word);
+            local_ids.insert(id.clone());
+            let changed = next
+                .words
+                .get(&id)
+                .map(|current| {
+                    current.deleted
+                        || current.code != word.code
+                        || current.word != word.word
+                        || current.frequency != word.frequency
+                })
+                .unwrap_or(true);
+            if changed {
+                let revision = next_local_revision(
+                    next.words.get(&id).map(|current| current.changed_at_ms),
+                    changed_at_ms,
+                )?;
+                next.words.insert(
+                    id,
+                    WordRecord {
+                        code: word.code.clone(),
+                        word: word.word.clone(),
+                        frequency: word.frequency,
+                        deleted: false,
+                        changed_at_ms: revision,
+                        device_id: device_id.to_owned(),
+                    },
+                );
+            }
+        }
+        for (id, existing) in next.words.iter_mut() {
+            if !existing.deleted && !local_ids.contains(id) {
+                existing.deleted = true;
+                existing.frequency = 0;
+                existing.changed_at_ms =
+                    next_local_revision(Some(existing.changed_at_ms), changed_at_ms)?;
+                existing.device_id = device_id.to_owned();
+            }
+        }
+        Ok(next)
+    }
+}
+
+fn next_local_revision(previous: Option<u64>, requested: u64) -> Result<u64> {
+    let revision = match previous {
+        Some(previous) => requested.max(
+            previous
+                .checked_add(1)
+                .ok_or_else(|| SyncError::UnrelatedHistory("sync revision exhausted".into()))?,
+        ),
+        None => requested,
+    };
+    if revision == u64::MAX {
+        return Err(SyncError::UnrelatedHistory(
+            "sync revision exhausted".into(),
+        ));
+    }
+    Ok(revision)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalWord {
+    pub code: String,
+    pub word: String,
+    pub frequency: u32,
+}
+
+impl SyncDocument {
+    pub fn active_words(&self) -> Vec<LocalWord> {
+        self.words
+            .values()
+            .filter(|word| !word.deleted)
+            .map(|word| LocalWord {
+                code: word.code.clone(),
+                word: word.word.clone(),
+                frequency: word.frequency,
+            })
+            .collect()
+    }
+}
+
+fn setting_order(value: &VersionedSetting) -> (u64, &str, bool, String) {
+    (
+        value.changed_at_ms,
+        value.device_id.as_str(),
+        value.deleted,
+        serde_json::to_string(&value.value).unwrap_or_default(),
+    )
+}
+
+fn word_order(value: &WordRecord) -> (u64, &str, bool, u32) {
+    (
+        value.changed_at_ms,
+        value.device_id.as_str(),
+        value.deleted,
+        value.frequency,
+    )
+}
+
+/// Platform boundary for short-lived authentication material. Implementations
+/// must use secure storage and must not fall back to plaintext persistence.
+pub trait CredentialProvider: Send + Sync + std::fmt::Debug {
+    fn get(&self, entry: &str) -> Result<String>;
+    fn set(&self, entry: &str, secret: &str) -> Result<()>;
+    fn delete(&self, entry: &str) -> Result<()>;
+}
+
+#[derive(Debug)]
+struct ScopedCredentials {
+    provider: Arc<dyn CredentialProvider>,
+    remote_name: String,
+    entry: String,
+}
+
+impl ScopedCredentials {
+    fn entry_for(&self, name: &str) -> Result<&str> {
+        if name != self.remote_name {
+            return Err(SyncError::CredentialStore(
+                "credential entry is outside the configured remote".into(),
+            ));
+        }
+        Ok(&self.entry)
+    }
+}
+
+impl CredentialProvider for ScopedCredentials {
+    fn get(&self, name: &str) -> Result<String> {
+        self.provider.get(self.entry_for(name)?)
+    }
+    fn set(&self, name: &str, secret: &str) -> Result<()> {
+        self.provider.set(self.entry_for(name)?, secret)
+    }
+    fn delete(&self, name: &str) -> Result<()> {
+        self.provider.delete(self.entry_for(name)?)
+    }
+}
+
+/// Host operating-system credential storage. This implementation is behind the
+/// `native-credentials` feature; mobile hosts can inject their own provider.
+#[derive(Debug, Default)]
+pub struct NativeCredentialProvider;
+
+#[cfg(feature = "native-credentials")]
+impl CredentialProvider for NativeCredentialProvider {
+    fn get(&self, entry: &str) -> Result<String> {
+        keyring_entry(entry)?
+            .get_password()
+            .map_err(|error| SyncError::CredentialStore(error.to_string()))
+    }
+
+    fn set(&self, entry: &str, secret: &str) -> Result<()> {
+        keyring_entry(entry)?
+            .set_password(secret)
+            .map_err(|error| SyncError::CredentialStore(error.to_string()))
+    }
+
+    fn delete(&self, entry: &str) -> Result<()> {
+        match keyring_entry(entry)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(SyncError::CredentialStore(error.to_string())),
+        }
+    }
+}
+
+#[cfg(not(feature = "native-credentials"))]
+impl CredentialProvider for NativeCredentialProvider {
+    fn get(&self, _entry: &str) -> Result<String> {
+        Err(SyncError::CredentialStore(
+            "no secure credential provider is configured for this platform".into(),
+        ))
+    }
+    fn set(&self, _entry: &str, _secret: &str) -> Result<()> {
+        Err(SyncError::CredentialStore(
+            "no secure credential provider is configured for this platform".into(),
+        ))
+    }
+    fn delete(&self, _entry: &str) -> Result<()> {
+        Err(SyncError::CredentialStore(
+            "no secure credential provider is configured for this platform".into(),
+        ))
+    }
+}
+
+#[cfg(feature = "native-credentials")]
+fn keyring_entry(entry: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new(KEYRING_SERVICE, entry)
+        .map_err(|error| SyncError::CredentialStore(error.to_string()))
+}
+
+pub fn default_credential_provider() -> Arc<dyn CredentialProvider> {
+    Arc::new(NativeCredentialProvider)
+}
+
+/// Authentication adapter for libgit2. The core owns Git operations while a
+/// host can supply platform-specific HTTPS/SSH credentials without requiring a
+/// desktop SSH agent or system credential API in shared business logic.
+pub trait GitAuthenticator: Send + Sync + std::fmt::Debug {
+    fn credential(
+        &self,
+        remote_name: &str,
+        url: &str,
+        username: Option<&str>,
+        allowed: git2::CredentialType,
+        secrets: &dyn CredentialProvider,
+    ) -> std::result::Result<Cred, git2::Error>;
+}
+
+#[derive(Debug, Default)]
+pub struct NativeGitAuthenticator;
+
+#[cfg(feature = "native-credentials")]
+impl GitAuthenticator for NativeGitAuthenticator {
+    fn credential(
+        &self,
+        remote_name: &str,
+        url: &str,
+        username: Option<&str>,
+        allowed: git2::CredentialType,
+        secrets: &dyn CredentialProvider,
+    ) -> std::result::Result<Cred, git2::Error> {
+        if allowed.contains(git2::CredentialType::SSH_KEY) {
+            return Cred::ssh_key_from_agent(username.unwrap_or("git")).map_err(|_| {
+                git2::Error::from_str(
+                    "No SSH key is available in the system SSH agent. Load a key or use an HTTPS remote.",
+                )
+            });
+        }
+        if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT) {
+            if !url.to_ascii_lowercase().starts_with("https://") {
+                return Err(git2::Error::from_str(
+                    "Refusing to send credentials over an insecure Git transport.",
+                ));
+            }
+            let secret = secrets
+                .get(remote_name)
+                .map_err(|error| git2::Error::from_str(&error.to_string()))?;
+            return Cred::userpass_plaintext(username.unwrap_or("wowtype"), &secret);
+        }
+        if allowed.contains(git2::CredentialType::DEFAULT) {
+            return Cred::default();
+        }
+        Err(git2::Error::from_str(
+            "No supported secure Git authentication method is available.",
+        ))
+    }
+}
+
+#[cfg(not(feature = "native-credentials"))]
+impl GitAuthenticator for NativeGitAuthenticator {
+    fn credential(
+        &self,
+        _remote_name: &str,
+        _url: &str,
+        _username: Option<&str>,
+        _allowed: git2::CredentialType,
+        _secrets: &dyn CredentialProvider,
+    ) -> std::result::Result<Cred, git2::Error> {
+        Err(git2::Error::from_str(
+            "No platform Git authentication adapter is configured. Add secure credentials or use an authenticated HTTPS remote.",
+        ))
+    }
+}
+
+pub fn default_git_authenticator() -> Arc<dyn GitAuthenticator> {
+    Arc::new(NativeGitAuthenticator)
+}
+
+static REPOSITORY_OPERATION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+    OnceLock::new();
+
+fn repository_operation_lock(root: &Path) -> Arc<Mutex<()>> {
+    let locks = REPOSITORY_OPERATION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(root).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(root.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
+struct HeadLock {
+    path: PathBuf,
+    file: Option<File>,
+    owns_path: bool,
+}
+
+impl HeadLock {
+    fn acquire(repository: &Repository) -> Result<Self> {
+        let path = repository.path().join("HEAD.lock");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    SyncError::ConcurrentHeadChange
+                } else {
+                    error.into()
+                }
+            })?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            owns_path: true,
+        })
+    }
+}
+
+impl Drop for HeadLock {
+    fn drop(&mut self) {
+        self.file.take();
+        if self.owns_path {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct IndexLock(PathBuf);
+
+impl IndexLock {
+    fn acquire(index_path: &Path) -> Result<Self> {
+        let path = index_path.with_file_name("index.lock");
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct SnapshotBackup(Option<tempfile::TempPath>);
+
+impl SnapshotBackup {
+    fn capture(root: &Path, path: &Path) -> Result<Self> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                let backup = tempfile::NamedTempFile::new_in(root)?.into_temp_path();
+                fs::remove_file(&backup)?;
+                fs::hard_link(path, &backup)?;
+                Ok(Self(Some(backup)))
+            }
+            Ok(_) => Err(SyncError::SnapshotPathNotRegular),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self(None)),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn restore(self, path: &Path) -> Result<()> {
+        match self.0 {
+            Some(backup) => {
+                backup.persist(path).map_err(|error| error.error)?;
+            }
+            None => match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            },
+        }
+        Ok(())
+    }
+}
+
+struct FetchNamespaceCleanup<'repo> {
+    repository: &'repo Repository,
+    namespace: String,
+}
+
+impl<'repo> FetchNamespaceCleanup<'repo> {
+    fn new(repository: &'repo Repository, namespace: String) -> Self {
+        Self {
+            repository,
+            namespace,
+        }
+    }
+}
+
+impl Drop for FetchNamespaceCleanup<'_> {
+    fn drop(&mut self) {
+        let Ok(references) = self
+            .repository
+            .references_glob(&format!("{}/*", self.namespace))
+        else {
+            return;
+        };
+        for mut reference in references.flatten() {
+            let _ = reference.delete();
+        }
+    }
+}
+
+/// A small embedded-libgit2 repository for local backups and remote sync.
+/// Call network methods only after the user has enabled network sync.
+pub struct BackupRepository {
+    repo: Repository,
+    root: PathBuf,
+    device_id: String,
+    credential_provider: Arc<dyn CredentialProvider>,
+    git_authenticator: Arc<dyn GitAuthenticator>,
+    operation_lock: Arc<Mutex<()>>,
+}
+
+impl BackupRepository {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_adapters(
+            path,
+            default_credential_provider(),
+            default_git_authenticator(),
+        )
+    }
+
+    pub fn open_with_adapters(
+        path: impl AsRef<Path>,
+        credential_provider: Arc<dyn CredentialProvider>,
+        git_authenticator: Arc<dyn GitAuthenticator>,
+    ) -> Result<Self> {
+        let root = path.as_ref().to_path_buf();
+        fs::create_dir_all(&root)?;
+        let root = fs::canonicalize(root)?;
+        let operation_lock = repository_operation_lock(&root);
+        let is_new = !root.join(".git").exists();
+        if is_new && fs::read_dir(&root)?.next().is_some() {
+            return Err(SyncError::RepositoryNotDedicated);
+        }
+        let repo = if is_new {
+            let mut options = git2::RepositoryInitOptions::new();
+            options.initial_head("main");
+            Repository::init_opts(&root, &options)?
+        } else {
+            Repository::open(&root).map_err(|_| SyncError::RepositoryNotDedicated)?
+        };
+        let marker = repo.path().join("wowtype-sync-owned");
+        if !is_new && !marker.is_file() {
+            return Err(SyncError::RepositoryNotDedicated);
+        }
+        if is_new {
+            fs::write(marker, "WowType managed backup repository\n")?;
+        }
+        let device_file = repo.path().join("wowtype-device-id");
+        let device_id = if device_file.exists() {
+            fs::read_to_string(&device_file)?.trim().to_owned()
+        } else {
+            let id = Uuid::new_v4().to_string();
+            fs::write(&device_file, &id)?;
+            id
+        };
+        Ok(Self {
+            repo,
+            root,
+            device_id,
+            credential_provider,
+            git_authenticator,
+            operation_lock,
+        })
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn add_remote(&self, name: &str, url: &str, private_remote_confirmed: bool) -> Result<()> {
+        if !private_remote_confirmed {
+            return Err(SyncError::PrivateRemoteNotConfirmed);
+        }
+        if !git2::Remote::is_valid_name(name) {
+            return Err(SyncError::Git(git2::Error::from_str("invalid remote name")));
+        }
+        validate_remote_url(url)?;
+        if let Ok(remote) = self.repo.find_remote(name) {
+            if remote.url() != Some(url) {
+                let mut config = self.repo.config()?;
+                match config.remove(&format!("remote.{name}.wowtypeUsername")) {
+                    Ok(()) => {}
+                    Err(error) if error.code() == git2::ErrorCode::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            self.repo.remote_set_url(name, url)?;
+        } else {
+            self.repo.remote(name, url)?;
+        }
+        Ok(())
+    }
+
+    /// 设置服务商提供的非秘密 Git 用户名；令牌必须另存于凭据提供器。
+    pub fn set_remote_username(&self, name: &str, username: &str) -> Result<()> {
+        self.repo.find_remote(name)?;
+        if username.is_empty() || username.len() > 255 || username.chars().any(char::is_control) {
+            return Err(SyncError::Git(git2::Error::from_str(
+                "invalid Git username",
+            )));
+        }
+        self.repo
+            .config()?
+            .set_str(&format!("remote.{name}.wowtypeUsername"), username)?;
+        Ok(())
+    }
+
+    pub fn remove_remote(&self, name: &str) -> Result<()> {
+        if self.repo.find_remote(name).is_ok() {
+            let entry = self.credential_entry(name)?;
+            self.credential_provider.delete(&entry)?;
+            self.repo.remote_delete(name)?;
+        }
+        Ok(())
+    }
+
+    pub fn save_secret(&self, remote_name: &str, secret: &str) -> Result<()> {
+        self.credential_provider
+            .set(&self.credential_entry(remote_name)?, secret)
+    }
+
+    pub fn copy_secret(&self, from_entry: &str, to_entry: &str) -> Result<()> {
+        let secret = self.credential_provider.get(from_entry)?;
+        self.credential_provider
+            .set(&self.credential_entry(to_entry)?, &secret)
+    }
+
+    fn credential_entry(&self, remote_name: &str) -> Result<String> {
+        let remote = self.repo.find_remote(remote_name)?;
+        let url = remote
+            .url()
+            .ok_or_else(|| git2::Error::from_str("remote URL is not valid UTF-8"))?;
+        let mut hash = Sha256::new();
+        for part in [&self.device_id, remote_name, url] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        Ok(format!("git-{:x}", hash.finalize()))
+    }
+
+    pub fn snapshot(&self, mut document: SyncDocument, message: &str) -> Result<git2::Oid> {
+        let _operation = self
+            .operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        document.format_version = FORMAT_VERSION;
+        document.validate()?;
+        let bytes = serde_json::to_vec_pretty(&document)?;
+        let snapshot_path = self.root.join(SNAPSHOT_PATH);
+        let (head_target, local_head) = self.current_head()?;
+        let mut head_lock = if head_target == "HEAD" {
+            None
+        } else {
+            Some(HeadLock::acquire(&self.repo)?)
+        };
+        // Keep detached HEAD locked for the entire local publication. The
+        // transaction is committed only after the file and index are ready.
+        let mut detached_head_transaction = if head_target == "HEAD" {
+            let mut transaction = self.repo.transaction()?;
+            transaction.lock_ref("HEAD")?;
+            Some(transaction)
+        } else {
+            None
+        };
+        if !self.head_is(&head_target, local_head)? {
+            return Err(SyncError::ConcurrentHeadChange);
+        }
+        // Capture rollback state only after the active branch is protected and
+        // verified, so the file and index snapshots belong to the same branch.
+        let previous_file = SnapshotBackup::capture(&self.root, &snapshot_path)?;
+        let oid = self.snapshot_with_parent(document, message, local_head, None)?;
+        let commit = self.repo.find_commit(oid)?;
+        let blob_id = commit.tree()?.get_path(Path::new(SNAPSHOT_PATH))?.id();
+
+        let mut staged_snapshot = tempfile::NamedTempFile::new_in(&self.root)?;
+        staged_snapshot.write_all(&bytes)?;
+        staged_snapshot.as_file().sync_all()?;
+        staged_snapshot
+            .persist(&snapshot_path)
+            .map_err(|error| error.error)?;
+
+        let entry = IndexEntry {
+            ctime: IndexTime::new(0, 0),
+            mtime: IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            file_size: 0,
+            id: blob_id,
+            flags: 0,
+            flags_extended: 0,
+            path: SNAPSHOT_PATH.as_bytes().to_vec(),
+        };
+        let previous_index_entry = match self.update_snapshot_index(Some(&entry)) {
+            Ok(previous) => previous,
+            Err(error) => {
+                if let Err(rollback_error) = previous_file.restore(&snapshot_path) {
+                    return Err(SyncError::SnapshotRollback(format!(
+                        "index update error: {error}; working file rollback error: {rollback_error}"
+                    )));
+                }
+                return Err(error);
+            }
+        };
+        let publish_result = if let Some(transaction) = detached_head_transaction.take() {
+            self.advance_detached_head_if_unchanged(local_head, oid, transaction)
+        } else {
+            self.advance_head_if_unchanged(&head_target, local_head, oid, head_lock.as_mut())
+        };
+        if let Err(error) = publish_result {
+            // If another Git process switched branches after detached HEAD's
+            // transaction was released on failure, its checkout owns the work
+            // tree now. Never restore the old branch's file/index over it.
+            if !self.head_is(&head_target, local_head)? {
+                return Err(error);
+            }
+            if let Err(rollback_error) =
+                self.rollback_snapshot(&snapshot_path, previous_file, previous_index_entry)
+            {
+                return Err(SyncError::SnapshotRollback(format!(
+                    "publication error: {error}; rollback error: {rollback_error}"
+                )));
+            }
+            return Err(error);
+        }
+        Ok(oid)
+    }
+
+    fn update_snapshot_index(&self, entry: Option<&IndexEntry>) -> Result<Option<IndexEntry>> {
+        let index_path = self
+            .repo
+            .index()?
+            .path()
+            .ok_or_else(|| git2::Error::from_str("Git index has no on-disk path"))?
+            .to_path_buf();
+        let _lock = IndexLock::acquire(&index_path)?;
+        let parent = index_path
+            .parent()
+            .ok_or_else(|| git2::Error::from_str("Git index has no parent directory"))?;
+        let temporary_path = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+        if index_path.exists() {
+            fs::remove_file(&temporary_path)?;
+            if fs::hard_link(&index_path, &temporary_path).is_err() {
+                // Some filesystems do not support hard links. Keep the update
+                // portable while avoiding a full index copy on normal local
+                // filesystems.
+                fs::copy(&index_path, &temporary_path)?;
+            }
+        } else {
+            // Ask libgit2 to create a valid empty index for the repository's
+            // object format rather than hand-writing an index header.
+            let temporary_repository = tempfile::tempdir_in(parent)?;
+            let repository = Repository::init(temporary_repository.path())?;
+            repository.index()?.write()?;
+            fs::copy(repository.path().join("index"), &temporary_path)?;
+        }
+
+        let mut index = Index::open(&temporary_path)?;
+        let previous = index
+            .get_path(Path::new(SNAPSHOT_PATH), 0)
+            .map(|entry| copy_index_entry(&entry));
+        match entry {
+            Some(entry) => index.add(entry)?,
+            None if previous.is_some() => index.remove_path(Path::new(SNAPSHOT_PATH))?,
+            None => {}
+        }
+        index.write()?;
+        drop(index);
+        temporary_path
+            .persist(&index_path)
+            .map_err(|error| error.error)?;
+        // Refresh libgit2's repository-owned index view after replacing the
+        // on-disk index; later operations on this repository reuse that view.
+        self.repo.index()?.read(true)?;
+        Ok(previous)
+    }
+
+    fn advance_detached_head_if_unchanged(
+        &self,
+        expected: Option<git2::Oid>,
+        oid: git2::Oid,
+        mut transaction: git2::Transaction<'_>,
+    ) -> Result<()> {
+        if !self.head_is("HEAD", expected)? {
+            return Err(SyncError::ConcurrentHeadChange);
+        }
+        let signature = signature()?;
+        transaction.set_target("HEAD", oid, Some(&signature), "Synchronize WowType backup")?;
+        Ok(transaction.commit()?)
+    }
+
+    fn rollback_snapshot(
+        &self,
+        path: &Path,
+        previous_file: SnapshotBackup,
+        previous_index_entry: Option<IndexEntry>,
+    ) -> Result<()> {
+        previous_file.restore(path)?;
+        self.update_snapshot_index(previous_index_entry.as_ref())?;
+        Ok(())
+    }
+
+    pub fn latest(&self) -> Result<Option<SyncDocument>> {
+        let head = self.repo.head().ok().and_then(|head| head.target());
+        self.latest_at(head)
+    }
+
+    fn latest_at(&self, head: Option<git2::Oid>) -> Result<Option<SyncDocument>> {
+        let Some(head) = head else {
+            return Ok(None);
+        };
+        let commit = self.repo.find_commit(head)?;
+        let tree = commit.tree()?;
+        let Ok(entry) = tree.get_path(Path::new(SNAPSHOT_PATH)) else {
+            return Ok(None);
+        };
+        let blob = self.repo.find_blob(entry.id())?;
+        let document: SyncDocument = serde_json::from_slice(blob.content())?;
+        document.validate()?;
+        Ok(Some(document))
+    }
+
+    pub fn history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
+        let mut walk = self.repo.revwalk()?;
+        walk.push_head()?;
+        walk.set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL)?;
+        let mut entries = Vec::new();
+        for oid in walk.take(limit) {
+            let commit = self.repo.find_commit(oid?)?;
+            entries.push(HistoryEntry {
+                id: commit.id().to_string(),
+                message: commit.message().unwrap_or_default().to_owned(),
+                timestamp_seconds: commit.time().seconds(),
+            });
+        }
+        Ok(entries)
+    }
+
+    pub fn restore(&self, commit_id: &str, current: SyncDocument) -> Result<git2::Oid> {
+        // Save a rollback point before restoring anything.
+        self.snapshot(current.clone(), "Before restoring backup")?;
+        let oid = git2::Oid::from_str(commit_id)?;
+        let commit = self.repo.find_commit(oid)?;
+        let tree = commit.tree()?;
+        let entry = tree
+            .get_path(Path::new(SNAPSHOT_PATH))
+            .map_err(|_| SyncError::UnrelatedHistory("backup has no WowType snapshot".into()))?;
+        let restored =
+            serde_json::from_slice::<SyncDocument>(self.repo.find_blob(entry.id())?.content())?;
+        restored.validate()?;
+        let max_revision = current
+            .settings
+            .values()
+            .chain(restored.settings.values())
+            .map(|entry| entry.changed_at_ms)
+            .chain(
+                current
+                    .words
+                    .values()
+                    .chain(restored.words.values())
+                    .map(|entry| entry.changed_at_ms),
+            )
+            .max()
+            .unwrap_or_default();
+        let revision = max_revision
+            .checked_add(1)
+            .ok_or_else(|| SyncError::UnrelatedHistory("sync revision exhausted".into()))?
+            .max(now_ms()?);
+        let words = restored.active_words();
+        let settings = restored
+            .settings
+            .into_iter()
+            .filter(|(_, entry)| !entry.deleted)
+            .map(|(key, entry)| (key, entry.value))
+            .collect();
+        let next = current.reconcile_local(settings, &words, &self.device_id, revision)?;
+        self.snapshot(next, "Restore backup")
+    }
+
+    /// Fetch, semantically merge independent settings/words, create a merge
+    /// commit, and push. Push/fetch errors leave the last local snapshot intact.
+    pub fn synchronize(
+        &self,
+        remote_name: &str,
+        network_sync_enabled: bool,
+    ) -> Result<Option<git2::Oid>> {
+        self.synchronize_with_policy(
+            remote_name,
+            network_sync_enabled,
+            wowtype_platform_policy::NetworkPolicy::current(),
+        )
+    }
+
+    fn synchronize_with_policy(
+        &self,
+        remote_name: &str,
+        network_sync_enabled: bool,
+        policy: wowtype_platform_policy::NetworkPolicy,
+    ) -> Result<Option<git2::Oid>> {
+        if !policy.allows_network() {
+            return Err(SyncError::PlatformOffline);
+        }
+        if !network_sync_enabled {
+            return Err(SyncError::NetworkSyncDisabled);
+        }
+        let mut remote = self.repo.find_remote(remote_name)?;
+        let expected_url = remote
+            .url()
+            .ok_or_else(|| git2::Error::from_str("remote URL is not valid UTF-8"))?
+            .to_owned();
+        validate_remote_url(&expected_url)?;
+        let credential_entry = self.credential_entry(remote_name)?;
+        let git_username = self
+            .repo
+            .config()?
+            .get_string(&format!("remote.{remote_name}.wowtypeUsername"))
+            .ok();
+        let connection = remote.connect_auth(
+            Direction::Fetch,
+            Some(self.remote_callbacks(
+                remote_name,
+                &credential_entry,
+                &expected_url,
+                git_username.as_deref(),
+            )),
+            None,
+        )?;
+        let default_branch = connection
+            .default_branch()
+            .ok()
+            .and_then(|name| std::str::from_utf8(name.as_ref()).ok().map(str::to_owned))
+            .and_then(|name| name.strip_prefix("refs/heads/").map(str::to_owned));
+        drop(connection);
+        let fetch_namespace = format!("refs/remotes/wowtype-sync/{}", Uuid::new_v4());
+        let _fetch_cleanup = FetchNamespaceCleanup::new(&self.repo, fetch_namespace.clone());
+        let mut fetch = FetchOptions::new();
+        fetch.remote_callbacks(self.remote_callbacks(
+            remote_name,
+            &credential_entry,
+            &expected_url,
+            git_username.as_deref(),
+        ));
+        remote.fetch(
+            &[&format!("+refs/heads/*:{fetch_namespace}/*")],
+            Some(&mut fetch),
+            None,
+        )?;
+
+        let fetched_refs = self
+            .repo
+            .references_glob(&format!("{fetch_namespace}/*"))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let fetched_branches = fetched_refs
+            .iter()
+            .filter_map(|reference| reference.name())
+            .filter_map(|name| {
+                name.strip_prefix(&format!("{fetch_namespace}/"))
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>();
+        let branch = match default_branch.filter(|branch| fetched_branches.contains(branch)) {
+            Some(branch) => branch,
+            None if fetched_branches.is_empty() => "main".into(),
+            None => {
+                return Err(SyncError::UnrelatedHistory(
+                    "remote default branch could not be determined".into(),
+                ))
+            }
+        };
+        let remote_has_branch = fetched_branches.contains(&branch);
+
+        let operation = self
+            .operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (head_target, local_head) = self.current_head()?;
+        let head_lock = if head_target == "HEAD" {
+            None
+        } else {
+            Some(HeadLock::acquire(&self.repo)?)
+        };
+        if !self.head_is(&head_target, local_head)? {
+            return Err(SyncError::ConcurrentHeadChange);
+        }
+        let local = self
+            .latest_at(local_head)?
+            .unwrap_or_else(SyncDocument::empty);
+        let remote_ref = format!("{fetch_namespace}/{branch}");
+        let remote_commit = if remote_has_branch {
+            let reference = self.repo.find_reference(&remote_ref)?;
+            let oid = reference
+                .target()
+                .ok_or_else(|| SyncError::UnrelatedHistory("remote branch has no commit".into()))?;
+            Some(self.repo.find_commit(oid)?)
+        } else {
+            None
+        };
+        let incoming = if let Some(commit) = remote_commit.as_ref() {
+            let tree = commit.tree()?;
+            let entry = tree.get_path(Path::new(SNAPSHOT_PATH)).map_err(|_| {
+                SyncError::UnrelatedHistory("remote branch has no WowType snapshot".into())
+            })?;
+            serde_json::from_slice::<SyncDocument>(self.repo.find_blob(entry.id())?.content())?
+        } else {
+            SyncDocument::empty()
+        };
+        let merged = local.merge(&incoming)?;
+        if !self.head_is(&head_target, local_head)? {
+            return Err(SyncError::ConcurrentHeadChange);
+        }
+        if let Some(commit) = remote_commit.as_ref() {
+            if merged == local && local_head == Some(commit.id()) {
+                if !self.head_is(&head_target, local_head)? {
+                    return Err(SyncError::ConcurrentHeadChange);
+                }
+                let _checkout_lock = if head_target == "HEAD" {
+                    Some(HeadLock::acquire(&self.repo)?)
+                } else {
+                    None
+                };
+                if !self.head_is(&head_target, local_head)? {
+                    return Err(SyncError::ConcurrentHeadChange);
+                }
+                self.checkout_snapshot(commit.id())?;
+                if !self.head_is(&head_target, local_head)? {
+                    return Err(SyncError::ConcurrentHeadChange);
+                }
+                return Ok(Some(commit.id()));
+            }
+        }
+        let oid = self.snapshot_with_parent(
+            merged,
+            "Synchronize WowType backup",
+            local_head,
+            remote_commit.as_ref().map(|commit| commit.id()),
+        )?;
+        drop(operation);
+        drop(head_lock);
+
+        let mut push = PushOptions::new();
+        push.remote_callbacks(self.remote_callbacks(
+            remote_name,
+            &credential_entry,
+            &expected_url,
+            git_username.as_deref(),
+        ));
+        let push_ref = format!("refs/wowtype-sync/push/{}", Uuid::new_v4());
+        self.repo
+            .reference(&push_ref, oid, true, "Temporary WowType sync push")?;
+        let push_result = remote.push(
+            &[format!("{push_ref}:refs/heads/{branch}")],
+            Some(&mut push),
+        );
+        let cleanup_result = self
+            .repo
+            .find_reference(&push_ref)
+            .and_then(|mut reference| reference.delete());
+        push_result?;
+        // The remote already accepted the candidate. A stale temporary ref is
+        // harmless; do not report sync failure before publishing the accepted
+        // snapshot locally just because ref cleanup failed.
+        let _ = cleanup_result;
+        let _operation = self
+            .operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut head_lock = if head_target == "HEAD" {
+            None
+        } else {
+            Some(HeadLock::acquire(&self.repo)?)
+        };
+        if !self.head_is(&head_target, local_head)? {
+            return Err(SyncError::ConcurrentHeadChange);
+        }
+        self.advance_head_if_unchanged(&head_target, local_head, oid, head_lock.as_mut())?;
+        self.checkout_published_snapshot(&head_target, oid, head_lock)?;
+        Ok(Some(oid))
+    }
+
+    fn checkout_published_snapshot(
+        &self,
+        head_target: &str,
+        expected: git2::Oid,
+        head_lock: Option<HeadLock>,
+    ) -> Result<()> {
+        self.checkout_published_snapshot_with_lock(
+            head_target,
+            expected,
+            head_lock,
+            HeadLock::acquire,
+        )
+    }
+
+    fn checkout_published_snapshot_with_lock(
+        &self,
+        head_target: &str,
+        expected: git2::Oid,
+        head_lock: Option<HeadLock>,
+        acquire_head_lock: impl FnOnce(&Repository) -> Result<HeadLock>,
+    ) -> Result<()> {
+        if let Some(_head_lock) = head_lock {
+            if !self.head_is(head_target, Some(expected))? {
+                return Err(SyncError::LocalRefAdvancedNotCheckedOut);
+            }
+            self.checkout_snapshot(expected)?;
+            if !self.head_is(head_target, Some(expected))? {
+                return Err(SyncError::LocalRefAdvancedNotCheckedOut);
+            }
+            return Ok(());
+        }
+
+        // Detached HEAD is published through a ref transaction; reacquire its
+        // lock only after that transaction has committed.
+        self.checkout_snapshot_if_head_unchanged_with_lock(
+            head_target,
+            expected,
+            acquire_head_lock,
+        )
+    }
+
+    fn checkout_snapshot_if_head_unchanged_with_lock(
+        &self,
+        head_target: &str,
+        expected: git2::Oid,
+        acquire_head_lock: impl FnOnce(&Repository) -> Result<HeadLock>,
+    ) -> Result<()> {
+        // Reacquire HEAD.lock for both symbolic and detached HEADs. The lock
+        // used to publish the ref has already been released, so verify the
+        // published identity again while protecting the worktree checkout.
+        let _head_lock = acquire_head_lock(&self.repo)?;
+        if !self.head_is(head_target, Some(expected))? {
+            return Err(SyncError::LocalRefAdvancedNotCheckedOut);
+        }
+        self.checkout_snapshot(expected)?;
+        if !self.head_is(head_target, Some(expected))? {
+            return Err(SyncError::LocalRefAdvancedNotCheckedOut);
+        }
+        Ok(())
+    }
+
+    fn head_is(&self, target: &str, expected: Option<git2::Oid>) -> Result<bool> {
+        let (current_target, current_oid) = self.current_head()?;
+        Ok(current_target == target && current_oid == expected)
+    }
+
+    fn current_head(&self) -> Result<(String, Option<git2::Oid>)> {
+        let head = self.repo.find_reference("HEAD")?;
+        let target = head.symbolic_target().unwrap_or("HEAD").to_owned();
+        let oid = match self.repo.head() {
+            Ok(reference) => reference.target(),
+            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok((target, oid))
+    }
+
+    fn advance_head_if_unchanged(
+        &self,
+        target: &str,
+        expected: Option<git2::Oid>,
+        oid: git2::Oid,
+        mut head_lock: Option<&mut HeadLock>,
+    ) -> Result<()> {
+        if target == "HEAD" {
+            let mut transaction = self.repo.transaction()?;
+            transaction.lock_ref("HEAD")?;
+            if !self.head_is(target, expected)? {
+                return Err(SyncError::ConcurrentHeadChange);
+            }
+            let signature = signature()?;
+            transaction.set_target("HEAD", oid, Some(&signature), "Synchronize WowType backup")?;
+            return Ok(transaction.commit()?);
+        }
+        let _head_lock = head_lock.take().ok_or(SyncError::ConcurrentHeadChange)?;
+        match expected {
+            Some(previous) => {
+                self.repo.reference_matching(
+                    target,
+                    oid,
+                    true,
+                    previous,
+                    "Synchronize WowType backup",
+                )?;
+            }
+            None => {
+                self.repo
+                    .reference(target, oid, false, "Synchronize WowType backup")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn checkout_snapshot(&self, oid: git2::Oid) -> Result<()> {
+        let commit = self.repo.find_commit(oid)?;
+        let tree = commit.tree()?;
+        self.repo.checkout_tree(
+            tree.as_object(),
+            Some(
+                git2::build::CheckoutBuilder::new()
+                    .force()
+                    .path(SNAPSHOT_PATH),
+            ),
+        )?;
+        Ok(())
+    }
+
+    fn snapshot_with_parent(
+        &self,
+        document: SyncDocument,
+        message: &str,
+        local_parent: Option<git2::Oid>,
+        merge_parent: Option<git2::Oid>,
+    ) -> Result<git2::Oid> {
+        let mut document = document;
+        document.format_version = FORMAT_VERSION;
+        let local_parent = local_parent.and_then(|id| self.repo.find_commit(id).ok());
+        let remote_parent = merge_parent.and_then(|id| self.repo.find_commit(id).ok());
+        let mut parents: Vec<&git2::Commit<'_>> = local_parent.iter().collect();
+        if let Some(remote_parent) = remote_parent.as_ref() {
+            if !parents
+                .iter()
+                .any(|parent| parent.id() == remote_parent.id())
+            {
+                parents.push(remote_parent);
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&document)?;
+        let blob_id = self.repo.blob(&bytes)?;
+        let base = local_parent
+            .as_ref()
+            .map(|commit| commit.tree())
+            .transpose()?;
+        let mut builder = self.repo.treebuilder(base.as_ref())?;
+        builder.insert(SNAPSHOT_PATH, blob_id, 0o100644)?;
+        let tree_id = builder.write()?;
+        let tree = self.repo.find_tree(tree_id)?;
+        let signature = signature()?;
+        Ok(self
+            .repo
+            .commit(None, &signature, &signature, message, &tree, &parents)?)
+    }
+
+    fn remote_callbacks(
+        &self,
+        remote_name: &str,
+        credential_entry: &str,
+        expected_url: &str,
+        git_username: Option<&str>,
+    ) -> RemoteCallbacks<'static> {
+        let remote_name = remote_name.to_owned();
+        let expected_url = expected_url.to_owned();
+        let git_username = git_username.map(str::to_owned);
+        let credential_provider = ScopedCredentials {
+            provider: Arc::clone(&self.credential_provider),
+            remote_name: remote_name.clone(),
+            entry: credential_entry.to_owned(),
+        };
+        let git_authenticator = Arc::clone(&self.git_authenticator);
+        let mut callbacks = RemoteCallbacks::new();
+        callbacks.credentials(move |url, username, allowed| {
+            if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT)
+                && !same_https_target(&expected_url, url)
+            {
+                return Err(git2::Error::from_str(
+                    "Refusing credentials for a different Git remote.",
+                ));
+            }
+            if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT)
+                && url.to_ascii_lowercase().starts_with("http://")
+            {
+                return Err(git2::Error::from_str("Refusing credentials over HTTP."));
+            }
+            git_authenticator.credential(
+                &remote_name,
+                url,
+                authentication_username(url, git_username.as_deref(), username),
+                allowed,
+                &credential_provider,
+            )
+        });
+        callbacks.push_update_reference(|_, status| match status {
+            Some(_) => Err(git2::Error::from_str("remote rejected the push")),
+            None => Ok(()),
+        });
+        callbacks
+    }
+}
+
+fn authentication_username<'a>(
+    url: &str,
+    configured: Option<&'a str>,
+    supplied: Option<&'a str>,
+) -> Option<&'a str> {
+    if url.to_ascii_lowercase().starts_with("https://") {
+        configured.or(supplied)
+    } else {
+        supplied
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub message: String,
+    pub timestamp_seconds: i64,
+}
+
+fn signature() -> Result<Signature<'static>> {
+    Ok(Signature::now("WowType", "backup@wowtype.invalid")?)
+}
+
+fn copy_index_entry(entry: &IndexEntry) -> IndexEntry {
+    IndexEntry {
+        ctime: entry.ctime,
+        mtime: entry.mtime,
+        dev: entry.dev,
+        ino: entry.ino,
+        mode: entry.mode,
+        uid: entry.uid,
+        gid: entry.gid,
+        file_size: entry.file_size,
+        id: entry.id,
+        flags: entry.flags,
+        flags_extended: entry.flags_extended,
+        path: entry.path.clone(),
+    }
+}
+
+fn validate_remote_url(url: &str) -> Result<()> {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            if matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+                || userinfo.contains(':')
+                || authority.matches('@').count() > 1
+            {
+                return Err(SyncError::CredentialsInUrl);
+            }
+        }
+        if matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+            && rest
+                .split_once('?')
+                .map(|(_, query)| {
+                    query.split('&').any(|pair| {
+                        matches!(
+                            pair.split('=')
+                                .next()
+                                .unwrap_or_default()
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "token"
+                                | "access_token"
+                                | "password"
+                                | "auth"
+                                | "authorization"
+                                | "private_token"
+                        )
+                    })
+                })
+                .unwrap_or(false)
+        {
+            return Err(SyncError::CredentialsInUrl);
+        }
+    }
+    Ok(())
+}
+
+fn same_https_target(expected: &str, actual: &str) -> bool {
+    match (reqwest::Url::parse(expected), reqwest::Url::parse(actual)) {
+        (Ok(expected), Ok(actual)) => {
+            expected.scheme() == "https" && actual.scheme() == "https" && expected == actual
+        }
+        _ => false,
+    }
+}
+
+pub fn now_ms() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .map_err(|_| SyncError::Clock)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as TestMutex;
+
+    #[test]
+    fn configured_https_username_does_not_override_ssh_username() {
+        assert_eq!(
+            authentication_username("ssh://git@example.com/repo", Some("oauth2"), Some("git")),
+            Some("git")
+        );
+        assert_eq!(
+            authentication_username("https://example.com/repo", Some("oauth2"), Some("git")),
+            Some("oauth2")
+        );
+    }
+
+    #[derive(Debug, Default)]
+    struct MemoryCredentials(TestMutex<BTreeMap<String, String>>);
+    impl CredentialProvider for MemoryCredentials {
+        fn get(&self, entry: &str) -> Result<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(entry)
+                .cloned()
+                .ok_or_else(|| SyncError::CredentialStore("missing".into()))
+        }
+        fn set(&self, entry: &str, secret: &str) -> Result<()> {
+            self.0.lock().unwrap().insert(entry.into(), secret.into());
+            Ok(())
+        }
+        fn delete(&self, entry: &str) -> Result<()> {
+            self.0.lock().unwrap().remove(entry);
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingDelete;
+    impl CredentialProvider for FailingDelete {
+        fn get(&self, _: &str) -> Result<String> {
+            Err(SyncError::CredentialStore("unavailable".into()))
+        }
+        fn set(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<()> {
+            Err(SyncError::CredentialStore("unavailable".into()))
+        }
+    }
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("wowtype-sync-test-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn offline_policy_rejects_before_remote_lookup_or_credentials() {
+        let dir = TestDir::new();
+        let credentials = Arc::new(MemoryCredentials::default());
+        let backup = BackupRepository::open_with_adapters(
+            dir.0.join("repo"),
+            credentials.clone(),
+            default_git_authenticator(),
+        )
+        .unwrap();
+        assert!(matches!(
+            backup.synchronize_with_policy(
+                "missing-remote",
+                true,
+                wowtype_platform_policy::NetworkPolicy::OfflineRequired,
+            ),
+            Err(SyncError::PlatformOffline)
+        ));
+        assert!(credentials.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_credential_deletion_keeps_remote_for_retry() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open_with_adapters(
+            dir.0.join("repo"),
+            Arc::new(FailingDelete),
+            default_git_authenticator(),
+        )
+        .unwrap();
+        backup
+            .add_remote("origin", "https://example.com/repo", true)
+            .unwrap();
+        assert!(backup.remove_remote("origin").is_err());
+        assert!(backup.repo.find_remote("origin").is_ok());
+        assert!(backup.remove_remote("origin").is_err());
+    }
+
+    #[test]
+    fn credentials_are_bound_to_repository_and_remote_url() {
+        let dir = TestDir::new();
+        let secrets = Arc::new(MemoryCredentials::default());
+        let a = BackupRepository::open_with_adapters(
+            dir.0.join("a"),
+            secrets.clone(),
+            default_git_authenticator(),
+        )
+        .unwrap();
+        let b = BackupRepository::open_with_adapters(
+            dir.0.join("b"),
+            secrets.clone(),
+            default_git_authenticator(),
+        )
+        .unwrap();
+        a.add_remote("origin", "https://example.com/a.git", true)
+            .unwrap();
+        a.set_remote_username("origin", "oauth2").unwrap();
+        assert_eq!(
+            a.repo
+                .config()
+                .unwrap()
+                .get_string("remote.origin.wowtypeUsername")
+                .unwrap(),
+            "oauth2"
+        );
+        b.add_remote("origin", "https://example.com/a.git", true)
+            .unwrap();
+        a.save_secret("origin", "secret-a").unwrap();
+        let scoped = ScopedCredentials {
+            provider: secrets.clone(),
+            remote_name: "origin".into(),
+            entry: a.credential_entry("origin").unwrap(),
+        };
+        assert_eq!(scoped.get("origin").unwrap(), "secret-a");
+        assert!(scoped.get("other").is_err());
+        assert!(secrets.get(&b.credential_entry("origin").unwrap()).is_err());
+        a.add_remote("origin", "https://example.com/b.git", true)
+            .unwrap();
+        assert!(a
+            .repo
+            .config()
+            .unwrap()
+            .get_string("remote.origin.wowtypeUsername")
+            .is_err());
+        assert!(secrets.get(&a.credential_entry("origin").unwrap()).is_err());
+        assert!(same_https_target(
+            "https://example.com/a.git",
+            "https://example.com/a.git"
+        ));
+        assert!(!same_https_target(
+            "https://example.com/a.git",
+            "https://evil.example/a.git"
+        ));
+        assert!(!same_https_target(
+            "https://example.com/a.git",
+            "https://example.com/b.git"
+        ));
+        assert!(!same_https_target(
+            "https://example.com/a.git",
+            "http://example.com/a.git"
+        ));
+    }
+
+    #[test]
+    fn https_userinfo_is_not_written_to_git_config() {
+        let dir = TestDir::new();
+        let repo = BackupRepository::open(dir.0.join("repo")).unwrap();
+        for url in [
+            "https://token@example.com/repo",
+            "https://user:secret@example.com/repo",
+            "https://tok%65n@example.com/repo",
+        ] {
+            assert!(matches!(
+                repo.add_remote("origin", url, true),
+                Err(SyncError::CredentialsInUrl)
+            ));
+        }
+        assert!(repo.repo.find_remote("origin").is_err());
+        assert!(repo
+            .add_remote("origin", "ssh://git@example.com/repo", true)
+            .is_ok());
+    }
+
+    #[test]
+    fn restore_creates_new_revisions_and_word_tombstones() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("repo")).unwrap();
+        let mut old = SyncDocument::empty();
+        old.settings.insert(
+            "theme".into(),
+            VersionedSetting {
+                value: "old".into(),
+                changed_at_ms: 10,
+                device_id: "old".into(),
+                deleted: false,
+            },
+        );
+        let old_id = backup.snapshot(old, "old").unwrap();
+        let mut current = SyncDocument::empty();
+        current.settings.insert(
+            "theme".into(),
+            VersionedSetting {
+                value: "new".into(),
+                changed_at_ms: 100,
+                device_id: "remote".into(),
+                deleted: false,
+            },
+        );
+        let word = LocalWord {
+            code: "ni".into(),
+            word: "你".into(),
+            frequency: 1,
+        };
+        current.settings.insert(
+            "added-after-backup".into(),
+            VersionedSetting {
+                value: true.into(),
+                changed_at_ms: 100,
+                device_id: "remote".into(),
+                deleted: false,
+            },
+        );
+        let current_settings = current.active_settings();
+        current = current
+            .reconcile_local(current_settings, &[word.clone()], "remote", 100)
+            .unwrap();
+        backup
+            .restore(&old_id.to_string(), current.clone())
+            .unwrap();
+        let restored = backup.latest().unwrap().unwrap();
+        let merged = restored.merge(&current).unwrap();
+        assert_eq!(merged.settings["theme"].value, "old");
+        assert!(merged.settings["theme"].changed_at_ms > 100);
+        assert!(merged.settings["added-after-backup"].deleted);
+        assert!(!restored
+            .active_settings()
+            .contains_key("added-after-backup"));
+        assert!(merged.words[&WordRecord::stable_id(&word.code, &word.word)].deleted);
+    }
+
+    #[test]
+    fn local_revisions_advance_past_imported_records() {
+        let mut document = SyncDocument::empty();
+        document.settings.insert(
+            "theme".into(),
+            VersionedSetting {
+                value: "old".into(),
+                changed_at_ms: 500,
+                device_id: "fast-clock".into(),
+                deleted: false,
+            },
+        );
+        let word = LocalWord {
+            code: "ni".into(),
+            word: "你".into(),
+            frequency: 1,
+        };
+        let id = WordRecord::stable_id(&word.code, &word.word);
+        document.words.insert(
+            id.clone(),
+            WordRecord {
+                code: word.code.clone(),
+                word: word.word.clone(),
+                frequency: 1,
+                deleted: false,
+                changed_at_ms: 800,
+                device_id: "fast-clock".into(),
+            },
+        );
+        let next = document
+            .reconcile_local(
+                BTreeMap::from([("theme".into(), Value::String("new".into()))]),
+                &[LocalWord {
+                    frequency: 2,
+                    ..word
+                }],
+                "local",
+                10,
+            )
+            .unwrap();
+        assert_eq!(next.settings["theme"].changed_at_ms, 501);
+        assert_eq!(next.words[&id].changed_at_ms, 801);
+    }
+
+    #[test]
+    fn legacy_settings_default_to_active() {
+        let setting: VersionedSetting =
+            serde_json::from_str(r#"{"value":"dark","changed_at_ms":7,"device_id":"old"}"#)
+                .unwrap();
+        assert!(!setting.deleted);
+    }
+
+    #[test]
+    fn legacy_snapshot_is_readable_and_next_merge_upgrades_format() {
+        let legacy: SyncDocument =
+            serde_json::from_str(r#"{"format_version":1,"settings":{},"words":{}}"#).unwrap();
+        legacy.validate().unwrap();
+        let merged = legacy.merge(&SyncDocument::empty()).unwrap();
+        assert_eq!(merged.format_version, FORMAT_VERSION);
+
+        let unsupported = SyncDocument {
+            format_version: FORMAT_VERSION + 1,
+            ..SyncDocument::empty()
+        };
+        assert!(matches!(
+            unsupported.validate(),
+            Err(SyncError::UnsupportedFormat(_))
+        ));
+    }
+
+    #[test]
+    fn remote_snapshot_can_initialize_a_local_unborn_branch() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        let document = SyncDocument::empty();
+        let bytes = serde_json::to_vec_pretty(&document).unwrap();
+        let blob = remote.blob(&bytes).unwrap();
+        let mut builder = remote.treebuilder(None).unwrap();
+        builder.insert(SNAPSHOT_PATH, blob, 0o100644).unwrap();
+        let tree = remote.find_tree(builder.write().unwrap()).unwrap();
+        let signature = signature().unwrap();
+        let remote_head = remote
+            .commit(
+                Some("refs/heads/main"),
+                &signature,
+                &signature,
+                "remote snapshot",
+                &tree,
+                &[],
+            )
+            .unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+
+        let (target, local_head) = backup.current_head().unwrap();
+        assert_eq!(target, "refs/heads/main");
+        assert_eq!(local_head, None);
+        let synchronized = backup.synchronize("origin", true).unwrap().unwrap();
+        assert_eq!(backup.latest().unwrap(), Some(document));
+        assert_eq!(
+            remote
+                .find_branch("main", git2::BranchType::Local)
+                .unwrap()
+                .get()
+                .target(),
+            Some(synchronized)
+        );
+        assert_eq!(
+            backup
+                .repo
+                .find_commit(synchronized)
+                .unwrap()
+                .parent_id(0)
+                .unwrap(),
+            remote_head
+        );
+    }
+
+    #[test]
+    fn sync_revisions_reject_values_that_cannot_be_incremented() {
+        let mut document = SyncDocument::empty();
+        document.settings.insert(
+            "theme".into(),
+            VersionedSetting {
+                value: serde_json::json!("dark"),
+                changed_at_ms: u64::MAX,
+                device_id: "remote".into(),
+                deleted: false,
+            },
+        );
+        assert!(matches!(
+            document.validate(),
+            Err(SyncError::UnrelatedHistory(_))
+        ));
+        assert!(matches!(
+            SyncDocument::empty().reconcile_local(
+                BTreeMap::from([("theme".into(), serde_json::json!("dark"))]),
+                &[],
+                "local",
+                u64::MAX,
+            ),
+            Err(SyncError::UnrelatedHistory(_))
+        ));
+    }
+
+    #[test]
+    fn synchronized_unchanged_head_does_not_create_another_commit() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        backup.snapshot(SyncDocument::empty(), "local").unwrap();
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        let first = backup.synchronize("origin", true).unwrap().unwrap();
+        let second = backup.synchronize("origin", true).unwrap().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(backup.repo.head().unwrap().target(), Some(first));
+        assert_eq!(remote.head().unwrap().target(), Some(first));
+        assert!(backup
+            .repo
+            .references_glob("refs/wowtype-sync/push/*")
+            .unwrap()
+            .next()
+            .is_none());
+    }
+
+    #[test]
+    fn synchronize_repairs_working_snapshot_after_already_synced_head() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        backup.snapshot(SyncDocument::empty(), "local").unwrap();
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        backup.synchronize("origin", true).unwrap();
+        let expected = fs::read(backup.root.join(SNAPSHOT_PATH)).unwrap();
+        fs::write(backup.root.join(SNAPSHOT_PATH), b"stale worktree data").unwrap();
+        backup.synchronize("origin", true).unwrap();
+        assert_eq!(fs::read(backup.root.join(SNAPSHOT_PATH)).unwrap(), expected);
+    }
+
+    #[test]
+    fn head_advance_does_not_replace_a_concurrent_local_snapshot() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let original = backup.snapshot(SyncDocument::empty(), "original").unwrap();
+        let (target, expected) = backup.current_head().unwrap();
+        assert_eq!(expected, Some(original));
+        let concurrent = backup
+            .snapshot(SyncDocument::empty(), "concurrent local snapshot")
+            .unwrap();
+        assert!(backup
+            .advance_head_if_unchanged(
+                &target,
+                expected,
+                original,
+                Some(&mut HeadLock::acquire(&backup.repo).unwrap()),
+            )
+            .is_err());
+        assert_eq!(backup.repo.head().unwrap().target(), Some(concurrent));
+    }
+
+    #[test]
+    fn head_check_detects_branch_switch_even_when_oid_is_shared() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let oid = backup.snapshot(SyncDocument::empty(), "first").unwrap();
+        let (original_target, original_oid) = backup.current_head().unwrap();
+        backup
+            .repo
+            .reference("refs/heads/other", oid, false, "test branch")
+            .unwrap();
+        backup.repo.set_head("refs/heads/other").unwrap();
+        assert_eq!(original_oid, Some(oid));
+        assert!(!backup.head_is(&original_target, original_oid).unwrap());
+    }
+
+    #[test]
+    fn checkout_does_not_write_published_snapshot_after_head_changes() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let mut published_doc = SyncDocument::empty();
+        published_doc.settings.insert(
+            "theme".into(),
+            VersionedSetting {
+                value: "light".into(),
+                changed_at_ms: 1,
+                device_id: "published".into(),
+                deleted: false,
+            },
+        );
+        let published = backup
+            .snapshot(published_doc, "published snapshot")
+            .unwrap();
+        let target = backup.current_head().unwrap().0;
+        let mut concurrent_doc = SyncDocument::empty();
+        concurrent_doc.settings.insert(
+            "theme".into(),
+            VersionedSetting {
+                value: "dark".into(),
+                changed_at_ms: 2,
+                device_id: "concurrent".into(),
+                deleted: false,
+            },
+        );
+        let changed = backup
+            .snapshot(concurrent_doc, "concurrent snapshot")
+            .unwrap();
+        let path = backup.root.join(SNAPSHOT_PATH);
+        let concurrent_worktree = fs::read(&path).unwrap();
+        let concurrent_index_entry = backup
+            .repo
+            .index()
+            .unwrap()
+            .get_path(Path::new(SNAPSHOT_PATH), 0)
+            .unwrap()
+            .id;
+
+        assert_ne!(published, changed);
+        assert!(matches!(
+            backup.checkout_snapshot_if_head_unchanged_with_lock(
+                &target,
+                published,
+                HeadLock::acquire,
+            ),
+            Err(SyncError::LocalRefAdvancedNotCheckedOut)
+        ));
+        assert_eq!(backup.repo.head().unwrap().target(), Some(changed));
+        assert_eq!(fs::read(path).unwrap(), concurrent_worktree);
+        assert_eq!(
+            backup
+                .repo
+                .index()
+                .unwrap()
+                .get_path(Path::new(SNAPSHOT_PATH), 0)
+                .unwrap()
+                .id,
+            concurrent_index_entry
+        );
+    }
+
+    #[test]
+    fn symbolic_head_checkout_keeps_the_published_head_lock() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let published = backup
+            .snapshot(SyncDocument::empty(), "published snapshot")
+            .unwrap();
+        let snapshot_path = backup.root.join(SNAPSHOT_PATH);
+        let published_snapshot = fs::read(&snapshot_path).unwrap();
+        fs::write(&snapshot_path, b"stale worktree data").unwrap();
+        let (target, current) = backup.current_head().unwrap();
+        assert_ne!(target, "HEAD");
+        assert_eq!(current, Some(published));
+
+        let head_lock = HeadLock::acquire(&backup.repo).unwrap();
+        backup
+            .checkout_published_snapshot_with_lock(
+                &target,
+                published,
+                Some(head_lock),
+                |_| -> Result<HeadLock> { panic!("published HEAD lock must be reused") },
+            )
+            .unwrap();
+        assert_eq!(backup.repo.head().unwrap().target(), Some(published));
+        assert_eq!(fs::read(snapshot_path).unwrap(), published_snapshot);
+    }
+
+    #[test]
+    fn snapshot_and_sync_never_commit_other_staged_files() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+
+        fs::write(backup.root.join("private-token.txt"), "must stay local").unwrap();
+        let mut index = backup.repo.index().unwrap();
+        index.add_path(Path::new("private-token.txt")).unwrap();
+        index.write().unwrap();
+
+        let snapshot = backup
+            .snapshot(SyncDocument::empty(), "local snapshot")
+            .unwrap();
+        let snapshot_tree = backup.repo.find_commit(snapshot).unwrap().tree().unwrap();
+        assert!(snapshot_tree
+            .get_path(Path::new("private-token.txt"))
+            .is_err());
+        assert!(snapshot_tree.get_path(Path::new(SNAPSHOT_PATH)).is_ok());
+        assert!(backup
+            .repo
+            .index()
+            .unwrap()
+            .get_path(Path::new("private-token.txt"), 0)
+            .is_some());
+        let snapshot_index = backup
+            .repo
+            .index()
+            .unwrap()
+            .get_path(Path::new(SNAPSHOT_PATH), 0)
+            .unwrap();
+        assert_eq!(
+            snapshot_index.id,
+            snapshot_tree
+                .get_path(Path::new(SNAPSHOT_PATH))
+                .unwrap()
+                .id()
+        );
+
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        let pushed = backup.synchronize("origin", true).unwrap().unwrap();
+        let pushed_tree = remote.find_commit(pushed).unwrap().tree().unwrap();
+        assert!(pushed_tree
+            .get_path(Path::new("private-token.txt"))
+            .is_err());
+        assert!(pushed_tree.get_path(Path::new(SNAPSHOT_PATH)).is_ok());
+    }
+
+    #[test]
+    fn failed_index_write_does_not_replace_the_working_snapshot() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let snapshot_path = backup.root.join(SNAPSHOT_PATH);
+        let previous = b"previous local snapshot";
+        fs::write(&snapshot_path, previous).unwrap();
+        fs::write(backup.root.join("user-staged.txt"), "keep staged entry").unwrap();
+        let mut index = backup.repo.index().unwrap();
+        index.add_path(Path::new("user-staged.txt")).unwrap();
+        index.write().unwrap();
+        fs::create_dir(backup.repo.path().join("index.lock")).unwrap();
+
+        assert!(backup.snapshot(SyncDocument::empty(), "must fail").is_err());
+        assert_eq!(fs::read(snapshot_path).unwrap(), previous);
+        assert!(backup
+            .repo
+            .index()
+            .unwrap()
+            .get_path(Path::new("user-staged.txt"), 0)
+            .is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_rejects_symlink_without_replacing_it() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let snapshot_path = backup.root.join(SNAPSHOT_PATH);
+        let target_path = dir.0.join("outside.json");
+        fs::write(&target_path, b"outside data").unwrap();
+        symlink(&target_path, &snapshot_path).unwrap();
+
+        assert!(matches!(
+            backup.snapshot(SyncDocument::empty(), "must reject symlink"),
+            Err(SyncError::SnapshotPathNotRegular)
+        ));
+        assert!(fs::symlink_metadata(&snapshot_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target_path).unwrap(), b"outside data");
+    }
+
+    #[test]
+    fn snapshot_respects_external_head_lock() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let _external_git_lock = HeadLock::acquire(&backup.repo).unwrap();
+
+        assert!(matches!(
+            backup.snapshot(SyncDocument::empty(), "must wait for git"),
+            Err(SyncError::ConcurrentHeadChange)
+        ));
+    }
+
+    #[test]
+    fn detached_snapshot_respects_external_head_lock_before_touching_worktree() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let head = backup
+            .snapshot(SyncDocument::empty(), "initial snapshot")
+            .unwrap();
+        backup.repo.set_head_detached(head).unwrap();
+        let snapshot_path = backup.root.join(SNAPSHOT_PATH);
+        let previous_file = fs::read(&snapshot_path).unwrap();
+        let _external_git_lock = HeadLock::acquire(&backup.repo).unwrap();
+
+        assert!(backup
+            .snapshot(SyncDocument::empty(), "must wait for git")
+            .is_err());
+        assert_eq!(backup.repo.head().unwrap().target(), Some(head));
+        assert_eq!(fs::read(snapshot_path).unwrap(), previous_file);
+    }
+
+    #[test]
+    fn snapshot_and_sync_publish_detached_head() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        backup
+            .repo
+            .config()
+            .unwrap()
+            .set_bool("core.logAllRefUpdates", true)
+            .unwrap();
+        let first = backup
+            .snapshot(SyncDocument::empty(), "first snapshot")
+            .unwrap();
+        backup.repo.set_head_detached(first).unwrap();
+
+        let offline = backup
+            .snapshot(SyncDocument::empty(), "offline detached snapshot")
+            .unwrap();
+        assert!(backup.repo.head_detached().unwrap());
+        assert_eq!(backup.repo.head().unwrap().target(), Some(offline));
+        assert!(backup
+            .repo
+            .reflog("HEAD")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.id_new() == offline
+                && entry.message().unwrap_or_default() == "Synchronize WowType backup"));
+
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        let synchronized = backup.synchronize("origin", true).unwrap().unwrap();
+        assert!(backup.repo.head_detached().unwrap());
+        assert_eq!(backup.repo.head().unwrap().target(), Some(synchronized));
+        assert_eq!(remote.head().unwrap().target(), Some(synchronized));
+        assert!(backup
+            .repo
+            .reflog("HEAD")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.id_new() == synchronized
+                && entry.message().unwrap_or_default() == "Synchronize WowType backup"));
+    }
+
+    #[test]
+    fn fetched_namespace_is_cleaned_when_head_lock_is_busy() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        backup
+            .snapshot(SyncDocument::empty(), "initial snapshot")
+            .unwrap();
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        backup.synchronize("origin", true).unwrap();
+        let keep_oid = remote.head().unwrap().target().unwrap();
+        backup
+            .repo
+            .reference(
+                "refs/remotes/wowtype-sync/keep/main",
+                keep_oid,
+                true,
+                "unrelated fetch namespace",
+            )
+            .unwrap();
+        let _external_git_lock = HeadLock::acquire(&backup.repo).unwrap();
+
+        assert!(matches!(
+            backup.synchronize("origin", true),
+            Err(SyncError::ConcurrentHeadChange)
+        ));
+        let remaining = backup
+            .repo
+            .references_glob("refs/remotes/wowtype-sync/*")
+            .unwrap()
+            .map(|reference| reference.unwrap().name().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(remaining, ["refs/remotes/wowtype-sync/keep/main"]);
+    }
+
+    #[test]
+    fn failed_head_update_rolls_back_snapshot_file_and_index_entry() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let snapshot_path = backup.root.join(SNAPSHOT_PATH);
+        let previous = b"previous working snapshot";
+        fs::write(&snapshot_path, previous).unwrap();
+        let reference_lock = backup.repo.path().join("refs/heads/main.lock");
+        fs::create_dir_all(reference_lock.parent().unwrap()).unwrap();
+        fs::write(&reference_lock, "locked").unwrap();
+
+        assert!(backup
+            .snapshot(SyncDocument::empty(), "must roll back")
+            .is_err());
+        assert!(backup.repo.head().is_err());
+        assert_eq!(fs::read(snapshot_path).unwrap(), previous);
+        assert!(backup
+            .repo
+            .index()
+            .unwrap()
+            .get_path(Path::new(SNAPSHOT_PATH), 0)
+            .is_none());
+    }
+
+    #[test]
+    fn rejected_push_preserves_local_snapshot_and_head() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        let original = SyncDocument::empty();
+        let head = backup.snapshot(original.clone(), "local").unwrap();
+        let snapshot = fs::read(backup.root.join(SNAPSHOT_PATH)).unwrap();
+        let lock = remote.path().join("refs/heads/main.lock");
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        fs::write(lock, "locked").unwrap();
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        assert!(backup.synchronize("origin", true).is_err());
+        assert_eq!(backup.repo.head().unwrap().target(), Some(head));
+        assert_eq!(backup.latest().unwrap(), Some(original));
+        assert_eq!(fs::read(backup.root.join(SNAPSHOT_PATH)).unwrap(), snapshot);
+        assert!(remote.head().is_err());
+        assert!(backup
+            .repo
+            .references_glob("refs/wowtype-sync/push/*")
+            .unwrap()
+            .next()
+            .is_none());
+    }
+
+    #[test]
+    fn remote_without_snapshot_does_not_change_local_or_remote_head() {
+        let dir = TestDir::new();
+        let backup = BackupRepository::open(dir.0.join("local")).unwrap();
+        let local_head = backup.snapshot(SyncDocument::empty(), "local").unwrap();
+        let remote = Repository::init_bare(dir.0.join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        let tree_id = remote.treebuilder(None).unwrap().write().unwrap();
+        let tree = remote.find_tree(tree_id).unwrap();
+        let sig = signature().unwrap();
+        let remote_head = remote
+            .commit(Some("refs/heads/main"), &sig, &sig, "other", &tree, &[])
+            .unwrap();
+        backup
+            .add_remote("origin", remote.path().to_str().unwrap(), true)
+            .unwrap();
+        assert!(matches!(
+            backup.synchronize("origin", true),
+            Err(SyncError::UnrelatedHistory(_))
+        ));
+        assert_eq!(backup.repo.head().unwrap().target(), Some(local_head));
+        assert_eq!(remote.head().unwrap().target(), Some(remote_head));
+    }
+}
