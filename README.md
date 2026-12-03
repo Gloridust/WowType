@@ -123,7 +123,7 @@ curl -fsSL https://raw.githubusercontent.com/Gloridust/WowType/main/install.sh |
 装完按提示做：切换了输入法框架的话**注销并重新登录**，然后按 `Ctrl+Space` 切到 WowType，打 `nihao` 试试。
 以后再跑一遍同样的命令就是升级（设置界面里也会提醒有新版本；升级以后还没重启输入法的话，会发通知提醒重启）。
 
-统信 UOS、银河麒麟、deepin、openKylin、Ubuntu Kylin 等已识别的国产系统强制离线运行。安装器不会自动查询版本、下载软件包、刷新软件源或获取依赖；请先通过授权离线介质准备与系统版本及架构匹配的软件包、`SHA256SUMS` 和依赖，再使用本地 `install.sh --version <版本> --offline-dir <目录>`。清单只用于完整性校验，软件包应来自可信的授权介质。缺少依赖时需先离线准备后重试，不要安装其他发行版的包。当前没有目标系统匹配包时，安装器不会声称安装完成。
+统信 UOS、银河麒麟、deepin、openKylin、Ubuntu Kylin 等已识别的国产系统强制离线运行。安装器不会自动查询版本、下载软件包、刷新软件源或获取依赖；请先通过授权离线介质准备与系统版本及架构匹配的软件包、`SHA256SUMS` 和必需依赖，再使用本地 `install.sh --version <版本> --offline-dir <目录>`。清单只用于完整性校验，软件包应来自可信的授权介质。可选推荐包不会随 WowType 自动安装；需要彩色表情时，请从授权离线介质另行准备并本地安装 `fonts-noto-color-emoji`。缺少必需依赖时需先离线准备后重试，不要安装其他发行版的包。当前没有目标系统匹配包时，安装器不会声称安装完成。
 
 > 想先看看脚本做了什么：[install.sh](install.sh)，或者 `bash install.sh --print-plan` 只看会装哪个包、不动系统。
 > 不想让它改输入法框架或重启 fcitx5，可以加环境变量，例如 `curl -fsSL … | WOWTYPE_NO_IM_CONFIG=1 WOWTYPE_NO_RESTART=1 bash`。
@@ -579,7 +579,7 @@ WowType 默认用自己的绿色主题：选中的词是图标里的那种绿，
 | 按右 Alt 提示「没有语音模型」 | 到 WowType 设置的「语音」页点「下载」（或运行 `wowtype-config --install-voice-model`） |
 | 按右 Alt 提示「开不了麦克风」 | 在系统设置的「声音」里确认有输入设备；`arecord -l` 应该能列出麦克风 |
 | 按 Super + . 打不开表情面板 | 只在 WowType 是当前输入法时有效；桌面或别的程序占了这个键的话，到设置里换成 Ctrl + ; |
-| emoji 显示成方块 | 缺彩色 emoji 字体：`sudo apt install fonts-noto-color-emoji` |
+| emoji 显示成方块 | 缺彩色 emoji 字体。普通 Ubuntu/Debian 可运行 `sudo apt install fonts-noto-color-emoji`；国产系统须通过授权离线介质准备该字体包后本地安装。该字体是可选项，不影响基本输入功能 |
 | 按右 Alt 没反应 | 只在 WowType 是当前输入法、没在打拼音时有效；有的键盘右边是 AltGr，到设置的「语音」页换个键 |
 | 应用菜单里没有「WowType 设置」，或者打不开 | 缺 GTK 4 / libadwaita：`sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`。在终端里运行 `wowtype-config` 能看到报错 |
 | 设置里改了，打字时没变化 | 看看是不是设了 `WOWTYPE_*` 环境变量（`env \| grep WOWTYPE`），它们优先于设置；fcitx5 没在运行时，设置会在它下次启动时生效 |
