@@ -3,6 +3,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
+real_dpkg_deb=$(command -v dpkg-deb || true)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/assets"
 
@@ -101,6 +102,7 @@ case "$name" in
     ;;
   dpkg-deb)
     [[ "${1:-}" == -f ]] || { echo "unexpected dpkg-deb command: $*" >&2; exit 1; }
+    if [[ -n "${FIXTURE_REAL_DPKG_DEB:-}" ]]; then exec "$FIXTURE_REAL_DPKG_DEB" "$@"; fi
     case "${2##*/}" in
       wowtype-data-rime-ice_*) package=wowtype-data-rime-ice; version=0.3.3 ;;
       wowtype_*) package=wowtype; version=0.3.8 ;;
@@ -111,7 +113,8 @@ case "$name" in
   dpkg)
     printf 'dpkg %s\n' "$*" >> "$FIXTURE_LOG"
     if [[ "${1:-}" == --compare-versions ]]; then
-      [[ "${FIXTURE_FORCE_DOWNGRADE:-}" == 1 ]]
+      [[ "$#" == 4 && "${3:-}" == lt ]] || { echo "unexpected version comparison: $*" >&2; exit 2; }
+      [[ "$(printf '%s\n' "$2" "$4" | sort -V | head -n 1)" == "$2" && "$2" != "$4" ]]
       exit
     fi
     [[ "${1:-}" == --install ]] || { echo "unexpected dpkg command: $*" >&2; exit 1; }
@@ -382,7 +385,7 @@ reset() {
   test_offline_dir=
   unset FIXTURE_SETUP_EXIT FIXTURE_EXTENSIONS FIXTURE_ENABLED FIXTURE_KIMPANEL FIXTURE_ENABLE_EXIT FIXTURE_GSETTINGS
   unset FIXTURE_DIRECT_DOWN FIXTURE_MIRROR_FOLLOWS
-  unset FIXTURE_UNSHARE_FAIL FIXTURE_MISSING_DEPENDENCY FIXTURE_UNCONFIGURED_DEPENDENCY FIXTURE_FORCE_DOWNGRADE
+  unset FIXTURE_UNSHARE_FAIL FIXTURE_MISSING_DEPENDENCY FIXTURE_UNCONFIGURED_DEPENDENCY
   unset FIXTURE_SUDO_RUNCWD FIXTURE_SUDO_LOG
   unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE FIXTURE_OLD_MANIFEST FIXTURE_CAPTURE_MANIFEST
   rm -f "$work/removed" "$work/transaction-ready" "$work/rpm-queries"
@@ -532,12 +535,36 @@ unset FIXTURE_UNCONFIGURED_DEPENDENCY
 grep -Fq '尚未配置' "$work/output" || fail "未配置依赖提示错误：$(cat "$work/output")"
 if grep -Eq '^dpkg --install ' "$work/commands"; then fail 'UOS changed package state with an unconfigured dependency'; fi
 pass 'UOS offline install rejects unconfigured unpacked dependencies before dpkg'
+if [[ -n "$real_dpkg_deb" ]]; then
+  reset $'ID=uos\nVERSION_ID="25"'
+  real_deb_root="$work/real-deb-root"
+  mkdir -p "$real_deb_root/DEBIAN"
+  cat > "$real_deb_root/DEBIAN/control" <<'CONTROL'
+Package: wowtype
+Version: 0.3.8
+Architecture: amd64
+Depends: libgtk-4-1
+Description: installer regression fixture
+CONTROL
+  real_deb_name=wowtype_0.3.8_uos25_amd64.deb
+  "$real_dpkg_deb" --build "$real_deb_root" "$work/assets/$real_deb_name" >/dev/null
+  (cd "$work/assets" && sha256sum "$real_deb_name" > SHA256SUMS)
+  test_offline_dir="$work/assets"
+  export FIXTURE_REAL_DPKG_DEB="$real_dpkg_deb" FIXTURE_UNCONFIGURED_DEPENDENCY=libgtk-4-1
+  if run > "$work/output" 2>&1; then fail 'installer accepted an actual DEB with an unconfigured dependency'; fi
+  unset FIXTURE_REAL_DPKG_DEB FIXTURE_UNCONFIGURED_DEPENDENCY
+  grep -Fq '尚未配置' "$work/output" || fail "真实 DEB 未配置依赖提示错误：$(cat "$work/output")"
+  if grep -Eq '^dpkg --install ' "$work/commands"; then fail 'installer changed package state for an actual DEB with an unconfigured dependency'; fi
+  pass 'actual DEB metadata is checked and unconfigured dependencies stop before dpkg'
+else
+  printf 'skip - actual DEB metadata regression requires dpkg-deb (available on the GitHub Ubuntu runner)\n'
+fi
 reset $'ID=uos\nVERSION_ID="25"'
 asset wowtype_0.3.8_uos25_amd64.deb
 test_offline_dir="$work/assets"
-export FIXTURE_INSTALLED_VERSION=0.3.9 FIXTURE_FORCE_DOWNGRADE=1
+export FIXTURE_INSTALLED_VERSION=0.3.9
 if run > "$work/output" 2>&1; then fail 'UOS install downgraded a newer installed WowType'; fi
-unset FIXTURE_INSTALLED_VERSION FIXTURE_FORCE_DOWNGRADE
+unset FIXTURE_INSTALLED_VERSION
 grep -Fq '意外降级' "$work/output" || fail "降级保护提示错误：$(cat "$work/output")"
 if grep -Eq '^dpkg --install ' "$work/commands"; then fail 'UOS started dpkg before rejecting a downgrade'; fi
 pass 'UOS offline install prevents downgrading an installed WowType package'
