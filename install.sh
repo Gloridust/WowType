@@ -591,9 +591,16 @@ install_packages() {
     case "$manager" in
       apt-get)
         local -a local_packages=()
-        local plan operation package
+        local plan operation package archive_version installed_info status installed_version
         for f in "${paths[@]}"; do
           package=$(dpkg-deb -f "$f" Package) || die "无法读取本地 DEB 包信息：$f"
+          archive_version=$(dpkg-deb -f "$f" Version) || die "无法读取本地 DEB 版本：$f"
+          installed_info=$(dpkg-query -W -f='${db:Status-Status} ${Version}\n' "$package" 2>/dev/null || true)
+          read -r status installed_version <<< "$installed_info"
+          if [[ "$status" == installed && -n "$installed_version" ]] &&
+            dpkg --compare-versions "$archive_version" lt "$installed_version"; then
+            die "本地包 ${package} 版本低于已安装版本 ${installed_version}；为避免意外降级，已停止安装"
+          fi
           local_packages+=("${package%%:*}")
         done
         # APT in Deepin can turn a local archive into a relative Filename and fail
@@ -608,6 +615,10 @@ install_packages() {
               package=${package%%:*}
               [[ " ${local_packages[*]} " == *" $package "* ]] ||
                 die "缺少离线依赖：${package}；请先通过授权离线介质准备依赖，再重试" ;;
+            Conf)
+              package=${package%%:*}
+              [[ " ${local_packages[*]} " == *" $package "* ]] ||
+                die "离线依赖 ${package} 尚未配置；请先修复该依赖后重试" ;;
             Remv)
               die "本地包事务将移除现有软件包：${package}；已停止安装以保护系统" ;;
           esac

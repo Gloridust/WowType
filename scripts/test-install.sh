@@ -92,18 +92,28 @@ case "$name" in
   dpkg-query)
     printf 'dpkg-query %s\n' "$*" >> "$FIXTURE_LOG"
     [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]] || exit 1
-    printf 'installed\n'
+    if [[ "${2:-}" == *'${Version}'* ]]; then
+      case "${3:-}" in wowtype-data-rime-ice) version=${FIXTURE_INSTALLED_DATA_VERSION:-0.3.2} ;; *) version=${FIXTURE_INSTALLED_VERSION:-0.3.7} ;; esac
+      printf 'installed %s\n' "$version"
+    else
+      printf 'installed\n'
+    fi
     ;;
   dpkg-deb)
     [[ "${1:-}" == -f ]] || { echo "unexpected dpkg-deb command: $*" >&2; exit 1; }
     case "${2##*/}" in
-      wowtype-data-rime-ice_*) printf 'wowtype-data-rime-ice\n' ;;
-      wowtype_*) printf 'wowtype\n' ;;
+      wowtype-data-rime-ice_*) package=wowtype-data-rime-ice; version=0.3.3 ;;
+      wowtype_*) package=wowtype; version=0.3.8 ;;
       *) echo "unexpected local package: ${2##*/}" >&2; exit 1 ;;
     esac
+    case "${3:-Package}" in Package) printf '%s\n' "$package" ;; Version) printf '%s\n' "$version" ;; *) exit 1 ;; esac
     ;;
   dpkg)
     printf 'dpkg %s\n' "$*" >> "$FIXTURE_LOG"
+    if [[ "${1:-}" == --compare-versions ]]; then
+      [[ "${FIXTURE_FORCE_DOWNGRADE:-}" == 1 ]]
+      exit
+    fi
     [[ "${1:-}" == --install ]] || { echo "unexpected dpkg command: $*" >&2; exit 1; }
     for arg in "${@:2}"; do
       case "$arg" in
@@ -225,11 +235,12 @@ case "$name" in
       printf '\n' >> "$FIXTURE_LOG"
       for arg in "$@"; do
         case "${arg##*/}" in
-          wowtype-data-rime-ice_*.deb) printf 'Inst wowtype-data-rime-ice (local)\n' ;;
-          wowtype_*.deb) printf 'Inst wowtype (local)\n' ;;
+          wowtype-data-rime-ice_*.deb) printf 'Inst wowtype-data-rime-ice (local)\nConf wowtype-data-rime-ice (local)\n' ;;
+          wowtype_*.deb) printf 'Inst wowtype (local)\nConf wowtype (local)\n' ;;
         esac
       done
       [[ -z "${FIXTURE_MISSING_DEPENDENCY:-}" ]] || printf 'Inst %s (offline cache)\n' "$FIXTURE_MISSING_DEPENDENCY"
+      [[ -z "${FIXTURE_UNCONFIGURED_DEPENDENCY:-}" ]] || printf 'Conf %s (unpacked)\n' "$FIXTURE_UNCONFIGURED_DEPENDENCY"
       exit 0
     fi
     printf '%s' "$name" >> "$FIXTURE_LOG"
@@ -371,7 +382,7 @@ reset() {
   test_offline_dir=
   unset FIXTURE_SETUP_EXIT FIXTURE_EXTENSIONS FIXTURE_ENABLED FIXTURE_KIMPANEL FIXTURE_ENABLE_EXIT FIXTURE_GSETTINGS
   unset FIXTURE_DIRECT_DOWN FIXTURE_MIRROR_FOLLOWS
-  unset FIXTURE_UNSHARE_FAIL FIXTURE_MISSING_DEPENDENCY
+  unset FIXTURE_UNSHARE_FAIL FIXTURE_MISSING_DEPENDENCY FIXTURE_UNCONFIGURED_DEPENDENCY FIXTURE_FORCE_DOWNGRADE
   unset FIXTURE_SUDO_RUNCWD FIXTURE_SUDO_LOG
   unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE FIXTURE_OLD_MANIFEST FIXTURE_CAPTURE_MANIFEST
   rm -f "$work/removed" "$work/transaction-ready" "$work/rpm-queries"
@@ -512,6 +523,24 @@ unset FIXTURE_MISSING_DEPENDENCY
 grep -Fq '缺少离线依赖：libgtk-4-1' "$work/output" || fail "缺少离线依赖时提示错误：$(cat "$work/output")"
 if grep -Eq '^dpkg --install ' "$work/commands"; then fail 'UOS changed package state before dependency preflight passed'; fi
 pass 'UOS offline install stops before dpkg when a dependency is unavailable'
+reset $'ID=uos\nVERSION_ID="25"'
+asset wowtype_0.3.8_uos25_amd64.deb
+test_offline_dir="$work/assets"
+export FIXTURE_UNCONFIGURED_DEPENDENCY=libgtk-4-1
+if run > "$work/output" 2>&1; then fail 'UOS install proceeded with an unpacked but unconfigured dependency'; fi
+unset FIXTURE_UNCONFIGURED_DEPENDENCY
+grep -Fq '尚未配置' "$work/output" || fail "未配置依赖提示错误：$(cat "$work/output")"
+if grep -Eq '^dpkg --install ' "$work/commands"; then fail 'UOS changed package state with an unconfigured dependency'; fi
+pass 'UOS offline install rejects unconfigured unpacked dependencies before dpkg'
+reset $'ID=uos\nVERSION_ID="25"'
+asset wowtype_0.3.8_uos25_amd64.deb
+test_offline_dir="$work/assets"
+export FIXTURE_INSTALLED_VERSION=0.3.9 FIXTURE_FORCE_DOWNGRADE=1
+if run > "$work/output" 2>&1; then fail 'UOS install downgraded a newer installed WowType'; fi
+unset FIXTURE_INSTALLED_VERSION FIXTURE_FORCE_DOWNGRADE
+grep -Fq '意外降级' "$work/output" || fail "降级保护提示错误：$(cat "$work/output")"
+if grep -Eq '^dpkg --install ' "$work/commands"; then fail 'UOS started dpkg before rejecting a downgrade'; fi
+pass 'UOS offline install prevents downgrading an installed WowType package'
 reset $'ID=uos\nVERSION_ID="25"'
 asset wowtype_0.3.8_uos25_amd64.deb
 test_offline_dir="$work/assets"
