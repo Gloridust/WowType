@@ -582,13 +582,15 @@ from_control_tty() {
 }
 
 install_packages() {
-  local -a paths=("${files[@]/#/$tmp/}") yes=()
+  local -a paths=("${files[@]/#/$tmp/}") offline_apt_paths=() yes=()
+  local f
+  for f in "${files[@]}"; do offline_apt_paths+=("./$f"); done
   [[ -n "${WOWTYPE_YES:-}" ]] && yes=(--noconfirm)
   if ((offline_required)); then
     command -v unshare >/dev/null || die "国产系统离线安装需要 unshare 提供网络隔离；请先准备该系统组件后重试"
     case "$manager" in
       apt-get)
-        from_tty "${SUDO[@]}" unshare --net -- env DEBIAN_FRONTEND=noninteractive apt --no-download --no-install-recommends install -y "${paths[@]}" ;;
+        (cd "$tmp" && from_tty "${SUDO[@]}" unshare --net -- env DEBIAN_FRONTEND=noninteractive apt --no-download --no-install-recommends install -y "${offline_apt_paths[@]}") ;;
       dnf)
         "${SUDO[@]}" unshare --net -- dnf --disablerepo='*' install -y "${paths[@]}" ;;
       pacman)
