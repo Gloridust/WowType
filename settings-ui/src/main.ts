@@ -342,6 +342,7 @@ function renderStatus() {
   const node = root.querySelector<HTMLElement>("#save-status");
   if (!node) return;
   const retryHadFocus = document.activeElement === node.querySelector(".status-retry");
+  const restoreRetryFocus = retryHadFocus || retryFocusTarget !== null;
   node.replaceChildren();
   node.textContent = saveFailures.size ? t("status.saveFailed") : pending.size ? t("status.saving") : saveMessage;
   if (saveFailures.size) {
@@ -376,8 +377,14 @@ function renderStatus() {
       void save(key, value);
     });
     node.append(" ", retry);
-    if (retryHadFocus) retry.focus({ preventScroll: true });
-  } else if (retryHadFocus) {
+    if (restoreRetryFocus) {
+      if (retryableFailure) retry.focus({ preventScroll: true });
+      else {
+        node.tabIndex = -1;
+        node.focus({ preventScroll: true });
+      }
+    }
+  } else if (restoreRetryFocus) {
     const row = retryFocusTarget
       ? root.querySelector<HTMLElement>(`.setting-row[data-setting="${CSS.escape(retryFocusTarget)}"]`)
       : null;
