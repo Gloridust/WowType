@@ -188,7 +188,7 @@ case "$name" in
       printf '/usr/lib/fcitx5/wowtype.so\n/usr/share/wowtype/data/lexicon.tsv\n' > "$2/install_manifest.txt"
     fi
     ;&
-  apt-get|pacman|dnf|zypper|wowtype-config|installer)
+  apt|apt-get|pacman|dnf|zypper|wowtype-config|installer)
     if [[ "$name" == apt-get && "${FIXTURE_REQUIRE_TRANSACTION_CONFIRMATION:-}" == 1 && "$*" == *'remove wowtype'* ]]; then
       if [[ -n "${FIXTURE_TRANSACTION_READY_FILE:-}" ]]; then : > "$FIXTURE_TRANSACTION_READY_FILE"; fi
       IFS= read -r confirmation || { echo 'APT did not receive a transaction confirmation' >&2; exit 1; }
@@ -207,7 +207,7 @@ case "$name" in
 esac
 MOCK
 chmod +x "$work/bin/mock"
-for name in sudo curl apt-get pacman dnf zypper cargo cmake pgrep shasum im-config wowtype-config installer gnome-extensions apt-cache gsettings dpkg-query rpm stat rm rmdir unshare; do
+for name in sudo curl apt apt-get pacman dnf zypper cargo cmake pgrep shasum im-config wowtype-config installer gnome-extensions apt-cache gsettings dpkg-query rpm stat rm rmdir unshare; do
   ln -s mock "$work/bin/$name"
 done
 
@@ -452,9 +452,10 @@ asset wowtype-data-rime-ice_0.3.3_all.deb
 test_offline_dir="$work/assets"
 run > "$work/output" 2>&1 || fail "UOS offline install: $(cat "$work/output")"
 assert_log 'wowtype-data-rime-ice_0.3.3_all.deb'
-assert_log 'apt-get --no-download --no-install-recommends install -y'
+assert_log 'apt --no-download --no-install-recommends install -y'
 assert_log 'wowtype_0.3.8_uos25_amd64.deb'
-assert_log 'unshare --net -- env DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends install -y'
+assert_log 'unshare --net -- env DEBIAN_FRONTEND=noninteractive apt --no-download --no-install-recommends install -y'
+grep -Eq '^apt --no-download --no-install-recommends install -y /[^ ]+/wowtype_0\.3\.8_uos25_amd64\.deb' "$work/commands" || fail 'UOS 本地包路径不是绝对路径'
 if grep -Eq '^(curl|wget) |apt-get update|https?://' "$work/commands" "$work/fetches"; then fail '国产系统离线安装触发了网络操作'; fi
 pass 'UOS V25 installs a checksummed local DEB without refreshing or downloading dependencies'
 reset $'ID=uos\nVERSION_ID="25"'
@@ -581,8 +582,9 @@ reset $'ID=deepin\nVERSION_ID=25\nVERSION_CODENAME=crimson'
 asset wowtype_0.3.8_deepin25_amd64.deb
 test_offline_dir="$work/assets"
 run > "$work/output" 2>&1 || fail "apt install deepin: $(cat "$work/output")"
-assert_log 'apt-get --no-download --no-install-recommends install -y'
+assert_log 'apt --no-download --no-install-recommends install -y'
 assert_log 'wowtype_0.3.8_deepin25_amd64.deb'
+grep -Eq '^apt --no-download --no-install-recommends install -y /[^ ]+/wowtype_0\.3\.8_deepin25_amd64\.deb' "$work/commands" || fail 'Deepin 本地包路径不是绝对路径'
 assert_log 'wowtype-config --setup --yes --no-im-config --no-restart'
 [[ ! -s "$work/fetches" ]] || fail 'deepin offline install attempted a download'
 pass 'deepin installs only its checksummed local package and retains its own IM setup'
