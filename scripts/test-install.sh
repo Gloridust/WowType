@@ -361,7 +361,7 @@ rejected() {
 }
 assert_log() { grep -Fq -- "$1" "$work/commands" || fail "缺少命令：$1"; }
 assert_no_install() {
-  if grep -Eq '^(apt-get|pacman|dnf|zypper|cargo|cmake|installer) ' "$work/commands"; then fail '校验失败仍运行包管理器'; fi
+  if grep -Eq '^(apt|apt-get|pacman|dnf|zypper|cargo|cmake|installer) ' "$work/commands"; then fail '校验失败仍运行包管理器'; fi
 }
 
 reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
@@ -464,7 +464,7 @@ test_offline_dir="$work/assets"
 export FIXTURE_UNSHARE_FAIL=1
 if run > "$work/output" 2>&1; then fail 'offline install continued without network namespace isolation'; fi
 unset FIXTURE_UNSHARE_FAIL
-if grep -Eq '^apt-get ' "$work/commands"; then fail 'offline package manager ran after namespace creation failed'; fi
+if grep -Eq '^(apt|apt-get) ' "$work/commands"; then fail 'offline package manager ran after namespace creation failed'; fi
 grep -Fq 'operation not permitted' "$work/output" || fail 'network namespace failure reason was hidden'
 pass 'offline install stops when network namespace creation is denied'
 reset $'ID=uos\nVERSION_ID="25"'
