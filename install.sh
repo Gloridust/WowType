@@ -590,7 +590,13 @@ install_packages() {
     command -v unshare >/dev/null || die "国产系统离线安装需要 unshare 提供网络隔离；请先准备该系统组件后重试"
     case "$manager" in
       apt-get)
-        (cd "$tmp" && from_tty "${SUDO[@]}" unshare --net -- env DEBIAN_FRONTEND=noninteractive apt --no-download --no-install-recommends install -y "${offline_apt_paths[@]}") ;;
+        local apt_tmp="$tmp"
+        [[ "$apt_tmp" == /* ]] || apt_tmp="$PWD/$apt_tmp"
+        from_tty "${SUDO[@]}" unshare --net -- sh -c '
+          cd -- "$1" || exit 1
+          shift
+          exec env DEBIAN_FRONTEND=noninteractive apt --no-download --no-install-recommends install -y "$@"
+        ' sh "$apt_tmp" "${offline_apt_paths[@]}" ;;
       dnf)
         "${SUDO[@]}" unshare --net -- dnf --disablerepo='*' install -y "${paths[@]}" ;;
       pacman)
