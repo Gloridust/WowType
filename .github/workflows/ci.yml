@@ -525,11 +525,7 @@ jobs:
     name: 插件 · ${{ matrix.distro }} · ${{ matrix.arch }}
     needs: [data, data-wanxiang]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    container:
-      image: ${{ matrix.image }}
-      # Offline package transactions must create a network namespace; grant
-      # only the capability needed for the Deepin installation smoke tests.
-      options: ${{ (matrix.distro == 'deepin23' || matrix.distro == 'deepin25') && '--cap-add=SYS_ADMIN' || '' }}
+    container: ${{ matrix.image }}
     strategy:
       fail-fast: false
       matrix:
@@ -592,14 +588,11 @@ jobs:
       - name: 打包
         run: WOWTYPE_DISTRO=${{ matrix.distro }} scripts/package-deb.sh engine "$VERSION" dist/pkg
       - name: 用一键安装脚本装上试一下
+        if: matrix.distro != 'deepin23' && matrix.distro != 'deepin25'
         run: |
           mkdir -p /tmp/inst && cp dist/pkg/wowtype_*.deb /tmp/inst/
           (cd /tmp/inst && sha256sum -- *.deb > SHA256SUMS)
-          if [ "${{ matrix.distro }}" = deepin23 ] || [ "${{ matrix.distro }}" = deepin25 ]; then
-            WOWTYPE_VERSION="$VERSION" WOWTYPE_YES=1 ./install.sh --offline-dir /tmp/inst
-          else
-            WOWTYPE_VERSION="$VERSION" WOWTYPE_BASE_URL=file:///tmp/inst WOWTYPE_YES=1 ./install.sh
-          fi
+          WOWTYPE_VERSION="$VERSION" WOWTYPE_BASE_URL=file:///tmp/inst WOWTYPE_YES=1 ./install.sh
           # fcitx5 没在跑：脚本直接把 WowType 写进 fcitx5 的输入法列表
           grep -qx 'Name=wowtype' "$HOME/.config/fcitx5/profile"
           ls /usr/lib/*/fcitx5/libwowtype.so
@@ -626,11 +619,75 @@ jobs:
           # 插件清单要求编译时 fcitx5 的「主.次.0」（22.04 是 5.0.0），fcitx5 小版本落后一点的系统也能加载
           grep -qx "0=core:$(pkg-config --modversion Fcitx5Core | cut -d. -f1,2).0" /usr/share/fcitx5/addon/wowtype.conf
       - name: 设置界面：每页、每个对话框点一遍（无头；22.04 的老 libadwaita 用替身控件）
+        if: matrix.distro != 'deepin23' && matrix.distro != 'deepin25'
         run: timeout 300 dbus-run-session -- xvfb-run -a python3 scripts/test-settings-gui.py /usr/bin/wowtype-config
       - uses: actions/upload-artifact@v4
         with:
           name: pkg-${{ matrix.distro }}-${{ matrix.arch }}
           path: dist/pkg
+
+  deepin-offline-install:
+    name: 深度离线安装 · ${{ matrix.distro }}
+    needs: [addon, data]
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+      # 仅离线安装验收需要 unshare --net；构建及按键测试使用默认容器权限。
+      options: --cap-add=SYS_ADMIN
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { distro: deepin23, image: "linuxdeepin/deepin:23" }
+          - { distro: deepin25, image: "linuxdeepin/deepin:25" }
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: 系统依赖
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake extra-cmake-modules \
+            libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev libasound2-dev \
+            fcitx5 fcitx5-modules ca-certificates curl dpkg-dev file python3 \
+            python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 xvfb xauth dbus-x11
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-${{ matrix.distro }}-amd64
+          path: dist/pkg
+      - uses: actions/download-artifact@v4
+        with:
+          name: data
+          path: dist/data
+      - name: 通过一键安装脚本执行离线安装验收
+        run: |
+          inst="$RUNNER_TEMP/inst"
+          mkdir -p "$inst"
+          cp dist/pkg/wowtype_*.deb "$inst/"
+          (cd "$inst" && sha256sum -- *.deb > SHA256SUMS)
+          version=$(dpkg-deb -f dist/pkg/wowtype_*.deb Version)
+          WOWTYPE_VERSION="$version" WOWTYPE_YES=1 ./install.sh --offline-dir "$inst"
+          grep -qx 'Name=wowtype' "$HOME/.config/fcitx5/profile"
+          ls /usr/lib/*/fcitx5/libwowtype.so
+          test -s /usr/share/wowtype/words.lm && test -s /usr/share/wowtype/english.txt
+          cmp /usr/share/wowtype/lexicon.tsv dist/data/lexicon.tsv
+          cmp /usr/share/wowtype/wubi86.tsv dist/data/wubi86.tsv
+          if [ -f dist/data/nnlm.bin ]; then cmp /usr/share/wowtype/nnlm.bin dist/data/nnlm.bin; fi
+          if find /usr/share/wowtype | grep -Ei 'nlrgpt2|wtlocal|wetype'; then
+            echo "安装包里有不能分发的模型"; exit 1
+          fi
+          wowtype-check --lexicon /usr/share/wowtype/lexicon.tsv --s2t /usr/share/wowtype/s2t.tsv
+          wowtype-sync status --state "$RUNNER_TEMP/wowtype-sync-smoke.json" | grep -q '"paired":false'
+          wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee "$RUNNER_TEMP/show.txt"
+          grep -q '1\.你好' "$RUNNER_TEMP/show.txt"
+          wowtype-config --self-test
+          test -f /usr/share/icons/hicolor/scalable/apps/wowtype.svg
+          test -f /usr/share/icons/hicolor/22x22/apps/wowtype.png
+          grep -qx 'Icon=wowtype' /usr/share/fcitx5/inputmethod/wowtype.conf
+          grep -qx "0=core:$(pkg-config --modversion Fcitx5Core | cut -d. -f1,2).0" /usr/share/fcitx5/addon/wowtype.conf
+      - name: 设置界面：每页、每个对话框点一遍
+        run: timeout 300 dbus-run-session -- xvfb-run -a python3 scripts/test-settings-gui.py /usr/bin/wowtype-config
 
   arch:
     name: 插件 · archlinux
