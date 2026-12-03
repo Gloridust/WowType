@@ -592,6 +592,8 @@ install_packages() {
       apt-get)
         local apt_tmp="$tmp"
         [[ "$apt_tmp" == /* ]] || apt_tmp="$PWD/$apt_tmp"
+        offline_apt_paths=()
+        for f in "${files[@]}"; do offline_apt_paths+=("$apt_tmp/$f"); done
         from_tty "${SUDO[@]}" unshare --net -- sh -c '
           cd -- "$1" || exit 1
           shift

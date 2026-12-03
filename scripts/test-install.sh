@@ -198,7 +198,7 @@ case "$name" in
     if [[ "$name" == apt && "$*" == *'--no-download'* ]]; then
       for arg in "$@"; do
         case "$arg" in
-          ./*.deb) [[ -r "$arg" ]] || { echo "offline package is not readable from APT working directory: $arg" >&2; exit 1; } ;;
+          *.deb) [[ "$arg" == /* && -r "$arg" ]] || { echo "offline package path must be absolute and readable: $arg" >&2; exit 1; } ;;
         esac
       done
     fi
@@ -468,7 +468,7 @@ assert_log 'wowtype-data-rime-ice_0.3.3_all.deb'
 assert_log 'apt --no-download --no-install-recommends install -y'
 assert_log 'wowtype_0.3.8_uos25_amd64.deb'
 assert_log 'unshare --net -- sh -c'
-grep -Fq 'apt --no-download --no-install-recommends install -y ./wowtype_0.3.8_uos25_amd64.deb ./wowtype-data-rime-ice_0.3.3_all.deb' "$work/commands" || fail 'UOS 主包和词库包未在同一 APT 事务中安装'
+grep -Eq '^apt .*--no-download.* /[^ ]+/wowtype_0\.3\.8_uos25_amd64\.deb /[^ ]+/wowtype-data-rime-ice_0\.3\.3_all\.deb$' "$work/commands" || fail 'UOS 主包和词库包未以绝对路径进入同一 APT 事务'
 if grep -Eq '^(curl|wget) |apt-get update|https?://' "$work/commands" "$work/fetches"; then fail '国产系统离线安装触发了网络操作'; fi
 pass 'UOS V25 installs a checksummed local DEB without refreshing or downloading dependencies'
 reset $'ID=uos\nVERSION_ID="25"'
@@ -597,7 +597,7 @@ test_offline_dir="$work/assets"
 run > "$work/output" 2>&1 || fail "apt install deepin: $(cat "$work/output")"
 assert_log 'apt --no-download --no-install-recommends install -y'
 assert_log 'wowtype_0.3.8_deepin25_amd64.deb'
-grep -Fq 'apt --no-download --no-install-recommends install -y ./wowtype_0.3.8_deepin25_amd64.deb' "$work/commands" || fail 'Deepin 离线安装未传入已校验本地包'
+grep -Eq '^apt .*--no-download.* /[^ ]+/wowtype_0\.3\.8_deepin25_amd64\.deb$' "$work/commands" || fail 'Deepin 离线安装未以绝对路径传入已校验本地包'
 assert_log 'wowtype-config --setup --yes --no-im-config --no-restart'
 [[ ! -s "$work/fetches" ]] || fail 'deepin offline install attempted a download'
 pass 'deepin installs only its checksummed local package and retains its own IM setup'
