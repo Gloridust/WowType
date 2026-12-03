@@ -532,8 +532,9 @@ def run(app):
         check(not win.sync_busy, "没填地址不该去测")
         # 用非 HTTPS 地址验证协议拒绝时，先重新提供凭据，确保测试的是地址校验。
         win.sync_token_row.set_text("relay-token")
-        pump(0.8)
-        check(open(key_file).read() == "relay-token\n", "测试无效地址前口令未写入隔离文件")
+        check(pump_until(lambda: os.path.exists(key_file), 15), "测试无效地址前口令未写入隔离文件")
+        with open(key_file, encoding="utf-8") as f:
+            check(f.read() == "relay-token\n", "测试无效地址前口令写入内容不对")
         win.sync_relay_row.set_text("http://relay.example.com")
         win.on_sync_ping(None)
         check(pump_until(lambda: not win.sync_busy, 30), "测试中转服务一直没结果")
