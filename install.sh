@@ -597,7 +597,7 @@ install_packages() {
         from_tty "${SUDO[@]}" unshare --net -- sh -c '
           cd -- "$1" || exit 1
           shift
-          exec env DEBIAN_FRONTEND=noninteractive apt --no-download --no-install-recommends install -y "$@"
+          exec env DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends install -y "$@"
         ' sh "$apt_tmp" "${offline_apt_paths[@]}" ;;
       dnf)
         "${SUDO[@]}" unshare --net -- dnf --disablerepo='*' install -y "${paths[@]}" ;;
