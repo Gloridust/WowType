@@ -16,7 +16,7 @@
  * 删函数或改参数含义时升主版本。外壳启动时用 wowtype_abi_version() 比对主版本。
  * 规则见 docs/ABI.md。 */
 #define WOWTYPE_ABI_VERSION_MAJOR 1
-#define WOWTYPE_ABI_VERSION_MINOR 20
+#define WOWTYPE_ABI_VERSION_MINOR 21
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,6 +24,12 @@ extern "C" {
 
 /* 编进库里的接口版本：主版本 * 1000 + 次版本。 */
 int wowtype_abi_version(void);
+
+/* 统一解析候选窗主题策略。application_dark/system_dark: -1 未知，0 浅色，1 深色；返回 1 深色、0 浅色。 */
+int wowtype_theme_candidate_dark(const char *mode, const char *fallback, const char *overrides,
+                                 const char *application, int application_dark, int system_dark);
+/* 主题模式会读取按应用覆盖时返回 1；系统/强制主题或无覆盖时返回 0。 */
+int wowtype_theme_needs_application_context(const char *mode, const char *overrides);
 
 typedef struct WowtypeEngineHandle WowtypeEngineHandle;
 typedef struct WowtypeCandidates WowtypeCandidates;

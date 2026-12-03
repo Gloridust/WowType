@@ -4,8 +4,10 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <utility>
 
 #include "globals.h"
+#include "../common/look.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -34,13 +36,14 @@ Palette palette(bool dark) {
 }
 
 /// 系统的「应用模式」是深色时候选框也用深色。
-bool systemDark() {
+std::optional<bool> systemDark() {
     DWORD value = 1;
     DWORD size = sizeof value;
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                      L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS) {
-        return false;
+        return std::nullopt;
     }
+    if (value > 1) return std::nullopt;
     return value == 0;
 }
 
@@ -242,13 +245,21 @@ void CandidateWindow::layout() {
     height_ = y + kPad;
 }
 
-void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, int fontSize) {
+void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, const Config &config,
+                           const std::string &application, uint64_t configGeneration) {
     if (!ensureWindow()) {
         return;
     }
     page_ = page;
-    fontSize_ = std::clamp(fontSize, 10, 40);
-    dark_ = systemDark();
+    fontSize_ = std::clamp(config.candidateFontSize(), 10, 40);
+    // Windows 没有通用 API 能可靠读取任意宿主窗口的应用主题。
+    const auto system = systemDark();
+    if (!themeContext_ || themeContext_->configGeneration != configGeneration ||
+        themeContext_->application != application || themeContext_->systemDark != system) {
+        dark_ = look::candidateDark(config.value("CandidateTheme"), config.value("CandidateThemeFallback"),
+                                    config.value("CandidateThemeApps"), application, std::nullopt, system);
+        themeContext_ = ThemeContext{configGeneration, application, system};
+    }
     if (!ensureResources()) {
         return;
     }

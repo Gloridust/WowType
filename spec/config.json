@@ -63,6 +63,18 @@
      "platforms": ["fcitx5", "settings", "macos", "windows"], "note": "每页候选个数"},
     {"key": "CandidateFontSize", "type": "int", "default": 17, "min": 10, "max": 40,
      "platforms": ["macos", "windows"], "note": "候选字号（磅）。只有 macOS、Windows 有（候选框是自己画的）：Linux 上字号跟着 fcitx5 主题"},
+    {"key": "CandidateTheme", "type": "enum", "default": "System", "values": ["Auto", "System", "Light", "Dark"],
+     "displayOrder": ["System", "Auto", "Light", "Dark"],
+     "displayNames": {
+       "zh-Hans": {"System": "跟随系统（默认）", "Auto": "跟随当前应用", "Light": "浅色", "Dark": "深色"},
+       "zh-Hant": {"System": "跟隨系統（預設）", "Auto": "跟隨目前應用程式", "Light": "淺色", "Dark": "深色"},
+       "en": {"System": "Follow system (default)", "Auto": "Follow current app", "Light": "Light", "Dark": "Dark"}
+     },
+     "platforms": ["windows"], "note": "Windows 候选窗主题：System 跟随系统；Auto（兼容值）优先按应用覆盖并读取宿主应用主题，无法识别时回退系统主题；Light、Dark 强制。values 顺序保持稳定，displayOrder 仅控制界面顺序。"},
+    {"key": "CandidateThemeFallback", "type": "enum", "default": "Light", "values": ["Light", "Dark"],
+     "platforms": ["windows"], "note": "系统主题也未知时的候选窗颜色。"},
+    {"key": "CandidateThemeApps", "type": "string", "default": "",
+     "platforms": ["windows"], "note": "单独的应用主题覆盖入口，仅在「跟随当前应用」下使用；按完整程序路径设置浅色或深色，用分号分隔；路径含分号时用双引号括起。兼容原有 Light/Dark 值。"},
     {"key": "PageKeysMinusEqual", "type": "bool", "default": true,
      "platforms": ["fcitx5", "settings", "macos", "windows"], "note": "翻页键 - ="},
     {"key": "PageKeysBracket", "type": "bool", "default": false,
