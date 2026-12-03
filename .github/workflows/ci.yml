@@ -525,7 +525,11 @@ jobs:
     name: 插件 · ${{ matrix.distro }} · ${{ matrix.arch }}
     needs: [data, data-wanxiang]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    container: ${{ matrix.image }}
+    container:
+      image: ${{ matrix.image }}
+      # Offline package transactions must create a network namespace; grant
+      # only the capability needed for the Deepin installation smoke tests.
+      options: ${{ (matrix.distro == 'deepin23' || matrix.distro == 'deepin25') && '--cap-add=SYS_ADMIN' || '' }}
     strategy:
       fail-fast: false
       matrix:
