@@ -1,0 +1,897 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use serde_json::Value;
+use tauri::Manager;
+
+static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkPolicyStatus {
+    network_allowed: bool,
+    message: Option<&'static str>,
+}
+
+fn check_network_setting(
+    key: &str,
+    value: &str,
+    policy: wowtype_platform_policy::NetworkPolicy,
+) -> Result<(), String> {
+    let network_setting = matches!(key, "Translate" | "TranslateFormal" | "TranslateOneShot" | "CheckUpdate" | "BetaUpdates");
+    if network_setting && value == "True" && !policy.allows_network() {
+        return Err(wowtype_platform_policy::OFFLINE_MODE_MESSAGE.into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidateSettings {
+    layout: String,
+    page_size: u8,
+    font_size: u8,
+    arrow_keys: String,
+    page_keys_minus_equal: bool,
+    page_keys_bracket: bool,
+    page_keys_comma_period: bool,
+    page_keys_tab: bool,
+    select_keys: String,
+    pick_char: bool,
+    association: bool,
+    input_scheme: String,
+    shuangpin_scheme: String,
+    shuangpin_show_keys: bool,
+    shuangpin_abbrev: bool,
+    wubi_auto_commit: bool,
+    wubi_hint: bool,
+    shift_toggle: String,
+    initial_mode: String,
+    window_mode: String,
+    traditional: bool,
+    punctuation_style: String,
+    fuzzy: bool,
+    fuzzy_pairs: BTreeMap<String, bool>,
+    typo_correction: bool,
+    rare_ext_chars: bool,
+    inline_space_separator: bool,
+    auto_space: bool,
+    auto_space_letters: bool,
+    auto_space_digits: bool,
+    emoji_suggest: bool,
+    emoji_key: String,
+    voice: bool,
+    voice_key: String,
+    voice_silence_timeout: u32,
+    voice_copy: bool,
+    translate: bool,
+    translate_target: String,
+    translate_formal: bool,
+    translate_one_shot: bool,
+    typing_stats: bool,
+    check_update: bool,
+    beta_updates: bool,
+    settings_theme: String,
+    settings_accent: String,
+    font_size_editable: bool,
+    platform: String,
+}
+
+impl Default for CandidateSettings {
+    fn default() -> Self {
+        Self {
+            layout: "Horizontal".into(),
+            page_size: 9,
+            font_size: 17,
+            arrow_keys: "Candidates".into(),
+            page_keys_minus_equal: true,
+            page_keys_bracket: false,
+            page_keys_comma_period: false,
+            page_keys_tab: false,
+            select_keys: "Off".into(),
+            pick_char: true,
+            association: false,
+            input_scheme: "Quanpin".into(),
+            shuangpin_scheme: "Ziranma".into(),
+            shuangpin_show_keys: false,
+            shuangpin_abbrev: true,
+            wubi_auto_commit: true,
+            wubi_hint: true,
+            shift_toggle: "Both".into(),
+            initial_mode: "Chinese".into(),
+            window_mode: "Same".into(),
+            traditional: false,
+            punctuation_style: "Fullwidth".into(),
+            fuzzy: false,
+            fuzzy_pairs: [
+                ("FuzzyZh", true), ("FuzzyCh", true), ("FuzzySh", true), ("FuzzyNL", false),
+                ("FuzzyFH", false), ("FuzzyRL", false), ("FuzzyAn", true), ("FuzzyEn", true),
+                ("FuzzyIn", true), ("FuzzyIan", true), ("FuzzyUan", true), ("FuzzyUn", false),
+                ("FuzzyAnAi", false), ("FuzzyHuangWang", false), ("FuzzyUnIong", false),
+                ("FuzzyEngOng", false),
+            ].into_iter().map(|(key, value)| (key.to_owned(), value)).collect(),
+            typo_correction: true,
+            rare_ext_chars: false,
+            inline_space_separator: false,
+            auto_space: false,
+            auto_space_letters: true,
+            auto_space_digits: true,
+            emoji_suggest: true,
+            emoji_key: if cfg!(any(target_os = "macos", target_os = "windows")) {
+                "Control+period".into()
+            } else {
+                "Super+period".into()
+            },
+            voice: true,
+            voice_key: "Alt_R".into(),
+            voice_silence_timeout: 1500,
+            voice_copy: false,
+            translate: false,
+            translate_target: "en".into(),
+            translate_formal: false,
+            translate_one_shot: false,
+            typing_stats: false,
+            check_update: true,
+            beta_updates: false,
+            settings_theme: "System".into(),
+            settings_accent: "Green".into(),
+            font_size_editable: cfg!(any(target_os = "windows", target_os = "macos")),
+            platform: env::consts::OS.into(),
+        }
+    }
+}
+
+fn config_path() -> Result<PathBuf, String> {
+    if let Some(dir) = env::var_os("WOWTYPE_DATA_DIR") {
+        return Ok(PathBuf::from(dir).join("wowtype.conf"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let root = env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?;
+        return Ok(PathBuf::from(root).join("WowType").join("wowtype.conf"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = env::var_os("HOME").ok_or("HOME is unavailable")?;
+        return Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("WowType")
+            .join("wowtype.conf"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let root = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .ok_or("No configuration directory is available")?;
+        return Ok(root
+            .join("fcitx5")
+            .join("conf")
+            .join("wowtype.conf"));
+    }
+    #[allow(unreachable_code)]
+    Err("This platform is not supported".into())
+}
+
+fn custom_words_path() -> Result<PathBuf, String> {
+    if let Some(path) = env::var_os("WOWTYPE_CUSTOM") {
+        return Ok(PathBuf::from(path));
+    }
+    Ok(data_dir()?.join("custom.tsv"))
+}
+
+fn data_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = env::var_os("WOWTYPE_DATA_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let config = config_path()?;
+        return config.parent().map(Path::to_path_buf).ok_or("Data directory is unavailable".into());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let root = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+            .ok_or("No data directory is available")?;
+        return Ok(root.join("wowtype"));
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DailyStats {
+    date: String,
+    chars: u64,
+    active_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatsReport {
+    enabled: bool,
+    days: Vec<DailyStats>,
+    total_chars: u64,
+    active_ms: u64,
+}
+
+fn stats_paths() -> Result<(PathBuf, PathBuf), String> {
+    let data = data_dir()?;
+    Ok((data.join("stats.json"), data.join("stats.clear")))
+}
+
+fn read_clear_count(path: &Path) -> u64 {
+    fs::read_to_string(path).ok().and_then(|value| value.trim().parse().ok()).unwrap_or(0)
+}
+
+#[tauri::command]
+fn load_stats() -> Result<StatsReport, String> {
+    let values = read_top_level(&config_path()?)?;
+    let enabled = values.get("TypingStats").is_some_and(|value| value == "True");
+    let (stats_file, clear_file) = stats_paths()?;
+    let clear_count = read_clear_count(&clear_file);
+    let raw = match fs::read(&stats_file) {
+        Ok(bytes) if bytes.len() <= 16 * 1024 * 1024 => bytes,
+        Ok(_) => Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => Vec::new(),
+    };
+    let document: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    let active = document.get("cleared").and_then(Value::as_u64).unwrap_or(0) == clear_count;
+    let entries = document.get("days").and_then(Value::as_object);
+    let mut days = Vec::new();
+    let mut total_chars = 0_u64;
+    let mut active_ms = 0_u64;
+    if active {
+        if let Some(entries) = entries {
+            for (date, data) in entries {
+                if !valid_stats_date(date) { continue; }
+                let chars = data.get("chars").and_then(Value::as_u64).unwrap_or(0);
+                let time = data.get("activeMs").and_then(Value::as_u64).unwrap_or(0);
+                total_chars = total_chars.saturating_add(chars);
+                active_ms = active_ms.saturating_add(time);
+                days.push(DailyStats { date: date.clone(), chars, active_ms: time });
+            }
+        }
+    }
+    days.sort_by(|a, b| b.date.cmp(&a.date));
+    days.truncate(30);
+    Ok(StatsReport { enabled, days, total_chars, active_ms })
+}
+
+fn valid_stats_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-'
+        || !bytes.iter().enumerate().all(|(i, byte)| matches!(i, 4 | 7) || byte.is_ascii_digit()) {
+        return false;
+    }
+    let year = value[0..4].parse::<u32>().ok();
+    let month = value[5..7].parse::<u32>().ok();
+    let day = value[8..10].parse::<u32>().ok();
+    let (Some(year), Some(month), Some(day)) = (year, month, day) else { return false; };
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days_in_month).contains(&day)
+}
+
+#[tauri::command]
+fn clear_stats() -> Result<(), String> {
+    let (stats_file, clear_file) = stats_paths()?;
+    let next = read_clear_count(&clear_file).wrapping_add(1).max(1);
+    let parent = clear_file.parent().ok_or("Data directory is unavailable")?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    writeln!(staged, "{next}").map_err(|error| error.to_string())?;
+    staged.as_file().sync_all().map_err(|error| error.to_string())?;
+    staged.persist(&clear_file).map_err(|error| error.error.to_string())?;
+    for path in [&stats_file, &stats_file.with_extension("json.bad")] {
+        match fs::remove_file(path) {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CustomWord {
+    code: String,
+    word: String,
+    #[serde(default)]
+    frequency: Option<String>,
+}
+
+#[tauri::command]
+fn load_custom_words() -> Result<Vec<CustomWord>, String> {
+    let path = custom_words_path()?;
+    let raw = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(parse_custom_words(&raw))
+}
+
+fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
+    raw.lines().filter_map(|line| {
+        if line.is_empty() || line.starts_with('#') { return None; }
+        let mut fields = line.split('\t');
+        let code = fields.next()?;
+        let word = fields.next()?;
+        let frequency = fields.next().map(str::to_owned);
+        if code.trim().is_empty() || word.trim().is_empty() { return None; }
+        Some(CustomWord { code: code.trim().to_owned(), word: word.trim().to_owned(), frequency })
+    }).collect()
+}
+
+fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<CustomWord>, String> {
+    let mut incoming = Vec::<CustomWord>::new();
+    for (index, line) in raw.lines().enumerate() {
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let mut fields = line.split('\t');
+        let (Some(code), Some(word)) = (fields.next(), fields.next()) else { continue; };
+        let code = code.trim();
+        let word = word.trim();
+        if code.is_empty() || word.is_empty() { continue; }
+        let frequency = fields.next().map(str::to_owned);
+        if frequency.as_ref().is_some_and(|value| value.len() > 128) {
+            return Err(format!("frequency-too-long:{}", index + 1));
+        }
+        let entry = CustomWord { code: code.to_owned(), word: word.to_owned(), frequency };
+        if let Some(position) = incoming.iter().position(|previous| previous.word == entry.word) {
+            incoming[position] = entry;
+        } else {
+            incoming.push(entry);
+        }
+    }
+    if incoming.is_empty() { return Err("empty-import".into()); }
+    let imported_words = incoming.iter().map(|entry| entry.word.as_str()).collect::<BTreeSet<_>>();
+    let mut merged = existing.into_iter().filter(|entry| !imported_words.contains(entry.word.as_str())).collect::<Vec<_>>();
+    merged.extend(incoming);
+    if merged.len() > 100_000 { return Err("word-limit".into()); }
+    validate_custom_words(&merged)?;
+    Ok(merged)
+}
+
+#[tauri::command]
+fn import_custom_words(words: Vec<CustomWord>, contents: String) -> Result<Vec<CustomWord>, String> {
+    merge_custom_word_import(words, &contents)
+}
+
+fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
+    if words.len() > 100_000 { return Err("The custom word list is too large".into()); }
+    let mut unique = BTreeSet::new();
+    let mut output = String::from("# WowType custom words: code<TAB>word. Use \\\\n to add a line break in a word.\n");
+    for item in words {
+        let code = item.code.trim().replace('\'', " ").replace('’', " ");
+        let code = code.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let word = item.word.trim();
+        if code.is_empty() || word.is_empty()
+            || code.chars().any(|ch| matches!(ch, '\t' | '\n' | '\r'))
+            || word.chars().any(|ch| matches!(ch, '\t' | '\n' | '\r')) {
+            return Err("Each custom word needs a code and a word without tabs or line breaks".into());
+        }
+        if !code.chars().all(|ch| ch.is_alphabetic() || ch == ' ') {
+            return Err("Use Pinyin letters and spaces, or an alphabetic shortcut for the input code".into());
+        }
+        if code.len() > 128 || word.len() > 512 { return Err("A custom word entry is too long".into()); }
+        if !unique.insert(word.to_owned()) { return Err("A word can only appear once in the list".into()); }
+        output.push_str(&code);
+        output.push('\t');
+        output.push_str(word);
+        if let Some(frequency) = &item.frequency {
+            if frequency.len() > 128 || frequency.chars().any(|ch| matches!(ch, '\t' | '\n' | '\r')) {
+                return Err("Invalid custom word frequency".into());
+            }
+            output.push('\t');
+            output.push_str(frequency);
+        }
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+#[tauri::command]
+fn save_custom_words(words: Vec<CustomWord>) -> Result<(), String> {
+    let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
+    let output = validate_custom_words(&words)?;
+    let path = custom_words_path()?;
+    let parent = path.parent().ok_or("Custom word path has no parent")?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    staged.write_all(output.as_bytes()).map_err(|error| error.to_string())?;
+    staged.as_file().sync_all().map_err(|error| error.to_string())?;
+    staged.persist(path).map_err(|error| error.error.to_string())?;
+    reload_input_method_config();
+    Ok(())
+}
+
+fn read_top_level(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut result = BTreeMap::new();
+    let mut in_section = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_section = true;
+            continue;
+        }
+        if in_section || trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            result.insert(key.trim().to_owned(), value.trim().trim_matches('"').to_owned());
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_missing_keys_before_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wowtype.conf");
+        fs::write(&path, "Existing=True\n[Section]\nAutoSpace=False\n").unwrap();
+        let updates = BTreeMap::from([("AutoSpace".to_owned(), "True".to_owned()), ("Existing".to_owned(), "False".to_owned())]);
+        write_updates(&path, &updates).unwrap();
+        let values = read_top_level(&path).unwrap();
+        assert_eq!(values.get("AutoSpace").map(String::as_str), Some("True"));
+        assert_eq!(values.get("Existing").map(String::as_str), Some("False"));
+        assert!(fs::read_to_string(path).unwrap().contains("[Section]\nAutoSpace=False"));
+    }
+
+    #[test]
+    fn stats_dates_are_calendar_dates() {
+        assert!(valid_stats_date("2024-02-29"));
+        assert!(valid_stats_date("2000-02-29"));
+        assert!(!valid_stats_date("2025-02-29"));
+        assert!(!valid_stats_date("2024-04-31"));
+        assert!(!valid_stats_date("2024-13-01"));
+        assert!(!valid_stats_date("2024-2-01"));
+    }
+
+    #[test]
+    fn custom_word_frequency_ignores_trailing_columns() {
+        let words = parse_custom_words("ni hao\t你好\t40\tlegacy-note\n");
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].frequency.as_deref(), Some("40"));
+    }
+
+    #[test]
+    fn custom_word_import_merge_replaces_existing_and_keeps_input_order() {
+        let existing = vec![
+            CustomWord { code: "jiu".into(), word: "旧词".into(), frequency: None },
+            CustomWord { code: "ni".into(), word: "你好".into(), frequency: Some("2".into()) },
+        ];
+        let merged = merge_custom_word_import(existing, "# list\nni hao\t你好\t40\nshi jie\t世界\t10\n").unwrap();
+        assert_eq!(merged.iter().map(|entry| entry.word.as_str()).collect::<Vec<_>>(), ["旧词", "你好", "世界"]);
+        assert_eq!(merged[1].frequency.as_deref(), Some("40"));
+    }
+
+    #[test]
+    fn custom_word_import_merge_rejects_frequency_and_empty_input() {
+        let too_long_frequency = format!("ni\t你好\t{}", "x".repeat(129));
+        assert_eq!(merge_custom_word_import(Vec::new(), &too_long_frequency).unwrap_err(), "frequency-too-long:1");
+        assert_eq!(merge_custom_word_import(Vec::new(), "# empty\ninvalid\n").unwrap_err(), "empty-import");
+    }
+
+    #[test]
+    fn offline_policy_rejects_enabling_network_settings_but_preserves_disabling() {
+        let policy = wowtype_platform_policy::NetworkPolicy::OfflineRequired;
+        for key in ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"] {
+            assert!(check_network_setting(key, "True", policy).is_err(), "{key}");
+            assert!(check_network_setting(key, "False", policy).is_ok(), "{key}");
+        }
+        assert!(check_network_setting("TypingStats", "True", policy).is_ok());
+        assert!(check_network_setting("Voice", "True", policy).is_ok());
+    }
+
+    #[test]
+    fn check_update_round_trip() {
+        let policy = wowtype_platform_policy::NetworkPolicy::Allowed;
+        let dir = tempfile::tempdir().unwrap();
+        env::set_var("WOWTYPE_DATA_DIR", dir.path());
+        let custom = dir.path().join("external").join("words.tsv");
+        env::set_var("WOWTYPE_CUSTOM", &custom);
+        assert_eq!(custom_words_path().unwrap(), custom);
+        fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        fs::write(&custom, "ni hao\t你好\t0.4\nshi jie\t世界\t40\n").unwrap();
+        let words = load_custom_words().unwrap();
+        assert_eq!(words[0].frequency.as_deref(), Some("0.4"));
+        save_custom_words(words).unwrap();
+        let saved = fs::read_to_string(&custom).unwrap();
+        assert!(saved.contains("ni hao\t你好\t0.4\n"));
+        assert!(saved.contains("shi jie\t世界\t40\n"));
+        assert_eq!(stats_paths().unwrap(), (dir.path().join("stats.json"), dir.path().join("stats.clear")));
+        env::remove_var("WOWTYPE_CUSTOM");
+        assert!(load_settings().unwrap().check_update);
+        assert!(!load_settings().unwrap().beta_updates);
+        save_setting_with_policy("BetaUpdates".into(), "True".into(), policy).unwrap();
+        assert!(load_settings().unwrap().beta_updates);
+        assert!(save_setting_with_policy("BetaUpdates".into(), "invalid".into(), policy).is_err());
+        save_setting_with_policy("BetaUpdates".into(), "False".into(), policy).unwrap();
+        assert!(!load_settings().unwrap().beta_updates);
+        save_setting_with_policy("CheckUpdate".into(), "False".into(), policy).unwrap();
+        assert!(!load_settings().unwrap().check_update);
+        assert!(save_setting_with_policy("CheckUpdate".into(), "invalid".into(), policy).is_err());
+        assert!(!load_settings().unwrap().check_update);
+        save_setting_with_policy("CheckUpdate".into(), "True".into(), policy).unwrap();
+        assert!(load_settings().unwrap().check_update);
+        let defaults = load_settings().unwrap();
+        assert!(!defaults.translate && !defaults.translate_formal && !defaults.translate_one_shot);
+        assert_eq!(defaults.translate_target, "en");
+        for (key, value) in [("Translate", "True"), ("TranslateFormal", "True"), ("TranslateOneShot", "True"), ("TranslateTarget", "ja")] {
+            save_setting_with_policy(key.into(), value.into(), policy).unwrap();
+        }
+        let loaded = load_settings().unwrap();
+        assert!(loaded.translate && loaded.translate_formal && loaded.translate_one_shot);
+        assert_eq!(loaded.translate_target, "ja");
+        assert!(save_setting_with_policy("TranslateTarget".into(), "EN".into(), policy).is_err());
+        assert!(save_setting_with_policy("TranslateFormal".into(), "invalid".into(), policy).is_err());
+        let loaded = load_settings().unwrap();
+        assert_eq!(loaded.translate_target, "ja");
+        assert!(loaded.translate_formal);
+        env::remove_var("WOWTYPE_DATA_DIR");
+    }
+}
+
+#[tauri::command]
+fn load_settings() -> Result<CandidateSettings, String> {
+    let path = config_path()?;
+    let values = read_top_level(&path)?;
+    let mut settings = CandidateSettings::default();
+    if let Some(value) = values.get("CandidateLayout") {
+        if matches!(value.as_str(), "Horizontal" | "Vertical") {
+            settings.layout.clone_from(value);
+        }
+    }
+    if let Some(value) = values.get("PageSize").and_then(|v| v.parse::<u8>().ok()) {
+        if (3..=9).contains(&value) {
+            settings.page_size = value;
+        }
+    }
+    if let Some(value) = values.get("CandidateFontSize").and_then(|v| v.parse::<u8>().ok()) {
+        if (10..=40).contains(&value) {
+            settings.font_size = value;
+        }
+    }
+    if let Some(value) = values.get("ArrowKeys") {
+        if matches!(value.as_str(), "Candidates" | "Caret") {
+            settings.arrow_keys.clone_from(value);
+        }
+    }
+    for (key, target) in [
+        ("PageKeysMinusEqual", &mut settings.page_keys_minus_equal),
+        ("PageKeysBracket", &mut settings.page_keys_bracket),
+        ("PageKeysCommaPeriod", &mut settings.page_keys_comma_period),
+        ("PageKeysTab", &mut settings.page_keys_tab),
+        ("PickChar", &mut settings.pick_char),
+        ("Association", &mut settings.association),
+    ] {
+        if let Some(value) = values.get(key) {
+            match value.as_str() {
+                "True" => *target = true,
+                "False" => *target = false,
+                _ => {}
+            }
+        }
+    }
+    if let Some(value) = values.get("SelectKeys") {
+        if matches!(value.as_str(), "Off" | "Semicolon" | "SemicolonQuote") {
+            settings.select_keys.clone_from(value);
+        }
+    }
+    if let Some(value) = values.get("SettingsTheme") {
+        if matches!(value.as_str(), "System" | "Light" | "Dark") {
+            settings.settings_theme.clone_from(value);
+        }
+    }
+    if let Some(value) = values.get("SettingsAccent") {
+        if matches!(value.as_str(), "Green" | "Blue" | "Purple" | "Orange" | "Pink") {
+            settings.settings_accent.clone_from(value);
+        }
+    }
+    if let Some(value) = values.get("EmojiKey") {
+        settings.emoji_key.clone_from(value);
+    }
+    if let Some(value) = values.get("VoiceKey") {
+        settings.voice_key.clone_from(value);
+    }
+    if let Some(value) = values.get("VoiceSilenceTimeout").and_then(|value| value.parse::<u32>().ok()) {
+        if value <= 60_000 {
+            settings.voice_silence_timeout = value;
+        }
+    }
+    for (key, target, allowed) in [
+        ("InputScheme", &mut settings.input_scheme, &["Quanpin", "Shuangpin", "Wubi86"][..]),
+        ("ShuangpinScheme", &mut settings.shuangpin_scheme, &["Ziranma", "Xiaohe", "Microsoft", "Sogou", "ABC", "Ziguang", "PinyinJiajia"][..]),
+        ("ShiftToggle", &mut settings.shift_toggle, &["Both", "Left", "Right", "Off"][..]),
+        ("InitialMode", &mut settings.initial_mode, &["Chinese", "English", "Last"][..]),
+        ("WindowMode", &mut settings.window_mode, &["Same", "Chinese", "English"][..]),
+        ("PunctuationStyle", &mut settings.punctuation_style, &["Fullwidth", "Halfwidth"][..]),
+        ("TranslateTarget", &mut settings.translate_target, &["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "vi", "th", "id", "ar"][..]),
+    ] {
+        if let Some(value) = values.get(key) {
+            if allowed.contains(&value.as_str()) {
+                target.clone_from(value);
+            }
+        }
+    }
+    for (key, target) in [
+        ("ShuangpinShowKeys", &mut settings.shuangpin_show_keys),
+        ("ShuangpinAbbrev", &mut settings.shuangpin_abbrev),
+        ("WubiAutoCommit", &mut settings.wubi_auto_commit),
+        ("WubiHint", &mut settings.wubi_hint),
+        ("Traditional", &mut settings.traditional),
+        ("Fuzzy", &mut settings.fuzzy),
+        ("TypoCorrection", &mut settings.typo_correction),
+        ("RareExtChars", &mut settings.rare_ext_chars),
+        ("InlineSpaceSeparator", &mut settings.inline_space_separator),
+        ("AutoSpace", &mut settings.auto_space),
+        ("AutoSpaceLetters", &mut settings.auto_space_letters),
+        ("AutoSpaceDigits", &mut settings.auto_space_digits),
+        ("EmojiSuggest", &mut settings.emoji_suggest),
+        ("Voice", &mut settings.voice),
+        ("VoiceCopy", &mut settings.voice_copy),
+        ("Translate", &mut settings.translate),
+        ("TranslateFormal", &mut settings.translate_formal),
+        ("TranslateOneShot", &mut settings.translate_one_shot),
+        ("TypingStats", &mut settings.typing_stats),
+        ("CheckUpdate", &mut settings.check_update),
+        ("BetaUpdates", &mut settings.beta_updates),
+    ] {
+        if let Some(value) = values.get(key) {
+            match value.as_str() {
+                "True" => *target = true,
+                "False" => *target = false,
+                _ => {}
+            }
+        }
+    }
+    for (key, target) in &mut settings.fuzzy_pairs {
+        if let Some(value) = values.get(key) {
+            match value.as_str() {
+                "True" => *target = true,
+                "False" => *target = false,
+                _ => {}
+            }
+        }
+    }
+    Ok(settings)
+}
+
+#[tauri::command]
+fn default_settings() -> CandidateSettings {
+    CandidateSettings::default()
+}
+
+#[tauri::command]
+fn save_setting(key: String, value: String) -> Result<(), String> {
+    save_setting_with_policy(key, value, wowtype_platform_policy::NetworkPolicy::current())
+}
+
+fn save_setting_with_policy(
+    key: String,
+    value: String,
+    policy: wowtype_platform_policy::NetworkPolicy,
+) -> Result<(), String> {
+    check_network_setting(
+        &key,
+        &value,
+        policy,
+    )?;
+    let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
+    let mut allowed = BTreeMap::new();
+    allowed.insert("CandidateLayout", BTreeSet::from(["Horizontal", "Vertical"]));
+    allowed.insert("ArrowKeys", BTreeSet::from(["Candidates", "Caret"]));
+    allowed.insert("SelectKeys", BTreeSet::from(["Off", "Semicolon", "SemicolonQuote"]));
+    allowed.insert("SettingsTheme", BTreeSet::from(["System", "Light", "Dark"]));
+    allowed.insert("SettingsAccent", BTreeSet::from(["Green", "Blue", "Purple", "Orange", "Pink"]));
+    allowed.insert("InputScheme", BTreeSet::from(["Quanpin", "Shuangpin", "Wubi86"]));
+    allowed.insert("ShuangpinScheme", BTreeSet::from(["Ziranma", "Xiaohe", "Microsoft", "Sogou", "ABC", "Ziguang", "PinyinJiajia"]));
+    allowed.insert("ShiftToggle", BTreeSet::from(["Both", "Left", "Right", "Off"]));
+    allowed.insert("InitialMode", BTreeSet::from(["Chinese", "English", "Last"]));
+    allowed.insert("WindowMode", BTreeSet::from(["Same", "Chinese", "English"]));
+    allowed.insert("PunctuationStyle", BTreeSet::from(["Fullwidth", "Halfwidth"]));
+    allowed.insert("TranslateTarget", BTreeSet::from(["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "vi", "th", "id", "ar"]));
+    let mut update = BTreeMap::new();
+    if key == "EmojiKey" {
+        if value.len() > 64 || !value.chars().all(|c| c.is_ascii_alphanumeric() || "_+.-".contains(c)) {
+            return Err("Invalid shortcut value".into());
+        }
+        update.insert(key, value);
+    } else if key == "VoiceKey" {
+        if value.len() > 64 || !value.chars().all(|c| c.is_ascii_alphanumeric() || "_+.-".contains(c)) {
+            return Err("Invalid shortcut value".into());
+        }
+        update.insert(key, value);
+    } else if let Some(choices) = allowed.get(key.as_str()) {
+        if !choices.contains(value.as_str()) {
+            return Err("Invalid setting value".into());
+        }
+        update.insert(key, value);
+    } else if matches!(
+        key.as_str(),
+        "PageKeysMinusEqual" | "PageKeysBracket" | "PageKeysCommaPeriod" | "PageKeysTab" | "PickChar" | "Association"
+            | "ShuangpinShowKeys" | "ShuangpinAbbrev" | "WubiAutoCommit" | "WubiHint" | "Traditional" | "Fuzzy"
+            | "FuzzyZh" | "FuzzyCh" | "FuzzySh" | "FuzzyNL" | "FuzzyFH" | "FuzzyRL" | "FuzzyAn" | "FuzzyEn"
+            | "FuzzyIn" | "FuzzyIan" | "FuzzyUan" | "FuzzyUn" | "FuzzyAnAi" | "FuzzyHuangWang" | "FuzzyUnIong"
+            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "AutoSpace" | "AutoSpaceLetters" | "AutoSpaceDigits" | "EmojiSuggest" | "Voice" | "VoiceCopy" | "TypingStats" | "CheckUpdate" | "BetaUpdates" | "Translate" | "TranslateFormal" | "TranslateOneShot"
+    ) {
+        if !matches!(value.as_str(), "True" | "False") {
+            return Err("Invalid boolean setting".into());
+        }
+        update.insert(key, value);
+    } else if key == "PageSize" {
+        let number = value.parse::<u8>().map_err(|_| "Invalid candidate page size")?;
+        if !(3..=9).contains(&number) {
+            return Err("Candidate page size must be between 3 and 9".into());
+        }
+        update.insert(key, value);
+    } else if key == "CandidateFontSize" && cfg!(any(target_os = "windows", target_os = "macos")) {
+        let number = value.parse::<u8>().map_err(|_| "Invalid candidate font size")?;
+        if !(10..=40).contains(&number) {
+            return Err("Candidate font size must be between 10 and 40".into());
+        }
+        update.insert(key, value);
+    } else if key == "VoiceSilenceTimeout" {
+        let number = value.parse::<u32>().map_err(|_| "Invalid speech timeout")?;
+        if number > 60_000 {
+            return Err("Speech timeout must not exceed 60 seconds".into());
+        }
+        update.insert(key, value);
+    } else {
+        return Err("Setting is not editable here".into());
+    }
+    write_updates(&config_path()?, &update)?;
+    reload_input_method_config();
+    Ok(())
+}
+
+fn write_updates(path: &Path, updates: &BTreeMap<String, String>) -> Result<(), String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut output = Vec::new();
+    let mut in_section = false;
+    let mut written = BTreeSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !in_section && trimmed.starts_with('[') && trimmed.ends_with(']') {
+            for (key, value) in updates {
+                if !written.contains(key) {
+                    output.push(format!("{key}={value}"));
+                    written.insert(key.to_owned());
+                }
+            }
+            in_section = true;
+        }
+        if !in_section {
+            if let Some((key, _)) = line.split_once('=') {
+                let key = key.trim();
+                if let Some(value) = updates.get(key) {
+                    output.push(format!("{key}={value}"));
+                    written.insert(key.to_owned());
+                    continue;
+                }
+            }
+        }
+        output.push(line.to_owned());
+    }
+    for (key, value) in updates {
+        if !written.contains(key) {
+            output.push(format!("{key}={value}"));
+        }
+    }
+    let mut text = output.join("\n");
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let parent = path.parent().ok_or("Configuration path has no parent")?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    staged.write_all(text.as_bytes()).map_err(|error| error.to_string())?;
+    staged.as_file().sync_all().map_err(|error| error.to_string())?;
+    staged.persist(path).map_err(|error| error.error.to_string())?;
+    Ok(())
+}
+
+fn reload_input_method_config() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::{Command, Stdio};
+        let _ = Command::new("gdbus")
+            .args([
+                "call", "--session",
+                "--dest", "org.fcitx.Fcitx5",
+                "--object-path", "/controller",
+                "--method", "org.fcitx.Fcitx.Controller1.ReloadAddonConfig",
+                "wowtype",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+#[tauri::command]
+fn platform_name() -> &'static str {
+    env::consts::OS
+}
+
+#[tauri::command]
+fn network_policy() -> NetworkPolicyStatus {
+    let policy = wowtype_platform_policy::NetworkPolicy::current();
+    NetworkPolicyStatus {
+        network_allowed: policy.allows_network(),
+        message: (!policy.allows_network())
+            .then_some(wowtype_platform_policy::OFFLINE_MODE_MESSAGE),
+    }
+}
+
+#[tauri::command]
+fn open_legacy_update() -> Result<(), String> {
+    wowtype_platform_policy::ensure_network_allowed().map_err(|error| error.to_string())?;
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("/usr/bin/wowtype-config")
+            .args(["--page", "update"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("Unsupported platform".into())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                window.set_decorations(cfg!(target_os = "macos"))?;
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            load_settings,
+            default_settings,
+            save_setting,
+            load_custom_words,
+            import_custom_words,
+            save_custom_words,
+            load_stats,
+            clear_stats,
+            open_legacy_update,
+            platform_name,
+            network_policy
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to start WowType Settings");
+}

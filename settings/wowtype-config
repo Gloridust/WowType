@@ -596,33 +596,18 @@ ENUMS = {
     "SettingsAccent": tuple(value for _label, value, *_colors in SETTINGS_ACCENTS),
 }
 
-# 设置窗口的样式（照微信输入法：强调色渐变的侧栏、强调色的选中块、圆角卡片）。
+# 设置窗口使用 libadwaita 原生导航、行和控件；卡片、字重、尺寸与强调色在这里统一适配主题。
 #
 # 底色和文字一律用 libadwaita 的颜色（{window_bg}、{card_fg} 这些，见 theme_css），成对跟着主题走。以前内容区、卡片的
 # 底色写死成浅色或深色、文字却跟着系统主题：KDE 把深色配色写进 ~/.config/gtk-4.0/gtk.css，libadwaita 又认成浅色时，
-# 浅色的字画在写死的浅色底上，整页淡得看不清（#255）。侧栏只在窗口底色上叠一层半透明的强调色，文字照样是窗口的字色。
+# 浅色的字画在写死的浅色底上，整页淡得看不清（#255）。侧栏和卡片使用系统语义底色，选中态才使用强调色。
 # 次要文字（行的副标题、dim-label、统计的说明）的透明度从 libadwaita 的 55% 提到 75%（侧栏 80%）：浅色下和卡片的对比度
 # 约 5.7:1（原来约 3.2:1），深色下约 7.7:1，都过 WCAG AA 的 4.5:1。
 STYLE = """
-.wt-sidebar {
-  background-color: {window_bg};
-  background-image: linear-gradient(180deg, alpha({accent}, 0.16) 0%, alpha({accent}, 0.08) 40%, alpha({accent}, 0.02) 100%);
-  color: {window_fg};
-}
-.wt-sidebar headerbar { background: transparent; box-shadow: none; }
-.wt-brand { margin: 0 0 0 16px; }
+.wt-brand { margin: 0 0 0 18px; }
 .wt-side-top { min-height: 47px; }
-.wt-brand-name { font-weight: 800; font-size: 12.5pt; }
-.wt-nav { margin-top: 6px; }
-.wt-header-title { font-weight: 700; }
-.wt-nav, .wt-nav row { background: transparent; color: inherit; }
-.wt-nav row { border-radius: 10px; margin: 2px 12px; padding: 9px 12px; }
-.wt-nav row:hover { background: alpha({accent}, 0.14); }
-.wt-nav row:selected { background: {strong}; color: #ffffff; }
-.wt-nav row:selected image, .wt-nav row:selected label { color: #ffffff; }
-.wt-content, .wt-content headerbar { background: {window_bg}; color: {window_fg}; box-shadow: none; }
-.wt-content list.boxed-list { border-radius: 12px; }
-.wt-content preferencesgroup > box > box > label.heading { opacity: 0.8; }
+.wt-brand-name { font-weight: 650; font-size: 12pt; }
+.wt-header-title { font-weight: 600; font-size: 12pt; }
 .wt-stats-page { background-color: {window_bg}; color: {window_fg}; }
 .wt-stats-page stackswitcher button:checked { color: {accent_text}; }
 .wt-stats-page stackswitcher button { min-width: 0; padding-left: 14px; padding-right: 14px; }
@@ -5491,12 +5476,15 @@ class SettingsWindow(Adw.ApplicationWindow):
         )
         self.switches = {}
         self.quiet_switch = False
+        self.nav_split = None
         self.nav = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
-        self.nav.add_css_class("wt-nav")
+        self.nav.add_css_class("navigation-sidebar")
         self.nav_rows = {}
         for name, title, icon, build in pages:
             self.building_title = title
-            self.stack.add_titled(build(), name, title)
+            page_widget = build()
+            self.align_settings_controls(page_widget)
+            self.stack.add_titled(page_widget, name, title)
             box = Gtk.Box(spacing=12)
             box.append(Gtk.Image(icon_name=icon))
             box.append(Gtk.Label(label=title, xalign=0))
@@ -5505,6 +5493,8 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.nav.append(row)
             self.nav_rows[name] = row
         self.nav.connect("row-selected", self.on_nav_selected)
+        self.nav.set_activate_on_single_click(True)
+        self.nav.connect("row-activated", self.on_nav_selected)
         self.stack.connect("notify::visible-child-name", self.on_page_changed)
 
         # 左边：顶栏放图标和名字（和右边的窗口按钮在同一行，不单独占一条），下面是导航
@@ -5526,7 +5516,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         sidebar.add_css_class("wt-sidebar")
         sidebar.add_top_bar(side_header)
         sidebar.set_content(side_box)
-        sidebar.set_size_request(210, -1)
+        sidebar.set_size_request(190, -1)
 
         # 右边：顶栏是这一页的标题、菜单和窗口按钮（和 GNOME 设置一样，标题和按钮在同一行，不单独占一条）
         header = Adw.HeaderBar(show_start_title_buttons=False)
@@ -5553,12 +5543,27 @@ class SettingsWindow(Adw.ApplicationWindow):
         content.set_content(self.toasts)
         content.set_hexpand(True)
 
-        split = Gtk.Box()
-        split.append(sidebar)
-        split.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
-        split.append(content)
+        if hasattr(Adw, "NavigationSplitView") and hasattr(Adw, "NavigationPage"):
+            # libadwaita 1.4+：宽窗是 GNOME 式分栏，窄窗自动折叠成原生导航栈。
+            split = Adw.NavigationSplitView()
+            split.set_min_sidebar_width(190)
+            split.set_max_sidebar_width(230)
+            split.set_sidebar_width_fraction(0.24)
+            split.set_sidebar(Adw.NavigationPage.new(sidebar, "设置导航"))
+            split.set_content(Adw.NavigationPage.new(content, "WowType 设置"))
+            split.add_css_class("wt-navigation-split")
+            self.nav_split = split
+            breakpoint = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 700px"))
+            breakpoint.add_setter(split, "collapsed", True)
+            self.add_breakpoint(breakpoint)
+        else:
+            # libadwaita 1.1–1.3 保留分栏导航；控件、卡片和主题仍使用同一套 GTK 样式。
+            split = Gtk.Box()
+            split.append(sidebar)
+            split.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+            split.append(content)
         self.set_content(split)
-        self.set_size_request(640, 460)
+        self.set_size_request(600, 460)
         self.show_page(page or "general")
 
         self.refresh_status()
@@ -5569,6 +5574,32 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.release = None
         self.update_files = []
         self.on_check_update()
+
+    def align_settings_controls(self, widget):
+        """旧版 libadwaita 的 SpinRow 后缀也靠右；新版本控件使用原生行布局。"""
+        if isinstance(widget, Adw.PreferencesGroup):
+            widget.set_margin_top(6)
+            widget.set_margin_bottom(6)
+        if hasattr(Adw, "SpinRow") and isinstance(widget, Adw.SpinRow):
+            # SpinRow 默认不扩展。让原生行与标题容器填满整行，数字控件才会落在最右侧。
+            widget.set_hexpand(True)
+            header = widget.get_first_child()
+            if isinstance(header, Gtk.Box):
+                header.set_hexpand(True)
+                child = header.get_first_child()
+                while child is not None:
+                    if "title" in child.get_css_classes():
+                        child.set_hexpand(True)
+                    child = child.get_next_sibling()
+        if isinstance(widget, (Gtk.SpinButton, Gtk.DropDown, Gtk.Switch)):
+            widget.set_valign(Gtk.Align.CENTER)
+            widget.set_hexpand(False)
+            widget.set_halign(Gtk.Align.END)
+        child = widget.get_first_child()
+        while child is not None:
+            sibling = child.get_next_sibling()
+            self.align_settings_controls(child)
+            child = sibling
 
     def new_page(self):
         """设置页。页面标题在顶栏（on_page_changed 换），页面里不再放一遍。
@@ -5581,11 +5612,15 @@ class SettingsWindow(Adw.ApplicationWindow):
         if name not in self.nav_rows:
             name = "general"
         self.stack.set_visible_child_name(name)
+        if self.nav_split is not None and self.nav_split.get_collapsed():
+            self.nav_split.set_show_content(True)
         self.on_page_changed()
 
     def on_nav_selected(self, _box, row):
         if row is not None and self.stack.get_visible_child_name() != row.page_name:
             self.stack.set_visible_child_name(row.page_name)
+        if row is not None and self.nav_split is not None and self.nav_split.get_collapsed():
+            self.nav_split.set_show_content(True)
 
     def on_page_changed(self, *_args):
         name = self.stack.get_visible_child_name()
@@ -8723,7 +8758,7 @@ class SettingsApp(Adw.Application):
         settings = Gtk.Settings.get_default()
         settings.connect("notify::gtk-font-name", lambda *_: self.update_font_css())
         self.update_font_css()
-        # 微信输入法风格的配色；主题、强调色在「常规 → 设置窗口」里改（SettingsTheme、SettingsAccent）
+        # 主题和强调色可在「常规 → 设置窗口」里配置（SettingsTheme、SettingsAccent）；默认跟随系统。
         self.style_css = Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), self.style_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)

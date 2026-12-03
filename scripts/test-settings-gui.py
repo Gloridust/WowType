@@ -18,7 +18,15 @@ import traceback
 
 sys.stdout.reconfigure(line_buffering=True)
 errors = []
-sys.excepthook = lambda t, v, tb: errors.append("".join(traceback.format_exception(t, v, tb)))
+
+
+def report_exception(exc_type, value, tb):
+    error = "".join(traceback.format_exception(exc_type, value, tb))
+    errors.append(error)
+    print(error, file=sys.stderr, flush=True)
+
+
+sys.excepthook = report_exception
 
 # 会切主题、改字号、开关 GNOME 扩展、调 fcitx5 的 SetConfig：只许在私有的会话总线上跑
 # （CI：dbus-run-session -- xvfb-run -a python3 scripts/test-settings-gui.py）。在桌面上直接跑会改掉
@@ -116,8 +124,13 @@ def run(app):
         errors.append("设置窗口没打开")
         app.quit()
         return GLib.SOURCE_REMOVE
+    step("启动时打开指定页面", lambda: check(win.stack.get_visible_child_name() == "update", "没有打开更新页"))
+    def open_page(page):
+        win.show_page(page)
+        check(win.stack.get_visible_child_name() == page, f"没有打开 {page} 页")
+
     for page in ("general", "input", "emoji", "voice", "translate", "words", "stats", "update"):
-        step(f"打开「{page}」页", lambda p=page: win.show_page(p))
+        step(f"打开「{page}」页", lambda p=page: open_page(p))
 
     def spin():
         win.page_row.set_value(7)
@@ -655,7 +668,7 @@ def run(app):
 
 app = ns["SettingsApp"]()
 app.connect("activate", lambda a: GLib.timeout_add(800, run, a))
-app.run(["wowtype-config"])
+app.run(["wowtype-config", "--page", "update"])
 if not ran:
     errors.append("设置窗口没打开就退出了")
 print(f"\n{len(errors)} 个报错")

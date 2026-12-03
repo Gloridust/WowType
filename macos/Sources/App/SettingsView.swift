@@ -4,9 +4,9 @@
 // build_voice / build_translate / build_words），名字和顺序两边一样，选项说明对得上 fcitx5-addon/src/wowtype_engine.h。macOS 还没有的功能
 // 不列出来，它们的键在 wowtype.conf 里原样留着。Linux 单独一页的「更新」在 macOS 是「常规」页里的一组。
 // 每行一个标题，副标题最多一行；说明、注意事项、例子、来源、许可放进 ⓘ（InfoButton）或「更多选项」折叠里。
-// 样子也照 Linux：强调色渐变侧栏、强调色选中块、白色圆角卡片。主题（跟随系统 / 浅色 / 深色）和强调色在
-// 「常规 → 设置窗口」里改（SettingsTheme、SettingsAccent，三端一样）：主题由 SettingsAppDelegate 换窗口的外观，
-// 强调色用 WowtypeConfig.accentPresets 里的颜色，不自己算。
+// 配置键和设置内容与 Linux、Windows 共用；导航、字体、语义颜色和窄窗口布局遵循 macOS 的系统控件习惯。
+// 主题（跟随系统 / 浅色 / 深色）和强调色在「常规 → 设置窗口」里改（SettingsTheme、SettingsAccent，三端一样）：
+// 主题由 SettingsAppDelegate 换窗口外观，强调色用 WowtypeConfig.accentPresets 里的颜色。
 
 import AppKit
 import AVFoundation
@@ -26,29 +26,19 @@ private struct Palette {
     let dark: Bool
     var accent = WowtypeConfig.accentPresets[0]
 
-    /// 强调色本身：侧栏的底色、悬停、统计的图
+    /// 强调色本身：统计图与调色预览
     var accentColor: Color { Color(hex: accent.color) }
     /// 上面放白字的底（选中的导航、按钮、开关），和白字的对比度至少 4.7:1
     var accentStrong: Color { Color(hex: accent.strong) }
     /// 强调色当字用：浅色背景上用 strong，深色背景上用 light（对比度至少 4.5:1）
     var accentText: Color { Color(hex: dark ? accent.light : accent.strong) }
 
-    var sidebar: LinearGradient {
-        // 叠在窗口底色（content）上的一层半透明强调色，和 Linux 一样（文字照样是系统的字色，看得清）
-        let stops: [Gradient.Stop] = [
-            .init(color: accentColor.opacity(dark ? 0.22 : 0.16), location: 0),
-            .init(color: accentColor.opacity(dark ? 0.12 : 0.08), location: 0.4),
-            .init(color: accentColor.opacity(0.02), location: 1),
-        ]
-        return LinearGradient(gradient: Gradient(stops: stops), startPoint: .top, endPoint: .bottom)
-    }
-    var content: Color { dark ? Color(hex: 0x1D201F) : Color(hex: 0xF5F7F6) }
-    var card: Color { dark ? Color(hex: 0x282C2A) : .white }
-    var cardBorder: Color { dark ? Color(hex: 0x3B4144) : Color(hex: 0xE6EAE8) }
+    var content: Color { Color(nsColor: .windowBackgroundColor) }
+    var card: Color { Color(nsColor: .controlBackgroundColor) }
+    var cardBorder: Color { Color(nsColor: .separatorColor) }
     var nested: Color { dark ? Color.white.opacity(0.03) : Color.black.opacity(0.025) }
-    // 分组标题：浅色下和底色 #F5F7F6 的对比度 5.2:1（原来的 #6B7570 是 4.4:1）
-    var heading: Color { dark ? Color(hex: 0xA3ACA8) : Color(hex: 0x5F6A65) }
-    var hover: Color { accentColor.opacity(dark ? 0.16 : 0.12) }
+    // 分组标题使用系统次要标签色，跟随窗口浅色 / 深色外观。
+    var heading: Color { Color(nsColor: .secondaryLabelColor) }
     var warning: Color { dark ? Color(hex: 0xF8C66D) : Color(hex: 0xB86E00) }
 }
 
@@ -71,28 +61,54 @@ struct SettingsView: View {
 
     var body: some View {
         let palette = Palette(dark: scheme == .dark, accent: model.config.accent)
-        HStack(spacing: 0) {
-            Sidebar(model: model)
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 26) {
-                    Text(model.page.title)
-                        .font(.system(size: 26, weight: .heavy))
-                    page
+        GeometryReader { geometry in
+            Group {
+                if geometry.size.width < 760 {
+                    VStack(spacing: 0) {
+                        Picker("设置页", selection: $model.page) {
+                            ForEach(SettingsPage.allCases) { page in
+                                Label(page.title, systemImage: page.icon).tag(page)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 78)
+                        .padding(.trailing, 20)
+                        .padding(.top, 30)
+                        .padding(.bottom, 10)
+                        Divider()
+                        detail(palette: palette)
+                    }
+                } else {
+                    HStack(spacing: 0) {
+                        Sidebar(model: model)
+                        Divider()
+                        detail(palette: palette)
+                    }
                 }
-                .padding(.horizontal, 32)
-                .padding(.top, 40)
-                .padding(.bottom, 32)
-                .frame(maxWidth: 700, alignment: .leading)
-                .frame(maxWidth: .infinity)
             }
-            .background(palette.content)
-            .overlay(alignment: .bottom) { ToastView(model: model) }
         }
         .environment(\.palette, palette)
         .accentColor(palette.accentStrong)
         .frame(minWidth: 640, minHeight: 460)
         .ignoresSafeArea()
+    }
+
+    private func detail(palette: Palette) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                Text(model.page.title)
+                    .font(.system(size: 24, weight: .semibold))
+                page
+            }
+            .padding(.horizontal, 28)
+            .padding(.top, 30)
+            .padding(.bottom, 28)
+            .frame(maxWidth: 700, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .background(palette.content)
+        .overlay(alignment: .bottom) { ToastView(model: model) }
     }
 
     @ViewBuilder private var page: some View {
@@ -112,93 +128,35 @@ private struct Sidebar: View {
     @ObservedObject var model: SettingsModel
     @Environment(\.palette) private var palette
 
+    private var selection: Binding<SettingsPage?> {
+        Binding(get: { model.page }, set: { if let page = $0 { model.page = page } })
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable()
-                    .frame(width: 36, height: 36)
+                    .frame(width: 30, height: 30)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("WowType").font(.system(size: 17, weight: .heavy))
+                    Text("WowType").font(.system(size: 15, weight: .semibold))
                     Text("设置").font(.caption).foregroundColor(.secondary)
                 }
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 44)  // 红绿灯按钮下面
-            .padding(.bottom, 18)
-            ForEach(SettingsPage.allCases) { page in
-                NavRow(page: page, selected: model.page == page) { model.page = page }
+            .padding(.horizontal, 16)
+            .padding(.top, 38)  // 红绿灯按钮下面
+            .padding(.bottom, 4)
+            List(selection: selection) {
+                ForEach(SettingsPage.allCases) { page in
+                    Label(page.title, systemImage: page.icon)
+                        .tag(page)
+                }
             }
-            Spacer()
+            .listStyle(.sidebar)
         }
-        .frame(width: 210)
+        .frame(width: 220)
         .frame(maxHeight: .infinity)
-        .background(palette.sidebar)
         .background(palette.content)
-    }
-}
-
-/// 设置侧栏「统计」的图标：Tabler layout（矩形 + 三条左对齐横线），
-/// 和 Linux 的 icons/hicolor/scalable/status/wowtype-stats-symbolic.svg 是同一份形状。
-private struct StatsMenuIcon: View {
-    var color: Color
-
-    var body: some View {
-        Canvas { context, size in
-            let scale = min(size.width, size.height) / 24
-            let line = 2 * scale
-            let frame = CGRect(x: 3 * scale, y: 3 * scale,
-                               width: 18 * scale, height: 18 * scale)
-            context.stroke(Path(roundedRect: frame, cornerRadius: 2 * scale),
-                           with: .color(color), lineWidth: line)
-            // 三条线画成圆角细矩形：macOS 12 的 GraphicsContext.stroke 没有 style 参数，
-            // 用 fill 画也能得到圆头线段。
-            let cap = line / 2
-            let strokes: [(CGFloat, CGFloat, CGFloat)] = [(9, 7, 17), (13, 7, 12), (11, 7, 7)]
-            for (from, to, y) in strokes {
-                let start = min(from, to) * scale
-                let end = max(from, to) * scale
-                let rect = CGRect(x: start, y: y * scale - cap,
-                                  width: end - start, height: line)
-                context.fill(Path(roundedRect: rect, cornerRadius: cap),
-                             with: .color(color))
-            }
-        }
-        .frame(width: 16, height: 16)
-    }
-}
-
-private struct NavRow: View {
-    let page: SettingsPage
-    let selected: Bool
-    let action: () -> Void
-    @State private var hovering = false
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        HStack(spacing: 12) {
-            if page == .stats {
-                StatsMenuIcon(color: selected ? .white : .primary)
-                    .frame(width: 18)
-            } else {
-                Image(systemName: page.icon)
-                    .frame(width: 18)
-            }
-            Text(page.title)
-            Spacer()
-        }
-        .font(.system(size: 13, weight: selected ? .semibold : .regular))
-        .foregroundColor(selected ? .white : .primary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(selected ? palette.accentStrong : (hovering ? palette.hover : .clear))
-        )
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        .onTapGesture(perform: action)
-        .padding(.horizontal, 12)
     }
 }
 
@@ -1492,7 +1450,7 @@ private struct PrefGroup<Content: View, Trailing: View>: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center) {
                 Text(title)
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(palette.heading)
                 Spacer()
                 trailing
