@@ -114,20 +114,15 @@ public enum DevLog {
     }
 
     /// Reads the developer log away from the settings window's main thread.
-    /// The actor keeps cache updates serialized while the file scan runs on a
-    /// utility executor.
+    /// 文件扫描在非主 actor 中串行运行。
     public actor SummaryReader {
         private var cache = SummaryCache()
 
-        public func read(_ path: String) async -> SummarySnapshot {
-            let previousCache = cache
-            let (nextCache, summary, hasFiles) = await Task.detached(priority: .utility) {
-                var cache = previousCache
-                let summary = cache.summary(path)
-                return (cache, summary, !DevLog.files(path).isEmpty)
-            }.value
-            cache = nextCache
-            return SummarySnapshot(count: summary.count, bytes: summary.bytes, hasFiles: hasFiles)
+        // 跨 actor 调用会离开主线程；在更新缓存期间不挂起，避免旧读取后返回覆盖新缓存。
+        public func read(_ path: String) -> SummarySnapshot {
+            let summary = cache.summary(path)
+            return SummarySnapshot(count: summary.count, bytes: summary.bytes,
+                                   hasFiles: !DevLog.files(path).isEmpty)
         }
     }
 
