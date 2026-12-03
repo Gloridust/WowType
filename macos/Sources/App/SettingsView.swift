@@ -660,7 +660,9 @@ private struct DeveloperGroup: View {
     @State private var status = ""
     @State private var hasRecords = false
     @State private var hasFiles = false
-    @State private var logSummaryCache = DevLog.SummaryCache()
+    @State private var logSummaryReader = DevLog.SummaryReader()
+    @State private var summaryReadInFlight = false
+    @State private var summaryReloadPending = false
     private let tick = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
     private var path: String {
@@ -708,10 +710,25 @@ private struct DeveloperGroup: View {
     }
 
     private func reload() {
-        let summary = logSummaryCache.summary(path)
-        status = DevLog.statusText(summary: summary, enabled: model.config.developerMode)
-        hasRecords = summary.count > 0
-        hasFiles = !DevLog.files(path).isEmpty
+        guard !summaryReadInFlight else {
+            summaryReloadPending = true
+            return
+        }
+        summaryReadInFlight = true
+        summaryReloadPending = false
+        let path = path
+        let enabled = model.config.developerMode
+        Task { @MainActor in
+            let summary = await logSummaryReader.read(path)
+            status = DevLog.statusText(summary: (count: summary.count, bytes: summary.bytes), enabled: enabled)
+            hasRecords = summary.count > 0
+            hasFiles = summary.hasFiles
+            summaryReadInFlight = false
+            if summaryReloadPending {
+                summaryReloadPending = false
+                reload()
+            }
+        }
     }
 
     private func clear() {

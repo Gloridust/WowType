@@ -60,8 +60,8 @@ public enum DevLog {
     }
 
     /// 文件未变化时复用统计；读取期间文件变化则不缓存结果。
-    public struct SummaryCache {
-        private struct Signature: Equatable {
+    public struct SummaryCache: Sendable {
+        private struct Signature: Equatable, Sendable {
             let path: String
             let size: UInt64
             let modified: Date
@@ -104,6 +104,30 @@ public enum DevLog {
                 cachedPath = nil
             }
             return result
+        }
+    }
+
+    public struct SummarySnapshot: Sendable {
+        public let count: Int
+        public let bytes: Int
+        public let hasFiles: Bool
+    }
+
+    /// Reads the developer log away from the settings window's main thread.
+    /// The actor keeps cache updates serialized while the file scan runs on a
+    /// utility executor.
+    public actor SummaryReader {
+        private var cache = SummaryCache()
+
+        public func read(_ path: String) async -> SummarySnapshot {
+            let previousCache = cache
+            let (nextCache, summary, hasFiles) = await Task.detached(priority: .utility) {
+                var cache = previousCache
+                let summary = cache.summary(path)
+                return (cache, summary, !DevLog.files(path).isEmpty)
+            }.value
+            cache = nextCache
+            return SummarySnapshot(count: summary.count, bytes: summary.bytes, hasFiles: hasFiles)
         }
     }
 
