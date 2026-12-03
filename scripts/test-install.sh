@@ -3,6 +3,8 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
+real_dpkg_deb=$(command -v dpkg-deb || true)
+real_dpkg=$(command -v dpkg || true)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/assets"
 
@@ -12,7 +14,47 @@ cat > "$work/bin/mock" <<'MOCK'
 set -euo pipefail
 name=${0##*/}
 case "$name" in
-  sudo) exec "$@" ;;
+  sudo)
+    if [[ -n "${FIXTURE_SUDO_LOG:-}" ]]; then printf '%s\n' "$*" >> "$FIXTURE_SUDO_LOG"; fi
+    case "${1:-}" in
+      test)
+        [[ -n "${FIXTURE_ROOT_EXISTS_PATH:-}" && "${3:-}" == "$FIXTURE_ROOT_EXISTS_PATH" ]] && exit 0
+        if [[ "${2:-}" == -f && "${3:-}" == /var/lib/wowtype/install_manifest.txt && -n "${FIXTURE_OLD_MANIFEST:-}" ]]; then exit 0; fi
+        exec "$@"
+        ;;
+      env)
+        if [[ "${FIXTURE_STAT_SUDO_ERROR:-}" == 1 && "${5:-}" == "${FIXTURE_ROOT_EXISTS_PATH:-}" ]]; then
+          echo 'sudo: a password is required' >&2; exit 1
+        fi
+        if [[ -n "${FIXTURE_ROOT_EXISTS_PATH:-}" && "${5:-}" == "$FIXTURE_ROOT_EXISTS_PATH" ]] ||
+          [[ " ${FIXTURE_ROOT_EXISTS_PATHS:-} " == *" ${5:-} "* ]]; then
+          printf '%s\n' "${5}"
+          exit 0
+        fi
+        if [[ -n "${FIXTURE_STAT_MISSING_PATH:-}" && "${5:-}" == "$FIXTURE_STAT_MISSING_PATH" ]]; then
+          echo "stat: cannot stat '$5': No such file or directory" >&2; exit 1
+        fi
+        exec "$@"
+        ;;
+      cat)
+        if [[ "${2:-}" == /var/lib/wowtype/install_manifest.txt && -n "${FIXTURE_OLD_MANIFEST:-}" ]]; then
+          cat "$FIXTURE_OLD_MANIFEST"
+          exit
+        fi
+        ;;
+      install|mv|rm|rmdir)
+        printf '%s' "$1" >> "$FIXTURE_LOG"
+        printf ' %q' "${@:2}" >> "$FIXTURE_LOG"
+        printf '\n' >> "$FIXTURE_LOG"
+        if [[ "$1" == install && "${*: -1}" == /var/lib/wowtype/install_manifest.txt.* && -n "${FIXTURE_CAPTURE_MANIFEST:-}" ]]; then
+          cp -- "${@: -2:1}" "$FIXTURE_CAPTURE_MANIFEST"
+        fi
+        exit 0
+        ;;
+    esac
+    if [[ -n "${FIXTURE_SUDO_RUNCWD:-}" ]]; then cd -- "$FIXTURE_SUDO_RUNCWD"; fi
+    exec "$@"
+    ;;
   # GitHub 的地址从本地夹具取：FIXTURE_MIRROR 是测试里的代理前缀（去掉前缀再认地址），
   # FIXTURE_DIRECT_DOWN=1 时直连 GitHub 像被重置一样失败（curl 35），
   # FIXTURE_MIRROR_FOLLOWS=1 时代理自己跟着跳转，releases/latest 不跳到 tag 地址、直接返回发布页
@@ -48,6 +90,115 @@ case "$name" in
     esac
     ;;
   pgrep) exit 1 ;;
+  shasum) [[ "${1:-}" == -a && "${2:-}" == 256 ]] && shift 2; sha256sum "$@" ;;
+  dpkg-query)
+    printf 'dpkg-query %s\n' "$*" >> "$FIXTURE_LOG"
+    [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]] || exit 1
+    if [[ "${2:-}" == *'${Version}'* ]]; then
+      case "${3:-}" in wowtype-data-rime-ice) version=${FIXTURE_INSTALLED_DATA_VERSION:-0.3.2} ;; *) version=${FIXTURE_INSTALLED_VERSION:-0.3.7} ;; esac
+      printf 'installed %s\n' "$version"
+    else
+      printf 'installed\n'
+    fi
+    ;;
+  dpkg-deb)
+    [[ "${1:-}" == -f ]] || { echo "unexpected dpkg-deb command: $*" >&2; exit 1; }
+    if [[ -n "${FIXTURE_REAL_DPKG_DEB:-}" ]]; then exec "$FIXTURE_REAL_DPKG_DEB" "$@"; fi
+    case "${2##*/}" in
+      wowtype-data-rime-ice_*) package=wowtype-data-rime-ice; version=0.3.3 ;;
+      wowtype_*) package=wowtype; version=0.3.8 ;;
+      *) echo "unexpected local package: ${2##*/}" >&2; exit 1 ;;
+    esac
+    case "${3:-Package}" in Package) printf '%s\n' "$package" ;; Version) printf '%s\n' "$version" ;; *) exit 1 ;; esac
+    ;;
+  dpkg)
+    printf 'dpkg %s\n' "$*" >> "$FIXTURE_LOG"
+    if [[ "${1:-}" == --compare-versions ]]; then
+      [[ -z "${FIXTURE_REAL_DPKG:-}" ]] || exec "$FIXTURE_REAL_DPKG" "$@"
+      [[ "$#" == 4 && "${3:-}" == lt ]] || { echo "unexpected version comparison: $*" >&2; exit 2; }
+      [[ "$(printf '%s\n' "$2" "$4" | sort -V | head -n 1)" == "$2" && "$2" != "$4" ]]
+      exit
+    fi
+    [[ "${1:-}" == --install ]] || { echo "unexpected dpkg command: $*" >&2; exit 1; }
+    for arg in "${@:2}"; do
+      case "$arg" in
+        *.deb) [[ "$arg" == /* && -r "$arg" ]] || { echo "offline package path must be absolute and readable: $arg" >&2; exit 1; } ;;
+      esac
+    done
+    ;;
+  rpm)
+    if [[ "${1:-}" == -qf ]]; then
+      if [[ -n "${FIXTURE_RPM_QUERY_LOG:-}" ]]; then printf '%s\n' "${5:-}" >> "$FIXTURE_RPM_QUERY_LOG"; fi
+      if [[ -n "${FIXTURE_RPM_DENIED_PATH:-}" && "${5:-}" == "$FIXTURE_RPM_DENIED_PATH" ]]; then
+        echo 'rpm: Permission denied' >&2; exit 1
+      fi
+      if [[ -n "${FIXTURE_RPM_OWNED_PATH:-}" && "${5:-}" == "$FIXTURE_RPM_OWNED_PATH" ]]; then
+        printf 'mock-system-package\n'; exit 0
+      fi
+      if [[ -n "${FIXTURE_RPM_UNOWNED_PATH:-}" && "${5:-}" == "$FIXTURE_RPM_UNOWNED_PATH" ]]; then
+        echo 'file is not owned by any package' >&2; exit 1
+      fi
+    fi
+    [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]]
+    ;;
+  stat)
+    path=${@: -1}
+    if [[ "${FIXTURE_STAT_SUDO_ERROR:-}" == 1 && "$path" == "${FIXTURE_ROOT_EXISTS_PATH:-}" ]]; then
+      echo 'sudo: a password is required' >&2; exit 1
+    fi
+    if [[ -n "${FIXTURE_ROOT_EXISTS_PATH:-}" && "$path" == "$FIXTURE_ROOT_EXISTS_PATH" ]] ||
+      [[ " ${FIXTURE_ROOT_EXISTS_PATHS:-} " == *" $path "* ]]; then exit 0; fi
+    if [[ -n "${FIXTURE_STAT_MISSING_PATH:-}" && "$path" == "$FIXTURE_STAT_MISSING_PATH" ]]; then
+      echo "stat: cannot stat '$path': No such file or directory" >&2; exit 1
+    fi
+    if [[ -n "${FIXTURE_SYSROOT:-}" && "$path" == /usr/* ]]; then
+      args=("$@")
+      args[${#args[@]}-1]="$FIXTURE_SYSROOT$path"
+      exec /usr/bin/stat "${args[@]}"
+    fi
+    exec /usr/bin/stat "$@"
+    ;;
+  rm|rmdir)
+    printf '%s' "$name" >> "$FIXTURE_LOG"
+    printf ' %q' "$@" >> "$FIXTURE_LOG"
+    printf '\n' >> "$FIXTURE_LOG"
+    args=()
+    for path in "$@"; do
+      case "$path" in
+        --|-*) args+=("$path") ;;
+        "$FIXTURE_STATE"/*) args+=("$path") ;;
+        /usr/*)
+          [[ -n "${FIXTURE_SYSROOT:-}" ]] || { echo "refusing to delete outside test fixture: $path" >&2; exit 1; }
+          args+=("$FIXTURE_SYSROOT$path")
+          ;;
+        /var/lib/wowtype)
+          [[ "$name" == rmdir ]] || { echo "refusing to delete outside test fixture: $path" >&2; exit 1; }
+          [[ -n "${FIXTURE_SYSROOT:-}" ]] || exit 1
+          args+=("$FIXTURE_SYSROOT$path")
+          ;;
+        *) echo "refusing to delete outside test fixture: $path" >&2; exit 1 ;;
+      esac
+    done
+    exec "/usr/bin/$name" "${args[@]}"
+    ;;
+  unshare)
+    [[ "${1:-}" == --net && "${2:-}" == -- ]] || { echo 'offline transaction did not use a network namespace' >&2; exit 1; }
+    printf 'unshare %s\n' "$*" >> "$FIXTURE_LOG"
+    if [[ "${FIXTURE_UNSHARE_FAIL:-}" == 1 ]]; then
+      echo 'unshare: operation not permitted' >&2
+      exit 1
+    fi
+    shift 2
+    exec "$@"
+    ;;
+  pacman)
+    if [[ "${1:-}" == -Qq ]]; then [[ "${FIXTURE_INSTALLED:-1}" == 1 && ! -e "$FIXTURE_STATE/removed" ]]; else
+      printf '%s' "$name" >> "$FIXTURE_LOG"
+      printf ' %q' "$@" >> "$FIXTURE_LOG"
+      printf '\n' >> "$FIXTURE_LOG"
+      if [[ "${1:-}" == -R && -z "${FIXTURE_REFUSE_REMOVE:-}" ]]; then touch "$FIXTURE_STATE/removed"; fi
+    fi
+    ;;
   # GNOME 扩展：FIXTURE_EXTENSIONS / FIXTURE_ENABLED 是装了的、启用了的；FIXTURE_KIMPANEL=1 时软件源里有 kimpanel
   gnome-extensions)
     case "${1:-}" in
@@ -66,12 +217,47 @@ case "$name" in
   cmake)
     if [[ "$name" == cmake && "${1:-}" == --install ]]; then
       [[ -f "${2%/build}/dist/data/lexicon.tsv" ]] || { echo "词库没解到 dist/data" >&2; exit 1; }
+      mkdir -p "$2"
+      printf '/usr/lib/fcitx5/wowtype.so\n/usr/share/wowtype/data/lexicon.tsv\n' > "$2/install_manifest.txt"
     fi
     ;&
-  apt-get|pacman|dnf|zypper|wowtype-config|installer)
+  apt|apt-get|pacman|dnf|zypper|wowtype-config|installer)
+    if [[ "$name" == apt-get && "${FIXTURE_REQUIRE_TRANSACTION_CONFIRMATION:-}" == 1 && "$*" == *'remove wowtype'* ]]; then
+      if [[ -n "${FIXTURE_TRANSACTION_READY_FILE:-}" ]]; then : > "$FIXTURE_TRANSACTION_READY_FILE"; fi
+      IFS= read -r confirmation || { echo 'APT did not receive a transaction confirmation' >&2; exit 1; }
+      [[ "$confirmation" =~ ^[Yy]$ ]] || { echo 'APT transaction was not confirmed' >&2; exit 1; }
+    fi
+    if [[ "$name" == apt-get && "$*" == *'--no-download'* ]]; then
+      for arg in "$@"; do
+        case "$arg" in
+          *.deb) [[ "$arg" == /* && -r "$arg" ]] || { echo "offline package path must be absolute and readable: $arg" >&2; exit 1; } ;;
+        esac
+      done
+    fi
+    if [[ "$name" == apt-get && "$*" == *'--simulate'* ]]; then
+      printf '%s' "$name" >> "$FIXTURE_LOG"
+      printf ' %q' "$@" >> "$FIXTURE_LOG"
+      printf '\n' >> "$FIXTURE_LOG"
+      if [[ -n "${FIXTURE_APT_DEB_ARGS_LOG:-}" ]]; then
+        for arg in "$@"; do case "$arg" in *.deb) printf '%s\0' "$arg" >> "$FIXTURE_APT_DEB_ARGS_LOG" ;; esac; done
+        printf '\0' >> "$FIXTURE_APT_DEB_ARGS_LOG"
+      fi
+      for arg in "$@"; do
+        case "${arg##*/}" in
+          wowtype-data-rime-ice_*.deb) printf 'Inst wowtype-data-rime-ice (local)\nConf wowtype-data-rime-ice (local)\n' ;;
+          wowtype_*.deb) printf 'Inst wowtype (local)\nConf wowtype (local)\n' ;;
+        esac
+      done
+      [[ -z "${FIXTURE_MISSING_DEPENDENCY:-}" ]] || printf 'Inst %s (offline cache)\n' "$FIXTURE_MISSING_DEPENDENCY"
+      [[ -z "${FIXTURE_UNCONFIGURED_DEPENDENCY:-}" ]] || printf 'Conf %s (unpacked)\n' "$FIXTURE_UNCONFIGURED_DEPENDENCY"
+      exit 0
+    fi
     printf '%s' "$name" >> "$FIXTURE_LOG"
     printf ' %q' "$@" >> "$FIXTURE_LOG"
     printf '\n' >> "$FIXTURE_LOG"
+    case "$name:$*" in
+      apt-get:*remove*|dnf:*remove*|zypper:remove*) [[ -n "${FIXTURE_REFUSE_REMOVE:-}" ]] || touch "$FIXTURE_STATE/removed" ;;
+    esac
     # wowtype-config --setup 的退出码：0 好了、2 要注销重新登录、3 刚重启了 fcitx5、4 还差一步、1 出错
     [[ "$name $*" != "wowtype-config --setup"* ]] || exit "${FIXTURE_SETUP_EXIT:-0}"
     ;;
@@ -79,7 +265,7 @@ case "$name" in
 esac
 MOCK
 chmod +x "$work/bin/mock"
-for name in sudo curl apt-get pacman dnf zypper cargo cmake pgrep im-config wowtype-config installer gnome-extensions apt-cache gsettings; do
+for name in sudo curl apt apt-get pacman dnf zypper cargo cmake pgrep shasum im-config wowtype-config installer gnome-extensions apt-cache gsettings dpkg-query dpkg-deb dpkg rpm stat rm rmdir unshare; do
   ln -s mock "$work/bin/$name"
 done
 
@@ -91,9 +277,38 @@ test_desktop=
 test_base="file://$work/assets"
 test_source="file://$work/source.tar.gz"
 test_mirror=
+test_tmp=
+export FIXTURE_REAL_DPKG="$real_dpkg" FIXTURE_APT_DEB_ARGS_LOG="$work/APT本地DEB参数记录.log"
 count=0
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 pass() { count=$((count + 1)); printf 'ok %s - %s\n' "$count" "$*"; }
+assert_apt_deb_args() {
+  python3 - "$FIXTURE_APT_DEB_ARGS_LOG" "$@" <<'PY'
+import os
+import sys
+
+data = open(sys.argv[1], "rb").read()
+base = os.path.normpath(os.path.abspath(sys.argv[2]))
+expected = set(sys.argv[3:])
+for record in data.split(b"\0\0"):
+    paths = [os.fsdecode(arg) for arg in record.split(b"\0") if arg]
+    if len(paths) == len(expected) and all(os.path.isabs(path) for path in paths):
+        normalized = [os.path.normpath(path) for path in paths]
+        try:
+            under_base = all(os.path.commonpath((base, path)) == base for path in normalized)
+        except ValueError:
+            under_base = False
+        if under_base and {os.path.basename(path) for path in normalized} == expected:
+            raise SystemExit(0)
+raise SystemExit(f"APT did not receive the expected local DEBs as separate absolute arguments: {data!r}")
+PY
+}
+if env PATH="$work/bin:$PATH" FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work" \
+  "$work/bin/rm" -f -- /usr/local/bin/wowtype-test-guard > "$work/output" 2>&1; then
+  fail 'test rm wrapper allowed deletion outside its fixture'
+fi
+grep -Fq 'refusing to delete outside test fixture' "$work/output" || fail 'test rm wrapper did not explain blocked host deletion'
+pass 'installer test delete shim refuses paths outside its fixture'
 # macOS 自带的 bash 3.2 在 UTF-8 下把变量名后面紧跟的全角字符（比如全角括号）当成变量名的一部分（set -u 时直接报
 # unbound variable）。变量后面紧跟非 ASCII 字符的一律要写成 ${version}。CI 的 bash 5 复现不了，只能这样查。
 bad=$(cd "$root" && git ls-files -z '*.sh' macos/pkg/scripts | xargs -0 perl -ne 'print "$ARGV:$.: $_" if /\$[A-Za-z_]\w*[^\x00-\x7f]/; close ARGV if eof' || true)
@@ -101,14 +316,81 @@ bad=$(cd "$root" && git ls-files -z '*.sh' macos/pkg/scripts | xargs -0 perl -ne
 $bad"
 
 run() {
-  env -u SUDO_USER PATH="$work/bin:$PATH" \
-    FIXTURE_LOG="$work/commands" FIXTURE_FETCH_LOG="$work/fetches" \
-    WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_ARCH="$test_arch" \
+  local -a session=()
+  if [[ "${test_session:-}" == 1 ]]; then session=(setsid --wait); fi
+  "${session[@]}" env -u SUDO_USER TMPDIR="${test_tmp:-$work}" PATH="$work/bin:$PATH" \
+    FIXTURE_LOG="$work/commands" FIXTURE_FETCH_LOG="$work/fetches" FIXTURE_STATE="$work" FIXTURE_SYSROOT="$work/sysroot" \
+    WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_LSB_RELEASE="$work/lsb-release" WOWTYPE_ARCH="$test_arch" \
     WOWTYPE_VERSION="$test_version" WOWTYPE_REPO=Gloridust/WowType \
     WOWTYPE_BASE_URL="$test_base" WOWTYPE_SOURCE_URL="$test_source" WOWTYPE_YES=1 \
+    WOWTYPE_OFFLINE_DIR="$test_offline_dir" \
     WOWTYPE_GITHUB_MIRROR="$test_mirror" FIXTURE_MIRROR=https://mirror.test/ \
     FIXTURE_ASSETS="$work/assets" FIXTURE_SOURCE="$work/source.tar.gz" \
+    FIXTURE_OLD_MANIFEST="${FIXTURE_OLD_MANIFEST:-}" FIXTURE_CAPTURE_MANIFEST="${FIXTURE_CAPTURE_MANIFEST:-}" \
+    FIXTURE_REQUIRE_TRANSACTION_CONFIRMATION="${test_require_transaction_confirmation:-}" \
     WOWTYPE_NO_IM_CONFIG="$test_no_switch" WOWTYPE_NO_RESTART="$test_no_switch" XDG_CURRENT_DESKTOP="$test_desktop" \
+    HOME="$work/home" \
+    bash "$root/install.sh" "$@"
+}
+run_no_tty() { test_session=1 run "$@"; }
+run_with_tty() {
+  python3 -c 'import errno, os, pty, select, signal, sys, time
+tty_input = sys.argv[1].encode()
+timeout = float(sys.argv[2])
+command = sys.argv[3:]
+pid, master = pty.fork()
+if pid == 0:
+    null_fd = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null_fd, 0)
+    os.close(null_fd)
+    os.execvp(command[0], command)
+os.write(master, tty_input)
+status = None
+captured = bytearray()
+deadline = time.monotonic() + timeout
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        sys.stdout.buffer.write(b"\nPTY helper timed out; captured output follows:\n" + captured)
+        sys.stdout.buffer.flush()
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            _, status = os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        os.close(master)
+        sys.exit(124)
+    ready, _, _ = select.select([master], [], [], min(0.1, remaining))
+    if ready:
+        try:
+            output = os.read(master, 4096)
+        except OSError as error:
+            if error.errno == errno.EIO:
+                break
+            raise
+        if not output:
+            break
+        captured.extend(output)
+        sys.stdout.buffer.write(output)
+        sys.stdout.buffer.flush()
+    else:
+        finished, child_status = os.waitpid(pid, os.WNOHANG)
+        if finished:
+            status = child_status
+            break
+if status is None:
+    _, status = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(status))' "${test_tty_input:-y}" "${test_tty_timeout:-10}" \
+    env -u SUDO_USER TMPDIR="$work" PATH="$work/bin:$PATH" \
+    FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work" \
+    FIXTURE_SYSROOT="$work/sysroot" \
+    FIXTURE_REQUIRE_TRANSACTION_CONFIRMATION="${test_require_transaction_confirmation:-}" \
+  FIXTURE_TRANSACTION_READY_FILE="${test_transaction_ready_file:-}" \
+    WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_LSB_RELEASE="$work/lsb-release" WOWTYPE_ARCH="$test_arch" \
+    WOWTYPE_REPO=Gloridust/WowType WOWTYPE_YES="${test_yes:-}" HOME="$work/home" \
     bash "$root/install.sh" "$@"
 }
 reset() {
@@ -118,13 +400,26 @@ reset() {
   test_arch=x86_64
   test_version=v0.3.8
   test_system=Linux
+  test_session=
+  test_tty_input=y
+  test_tty_timeout=10
+  test_yes=1
+  test_require_transaction_confirmation=
+  test_transaction_ready_file=
   test_no_switch=1
   test_desktop=
   test_base="file://$work/assets"
   test_source="file://$work/source.tar.gz"
   test_mirror=
+  test_tmp=
+  test_offline_dir=
   unset FIXTURE_SETUP_EXIT FIXTURE_EXTENSIONS FIXTURE_ENABLED FIXTURE_KIMPANEL FIXTURE_ENABLE_EXIT FIXTURE_GSETTINGS
   unset FIXTURE_DIRECT_DOWN FIXTURE_MIRROR_FOLLOWS
+  unset FIXTURE_UNSHARE_FAIL FIXTURE_MISSING_DEPENDENCY FIXTURE_UNCONFIGURED_DEPENDENCY
+  unset FIXTURE_SUDO_RUNCWD FIXTURE_SUDO_LOG
+  unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE FIXTURE_OLD_MANIFEST FIXTURE_CAPTURE_MANIFEST
+  rm -f "$work/removed" "$work/transaction-ready" "$work/rpm-queries" "$work/APT本地DEB参数记录.log"
+  : > "$work/lsb-release"
   printf '%s\n' "$1" > "$work/os-release"
 }
 asset() {
@@ -149,17 +444,195 @@ rejected() {
 }
 assert_log() { grep -Fq -- "$1" "$work/commands" || fail "缺少命令：$1"; }
 assert_no_install() {
-  if grep -Eq '^(apt-get|pacman|dnf|zypper|cargo|cmake|installer) ' "$work/commands"; then fail '校验失败仍运行包管理器'; fi
+  if grep -Eq '^(apt|apt-get|pacman|dnf|zypper|cargo|cmake|installer) ' "$work/commands"; then fail '校验失败仍运行包管理器'; fi
 }
+
+reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
+missing_source_path=/usr/share/wowtype/test-retry-missing
+unowned_source_path=/usr/local/share/wowtype-test/unowned-file
+rpm_source_path=/usr/local/share/wowtype-test/system-file
+mkdir -p "$work/sysroot/usr/local/share/wowtype-test"
+printf 'source install file\n' > "$work/sysroot$unowned_source_path"
+printf 'rpm owned file\n' > "$work/sysroot$rpm_source_path"
+printf '%s\n' "$missing_source_path" "$unowned_source_path" "$rpm_source_path" > "$work/partial-uninstall-manifest"
+(
+  export PATH="$work/bin:$PATH" FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work" FIXTURE_SYSROOT="$work/sysroot"
+  export FIXTURE_STAT_MISSING_PATH="$missing_source_path"
+  export FIXTURE_SUDO_LOG="$work/source-uninstall-sudo.log"
+  export FIXTURE_RPM_UNOWNED_PATH="$unowned_source_path" FIXTURE_RPM_OWNED_PATH="$rpm_source_path"
+  export FIXTURE_RPM_QUERY_LOG="$work/rpm-queries"
+  source "$root/install.sh"
+  SUDO=("$work/bin/sudo")
+  uninstall_source_install "$work/partial-uninstall-manifest"
+) > "$work/output" 2>&1 || fail "openSUSE partial uninstall retry: $(cat "$work/output")"
+grep -Fq "rm -f -- $unowned_source_path" "$work/commands" || fail 'retry did not remove remaining unowned source file'
+if grep -Fq "rm -f -- $missing_source_path" "$work/commands"; then fail 'retry attempted to delete an already missing file'; fi
+if grep -Fq "rm -f -- $rpm_source_path" "$work/commands"; then fail 'retry attempted to delete an RPM-owned file'; fi
+grep -Fxq "$rpm_source_path" "$work/rpm-queries" || fail 'retry did not check RPM ownership for the fixture package path'
+[[ ! -e "$work/sysroot$unowned_source_path" ]] || fail 'retry did not remove the fixture source file'
+[[ -e "$work/sysroot$rpm_source_path" ]] || fail 'retry removed the fixture RPM-owned file'
+[[ ! -e "$work/sysroot$missing_source_path" ]] || fail 'missing fixture path unexpectedly exists'
+pass 'openSUSE source uninstall retry skips missing paths and preserves RPM-owned files'
+[[ $(wc -l < "$work/source-uninstall-sudo.log") -eq 1 ]] || fail 'source uninstall did not use one sudo transaction'
+pass 'openSUSE source uninstall checks and removes the manifest in one sudo transaction'
+
+unreadable_path=/usr/local/share/wowtype/inaccessible-file
+printf '%s\n' "$unreadable_path" > "$work/inaccessible-uninstall-manifest"
+if (
+  export PATH="$work/bin:$PATH" FIXTURE_LOG="$work/commands" FIXTURE_STATE="$work"
+  export FIXTURE_ROOT_EXISTS_PATH="$unreadable_path" FIXTURE_RPM_DENIED_PATH="$unreadable_path"
+  source "$root/install.sh"
+  SUDO=("$work/bin/sudo")
+  uninstall_source_install "$work/inaccessible-uninstall-manifest"
+) > "$work/output" 2>&1; then
+  fail 'inaccessible source path was treated as absent'
+fi
+grep -Fq '无法确认 RPM 软件包' "$work/output" || fail "access error did not stop source uninstall: $(cat "$work/output")"
+[[ -s "$work/inaccessible-uninstall-manifest" ]] || fail 'source uninstall removed the manifest after an access error'
+pass 'openSUSE source uninstall preserves the manifest when path ownership cannot be checked'
+
+printf '%s\n' "$unreadable_path" > "$work/sudo-failure-uninstall-manifest"
+sudo_failure_commands="$work/sudo-failure-commands"
+: > "$sudo_failure_commands"
+if (
+  export PATH="$work/bin:$PATH" FIXTURE_LOG="$sudo_failure_commands" FIXTURE_STATE="$work"
+  export FIXTURE_ROOT_EXISTS_PATH="$unreadable_path" FIXTURE_STAT_SUDO_ERROR=1
+  source "$root/install.sh"
+  SUDO=("$work/bin/sudo")
+  uninstall_source_install "$work/sudo-failure-uninstall-manifest"
+) > "$work/output" 2>&1; then
+  fail 'sudo failure was treated as a missing path'
+fi
+grep -Fq 'a password is required' "$work/output" || fail "sudo failure reason was lost: $(cat "$work/output")"
+[[ -s "$work/sudo-failure-uninstall-manifest" ]] || fail 'source uninstall removed the manifest after sudo failed'
+if grep -Fq "rm -f -- $work/sudo-failure-uninstall-manifest" "$sudo_failure_commands"; then
+  fail 'source uninstall requested removal of the manifest after sudo failed'
+fi
+pass 'openSUSE source uninstall preserves the manifest when sudo path inspection fails'
 
 plan $'ID=ubuntu\nVERSION_ID="22.04"' wowtype_0.3.8_ubuntu22.04_amd64.deb apt-get 'Ubuntu 22.04'
 plan $'ID=linuxmint\nVERSION_ID="21.3"\nID_LIKE="ubuntu debian"\nUBUNTU_CODENAME=jammy' ubuntu22.04 apt-get 'Linux Mint 21 uses Ubuntu 22.04 base'
 plan $'ID=ubuntu\nVERSION_ID="24.04"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-get 'Ubuntu 24.04'
+plan $'ID=ubuntu\nVERSION_ID="24.04"\nNAME="Ubuntu (generic)"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-get 'Ubuntu display names may contain punctuation'
+plan $'ID=ubuntu\nVERSION_ID="24.04"\nNAME="Ubuntu（桌面版）"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-get 'Ubuntu display names may use localized punctuation'
 plan $'ID=deepin\nVERSION_ID="25"\nVERSION_CODENAME=crimson' wowtype_0.3.8_deepin25_amd64.deb apt-get 'deepin 25'
 plan $'ID=deepin\nVERSION_ID="25.0.9"' wowtype_0.3.8_deepin25_amd64.deb apt-get 'deepin 25 point release'
 plan $'ID=deepin\nVERSION_ID="23"\nVERSION_CODENAME=beige' wowtype_0.3.8_deepin23_amd64.deb apt-get 'deepin 23'
-plan $'ID=uos\nVERSION_ID="25"' wowtype_0.3.8_deepin25_amd64.deb apt-get 'UOS V25 uses the deepin 25 package'
-plan $'ID=uos\nVERSION_ID="2500"' wowtype_0.3.8_deepin25_amd64.deb apt-get 'UOS V25 build number'
+plan $'ID=uos\nVERSION_ID="25"' wowtype_0.3.8_uos25_amd64.deb apt-get 'UOS V25 uses an exact offline DEB target'
+plan $'ID=kylin\nVERSION_ID="V11"' wowtype_0.3.8_kylin11_amd64.deb apt-get 'Kylin Desktop V11 selects its own offline package target'
+plan $'ID=ubuntu\nVERSION_ID="24.04"\nNAME="Ubuntu"\nPRETTY_NAME="Ubuntu Kylin 24.04"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-get 'Ubuntu Kylin PRETTY_NAME is detected with a generic NAME'
+reset $'ID=ubuntu\nVERSION_ID="24.04"\nNAME="Ubuntu"\nPRETTY_NAME="Ubuntu 24.04"'
+printf 'DISTRIB_ID=UbuntuKylin\nDISTRIB_DESCRIPTION="Ubuntu Kylin 24.04"\n' > "$work/lsb-release"
+result=$(run --print-plan) || fail "Ubuntu Kylin local marker plan failed: $(cat "$work/output")"
+[[ "$result" == *'网络策略：强制离线'* ]] || fail "Ubuntu Kylin local marker did not enable offline mode: $result"
+[[ ! -s "$work/commands" && ! -s "$work/fetches" ]] || fail 'Ubuntu Kylin plan accessed the network or package manager'
+pass 'Ubuntu Kylin LSB marker enables offline mode when os-release NAME is generic'
+plan $'ID=ubuntu\nVERSION_ID="24.04"\nNAME="Ubuntu"\nPRETTY_NAME="Ubuntu 24.04"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-get 'generic Ubuntu remains online-compatible'
+rejected $'ID=uos\nVERSION_ID="20"' '尚未验证' 'UOS 20 remains outside the V25 offline target'
+reset $'ID=uos\nVERSION_ID="25"'
+asset wowtype_0.3.8_uos25_amd64.deb
+asset wowtype-data-rime-ice_0.3.3_all.deb
+test_offline_dir="$work/assets"
+mkdir -p "$work/sudo-runcwd"
+export FIXTURE_SUDO_RUNCWD="$work/sudo-runcwd" FIXTURE_SUDO_LOG="$work/sudo.log"
+run > "$work/output" 2>&1 || fail "UOS offline install: $(cat "$work/output")"
+if ((EUID == 0)); then
+  grep -Fq 'unshare --net -- env DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends --simulate install' "$work/commands" || fail 'UOS 离线依赖预检没有启动隔离事务'
+else
+  grep -Fq 'unshare --net -- env DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends --simulate install' "$work/sudo.log" || fail 'UOS 离线依赖预检没有通过 sudo 启动隔离事务'
+fi
+unset FIXTURE_SUDO_RUNCWD FIXTURE_SUDO_LOG
+assert_log 'wowtype-data-rime-ice_0.3.3_all.deb'
+assert_log 'apt-get --no-download --no-install-recommends --simulate install'
+assert_log 'wowtype_0.3.8_uos25_amd64.deb'
+assert_log 'unshare --net -- dpkg --install'
+assert_apt_deb_args "${test_tmp:-$work}" wowtype_0.3.8_uos25_amd64.deb wowtype-data-rime-ice_0.3.3_all.deb || fail 'UOS APT 依赖预检未从指定临时目录收到主包和词库包'
+grep -Eq '^dpkg --install /[^ ]+/wowtype_0\.3\.8_uos25_amd64\.deb /[^ ]+/wowtype-data-rime-ice_0\.3\.3_all\.deb$' "$work/commands" || fail 'UOS 未用 dpkg 安装已校验的本地包'
+if grep -Eq '^(curl|wget) |apt-get update|https?://' "$work/commands" "$work/fetches"; then fail '国产系统离线安装触发了网络操作'; fi
+pass 'UOS V25 preflights dependencies and installs checksummed local DEBs without network access'
+reset $'ID=uos\nVERSION_ID="25"'
+asset wowtype_0.3.8_uos25_amd64.deb
+asset wowtype-data-rime-ice_0.3.3_all.deb
+test_offline_dir="$work/assets"
+test_tmp="$work/temp directory with spaces"
+mkdir -p "$test_tmp"
+run > "$work/output" 2>&1 || fail "UOS offline install with spaces in TMPDIR: $(cat "$work/output")"
+assert_apt_deb_args "$test_tmp" wowtype_0.3.8_uos25_amd64.deb wowtype-data-rime-ice_0.3.3_all.deb || fail 'APT did not preserve both DEB arguments under TMPDIR containing spaces'
+pass 'UOS offline APT receives both local DEBs when the temporary directory contains spaces'
+reset $'ID=uos\nVERSION_ID="25"'
+asset wowtype_0.3.8_uos25_amd64.deb
+asset wowtype-data-rime-ice_0.3.3_all.deb
+test_offline_dir="$work/assets"
+export FIXTURE_MISSING_DEPENDENCY=libgtk-4-1
+if run > "$work/output" 2>&1; then fail 'UOS install proceeded with a missing offline dependency'; fi
+unset FIXTURE_MISSING_DEPENDENCY
+grep -Fq '缺少离线依赖：libgtk-4-1' "$work/output" || fail "缺少离线依赖时提示错误：$(cat "$work/output")"
+if grep -Eq '^dpkg --install ' "$work/commands"; then fail 'UOS changed package state before dependency preflight passed'; fi
+pass 'UOS offline install stops before dpkg when a dependency is unavailable'
+reset $'ID=uos\nVERSION_ID="25"'
+asset wowtype_0.3.8_uos25_amd64.deb
+test_offline_dir="$work/assets"
+export FIXTURE_UNCONFIGURED_DEPENDENCY=libgtk-4-1
+if run > "$work/output" 2>&1; then fail 'UOS install proceeded with an unpacked but unconfigured dependency'; fi
+unset FIXTURE_UNCONFIGURED_DEPENDENCY
+grep -Fq '尚未配置' "$work/output" || fail "未配置依赖提示错误：$(cat "$work/output")"
+if grep -Eq '^dpkg --install ' "$work/commands"; then fail 'UOS changed package state with an unconfigured dependency'; fi
+pass 'UOS offline install rejects unconfigured unpacked dependencies before dpkg'
+if [[ -n "$real_dpkg_deb" ]]; then
+  reset $'ID=uos\nVERSION_ID="25"'
+  real_deb_root="$work/real-deb-root"
+  mkdir -p "$real_deb_root/DEBIAN"
+  cat > "$real_deb_root/DEBIAN/control" <<'CONTROL'
+Package: wowtype
+Version: 0.3.8
+Architecture: amd64
+Maintainer: WowType Test Fixture <fixture@example.invalid>
+Depends: libgtk-4-1
+Description: installer regression fixture
+CONTROL
+  real_deb_name=wowtype_0.3.8_uos25_amd64.deb
+  "$real_dpkg_deb" --build "$real_deb_root" "$work/assets/$real_deb_name" >/dev/null
+  (cd "$work/assets" && sha256sum "$real_deb_name" > SHA256SUMS)
+  test_offline_dir="$work/assets"
+  export FIXTURE_REAL_DPKG_DEB="$real_dpkg_deb" FIXTURE_UNCONFIGURED_DEPENDENCY=libgtk-4-1
+  if run > "$work/output" 2>&1; then fail 'installer accepted an actual DEB with an unconfigured dependency'; fi
+  unset FIXTURE_REAL_DPKG_DEB FIXTURE_UNCONFIGURED_DEPENDENCY
+  grep -Fq '尚未配置' "$work/output" || fail "真实 DEB 未配置依赖提示错误：$(cat "$work/output")"
+  if grep -Eq '^dpkg --install ' "$work/commands"; then fail 'installer changed package state for an actual DEB with an unconfigured dependency'; fi
+  pass 'actual DEB metadata is checked and unconfigured dependencies stop before dpkg'
+else
+  printf 'skip - actual DEB metadata regression requires dpkg-deb (available on the GitHub Ubuntu runner)\n'
+fi
+reset $'ID=uos\nVERSION_ID="25"'
+asset wowtype_0.3.8_uos25_amd64.deb
+test_offline_dir="$work/assets"
+export FIXTURE_INSTALLED_VERSION=0.3.9
+if run > "$work/output" 2>&1; then fail 'UOS install downgraded a newer installed WowType'; fi
+unset FIXTURE_INSTALLED_VERSION
+grep -Fq '意外降级' "$work/output" || fail "降级保护提示错误：$(cat "$work/output")"
+if grep -Eq '^dpkg --install ' "$work/commands"; then fail 'UOS started dpkg before rejecting a downgrade'; fi
+pass 'UOS offline install prevents downgrading an installed WowType package'
+reset $'ID=uos\nVERSION_ID="25"'
+asset wowtype_0.3.8_uos25_amd64.deb
+test_offline_dir="$work/assets"
+export FIXTURE_UNSHARE_FAIL=1
+if run > "$work/output" 2>&1; then fail 'offline install continued without network namespace isolation'; fi
+unset FIXTURE_UNSHARE_FAIL
+if grep -Eq '^(apt|apt-get) ' "$work/commands"; then fail 'offline package manager ran after namespace creation failed'; fi
+grep -Fq 'operation not permitted' "$work/output" || fail 'network namespace failure reason was hidden'
+pass 'offline install stops when network namespace creation is denied'
+reset $'ID=uos\nVERSION_ID="25"'
+if run > "$work/output" 2>&1; then fail 'UOS install without offline media proceeded'; fi
+grep -Fq '强制离线' "$work/output" || fail "缺少离线安装提示：$(cat "$work/output")"
+[[ ! -s "$work/commands" && ! -s "$work/fetches" ]] || fail '国产系统缺少本地包时发生了网络或包管理器调用'
+pass 'Chinese distribution refuses online installation when offline media is absent'
+reset $'ID=uos\nVERSION_ID="25"'
+test_mirror=https://mirror.invalid/
+if run --offline-dir "$work/assets" > "$work/output" 2>&1; then fail 'Chinese installation accepted a proxy exception'; fi
+grep -Fq '强制离线' "$work/output" || fail "代理例外未被明确拒绝：$(cat "$work/output")"
+[[ ! -s "$work/commands" && ! -s "$work/fetches" ]] || fail '拒绝代理时发生了网络操作'
+pass 'Chinese offline policy rejects proxy configuration even with local packages'
+plan $'ID=uos\nVERSION_ID="2500"' wowtype_0.3.8_uos25_amd64.deb apt-get 'UOS V25 build number resolves to the same offline target'
 plan $'ID=ubuntu\nVERSION_ID="26.04"' wowtype_0.3.8_ubuntu26.04_amd64.deb apt-get 'Ubuntu 26.04'
 plan $'ID=debian\nVERSION_ID="13.1"' wowtype_0.3.8_debian13_amd64.deb apt-get 'Debian 13 point release'
 plan $'ID=linuxmint\nVERSION_ID="22.1"\nID_LIKE="ubuntu debian"\nUBUNTU_CODENAME=noble' ubuntu24.04 apt-get 'Linux Mint uses Ubuntu base'
@@ -171,8 +644,8 @@ plan $'ID=garuda\nID_LIKE=arch' pkg.tar.zst pacman 'Garuda'
 plan $'ID=cachyos\nID_LIKE=arch' pkg.tar.zst pacman 'CachyOS'
 plan $'ID=fedora\nVERSION_ID=43' wowtype-0.3.8-1.fc43.x86_64.rpm dnf 'Fedora version-specific RPM'
 rejected $'ID=ubuntu\nVERSION_ID=20.04' '源码' 'Ubuntu 20.04 is not silently upgraded to a newer binary'
-rejected $'ID=Deepin\nVERSION_ID="20.8"\nVERSION_CODENAME="apricot"' 'GTK 4' 'deepin 20 rejected with reason'
-rejected $'ID=uos\nVERSION_ID="20"\nVERSION_CODENAME="eagle"' 'GTK 4' 'UOS 20 rejected with reason'
+rejected $'ID=Deepin\nVERSION_ID="20.8"\nVERSION_CODENAME="apricot"' 'deepin 20 暂不支持' 'deepin 20 rejected with reason'
+rejected $'ID=uos\nVERSION_ID="20"\nVERSION_CODENAME="eagle"' '尚未验证' 'UOS 20 rejected pending compatibility verification'
 rejected $'ID=linuxmint\nVERSION_ID=22\nID_LIKE="ubuntu debian"' '基线' 'Unknown derivative base rejected'
 rejected $'ID=manjaro\nID_LIKE=arch' 'package-arch.sh' 'Manjaro uses native source package'
 rejected $'ID=example\nID_LIKE="arch manjaro"' 'package-arch.sh' 'Manjaro derivative rejected'
@@ -233,6 +706,11 @@ result=$(run --print-plan)
 [[ "$result" == *'wowtype-<版本>-1-x86_64.pkg.tar.zst'* && ! -s "$work/fetches" ]] || fail 'Default plan needs network'
 pass 'Plan with unspecified version stays offline'
 
+# 管道入口没有 BASH_SOURCE[0]；--help 仍应在入口守卫后正常执行。
+result=$(cat "$root/install.sh" | env WOWTYPE_SYSTEM=Linux bash -s -- --help) || fail 'install.sh from stdin failed under nounset'
+[[ "$result" == *'用法：bash install.sh'* ]] || fail 'stdin help did not reach main'
+pass 'install.sh supports execution from stdin'
+
 reset $'ID=ubuntu\nVERSION_ID=24.04'
 asset wowtype_0.3.8_ubuntu24.04_amd64.deb
 asset wowtype-data-rime-ice_20260101_all.deb
@@ -256,12 +734,15 @@ pass 'Ubuntu 22.04 installs the frontends it has'
 
 reset $'ID=deepin\nVERSION_ID=25\nVERSION_CODENAME=crimson'
 asset wowtype_0.3.8_deepin25_amd64.deb
+test_offline_dir="$work/assets"
 run > "$work/output" 2>&1 || fail "apt install deepin: $(cat "$work/output")"
+assert_log 'apt-get --no-download --no-install-recommends --simulate install'
 assert_log 'wowtype_0.3.8_deepin25_amd64.deb'
-assert_log 'fcitx5-frontend-all python3-gi'
-if grep -Eq '(^| )im-config( |$)|fcitx5-config-qt' "$work/commands"; then fail 'deepin 不该装 im-config、fcitx5-config-qt'; fi
+assert_apt_deb_args "${test_tmp:-$work}" wowtype_0.3.8_deepin25_amd64.deb || fail 'Deepin APT 依赖预检未从指定临时目录收到本地包'
+grep -Eq '^dpkg --install /[^ ]+/wowtype_0\.3\.8_deepin25_amd64\.deb$' "$work/commands" || fail 'Deepin 未用 dpkg 安装已校验的本地包'
 assert_log 'wowtype-config --setup --yes --no-im-config --no-restart'
-pass 'deepin keeps its own IM framework and config tool'
+[[ ! -s "$work/fetches" ]] || fail 'deepin offline install attempted a download'
+pass 'deepin preflights dependencies, installs its checksummed local package, and retains its IM setup'
 
 # 输入法框架、输入法列表交给 wowtype-config --setup：不设 WOWTYPE_NO_* 时不带对应的选项，退出码决定最后的提示
 reset $'ID=ubuntu\nVERSION_ID=24.04'
@@ -279,6 +760,7 @@ pass 'Setup is delegated to wowtype-config --setup'
 
 reset $'ID=deepin\nVERSION_ID=25\nVERSION_CODENAME=crimson'
 asset wowtype_0.3.8_deepin25_amd64.deb
+test_offline_dir="$work/assets"
 test_no_switch=
 run > "$work/output" 2>&1 || fail "deepin setup: $(cat "$work/output")"
 grep -Eq '^wowtype-config --setup --yes --no-im-config$' "$work/commands" || fail "deepin 不该切输入法框架：$(cat "$work/commands")"
@@ -335,6 +817,108 @@ assert_log 'dnf install -y'
 assert_log 'wowtype-0.3.8-1.fc43.x86_64.rpm'
 assert_log 'fcitx5-gtk3 fcitx5-gtk4 fcitx5-qt5 fcitx5-qt6'
 pass 'DNF installs exact Fedora RPM and GTK/Qt frontends'
+
+# --uninstall requires a control TTY; run these cases in a new session even if the test runner has a terminal.
+reset $'ID=ubuntu\nVERSION_ID=24.04'
+if printf 'y\n' | run_no_tty --uninstall > "$work/output" 2>&1; then fail 'APT uninstall accepted piped confirmation without a control TTY'; fi
+grep -Fq '需要交互式控制终端' "$work/output" || fail "APT uninstall did not explain the TTY requirement: $(cat "$work/output")"
+if grep -Fq 'apt-get -o APT::Get::Assume-Yes=false remove wowtype' "$work/commands"; then fail 'APT uninstall invoked the package manager without a TTY'; fi
+pass 'APT uninstall rejects piped confirmation without a control TTY'
+
+reset $'ID=ubuntu\nVERSION_ID=24.04'
+test_no_switch=
+test_yes=
+test_tty_input=$'n\n'
+if run_with_tty --uninstall > "$work/output" 2>&1; then fail 'interactive uninstall did not honor cancellation'; fi
+grep -Fq '已取消卸载' "$work/output" || fail "interactive cancellation was not explained: $(cat "$work/output")"
+if grep -Eq '^apt-get .* (remove|purge)( |$)' "$work/commands" || [[ -e "$work/removed" ]]; then fail 'cancelled uninstall invoked an APT removal transaction'; fi
+pass 'interactive uninstall cancellation leaves the package untouched'
+
+reset $'ID=ubuntu\nVERSION_ID=24.04'
+test_no_switch=
+test_yes=
+test_require_transaction_confirmation=1
+test_tty_input=$'y\ny\n'
+run_with_tty --uninstall > "$work/output" 2>&1 || fail "interactive uninstall confirmation failed: $(cat "$work/output")"
+assert_log 'apt-get -o APT::Get::Assume-Yes=false remove wowtype'
+pass 'interactive uninstall sends a separate confirmation to the package manager transaction'
+
+reset $'ID=ubuntu\nVERSION_ID=24.04'
+test_yes=
+test_require_transaction_confirmation=1
+test_tty_input=$'y\n'
+test_tty_timeout=5
+test_transaction_ready_file="$work/transaction-ready"
+run_with_tty --uninstall > "$work/output" 2>&1 &
+pty_pid=$!
+ready=0
+for _ in {1..80}; do
+  if [[ -e "$test_transaction_ready_file" ]]; then ready=1; break; fi
+  if ! kill -0 "$pty_pid" 2>/dev/null; then break; fi
+  sleep 0.05
+done
+if (( ! ready )); then
+  wait "$pty_pid" || true
+  fail 'APT timeout test never reached its transaction confirmation prompt'
+fi
+if wait "$pty_pid"; then fail 'PTY timeout case unexpectedly completed'; else status=$?; fi
+[[ "$status" == 124 ]] || fail "PTY timeout returned unexpected status $status: $(cat "$work/output")"
+grep -Fq 'PTY helper timed out' "$work/output" || fail "PTY timeout omitted captured output: $(cat "$work/output")"
+pass 'interactive uninstall PTY helper bounds a stalled transaction confirmation after reaching APT prompt'
+
+reset $'ID=uos\nVERSION_ID=25'
+platform=$( (
+  source "$root/install.sh"
+  WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_ARCH=x86_64
+  select_platform 1
+  printf '%s %s\n' "$manager" "$distro"
+) ) || fail 'UOS uninstall platform detection failed'
+[[ "$platform" == 'apt-get uos' ]] || fail "UOS uninstall selected the wrong package manager: $platform"
+if run_no_tty --uninstall > "$work/output" 2>&1; then fail 'UOS uninstall bypassed the control TTY requirement'; fi
+grep -Fq '需要交互式控制终端' "$work/output" || fail "UOS did not reach the APT uninstall path: $(cat "$work/output")"
+if grep -Fq '尚未验证安装包兼容性' "$work/output"; then fail 'UOS uninstall was blocked by the installation compatibility guard'; fi
+if grep -Fq 'apt-get -o APT::Get::Assume-Yes=false remove wowtype' "$work/commands"; then fail 'UOS uninstall invoked APT without a control TTY'; fi
+test_yes=1
+run_with_tty --uninstall > "$work/output" 2>&1 || fail "UOS uninstall did not reach its package manager: $(cat "$work/output")"
+assert_log 'dpkg-query -W -f=${db:Status-Status} wowtype'
+assert_log 'apt-get -o APT::Get::Assume-Yes=false remove wowtype'
+if grep -Eq '^(dnf|pacman|zypper) ' "$work/commands"; then fail 'UOS uninstall was routed to a non-APT package manager'; fi
+pass 'UOS V25 keeps the existing DEB uninstall path'
+
+reset $'ID=fedora\nVERSION_ID=45'
+if run_no_tty --uninstall > "$work/output" 2>&1; then fail 'DNF uninstall proceeded without a control TTY'; fi
+[[ ! -s "$work/commands" ]] || fail 'DNF uninstall invoked the package manager without a TTY'
+pass 'DNF uninstall rejects non-interactive package removal'
+
+reset 'ID=arch'
+if run_no_tty --uninstall > "$work/output" 2>&1; then fail 'Pacman uninstall proceeded without a control TTY'; fi
+[[ ! -s "$work/commands" ]] || fail 'Pacman uninstall invoked the package manager without a TTY'
+pass 'Pacman uninstall rejects non-interactive package removal'
+
+reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
+if run_no_tty --uninstall > "$work/output" 2>&1; then fail 'Zypper uninstall proceeded without a control TTY'; fi
+[[ ! -s "$work/commands" ]] || fail 'Zypper uninstall invoked the package manager without a TTY'
+pass 'Zypper uninstall rejects non-interactive package removal'
+
+reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
+export FIXTURE_INSTALLED=0
+if run --uninstall > "$work/output" 2>&1; then fail 'openSUSE source install was reported as a successful no-op'; fi
+grep -Fq '源码安装不会登记为 RPM' "$work/output" || fail "源码安装卸载提示不明确：$(cat "$work/output")"
+[[ ! -s "$work/commands" ]] || fail 'openSUSE without RPM ran package manager commands'
+pass 'openSUSE source installs are not misreported as absent RPM packages'
+
+reset $'ID=fedora\nVERSION_ID=45'
+export FIXTURE_INSTALLED=0
+run --uninstall > "$work/output" 2>&1 || fail "uninstalled package detection: $(cat "$work/output")"
+grep -Fq '程序包未安装' "$work/output" || fail "缺少未安装提示：$(cat "$work/output")"
+[[ ! -s "$work/commands" ]] || fail '卸载未安装的软件包时调用了包管理器'
+pass 'Uninstall is a no-op when WowType is not installed'
+
+reset 'ID=arch'
+test_version=v0.3.7
+result=$(run --version 0.3.8 --print-plan) || fail 'CLI version option failed'
+[[ "$result" == *'wowtype-0.3.8-1-x86_64.pkg.tar.zst'* ]] || fail "--version 未覆盖环境变量：$result"
+pass 'CLI version option overrides the environment default'
 
 # openSUSE：zypper 装编译依赖，源码用这一版 tag 的压缩包，词库用发布页上校验过的词库包
 opensuse_assets() {
@@ -505,6 +1089,8 @@ reset $'ID=opensuse-tumbleweed\nID_LIKE="opensuse suse"'
 test_base=
 test_source=
 test_mirror=https://mirror.test/
+printf '/usr/share/wowtype/old-file\n/usr/share/wowtype/shared-file\n' > "$work/old-manifest"
+export FIXTURE_OLD_MANIFEST="$work/old-manifest" FIXTURE_CAPTURE_MANIFEST="$work/captured-manifest"
 opensuse_assets
 run > "$work/output" 2>&1 || fail "openSUSE mirror: $(cat "$work/output")"
 grep -Fxq 'curl https://mirror.test/https://github.com/Gloridust/WowType/archive/refs/tags/v0.3.8.tar.gz' "$work/fetches" ||
@@ -512,10 +1098,18 @@ grep -Fxq 'curl https://mirror.test/https://github.com/Gloridust/WowType/archive
 grep -Fxq "curl $mirror_dl/wowtype-data-rime-ice-2026.1.1.1.tar.gz" "$work/fetches" || fail "词库包没走代理：$(cat "$work/fetches")"
 only_mirror "$gh_dl/SHA256SUMS"
 assert_log 'cmake --install'
-pass 'openSUSE source and lexicon tarballs go through the mirror'
+assert_log 'install -d -m 0755 /var/lib/wowtype'
+grep -Eq '^install -m 0644 .*/install_manifest[.]txt /var/lib/wowtype/install_manifest[.]txt[.][0-9]+$' "$work/commands" ||
+  fail "openSUSE source install did not persist its uninstall manifest: $(cat "$work/commands")"
+assert_log 'mv -f /var/lib/wowtype/install_manifest.txt.'
+grep -Fxq '/usr/share/wowtype/old-file' "$work/captured-manifest" || fail 'source upgrade dropped an old uninstall manifest entry'
+grep -Fxq '/usr/share/wowtype/shared-file' "$work/captured-manifest" || fail 'source upgrade dropped a shared uninstall manifest entry'
+[[ $(grep -Fxc '/usr/share/wowtype/shared-file' "$work/captured-manifest") == 1 ]] || fail 'source upgrade did not deduplicate its uninstall manifest'
+pass 'openSUSE source upgrade preserves and deduplicates old uninstall manifest entries'
 
 reset 'ID=unused'
 test_system=Darwin
+test_no_switch=
 test_base=
 test_mirror=https://mirror.test/
 asset WowType-0.3.8-macos.pkg
@@ -557,6 +1151,7 @@ pass 'Connection failures without a mirror explain how to use one'
 # macOS：下载 pkg，用系统的 installer 只装给当前用户，不碰 Linux 的包管理器
 reset 'ID=unused'
 test_system=Darwin
+test_no_switch=
 test_arch=arm64
 result=$(run --print-plan) || fail 'macOS 计划失败'
 [[ "$result" == *'WowType-0.3.8-macos.pkg'* ]] || fail "macOS 包选择错误：$result"
@@ -565,6 +1160,21 @@ pass 'macOS plan picks the pkg'
 
 reset 'ID=unused'
 test_system=Darwin
+test_no_switch=
+mkdir -p "$work/home/Library/Input Methods/WowType.app/Contents/MacOS"
+cat > "$work/home/Library/Input Methods/WowType.app/Contents/MacOS/WowType" <<'APP'
+#!/usr/bin/env bash
+printf 'app %q\n' "$@" >> "$FIXTURE_LOG"
+APP
+chmod +x "$work/home/Library/Input Methods/WowType.app/Contents/MacOS/WowType"
+run --uninstall > "$work/output" 2>&1 || fail "macOS uninstall: $(cat "$work/output")"
+assert_log 'app --uninstall'
+[[ ! -s "$work/fetches" ]] || fail 'macOS uninstall downloaded or installed a package'
+pass 'macOS uninstall delegates to the installed app and preserves its user data'
+
+reset 'ID=unused'
+test_system=Darwin
+test_no_switch=
 asset WowType-0.3.8-macos.pkg
 run > "$work/output" 2>&1 || fail "macOS install: $(cat "$work/output")"
 assert_log 'installer -pkg'
@@ -574,6 +1184,15 @@ pass 'macOS installs the verified pkg for the current user'
 
 reset 'ID=unused'
 test_system=Darwin
+test_no_switch=1
+if run --no-im-config > "$work/output" 2>&1; then fail 'macOS silently accepted a Linux-only option'; fi
+grep -Fq '只适用于 Linux' "$work/output" || fail "macOS 不适用选项提示不清楚：$(cat "$work/output")"
+[[ ! -s "$work/fetches" ]] || fail 'macOS fetched files before rejecting a Linux-only option'
+pass 'macOS rejects Linux-only setup options'
+
+reset 'ID=unused'
+test_system=Darwin
+test_no_switch=
 asset WowType-0.3.8-macos.pkg
 printf 'corruption\n' >> "$work/assets/WowType-0.3.8-macos.pkg"
 if run > "$work/output" 2>&1; then fail 'Corrupted macOS pkg accepted'; fi
@@ -582,6 +1201,7 @@ pass 'macOS checksum mismatch prevents install'
 
 reset 'ID=unused'
 test_system=Darwin
+test_no_switch=
 asset wowtype-0.3.8-1-x86_64.pkg.tar.zst
 if run > "$work/output" 2>&1; then fail 'Release without macOS pkg accepted'; fi
 grep -Fq 'macOS 安装包' "$work/output" || fail "缺少 macOS 提示：$(cat "$work/output")"
@@ -590,6 +1210,7 @@ pass 'Release without a macOS pkg fails clearly'
 
 reset 'ID=unused'
 test_system=Darwin
+test_no_switch=
 test_arch=ppc
 if run --print-plan > "$work/output" 2>&1; then fail 'Unexpected PowerPC Mac'; fi
 assert_no_install
