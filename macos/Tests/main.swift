@@ -2923,8 +2923,11 @@ checkStats()
 func checkDevLog() {
     check(!WowtypeConfig().developerMode && WowtypeConfig.parse("DeveloperMode=True\n").developerMode,
           "DeveloperMode 默认关、读得出来")
-    let dir = "/tmp/wowtype-devlog-\(getpid())"
-    mkdir(dir, 0o700)
+    let dir = NSTemporaryDirectory() + "wowtype-devlog-\(UUID().uuidString)"
+    guard mkdir(dir, 0o700) == 0 else {
+        check(false, "创建打字记录测试目录")
+        return
+    }
     let path = dir + "/" + DevLog.fileName
     func lines() -> [String] {
         guard let f = fopen(path, "r") else { return [] }
@@ -2972,12 +2975,33 @@ func checkDevLog() {
         check(linkedCache.summary(linkPath).count == 1, "符号链接日志初次统计")
         writeFile(linkTarget, "one\ntwo\n")
         check(linkedCache.summary(linkPath).count == 2, "符号链接目标变化后重新统计")
-        writeFile(retargetPath, "a\nb\n")
+        // Same size and mtime, but a different line count: the target identity must invalidate the cache.
+        writeFile(retargetPath, "abcdefg\n")
+        let matchingMetadata: Bool = {
+            do {
+                // Use a whole-second timestamp for both fixtures across filesystem resolutions.
+                let modified = Date(timeIntervalSince1970: 1_700_000_000)
+                try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: linkTarget)
+                try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: retargetPath)
+                let source = try FileManager.default.attributesOfItem(atPath: linkTarget)
+                let target = try FileManager.default.attributesOfItem(atPath: retargetPath)
+                guard let sourceSize = source[.size] as? NSNumber,
+                      let targetSize = target[.size] as? NSNumber,
+                      let sourceDate = source[.modificationDate] as? Date,
+                      let targetDate = target[.modificationDate] as? Date,
+                      let sourceInode = source[.systemFileNumber] as? NSNumber,
+                      let targetInode = target[.systemFileNumber] as? NSNumber else { return false }
+                return sourceSize == targetSize && sourceDate == targetDate && sourceInode != targetInode
+            } catch {
+                return false
+            }
+        }()
+        check(matchingMetadata, "符号链接目标大小、修改时间相同且文件身份不同")
         let removedLink = (try? FileManager.default.removeItem(atPath: linkPath)) != nil
         let retargeted = removedLink && (try? FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: retargetPath)) != nil
         check(retargeted, "将日志符号链接改指向另一文件")
         if retargeted {
-            check(linkedCache.summary(linkPath).count == 2, "符号链接改指向后重新统计")
+            check(linkedCache.summary(linkPath).count == 1, "符号链接改指向后重新统计")
         }
     }
 
@@ -3003,6 +3027,43 @@ func checkDevLog() {
     rmdir(dir)
 }
 checkDevLog()
+
+func checkDevLogReader() async {
+    let dir = NSTemporaryDirectory() + "wowtype-devlog-reader-\(UUID().uuidString)"
+    guard mkdir(dir, 0o700) == 0 else {
+        check(false, "创建日志读取测试目录")
+        return
+    }
+    let path = dir + "/" + DevLog.fileName
+    defer {
+        unlink(path)
+        unlink(path + ".1")
+        rmdir(dir)
+    }
+    let reader = DevLog.SummaryReader()
+    writeFile(path, "one\ntwo\n")
+    let initial = await withTaskGroup(of: DevLog.SummarySnapshot.self) { group in
+        for _ in 0..<8 {
+            group.addTask { await reader.read(path) }
+        }
+        var snapshots: [DevLog.SummarySnapshot] = []
+        for await snapshot in group { snapshots.append(snapshot) }
+        return snapshots
+    }
+    check(initial.count == 8 && initial.allSatisfy { $0.count == 2 && $0.bytes == 8 && $0.hasFiles },
+          "并发读取日志统计一致")
+
+    writeFile(path + ".1", "old\n")
+    writeFile(path, "one\ntwo\nthree\n")
+    let updated = await reader.read(path)
+    check(updated.count == 4 && updated.bytes == 18 && updated.hasFiles, "日志更新后重新读取统计")
+
+    unlink(path)
+    unlink(path + ".1")
+    let cleared = await reader.read(path)
+    check(cleared.count == 0 && cleared.bytes == 0 && !cleared.hasFiles, "清空日志后重新读取统计")
+}
+await checkDevLogReader()
 
 checkConfigContract()
 checkLexiconPackContract()
