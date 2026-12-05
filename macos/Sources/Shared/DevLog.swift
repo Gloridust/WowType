@@ -41,14 +41,89 @@ public enum DevLog {
 
     /// 有多少条（一行一条）、一共多大。
     public static func summary(_ path: String) -> (count: Int, bytes: Int) {
+        summaryWithCompleteness(path).result
+    }
+
+    private static func summaryWithCompleteness(_ path: String) -> (result: (count: Int, bytes: Int), complete: Bool) {
         var count = 0
         var bytes = 0
+        var complete = true
         for file in files(path) {
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: file)) else { continue }
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: file)) else {
+                complete = false
+                continue
+            }
             bytes += data.count
             count += data.reduce(0) { $1 == 0x0a ? $0 + 1 : $0 }
         }
-        return (count, bytes)
+        return ((count, bytes), complete)
+    }
+
+    /// 文件未变化时复用统计；读取期间文件变化则不缓存结果。
+    public struct SummaryCache: Sendable {
+        private struct Signature: Equatable, Sendable {
+            let path: String
+            let size: UInt64
+            let modified: Date
+            let inode: UInt64
+        }
+        private var signatures: [Signature]?
+        private var cachedPath: String?
+        private var cached = (count: 0, bytes: 0)
+
+        public init() {}
+
+        private func signature(_ path: String) -> [Signature]? {
+            var result: [Signature] = []
+            for file in DevLog.files(path) {
+                let targetPath = URL(fileURLWithPath: file).resolvingSymlinksInPath().path
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: targetPath),
+                      attrs[.type] as? FileAttributeType == .typeRegular,
+                      let size = attrs[.size] as? NSNumber,
+                      let modified = attrs[.modificationDate] as? Date,
+                      let inode = attrs[.systemFileNumber] as? NSNumber else { return nil }
+                result.append(Signature(path: targetPath,
+                                       size: size.uint64Value,
+                                       modified: modified,
+                                       inode: inode.uint64Value))
+            }
+            return result
+        }
+
+        public mutating func summary(_ path: String) -> (count: Int, bytes: Int) {
+            let before = signature(path)
+            if let before, cachedPath == path, before == signatures { return cached }
+            let (result, complete) = DevLog.summaryWithCompleteness(path)
+            let after = signature(path)
+            if complete, let before, let after, before == after {
+                signatures = after
+                cachedPath = path
+                cached = result
+            } else {
+                signatures = nil
+                cachedPath = nil
+            }
+            return result
+        }
+    }
+
+    public struct SummarySnapshot: Sendable {
+        public let count: Int
+        public let bytes: Int
+        public let hasFiles: Bool
+    }
+
+    /// Reads the developer log away from the settings window's main thread.
+    /// 文件扫描在非主 actor 中串行运行。
+    public actor SummaryReader {
+        private var cache = SummaryCache()
+
+        // 跨 actor 调用会离开主线程；在更新缓存期间不挂起，避免旧读取后返回覆盖新缓存。
+        public func read(_ path: String) -> SummarySnapshot {
+            let summary = cache.summary(path)
+            return SummarySnapshot(count: summary.count, bytes: summary.bytes,
+                                   hasFiles: !DevLog.files(path).isEmpty)
+        }
     }
 
     /// 清空：删掉记录和换下来的旧文件（核心的 devlog::clear）。输入法开着关着都行。
@@ -76,7 +151,11 @@ public enum DevLog {
 
     /// 「打字记录」那一行的副标题。
     public static func statusText(path: String, enabled: Bool) -> String {
-        let (count, bytes) = summary(path)
+        statusText(summary: summary(path), enabled: enabled)
+    }
+
+    public static func statusText(summary: (count: Int, bytes: Int), enabled: Bool) -> String {
+        let (count, bytes) = summary
         if count > 0 {
             return "\(count) 条，\(sizeText(bytes))" + (enabled ? "" : "（开发者模式关着，不再记新的）")
         }
