@@ -91,7 +91,10 @@ ASCII 标点会自动转成中文标点（`,` → ，`?` → ？），数字写�
 纯拼音输入被完整覆盖时不会插入原始串。加载英文词表（`--english`，插件放
 `~/.local/share/wowtype/english.txt`）后，认识的英文词会按词表里的写法给出
 （`github` → GitHub），并排在纠错出来的中文前面；本身就是合法拼音的（`she`、`fan`）排第 6，
-前 5 个留给中文。
+前 5 个留给中文。打到 3 个字母及以上（完整拼音需 4 个字母及以上）时，
+还会按英文词表和用户学过的英文词做前缀联想（`gith` → GitHub、`comput` → compute / computer）：
+用户选过的英文词优先，其余按词长从短到长、字典序排列；输入带大写字母时保留已输入前缀的大小写
+（`Comp` → `Compute`），不挤掉正常中文的首位，选词上屏同样计入选用热度。
 词表直接用 rime-ice 的英文词典：
 
     cat rime-ice/en_dicts/en.dict.yaml rime-ice/en_dicts/en_ext.dict.yaml \
