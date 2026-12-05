@@ -206,31 +206,100 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 英文词表：支持 O(1) 精确查表和二分前缀检索。
+#[derive(Clone, Copy)]
+struct EnglishSlot {
+    key_off: u32,
+    key_len: u16,
+    word_off: u32,
+    word_len: u16,
+    freq: u32,
+}
+
+/// 英文词表：单块连续字符串 + 排序槽位数组，二分查找兼顾精确查表与前缀检索。
 #[derive(Clone, Default)]
 struct EnglishDict {
-    /// 小写键 -> 标准写法（github -> GitHub）。
-    exact: HashMap<String, String>,
-    /// 排序后的小写键，用于二分查找前缀补全。
-    sorted: Vec<String>,
+    buf: String,
+    entries: Vec<EnglishSlot>,
 }
 
 impl EnglishDict {
-    fn get(&self, key: &str) -> Option<&String> {
-        self.exact.get(key)
+    fn slice(&self, off: u32, len: u16) -> &str {
+        let start = off as usize;
+        let end = start + len as usize;
+        &self.buf[start..end]
+    }
+
+    fn key_of(&self, slot: EnglishSlot) -> &str {
+        self.slice(slot.key_off, slot.key_len)
+    }
+
+    fn word_of(&self, slot: EnglishSlot) -> &str {
+        self.slice(slot.word_off, slot.word_len)
+    }
+
+    fn from_sorted(items: Vec<(String, String, u32)>) -> Self {
+        let total_bytes: usize = items
+            .iter()
+            .map(|(k, w, _)| k.len() + if w == k { 0 } else { w.len() })
+            .sum();
+        let mut buf = String::with_capacity(total_bytes);
+        let mut entries = Vec::with_capacity(items.len());
+        for (key, word, freq) in items {
+            let Ok(key_len) = u16::try_from(key.len()) else {
+                continue;
+            };
+            let Ok(word_len) = u16::try_from(word.len()) else {
+                continue;
+            };
+            let Ok(key_off) = u32::try_from(buf.len()) else {
+                break;
+            };
+            buf.push_str(&key);
+            let word_off = if word == key {
+                key_off
+            } else {
+                let Ok(off) = u32::try_from(buf.len()) else {
+                    break;
+                };
+                buf.push_str(&word);
+                off
+            };
+            entries.push(EnglishSlot {
+                key_off,
+                key_len,
+                word_off,
+                word_len,
+                freq,
+            });
+        }
+        Self { buf, entries }
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        let idx = self
+            .entries
+            .binary_search_by(|s| self.key_of(*s).cmp(key))
+            .ok()?;
+        Some(self.word_of(self.entries[idx]))
     }
 
     fn len(&self) -> usize {
-        self.exact.len()
+        self.entries.len()
     }
 
-    fn prefix_matches<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
-        let start = self.sorted.partition_point(|k| k.as_str() < prefix);
-        self.sorted[start..]
+    fn iter(&self) -> impl Iterator<Item = (&str, &str, u32)> {
+        self.entries
             .iter()
-            .take_while(move |k| k.starts_with(prefix))
-            .filter(move |k| k.len() > prefix.len())
-            .filter_map(move |k| self.exact.get(k).map(|w| (k.as_str(), w.as_str())))
+            .map(|&s| (self.key_of(s), self.word_of(s), s.freq))
+    }
+
+    fn prefix_matches<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a str, &'a str, u32)> {
+        let start = self.entries.partition_point(|s| self.key_of(*s) < prefix);
+        self.entries[start..]
+            .iter()
+            .take_while(move |s| self.key_of(**s).starts_with(prefix))
+            .filter(move |s| self.key_of(**s).len() > prefix.len())
+            .map(move |&s| (self.key_of(s), self.word_of(s), s.freq))
     }
 }
 
@@ -971,11 +1040,17 @@ impl Engine {
     }
 
     /// 从字符串载入英文词表（追加），返回累计词条数。
+    ///
+    /// 支持 `word`、`word<TAB>code`、`word<TAB>code<TAB>freq`（第 3 列可选，用于前缀联想排序）。
     pub fn load_english_str(&self, text: &str) -> usize {
-        let mut map: HashMap<String, String> = self
+        let mut map: HashMap<String, (String, u32)> = self
             .english
             .read()
-            .map(|d| d.exact.clone())
+            .map(|d| {
+                d.iter()
+                    .map(|(k, w, f)| (k.to_string(), (w.to_string(), f)))
+                    .collect()
+            })
             .unwrap_or_default();
         for line in text.lines() {
             let line = line.trim_end_matches('\r');
@@ -985,6 +1060,10 @@ impl Engine {
             let mut cols = line.split('\t');
             let word = cols.next().unwrap_or("").trim();
             let code = cols.next().map(str::trim).unwrap_or(word);
+            let freq = cols
+                .next()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
             if code.len() < 2 || code.len() > 32 || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
                 continue;
             }
@@ -995,21 +1074,27 @@ impl Engine {
             let key = code.to_ascii_lowercase();
             match map.entry(key) {
                 Entry::Vacant(slot) => {
-                    slot.insert(word.to_string());
+                    slot.insert((word.to_string(), freq));
                 }
                 Entry::Occupied(mut slot) => {
+                    let entry = slot.get_mut();
                     // 同一个词有大小写两种写法时，留全小写的（march 而不是 March）
                     if word.bytes().all(|b| !b.is_ascii_uppercase()) {
-                        slot.insert(word.to_string());
+                        entry.0 = word.to_string();
                     }
+                    entry.1 = entry.1.max(freq);
                 }
             }
         }
-        let len = map.len();
-        let mut sorted: Vec<String> = map.keys().cloned().collect();
-        sorted.sort_unstable();
+        let mut items: Vec<(String, String, u32)> = map
+            .into_iter()
+            .map(|(k, (w, f))| (k, w, f))
+            .collect();
+        items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let dict = EnglishDict::from_sorted(items);
+        let len = dict.len();
         if let Ok(mut slot) = self.english.write() {
-            *slot = Arc::new(EnglishDict { exact: map, sorted });
+            *slot = Arc::new(dict);
         }
         len
     }
@@ -1946,10 +2031,10 @@ impl Engine {
             return Vec::new();
         }
         let prefix = display.to_ascii_lowercase();
-        let mut hits: HashMap<String, (String, f64)> = HashMap::new();
+        let mut hits: HashMap<String, (String, f64, u32)> = HashMap::new();
         if let Ok(dict) = self.english.read() {
-            for (k, word) in dict.prefix_matches(&prefix) {
-                hits.insert(k.to_string(), (word.to_string(), 0.0));
+            for (k, word, freq) in dict.prefix_matches(&prefix) {
+                hits.insert(k.to_string(), (word.to_string(), 0.0, freq));
             }
         }
         if let Ok(user) = self.user_english.read() {
@@ -1970,7 +2055,7 @@ impl Engine {
                         }
                     }
                     Entry::Vacant(slot) if w.learned => {
-                        slot.insert((w.text.clone(), live_heat));
+                        slot.insert((w.text.clone(), live_heat, 0));
                     }
                     Entry::Vacant(_) => {}
                 }
@@ -1979,14 +2064,15 @@ impl Engine {
         if hits.is_empty() {
             return Vec::new();
         }
-        let mut ranked: Vec<(String, String, f64)> = hits
+        let mut ranked: Vec<(String, String, f64, u32)> = hits
             .into_iter()
-            .map(|(k, (word, heat))| (k, word, heat))
+            .map(|(k, (word, heat, freq))| (k, word, heat, freq))
             .collect();
         ranked.sort_by(|a, b| {
             (b.2 > 0.0)
                 .cmp(&(a.2 > 0.0))
                 .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
                 .then_with(|| a.0.len().cmp(&b.0.len()))
                 .then_with(|| a.0.cmp(&b.0))
         });
@@ -1994,7 +2080,7 @@ impl Engine {
         ranked
             .into_iter()
             .take(limit)
-            .map(|(_, word, _)| {
+            .map(|(_, word, _, _)| {
                 if has_upper && word.len() > display.len() && word.is_ascii() {
                     format!("{display}{}", &word[display.len()..])
                 } else {
@@ -2036,7 +2122,7 @@ impl Engine {
             self.english
                 .read()
                 .ok()
-                .and_then(|m| m.get(&key).cloned())
+                .and_then(|m| m.get(&key).map(str::to_string))
         });
         let text = match &english {
             Some(word) if display.bytes().all(|b| !b.is_ascii_uppercase()) => word.clone(),
@@ -2050,7 +2136,7 @@ impl Engine {
         }
         // 输入本身是不是一串完整的拼音（she、me、long），或者已经有不靠纠错和
         // 补全的完整中文候选（双拼下只能看后者）
-        // 全拼混简拼（he l l o -> 合理了哦）是硬凑出来的，不算
+        // 全拼混简拼（he l l o -> 合理了哦）和纯简拼硬拼的多词句（pyth -> 朋友 | 他会）不算
         let exact = self.is_plain_pinyin(display)
             || candidates.iter().any(|c| {
                 c.features.coverage_score >= 1.0
@@ -2058,6 +2144,7 @@ impl Engine {
                     && c.features.prefix_completion == 0.0
                     && !c.words.iter().any(|w| !w.known)
                     && !is_mixed_jianpin(c)
+                    && !(c.features.full_jianpin > 0.0 && is_sentence(c))
             });
         // 第一个中文候选在中间就有只打了声母的音节（hello -> he l l o）：
         // 不像是还在打拼音，英文排第一
@@ -5593,6 +5680,32 @@ mod tests {
         assert_eq!(ver[0].text, "Verah", "{ver:?}");
         let zorb = e.input_at("zorb", 5_000);
         assert!(!zorb.iter().any(|c| c.text == "Zorblax"), "{zorb:?}");
+    }
+
+    #[test]
+    fn english_prefix_completion_uses_optional_freq_and_handles_jianpin_sentences() {
+        let e = engine(concat!(
+            "peng you\t朋友\t90000\n",
+            "ta hui\t他会\t80000\n",
+        ));
+        e.load_english_str(concat!(
+            "compute\tcompute\t100\n",
+            "computer\tcomputer\t500\n",
+            "python\tpython\t400\n",
+        ));
+        let texts =
+            |input: &str| -> Vec<String> { e.input(input).into_iter().map(|c| c.text).collect() };
+
+        // 词表第 3 列词频高的 computer 排在更短的 compute 前面
+        assert_eq!(texts("comput")[0], "computer");
+        // 用户选过 compute 之后，compute 仍然可以压过词频更高的 computer
+        e.record_english_selection_at("compute", 1_000);
+        assert_eq!(e.input_at("comput", 2_000)[0].text, "compute");
+
+        // 纯简拼拼出来的多词句（pyth -> 朋友 | 他会）不算完整拼音，python 紧随其后排第二
+        let pyth = texts("pyth");
+        assert_eq!(pyth.first().map(String::as_str), Some("朋友他会"), "{pyth:?}");
+        assert_eq!(pyth.get(1).map(String::as_str), Some("python"), "{pyth:?}");
     }
 
     #[test]
