@@ -90,15 +90,17 @@ struct CandidateLayout {
     private(set) var arrows: (prev: NSRect, next: NSRect)?
     let hasPrev: Bool
     let hasNext: Bool
+    let reversedColumn: Bool
     /// 互译：候选上面那行（标题 + 原文）和下面那行（状态）的位置；不在互译时 nil
     private(set) var header: (title: String, source: String, origin: NSPoint)?
     private(set) var footer: (text: String, origin: NSPoint)?
 
-    init(page: CandidatePage, fontSize: CGFloat) {
+    init(page: CandidatePage, fontSize: CGFloat, above: Bool = false) {
         textFont = .systemFont(ofSize: fontSize)
         labelFont = .monospacedDigitSystemFont(ofSize: (fontSize * 0.76).rounded(), weight: .regular)
         hasPrev = page.hasPrev
         hasNext = page.hasNext
+        reversedColumn = above && page.vertical && !page.expanded && !page.texts.isEmpty
         aux = page.aux
         var top = Self.inset.height
         if let aux {
@@ -133,7 +135,7 @@ struct CandidateLayout {
         header = (translate.title, source, NSPoint(x: left, y: top + Self.cellPadding.height))
         var bottom = top + ceil(headerSize.height) + Self.cellPadding.height * 2
         var width = left + ceil(headerSize.width) + Self.cellPadding.width
-        if !page.texts.isEmpty {
+        if !page.texts.isEmpty && !reversedColumn {
             layOutCandidates(page, top: bottom + Self.spacing)
             bottom = size.height - Self.inset.height
             width = max(width, size.width - Self.inset.width)
@@ -143,6 +145,11 @@ struct CandidateLayout {
             footer = (translate.status, NSPoint(x: left, y: bottom + Self.spacing))
             bottom += Self.spacing + ceil(status.height) + Self.cellPadding.height
             width = max(width, left + ceil(status.width) + Self.cellPadding.width)
+        }
+        if reversedColumn {
+            layOutCandidates(page, top: bottom + Self.spacing)
+            bottom = size.height - Self.inset.height
+            width = max(width, size.width - Self.inset.width)
         }
         size = NSSize(width: width + Self.inset.width, height: bottom + Self.inset.height)
     }
@@ -217,29 +224,33 @@ struct CandidateLayout {
         size = NSSize(width: x + Self.inset.width, height: y + height + Self.inset.height)
     }
 
-    /// 竖排：一行一个，都和最宽的一样宽，翻页箭头在右下角。
+    /// 竖排：首选贴近光标，翻页箭头在候选的另一端；cells 仍按候选编号存放。
     private mutating func layOutColumn(_ page: CandidatePage, top: CGFloat) {
         let height = cellHeight
         let widest = page.texts.enumerated().map {
             contentWidth(label: "\($0.offset + 1)", text: $0.element, comment: page.comment($0.offset))
         }.max() ?? 0
         let width = max(widest + Self.cellPadding.width * 2, Self.arrowWidth * 2)
-        var y = top
+        let stride = height + Self.spacing
+        let columnHeight = CGFloat(page.texts.count) * stride - Self.spacing
+        let hasArrows = page.hasPrev || page.hasNext
+        let arrowSpace = hasArrows ? Self.arrowRowHeight + Self.spacing : 0
+        let firstRow = top + (reversedColumn ? arrowSpace : 0)
         for (i, text) in page.texts.enumerated() {
+            let row = reversedColumn ? page.texts.count - 1 - i : i
+            let y = firstRow + CGFloat(row) * stride
             cells.append(Cell(frame: NSRect(x: Self.inset.width, y: y, width: width, height: height),
                               label: "\(i + 1)", text: text, comment: page.comment(i), showLabel: page.labels,
                               current: i == page.cursor, leading: true))
-            y += height + Self.spacing
         }
-        var bottom = y - Self.spacing
         let right = Self.inset.width + width
-        if page.hasPrev || page.hasNext {
-            let next = NSRect(x: right - Self.arrowWidth, y: bottom + Self.spacing,
+        if hasArrows {
+            let arrowY = reversedColumn ? top : top + columnHeight + Self.spacing
+            let next = NSRect(x: right - Self.arrowWidth, y: arrowY,
                               width: Self.arrowWidth, height: Self.arrowRowHeight)
             arrows = (next.offsetBy(dx: -Self.arrowWidth, dy: 0), next)
-            bottom = next.maxY
         }
-        size = NSSize(width: right + Self.inset.width, height: bottom + Self.inset.height)
+        size = NSSize(width: right + Self.inset.width, height: top + columnHeight + arrowSpace + Self.inset.height)
     }
 
     private mutating func layOutGrid(_ page: CandidatePage, top: CGFloat) {
@@ -502,11 +513,21 @@ final class CandidatePanel {
 
     /// line 是输入框光标所在行的矩形（屏幕坐标，左下角为原点）；拿不到时是空矩形。
     func show(_ page: CandidatePage, below line: NSRect) {
-        let layout = CandidateLayout(page: page, fontSize: fontSize)
+        var layout = CandidateLayout(page: page, fontSize: fontSize)
+        let (anchor, visible) = placementRects(for: line)
+        let point = PanelPlacement.origin(width: Double(layout.size.width), height: Double(layout.size.height),
+                                          line: anchor, visible: visible,
+                                          leading: Double(CandidateLayout.inset.width + CandidateLayout.cellPadding.width),
+                                          gap: Double(gap))
+        if point.above && page.vertical && !page.expanded && !page.texts.isEmpty {
+            layout = CandidateLayout(page: page, fontSize: fontSize, above: true)
+        }
         self.layout = layout
         view.layout = layout
         panel.setContentSize(layout.size)
-        panel.setFrameOrigin(origin(for: layout.size, line: line))
+        // 框比屏幕高时，让倒序候选靠近光标的底端留在屏幕里。
+        let y = layout.reversedColumn ? max(point.y, visible.minY) : point.y
+        panel.setFrameOrigin(NSPoint(x: CGFloat(point.x), y: CGFloat(y)))
         guard onScreen else { return }
         panel.orderFrontRegardless()
         // 投影是照窗口里画出来的形状算的，大小一变就得先画好再重算
@@ -514,7 +535,7 @@ final class CandidatePanel {
         panel.invalidateShadow()
     }
 
-    private func origin(for size: NSSize, line: NSRect) -> NSPoint {
+    private func placementRects(for line: NSRect) -> (anchor: PanelRect, visible: PanelRect) {
         // 有的应用给不出光标位置（返回全零），就放在鼠标旁边
         let anchor = line.origin == .zero && line.size == .zero
             ? NSRect(origin: NSEvent.mouseLocation, size: NSSize(width: 0, height: 18))
@@ -522,11 +543,7 @@ final class CandidatePanel {
         let screen = NSScreen.screens.first { $0.frame.contains(anchor.origin) } ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 10000, height: 10000)
         // 每次都从光标这一行算，夹在这块屏幕的可见区域里；左边不出屏幕（#227），见 Shared/PanelPlacement.swift
-        let point = PanelPlacement.origin(width: Double(size.width), height: Double(size.height),
-                                          line: Self.rect(anchor), visible: Self.rect(visible),
-                                          leading: Double(CandidateLayout.inset.width + CandidateLayout.cellPadding.width),
-                                          gap: Double(gap))
-        return NSPoint(x: CGFloat(point.x), y: CGFloat(point.y))
+        return (Self.rect(anchor), Self.rect(visible))
     }
 
     private static func rect(_ r: NSRect) -> PanelRect {
