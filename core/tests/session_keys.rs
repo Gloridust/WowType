@@ -3407,6 +3407,43 @@ fn selected_english_original_is_learned() {
     assert_eq!(texts(&mut session)[0], "个大和");
 }
 
+/// 拼音模式下英文前缀联想：打到一半按空格上屏联想词并计入选用热度，按回车上屏原串不学。
+#[test]
+fn english_prefix_completion_commits_and_learns_via_space() {
+    let lexicon: Arc<dyn Lexicon> = Arc::new(
+        MemoryLexicon::from_tsv_str("he\t和\t1000\n").unwrap(),
+    );
+    let engine = Engine::new(lexicon, Arc::new(BigramLm::default()));
+    engine.load_english_str("GitHub\ncompute\ncomputer\n");
+
+    // 回车上屏原始前缀 gith，不学也不变成 GitHub
+    let mut session = with_engine(&engine);
+    assert_eq!(
+        type_keys(&mut session, "gith<cr>").commit.as_deref(),
+        Some("gith")
+    );
+    assert_eq!(engine.learned_english("gith"), None);
+
+    // gith 按空格直接上屏联想出来的 GitHub
+    let mut session = with_engine(&engine);
+    assert_eq!(
+        type_keys(&mut session, "gith ").commit.as_deref(),
+        Some("GitHub")
+    );
+
+    // comput 先选一次 computer 后，再打 comput 时 computer 升到第一位
+    let mut session = with_engine(&engine);
+    type_keys(&mut session, "comput");
+    assert_eq!(texts(&mut session)[0], "compute");
+    assert_eq!(
+        choose_text(&mut session, "computer").commit.as_deref(),
+        Some("computer")
+    );
+    let mut session = with_engine(&engine);
+    type_keys(&mut session, "comput");
+    assert_eq!(texts(&mut session)[0], "computer", "{:?}", texts(&mut session));
+}
+
 /// 还没选词的部分有长度上限：超出的键吃掉，不进编辑区，也不漏给应用。
 #[test]
 fn pending_input_is_capped() {
