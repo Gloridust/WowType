@@ -855,14 +855,66 @@ fn space_commits_cursor_candidate() {
 }
 
 #[test]
-fn return_commits_raw_input() {
-    let (mut session, _) = default_paged();
-    type_keys(&mut session, "<right>");
+fn enter_confirms_candidate_after_arrow_navigation() {
+    let (mut session, all) = default_paged();
+    assert_eq!(type_keys(&mut session, "<down>").panel, Panel::Expanded);
+    assert_eq!(type_keys(&mut session, "<down>").cand_cursor, Some(6));
     assert_eq!(
         type_keys(&mut session, "<cr>").commit.as_deref(),
-        Some("shi")
+        Some(all[6].as_str())
     );
-    assert!(session.last_choice().is_none(), "回车不是选候选");
+
+    for config in [
+        Config {
+            horizontal: false,
+            ..Config::default()
+        },
+        Config {
+            arrow_keys: ArrowKeys::Caret,
+            ..Config::default()
+        },
+    ] {
+        let (mut session, all) = paged(config);
+        assert_eq!(type_keys(&mut session, "<down>").cand_cursor, Some(1));
+        assert_eq!(type_keys(&mut session, "<up>").cand_cursor, Some(0));
+        let frame = session.key(&Key::press(keysym::KP_ENTER));
+        assert_eq!(frame.commit.as_deref(), Some(all[0].as_str()));
+    }
+
+    let (mut session, all) = default_paged();
+    type_keys(&mut session, "<right>");
+    let frame = session.key(&Key::press(keysym::RETURN));
+    assert_eq!(frame.commit.as_deref(), Some(all[1].as_str()));
+    assert_eq!(
+        session.last_choice().map(|c| c.text.as_str()),
+        Some(all[1].as_str())
+    );
+
+    let (mut session, all) = default_paged();
+    assert_eq!(
+        type_keys(&mut session, "<down><down><esc><cr>").commit.as_deref(),
+        Some(all[6].as_str())
+    );
+}
+
+#[test]
+fn return_commits_raw_input() {
+    let (mut session, _) = default_paged();
+    let frame = session.key(&Key::press(keysym::RETURN));
+    assert_eq!(frame.commit.as_deref(), Some("shi"));
+    assert!(session.last_choice().is_none());
+
+    let (mut session, _) = default_paged();
+    assert_eq!(
+        type_keys(&mut session, "<down><down><bs><cr>").commit.as_deref(),
+        Some("sh")
+    );
+
+    let (mut session, _) = paged(Config {
+        arrow_keys: ArrowKeys::Caret,
+        ..Config::default()
+    });
+    assert_eq!(type_keys(&mut session, "<left><cr>").commit.as_deref(), Some("shi"));
 }
 
 #[test]
