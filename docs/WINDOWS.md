@@ -17,7 +17,7 @@ Windows 外壳只做平台的事：把按键翻成会话的键码、照会话给
 | 设置 | `windows/src/common/config.*` | 读 `wowtype.conf`，键名、取值、默认值、读法和另两端一样，`spec/config.json` 里 `platforms` 带 `windows` 的项 |
 | 按键翻译 | `windows/src/common/keys.*` | 虚拟键码（`VK_*`）+ `ToUnicodeEx` 打出的字符 → 会话的键码（XKB keysym 子集） |
 | TSF 文本服务 | `windows/src/tsf/text_service.*` | `ITfTextInputProcessorEx`、按键（`ITfKeyEventSink`）、组字和编辑会话、焦点 |
-| 候选框 | `windows/src/tsf/candidate_window.*` | 分层的弹出窗口，Direct2D + DirectWrite 画（彩色 emoji），位置用 `ITfContextView::GetTextExt` |
+| 候选框 | `windows/src/tsf/candidate_window.*` | Direct2D + DirectWrite 画（彩色 emoji），位置用 `ITfContextView::GetTextExt`；沉浸式宿主使用软件绘制，候选框归属输入窗口 |
 | 任务栏「中 / 英」 | `windows/src/tsf/langbar.*` | `GUID_LBI_INPUTMODE` 按钮：左键切中英文，右键菜单切模式、打开设置文件和数据目录 |
 | 设置窗口 | `windows/src/settings/settings_app.cpp` | 单独的 `wowtype-settings.exe`，控件按设置项表生成，写回用 `Config::merged`（macOS `merged(changesFrom:into:)` 的 C++ 版） |
 | 引擎、数据 | `windows/src/tsf/engine_host.*` | 一个进程一份引擎（后台载入），设置文件改了下一次按键生效，学到的词每 20 次上屏存一次 |
@@ -214,7 +214,7 @@ TSF 先问后给的两次按键回调 `lParam` 高位不一样、每个键被处
 CI 的端到端打字测试在一台 Windows Server 上、三种输入框（EDIT、RichEdit、Edge 的网页输入框）里打。下面这些还要在真的电脑、真的应用里试：
 
 - 任务栏输入指示器的样子（图标画得清不清楚）、点它切换、右键菜单
-- 别的应用里打字：Word、微信 / QQ、Windows Terminal、商店应用（UWP）、开始菜单的搜索框
+- 别的应用里打字：Word、微信 / QQ、Windows Terminal、商店应用（UWP）
 - 编辑区的虚线下划线（显示属性）、光标在编辑区里的位置、选了一半时的编辑区
 - 候选框：多显示器、高 DPI、深色模式、彩色 emoji、鼠标点候选和翻页箭头、滚轮（位置在 EDIT 控件里已经对了）
 - 单按 Shift 的边角：右 Shift、按住不放的自动重复、和 Ctrl / Alt / Win 一起按（左 Shift 单按已经测了）

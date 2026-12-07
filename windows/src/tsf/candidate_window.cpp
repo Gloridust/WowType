@@ -55,8 +55,11 @@ CandidateWindow::~CandidateWindow() {
     }
 }
 
-bool CandidateWindow::ensureWindow() {
+bool CandidateWindow::ensureWindow(HWND owner) {
     if (hwnd_) {
+        if (owner && owner != GetWindow(hwnd_, GW_OWNER)) {
+            SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner));
+        }
         return true;
     }
     WNDCLASSEXW wc{};
@@ -71,14 +74,18 @@ bool CandidateWindow::ensureWindow() {
         log(L"注册候选框窗口类失败 " + std::to_wstring(GetLastError()));
         return false;
     }
-    hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, kClassName, L"",
-                            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_module, nullptr);
+    const DWORD extendedStyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE |
+                                (immersive_ ? 0 : WS_EX_LAYERED);
+    hwnd_ = CreateWindowExW(extendedStyle, kClassName, L"",
+                            WS_POPUP, 0, 0, 1, 1, owner, nullptr, g_module, nullptr);
     if (!hwnd_) {
         log(L"建候选框失败 " + std::to_wstring(GetLastError()));
         return false;
     }
     SetWindowLongPtrW(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-    SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
+    if (!immersive_) {
+        SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
+    }
     // Windows 11 上要圆角（Windows 10 不认这个属性，失败也没关系）
     const DWORD round = 3; // DWMWCP_ROUNDSMALL
     DwmSetWindowAttribute(hwnd_, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &round, sizeof round);
@@ -242,8 +249,8 @@ void CandidateWindow::layout() {
     height_ = y + kPad;
 }
 
-void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, int fontSize) {
-    if (!ensureWindow()) {
+void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, int fontSize, HWND owner) {
+    if (!ensureWindow(owner)) {
         return;
     }
     page_ = page;
@@ -269,7 +276,10 @@ void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, int fo
     }
     x = std::max(static_cast<int>(work.left), std::min(x, static_cast<int>(work.right) - w));
     y = std::max(static_cast<int>(work.top), y);
-    SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (!SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+        log(L"Failed to show the candidate window: " + std::to_wstring(GetLastError()));
+        return;
+    }
     if (target_) {
         target_->Resize(D2D1::SizeU(static_cast<UINT32>(w), static_cast<UINT32>(h)));
         target_->SetDpi(static_cast<float>(dpi), static_cast<float>(dpi));
@@ -296,33 +306,49 @@ void CandidateWindow::killTimer(UINT_PTR id) {
     }
 }
 
-void CandidateWindow::paint() {
+void CandidateWindow::paint(HDC dc) {
     if (!ensureResources()) {
         return;
     }
     RECT client{};
     GetClientRect(hwnd_, &client);
     const UINT dpi = GetDpiForWindow(hwnd_) ? GetDpiForWindow(hwnd_) : 96;
-    if (!target_) {
-        const auto props = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
-            static_cast<float>(dpi), static_cast<float>(dpi));
-        const auto hwndProps = D2D1::HwndRenderTargetProperties(
-            hwnd_, D2D1::SizeU(static_cast<UINT32>(client.right), static_cast<UINT32>(client.bottom)));
-        if (FAILED(d2d_->CreateHwndRenderTarget(props, hwndProps, target_.GetAddressOf()))) {
+    auto props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        static_cast<float>(dpi), static_cast<float>(dpi));
+    ID2D1RenderTarget *target = nullptr;
+    if (immersive_) {
+        // SearchHost 的应用容器里，HWND 渲染目标可能无法初始化 DXGI。
+        props.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+        HRESULT result = dcTarget_ ? S_OK : d2d_->CreateDCRenderTarget(&props, dcTarget_.GetAddressOf());
+        if (SUCCEEDED(result)) {
+            result = dcTarget_->BindDC(dc, &client);
+        }
+        if (FAILED(result)) {
+            log(L"Failed to bind the candidate window device context: " + std::to_wstring(result));
             return;
         }
+        target = dcTarget_.Get();
+    } else {
+        const auto hwndProps = D2D1::HwndRenderTargetProperties(
+            hwnd_, D2D1::SizeU(static_cast<UINT32>(client.right), static_cast<UINT32>(client.bottom)));
+        const HRESULT result = target_ ? S_OK : d2d_->CreateHwndRenderTarget(props, hwndProps, target_.GetAddressOf());
+        if (FAILED(result)) {
+            log(L"Failed to create the candidate window render target: " + std::to_wstring(result));
+            return;
+        }
+        target = target_.Get();
     }
     const Palette colors = palette(dark_);
     ComPtr<ID2D1SolidColorBrush> brush;
-    target_->CreateSolidColorBrush(colors.text, brush.GetAddressOf());
+    target->CreateSolidColorBrush(colors.text, brush.GetAddressOf());
     if (!brush) {
         return;
     }
-    target_->BeginDraw();
-    target_->Clear(colors.background);
+    target->BeginDraw();
+    target->Clear(colors.background);
     brush->SetColor(colors.border);
-    target_->DrawRectangle(D2D1::RectF(0.5f, 0.5f, width_ - 0.5f, height_ - 0.5f), brush.Get(), 1.0f);
+    target->DrawRectangle(D2D1::RectF(0.5f, 0.5f, width_ - 0.5f, height_ - 0.5f), brush.Get(), 1.0f);
 
     const auto draw = [&](const std::wstring &text, IDWriteTextFormat *format, float x, float y, float h,
                           const D2D1_COLOR_F &color) {
@@ -337,8 +363,8 @@ void CandidateWindow::paint() {
         layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         brush->SetColor(color);
         // 彩色 emoji（Windows 8.1 起）
-        target_->DrawTextLayout(D2D1::Point2F(x, y), layout.Get(), brush.Get(),
-                                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        target->DrawTextLayout(D2D1::Point2F(x, y), layout.Get(), brush.Get(),
+                               D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     };
 
     for (const auto &line : lines_) {
@@ -348,7 +374,7 @@ void CandidateWindow::paint() {
         const bool current = item.index == page_.cursor;
         if (current) {
             brush->SetColor(colors.highlight);
-            target_->FillRoundedRectangle(D2D1::RoundedRect(item.rect, 4.0f, 4.0f), brush.Get());
+            target->FillRoundedRectangle(D2D1::RoundedRect(item.rect, 4.0f, 4.0f), brush.Get());
         }
         const float h = item.rect.bottom - item.rect.top;
         float x = item.rect.left + kItemPadX;
@@ -368,8 +394,13 @@ void CandidateWindow::paint() {
         draw(L"›", textFormat_.Get(), nextArrow_.left + 4, nextArrow_.top, h,
              page_.hasNext ? colors.text : colors.border);
     }
-    if (target_->EndDraw() == D2DERR_RECREATE_TARGET) {
+    const HRESULT result = target->EndDraw();
+    if (FAILED(result)) {
+        if (result != D2DERR_RECREATE_TARGET) {
+            log(L"Failed to draw the candidate window: " + std::to_wstring(result));
+        }
         target_.Reset();
+        dcTarget_.Reset();
     }
 }
 
@@ -417,7 +448,13 @@ void CandidateWindow::showForgetMenu(LPARAM lParam) {
 LRESULT CALLBACK CandidateWindow::windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     auto *self = reinterpret_cast<CandidateWindow *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (self) {
-        return self->handle(message, wParam, lParam);
+        if (message != WM_NCDESTROY) {
+            return self->handle(message, wParam, lParam);
+        }
+        // 宿主销毁所属窗口时，系统也会销毁它拥有的弹窗。
+        self->hwnd_ = nullptr;
+        self->target_.Reset();
+        self->dcTarget_.Reset();
     }
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
@@ -429,8 +466,8 @@ LRESULT CandidateWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         return MA_NOACTIVATE;
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        BeginPaint(hwnd_, &ps);
-        paint();
+        const HDC dc = BeginPaint(hwnd_, &ps);
+        paint(dc);
         EndPaint(hwnd_, &ps);
         return 0;
     }
@@ -477,6 +514,7 @@ LRESULT CandidateWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_DPICHANGED:
         target_.Reset();
+        dcTarget_.Reset();
         return 0;
     default:
         break;
