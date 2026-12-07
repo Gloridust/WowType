@@ -373,6 +373,60 @@ bool writeFile(const std::wstring &path, const std::string &text) {
     return MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 }
 
+bool syncSearchInputSettings(const Config &config) {
+    if (GetEnvironmentVariableW(L"WOWTYPE_DATA_DIR", nullptr, 0) != 0) {
+        return true;
+    }
+    wchar_t *local = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
+        return false;
+    }
+    const std::wstring packages = std::wstring(local) + L"\\Packages\\";
+    CoTaskMemFree(local);
+
+    std::vector<const char *> inputKeys = {"InputScheme", "ShuangpinScheme", "ShuangpinShowKeys", "ShuangpinAbbrev",
+                                           "WubiAutoCommit", "WubiHint"};
+    for (const auto &def : settingDefs()) {
+        if (std::string_view(def.key).compare(0, 5, "Fuzzy") == 0) {
+            inputKeys.push_back(def.key);
+        }
+    }
+    std::string inputSettings;
+    for (const char *key : inputKeys) {
+        inputSettings += std::string(key) + "=" + config.value(key) + "\n";
+    }
+
+    bool ok = true;
+    // Windows 11 使用 Client.CBS，Windows 10 的搜索也曾使用 Search 和 Cortana 包。
+    for (const wchar_t *family : {L"MicrosoftWindows.Client.CBS_cw5n1h2txyewy", L"Microsoft.Windows.Search_cw5n1h2txyewy",
+                                 L"Microsoft.Windows.Cortana_cw5n1h2txyewy"}) {
+        const std::wstring container = packages + family + L"\\AC";
+        const DWORD attributes = GetFileAttributesW(container.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            continue;
+        }
+        const std::wstring dir = container + L"\\WowType";
+        if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            ok = false;
+            continue;
+        }
+        const std::wstring path = dir + L"\\wowtype.conf";
+        const auto current = readFile(path);
+        std::string updated = inputSettings;
+        if (current) {
+            Config containerConfig = Config::parse(*current);
+            for (const char *key : inputKeys) {
+                containerConfig.setValue(key, config.value(key));
+            }
+            updated = containerConfig.serialized(&*current);
+        }
+        if (current != updated && !writeFile(path, updated)) {
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 // ---------------------------------------------------------------- 统计页的图：最近 30 天的柱子、键盘热力图（和 macOS 的统计页一样）
 
 constexpr wchar_t kChartClass[] = L"WowTypeStatsChart";
@@ -1348,9 +1402,11 @@ bool SettingsWindow::save() {
     }
     // 读回来：写进去的就是窗口里的（数字夹到范围里、写错的快捷键保持原样）
     load();
+    const bool searchSettingsSaved = syncSearchInputSettings(base_);
     // 跨设备复制粘贴开着：后台进程要在（登录时自己起）；关了：不再自己起，开着的那个看到设置变了会退
     setSyncAgent(base_.flag("ClipboardSync"));
-    SetWindowTextW(status_, L"已保存，下一次按键时生效");
+    SetWindowTextW(status_, searchSettingsSaved ? L"已保存，下一次按键时生效"
+                                               : L"已保存，Windows 搜索的输入设置同步失败");
     return true;
 }
 
@@ -2943,6 +2999,10 @@ int changeInputList(bool enable) {
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (wcsstr(GetCommandLineW(), L"--enable-input")) {
+        const auto config = readFile(dataDir() + L"\\wowtype.conf");
+        if (!syncSearchInputSettings(config ? Config::parse(*config) : Config())) {
+            OutputDebugStringW(L"WowType: Failed to sync input settings to Windows Search.\n");
+        }
         return changeInputList(true);
     }
     if (wcsstr(GetCommandLineW(), L"--disable-input")) {
