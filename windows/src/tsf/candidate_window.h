@@ -22,7 +22,7 @@ namespace wowtype::tsf {
 
 class CandidateWindow {
 public:
-    CandidateWindow() = default;
+    explicit CandidateWindow(bool immersive = false) : immersive_(immersive) {}
     ~CandidateWindow();
     CandidateWindow(const CandidateWindow &) = delete;
     CandidateWindow &operator=(const CandidateWindow &) = delete;
@@ -35,7 +35,7 @@ public:
     std::function<void(UINT_PTR id)> onTimer;
 
     /// 画 page，放在 anchor（屏幕坐标里编辑区或光标的框）下面；放不下就放上面。
-    void show(const CandidatePage &page, const RECT &anchor, int fontSize);
+    void show(const CandidatePage &page, const RECT &anchor, int fontSize, HWND owner = nullptr);
     void hide();
     bool visible() const { return hwnd_ && IsWindowVisible(hwnd_); }
 
@@ -58,10 +58,10 @@ private:
         float y = 0;
     };
 
-    bool ensureWindow();
+    bool ensureWindow(HWND owner = nullptr);
     bool ensureResources();
     void layout();
-    void paint();
+    void paint(HDC dc);
     float measure(const std::wstring &text, IDWriteTextFormat *format, float *height = nullptr) const;
     /// 客户区坐标（物理像素）下的候选；不在候选上是 nullptr。
     const Item *itemAt(LPARAM lParam) const;
@@ -71,9 +71,11 @@ private:
     LRESULT handle(UINT message, WPARAM wParam, LPARAM lParam);
 
     HWND hwnd_ = nullptr;
+    bool immersive_ = false;
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> target_;
+    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> dcTarget_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> textFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> smallFormat_;
     int formatSize_ = 0;
