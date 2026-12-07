@@ -1087,6 +1087,8 @@ void SettingsWindow::showPage(int page) {
     if (page == customPage()) {
         loadWords();
     }
+    // 原生标签只重绘标签项的范围，底部的自绘下划线也需要重绘。
+    InvalidateRect(tabs_, nullptr, FALSE);
 }
 
 void SettingsWindow::load() {
