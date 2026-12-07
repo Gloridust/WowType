@@ -377,6 +377,7 @@ DEFAULTS = {
     "WubiAutoCommit": "True",
     "WubiHint": "True",
     "ShiftToggle": "Both",
+    "UppercasePassthrough": "False",
     "InitialMode": "Chinese",
     "WindowMode": "Same",
     "Traditional": "False",
@@ -6654,6 +6655,14 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.shift_names.index(current) if current in self.shift_names else 0)
         self.shift_row.connect("notify::selected", self.on_shift_toggle_changed)
         switch.add(self.shift_row)
+        uppercase_row = self.make_switch(
+            "UppercasePassthrough", "大写字母直接上屏", "按住 Shift 打出的英文大写不进入候选")
+        self.add_info(uppercase_row,
+            "默认关闭，保留 Hello、iPhone 等中英混打。开启后只把大写字母交给应用，"
+            "后续小写仍按原来的输入方案处理；已有拼音先原样上屏。"
+            "Caps Lock 的原有行为不变。仅在普通输入时生效，工具面板和互译中不生效。"
+            "开启后大写 V 也直接上屏，不再用它进入双拼、五笔的计算器。")
+        switch.add(uppercase_row)
         fcitx_note = "\n\nfcitx5 自己的快捷键（比如 Ctrl+空格）先处理，设成它们 WowType 收不到，这一行会提示。"
         self.key_rows = {
             "ToggleKey": self.make_key_row("ToggleKey", "另设一个切换键", TOGGLE_KEYS, TOGGLE_KEY_INFO + fcitx_note),

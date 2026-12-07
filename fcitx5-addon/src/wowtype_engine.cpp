@@ -1905,11 +1905,11 @@ void WowtypeEngine::syncSession(WowtypeState *state) {
 }
 
 const WowtypeFrame *WowtypeEngine::sessionKey(fcitx::InputContext *ic, WowtypeState *state,
-                                              const fcitx::Key &key, uint32_t action) {
+                                              const fcitx::Key &key, uint32_t action, uint32_t extraHints) {
     coreReady();
     syncSession(state);
     syncMode(ic, state);
-    uint32_t hints = 0;
+    uint32_t hints = extraHints;
     // 密码框、网址框、邮箱框不自动补空格；密码框里不翻译（「译」里也照常上屏、不往外发）
     if (!ic || ic->capabilityFlags().testAny(fcitx::CapabilityFlags{
                    fcitx::CapabilityFlag::PasswordOrSensitive, fcitx::CapabilityFlag::Url,
@@ -2857,6 +2857,22 @@ void WowtypeEngine::keyEvent(const fcitx::InputMethodEntry & /*entry*/,
         if (const WowtypeFrame *frame = sessionKey(ic, state, key); frame && frame->handled) {
             applySessionFrame(ic, state, frame);
             event.filterAndAccept();
+        }
+        return;
+    }
+
+    // 可选的大写直通：用输入法布局转换后的键，保留显式候选热键的优先级。
+    // 仍经过会话处理上文、联想与配对；Shift 跟踪在前面已经看到了这个组合键。
+    if (*config_.uppercasePassthrough && !translateMode_
+        && !key.states().test(fcitx::KeyState::CapsLock)
+        && sym >= FcitxKey_A && sym <= FcitxKey_Z
+        && (!state->composing() || keyAction(key) == WOWTYPE_KEY_ACTION_NONE)) {
+        if (const WowtypeFrame *frame = sessionKey(ic, state, key, WOWTYPE_KEY_ACTION_NONE,
+                                                   WOWTYPE_KEY_HINT_UPPERCASE_PASSTHROUGH)) {
+            applySessionFrame(ic, state, frame);
+            if (frame->handled) {
+                event.filterAndAccept();
+            }
         }
         return;
     }

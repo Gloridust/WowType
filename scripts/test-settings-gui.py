@@ -125,6 +125,18 @@ def run(app):
         win.font_row.set_value(14)
     step("数字框", spin)
 
+    def uppercase_passthrough():
+        row = win.switches.get("UppercasePassthrough")
+        check(row is not None, "缺少大写直通设置")
+        check(not row.get_active(), "大写直通默认应关闭")
+        for enabled in (True, False):
+            row.set_active(enabled)
+            expected = "True" if enabled else "False"
+            check(win.values["UppercasePassthrough"] == expected, "大写直通开关未更新")
+            pump_until(lambda: ns["read_config"]()[0]["UppercasePassthrough"] == expected)
+            check(ns["read_config"]()[0]["UppercasePassthrough"] == expected, "大写直通未保存")
+    step("大写直通开关和保存", uppercase_passthrough)
+
     def voice_silence():
         # 语音页的「停顿多久自动结束」：默认 1.5 秒，选「不自动结束」存成 0，再选回来
         row = win.silence_row

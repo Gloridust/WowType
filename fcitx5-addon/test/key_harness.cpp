@@ -300,6 +300,137 @@ void runCases(Instance &instance) {
     type(ic.get(), "Hello<sp>");
     check(ic->committed == "Hello", "大写保留 Hello，实际 " + ic->committed);
 
+    // 可选的大写直通：只交还大写键，随后仍能继续打拼音。
+    {
+        const auto configPath = std::filesystem::path(std::getenv("XDG_CONFIG_HOME")) /
+                                "fcitx5/conf/wowtype.conf";
+        const bool existed = std::filesystem::exists(configPath);
+        std::ifstream input(configPath);
+        const std::string saved((std::istreambuf_iterator<char>(input)), {});
+        auto *addon = instance.addonManager().addon("wowtype");
+        auto setUppercase = [&](bool enabled, const std::string &extra = "") {
+            std::filesystem::create_directories(configPath.parent_path());
+            std::ofstream(configPath) << saved << "\nUppercasePassthrough="
+                                      << (enabled ? "True" : "False") << "\n" << extra;
+            addon->reloadConfig();
+        };
+        setUppercase(true);
+        for (const auto mods : {KeyStates{}, KeyStates{KeyState::Shift}, KeyStates{KeyState::CapsLock}}) {
+            for (int c = FcitxKey_A; c <= FcitxKey_Z; ++c) {
+                fresh(ic.get());
+                const bool handled = send(ic.get(), Key(static_cast<KeySym>(c), mods));
+                check(!handled && preedit(ic.get()).empty() && page(ic.get()).empty() && ic->committed.empty(),
+                      "大写直通 " + Key::keySymToString(static_cast<KeySym>(c)) +
+                          " modifiers=" + std::to_string(mods.toInteger()));
+            }
+        }
+        fresh(ic.get());
+        type(ic.get(), "ni");
+        const bool handled = send(ic.get(), Key(FcitxKey_A, KeyState::Shift));
+        check(!handled && ic->committed == "ni" && preedit(ic.get()).empty() && page(ic.get()).empty(),
+              "大写直通前将已有拼音原样上屏");
+        fresh(ic.get());
+        type(ic.get(), "nihao<sp>");
+        check(ic->committed == "你好", "开启大写直通仍能打小写拼音");
+        for (const auto modifier : {KeyState::Ctrl, KeyState::Alt, KeyState::Super}) {
+            fresh(ic.get());
+            type(ic.get(), "ni");
+            const auto before = preedit(ic.get());
+            send(ic.get(), Key(FcitxKey_A, KeyStates{modifier, KeyState::Shift}));
+            check(ic->committed.empty() && preedit(ic.get()) == before,
+                  "修饰键快捷键不触发大写直通上屏 " + std::to_string(static_cast<int>(modifier)));
+        }
+        fresh(ic.get());
+        RawConfig savedGlobal;
+        instance.globalConfig().save(savedGlobal);
+        RawConfig noShiftHotkey;
+        noShiftHotkey.setValueByPath("Hotkey/AltTriggerKeys", "");
+        instance.globalConfig().load(noShiftHotkey, true);
+        for (const auto shift : {FcitxKey_Shift_L, FcitxKey_Shift_R}) {
+            KeyEvent press(ic.get(), Key(shift), false);
+            ic->keyEvent(press);
+            check(!send(ic.get(), Key(FcitxKey_A, KeyState::Shift)), "Shift+A 直接交给应用");
+            KeyEvent release(ic.get(), Key(shift, KeyState::Shift), true);
+            ic->keyEvent(release);
+            type(ic.get(), "nihao<sp>");
+            check(ic->committed == "你好", "Shift 大写组合松开不切英文 " + Key::keySymToString(shift));
+            fresh(ic.get());
+        }
+        RawConfig uppercasePage;
+        uppercasePage.setValueByPath("Hotkey/NextPage/0", "Q");
+        instance.globalConfig().load(uppercasePage, true);
+        fresh(ic.get());
+        type(ic.get(), "shi");
+        const auto firstPage = page(ic.get());
+        const auto beforePage = preedit(ic.get());
+        check(send(ic.get(), Key(FcitxKey_Q, KeyState::Shift)) && ic->committed.empty() &&
+                  preedit(ic.get()) == beforePage && page(ic.get()) != firstPage,
+              "大写直通保留候选翻页快捷键");
+        instance.globalConfig().load(savedGlobal);
+        fresh(ic.get());
+        type(ic.get(), "v<sp>");
+        const auto menu = page(ic.get());
+        check(!menu.empty() && send(ic.get(), Key(FcitxKey_A, KeyState::Shift)) && page(ic.get()) == menu,
+              "大写直通不抢工具面板的按键");
+        fresh(ic.get());
+        setUppercase(true, "EmojiKey=Q\n");
+        check(send(ic.get(), Key(FcitxKey_Q, KeyState::Shift)) && !page(ic.get()).empty(),
+              "大写直通不抢自定义大写表情快捷键");
+        fresh(ic.get());
+        setUppercase(true, "AutoPairPunct=True\n");
+        ic->focusOut();
+        ic->focusIn();
+        type(ic.get(), "(A");
+        check(!send(ic.get(), Key(FcitxKey_BackSpace)) && ic->forwarded == "Left ",
+              "大写直通后退格不误删成对括号");
+        ic->focusOut();
+        ic->focusIn();
+        fresh(ic.get());
+        type(ic.get(), "(niA)");
+        check(ic->committed == "（）ni" && ic->forwarded == "Left Right ",
+              "大写直通原样上屏拼音后保留括号配对");
+        ic->focusOut();
+        ic->focusIn();
+        fresh(ic.get());
+        setUppercase(true, "Association=True\n");
+        type(ic.get(), "nihao<sp>zhongguo<sp>");
+        fresh(ic.get());
+        type(ic.get(), "nihao<sp><tab>");
+        check(!page(ic.get()).empty(), "大写直通测试已有联想候选");
+        check(!send(ic.get(), Key(FcitxKey_A, KeyState::Shift)) && page(ic.get()).empty(),
+              "大写直通收起已聚焦联想");
+        type(ic.get(), "<sp>");
+        check(ic->committed == "你好" && ic->passed == " ", "大写直通后空格不误选联想");
+        fresh(ic.get());
+        setUppercase(true);
+        KeyEvent translated(ic.get(), Key(FcitxKey_Cyrillic_EF, KeyState::Shift), false);
+        translated.setKey(Key(FcitxKey_A));
+        check(!ic->keyEvent(translated) && preedit(ic.get()).empty() && ic->committed.empty(),
+              "大写直通识别输入法布局转换后的大写键");
+        KeyEvent translatedRelease(ic.get(), Key(FcitxKey_Cyrillic_EF, KeyState::Shift), true);
+        translatedRelease.setKey(Key(FcitxKey_A));
+        ic->keyEvent(translatedRelease);
+        fresh(ic.get());
+        type(ic.get(), "ni");
+        KeyEvent nonLatin(ic.get(), Key(FcitxKey_A, KeyState::Shift), false);
+        nonLatin.setKey(Key(FcitxKey_Cyrillic_EF));
+        ic->keyEvent(nonLatin);
+        check(ic->committed.empty() && !preedit(ic.get()).empty(),
+              "转换后的非 ASCII 键不触发大写直通");
+        fresh(ic.get());
+        setUppercase(false);
+        fresh(ic.get());
+        type(ic.get(), "Hello<sp>");
+        check(ic->committed == "Hello", "关闭并重载大写直通恢复 Hello 候选输入");
+        if (existed) {
+            std::ofstream(configPath) << saved;
+        } else {
+            std::filesystem::remove(configPath);
+        }
+        addon->reloadConfig();
+        fresh(ic.get());
+    }
+
     // #271：fcitx5 的 KeyEvent::key() 会去掉 CapsLock，插件要从 rawKey/origKey 补回来。
     // 没在打字时开着大写锁定按 A/P/I 直接交给应用，不进编辑区
     fresh(ic.get());

@@ -155,6 +155,8 @@
      "platforms": ["fcitx5", "settings", "macos", "windows"], "note": "五笔：候选后面显示还要打的码（只在五笔时显示）"},
     {"key": "ShiftToggle", "type": "enum", "default": "Both", "values": ["Both", "Left", "Right", "Off"],
      "platforms": ["fcitx5", "settings", "macos", "windows"], "note": "单按哪个 Shift 切中英文"},
+    {"key": "UppercasePassthrough", "type": "bool", "default": false,
+     "platforms": ["fcitx5", "settings"], "note": "Linux：大写字母直接交给应用，不进入候选；默认关闭，保留 Shift 大写的中英混打。CapsLock 行为不变"},
     {"key": "InitialMode", "type": "enum", "default": "Chinese", "values": ["Chinese", "English", "Last"],
      "platforms": ["fcitx5", "settings", "macos", "windows"],
      "note": "从别的输入法切到 WowType、开机后第一次用时是中文、英文，还是和上次切走时一样（Last）；换窗口不算。关了 Shift 切换、也没另设切换键（ToggleKey）时总是中文（只设了 TranslateModeKey 不算，它只进出「译」）。macOS 每个应用一份模式：切走 WowType（停用后系统当前的输入源不是 WowType，密码框里的不算）记一笔，之后每个应用第一次用到 WowType 时按它定一次；换应用、换窗口不算"},
