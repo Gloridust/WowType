@@ -158,6 +158,15 @@ void CandidateWindow::layout() {
     if (!lines_.empty() && !page_.texts.empty()) {
         y += 4;
     }
+    const auto addStatus = [&] {
+        if (page_.translate && !page_.translate->status.empty()) {
+            y += 2;
+            addLine(widen(page_.translate->status), true);
+        }
+    };
+    if (reversedColumn_) {
+        addStatus();
+    }
 
     // 候选：先量好每一个
     const int count = static_cast<int>(page_.texts.size());
@@ -187,6 +196,10 @@ void CandidateWindow::layout() {
     }
 
     hasArrows_ = page_.hasPrev || page_.hasNext;
+    const float topArrowY = y;
+    if (reversedColumn_ && hasArrows_) {
+        y += rowHeight;
+    }
     if (page_.expanded) {
         // 网格：每列一样宽
         float column = 0;
@@ -208,9 +221,12 @@ void CandidateWindow::layout() {
             column = std::max(column, w);
         }
         for (int i = 0; i < count; ++i) {
-            items_[static_cast<std::size_t>(i)].rect = D2D1::RectF(kPad, y, kPad + column, y + rowHeight);
-            y += rowHeight;
+            // 候选编号不变，只把首选放到最靠近光标的一行。
+            const int row = reversedColumn_ ? count - 1 - i : i;
+            const float top = y + row * rowHeight;
+            items_[static_cast<std::size_t>(i)].rect = D2D1::RectF(kPad, top, kPad + column, top + rowHeight);
         }
+        y += count * rowHeight;
         width = std::max(width, column);
     } else if (count > 0) {
         float x = kPad;
@@ -228,15 +244,17 @@ void CandidateWindow::layout() {
         y += rowHeight;
     }
     if (hasArrows_ && (page_.expanded || page_.vertical)) {
-        // 竖排、网格：箭头放在最下面靠右
+        // 翻页箭头靠右，倒序时放到候选上面。
+        const float arrowY = reversedColumn_ ? topArrowY : y;
         const float right = kPad + width;
-        prevArrow_ = D2D1::RectF(right - 2 * kArrowWidth, y, right - kArrowWidth, y + rowHeight);
-        nextArrow_ = D2D1::RectF(right - kArrowWidth, y, right, y + rowHeight);
-        y += rowHeight;
+        prevArrow_ = D2D1::RectF(right - 2 * kArrowWidth, arrowY, right - kArrowWidth, arrowY + rowHeight);
+        nextArrow_ = D2D1::RectF(right - kArrowWidth, arrowY, right, arrowY + rowHeight);
+        if (!reversedColumn_) {
+            y += rowHeight;
+        }
     }
-    if (page_.translate && !page_.translate->status.empty()) {
-        y += 2;
-        addLine(widen(page_.translate->status), true);
+    if (!reversedColumn_) {
+        addStatus();
     }
     width_ = std::max(width + 2 * kPad, 40.0f);
     height_ = y + kPad;
@@ -252,23 +270,28 @@ void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, int fo
     if (!ensureResources()) {
         return;
     }
+    reversedColumn_ = false;
     layout();
     const UINT dpi = GetDpiForWindow(hwnd_) ? GetDpiForWindow(hwnd_) : 96;
     const float scale = dpi / 96.0f;
-    const int w = static_cast<int>(width_ * scale + 0.5f);
-    const int h = static_cast<int>(height_ * scale + 0.5f);
     // 放在编辑区下面；屏幕下面放不下就放上面，左右不出屏幕
     MONITORINFO monitor{};
     monitor.cbSize = sizeof monitor;
     GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &monitor);
     const RECT work = monitor.rcWork;
-    int x = anchor.left;
-    int y = anchor.bottom + 2;
-    if (y + h > work.bottom) {
-        y = anchor.top - h - 2;
+    const bool above = anchor.bottom + 2 + static_cast<int>(height_ * scale + 0.5f) > work.bottom;
+    if (above && page_.vertical && !page_.expanded && !page_.texts.empty()) {
+        reversedColumn_ = true;
+        layout();
     }
-    x = std::max(static_cast<int>(work.left), std::min(x, static_cast<int>(work.right) - w));
-    y = std::max(static_cast<int>(work.top), y);
+    const int w = static_cast<int>(width_ * scale + 0.5f);
+    const int h = static_cast<int>(height_ * scale + 0.5f);
+    const int x = std::max(static_cast<int>(work.left), std::min(static_cast<int>(anchor.left),
+                                                               static_cast<int>(work.right) - w));
+    int y = above ? anchor.top - h - 2 : anchor.bottom + 2;
+    // 框比屏幕还高时，倒序首选靠近光标的一端仍留在屏幕里。
+    y = reversedColumn_ && h > work.bottom - work.top
+        ? static_cast<int>(work.bottom) - h : std::max(static_cast<int>(work.top), y);
     SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     if (target_) {
         target_->Resize(D2D1::SizeU(static_cast<UINT32>(w), static_cast<UINT32>(h)));

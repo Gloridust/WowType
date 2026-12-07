@@ -605,7 +605,7 @@ bool TextService::processKeyDown(ITfContext *context, WPARAM wParam, LPARAM lPar
         composer_->otherModifierChanged();
         eaten = composer_->hasPendingText() || composer_->openPanel() != Composer::Panel::None;
     } else {
-        eaten = composer_->handle(*key);
+        eaten = composer_->handle(*key, window_ && window_->reversedColumn());
         if (!eaten) {
             // 交给应用的键也记下来（读不到光标前的字时，20:22 的冒号要知道前面是数字）；快捷键之后就不知道了
             const auto ascii = key->typedAscii();
