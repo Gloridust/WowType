@@ -33,6 +33,7 @@ thread_local! {
     static RESTORE_PREPARE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static SNAPSHOT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static SNAPSHOT_PREPARED_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static CHECKOUT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static ROLLBACK_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static ROLLBACK_BEFORE_LOCK_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
@@ -69,6 +70,8 @@ pub enum SyncError {
     ConcurrentRestoreChange,
     #[error("the remote and local backup reference were updated, but the active branch changed before the working snapshot could be checked out")]
     LocalRefAdvancedNotCheckedOut,
+    #[error("远端已更新，但无法安全检出本地快照：{0}")]
+    LocalCheckoutUnavailable(String),
     #[error("snapshot publication failed and local state could not be fully rolled back: {0}")]
     SnapshotRollback(String),
     #[error("the backup snapshot path must be a regular file")]
@@ -1597,6 +1600,10 @@ impl BackupRepository {
                 } else {
                     None
                 };
+                let mut branch_lock = self.repo.transaction()?;
+                if head_target != "HEAD" {
+                    branch_lock.lock_ref(&head_target)?;
+                }
                 if !self.head_is(&head_target, local_head)? {
                     return Err(SyncError::ConcurrentHeadChange);
                 }
@@ -1678,6 +1685,12 @@ impl BackupRepository {
         acquire_head_lock: impl FnOnce(&Repository) -> Result<HeadLock>,
     ) -> Result<()> {
         if let Some(_head_lock) = head_lock {
+            let mut branch_lock = self.repo.transaction()
+                .map_err(|error| SyncError::LocalCheckoutUnavailable(error.to_string()))?;
+            if head_target != "HEAD" {
+                branch_lock.lock_ref(head_target)
+                    .map_err(|error| SyncError::LocalCheckoutUnavailable(error.to_string()))?;
+            }
             if !self.head_is(head_target, Some(expected))? {
                 return Err(SyncError::LocalRefAdvancedNotCheckedOut);
             }
@@ -1770,6 +1783,12 @@ impl BackupRepository {
     }
 
     fn checkout_snapshot(&self, oid: git2::Oid) -> Result<()> {
+        #[cfg(test)]
+        CHECKOUT_TEST_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         let commit = self.repo.find_commit(oid)?;
         let tree = commit.tree()?;
         self.repo.checkout_tree(
@@ -2168,6 +2187,31 @@ mod concurrent_open_tests {
             let log = backup.repo.reflog(name).unwrap();
             assert!(log.iter().any(|entry| entry.id_old() == next && entry.id_new() == previous), "{name}");
             assert!(log.iter().any(|entry| entry.id_old() == previous && entry.id_new() == restored), "{name}");
+        }
+    }
+
+    #[test]
+    fn synchronization_holds_branch_reference_during_both_checkout_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo");
+        let backup = BackupRepository::open(&path).unwrap();
+        let remote = Repository::init_bare(dir.path().join("remote.git")).unwrap();
+        remote.set_head("refs/heads/main").unwrap();
+        backup.snapshot(SyncDocument::empty(), "initial").unwrap();
+        backup.add_remote("origin", remote.path().to_str().unwrap(), true).unwrap();
+        for _ in 0..2 {
+            let other_path = path.clone();
+            CHECKOUT_TEST_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let status = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "concurrent_open_tests::cross_process_reference_update_helper"])
+                        .env("WOWTYPE_TEST_LOCKED_REPOSITORY", other_path)
+                        .status().unwrap();
+                    assert!(status.success());
+                }));
+            });
+            backup.synchronize_with_policy("origin", true, wowtype_platform_policy::NetworkPolicy::Allowed).unwrap();
+            CHECKOUT_TEST_HOOK.with(|hook| assert!(hook.borrow().is_none()));
         }
     }
 
