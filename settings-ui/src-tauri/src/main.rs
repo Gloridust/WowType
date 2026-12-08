@@ -526,6 +526,17 @@ mod tests {
         let policy = wowtype_platform_policy::NetworkPolicy::Allowed;
         let dir = tempfile::tempdir().unwrap();
         env::set_var("WOWTYPE_DATA_DIR", dir.path());
+        let config = dir.path().join("wowtype.conf");
+        for (page, font, timeout, expected) in [
+            ("-1", "9", "-1", (3, 10, 0)),
+            ("12", "41", "60001", (9, 40, 60_000)),
+            ("invalid", "invalid", "invalid", (9, 17, 1500)),
+        ] {
+            fs::write(&config, format!("PageSize={page}\nCandidateFontSize={font}\nVoiceSilenceTimeout={timeout}\n")).unwrap();
+            let loaded = load_settings().unwrap();
+            assert_eq!((loaded.page_size, loaded.font_size, loaded.voice_silence_timeout), expected);
+        }
+        fs::remove_file(config).unwrap();
         let custom = dir.path().join("external").join("words.tsv");
         env::set_var("WOWTYPE_CUSTOM", &custom);
         assert_eq!(custom_words_path().unwrap(), custom);
@@ -602,15 +613,11 @@ fn load_settings() -> Result<CandidateSettings, String> {
             settings.layout.clone_from(value);
         }
     }
-    if let Some(value) = values.get("PageSize").and_then(|v| v.parse::<u8>().ok()) {
-        if (3..=9).contains(&value) {
-            settings.page_size = value;
-        }
+    if let Some(value) = values.get("PageSize").and_then(|v| v.parse::<i64>().ok()) {
+        settings.page_size = value.clamp(3, 9) as u8;
     }
-    if let Some(value) = values.get("CandidateFontSize").and_then(|v| v.parse::<u8>().ok()) {
-        if (10..=40).contains(&value) {
-            settings.font_size = value;
-        }
+    if let Some(value) = values.get("CandidateFontSize").and_then(|v| v.parse::<i64>().ok()) {
+        settings.font_size = value.clamp(10, 40) as u8;
     }
     if let Some(value) = values.get("ArrowKeys") {
         if matches!(value.as_str(), "Candidates" | "Caret") {
@@ -660,10 +667,8 @@ fn load_settings() -> Result<CandidateSettings, String> {
     if let Some(value) = values.get("TranslateModeKey") {
         settings.translate_mode_key.clone_from(value);
     }
-    if let Some(value) = values.get("VoiceSilenceTimeout").and_then(|value| value.parse::<u32>().ok()) {
-        if value <= 60_000 {
-            settings.voice_silence_timeout = value;
-        }
+    if let Some(value) = values.get("VoiceSilenceTimeout").and_then(|value| value.parse::<i64>().ok()) {
+        settings.voice_silence_timeout = value.clamp(0, 60_000) as u32;
     }
     for (key, target, allowed) in [
         ("InputScheme", &mut settings.input_scheme, &["Quanpin", "Shuangpin", "Wubi86"][..]),
