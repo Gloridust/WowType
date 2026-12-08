@@ -31,6 +31,7 @@ const SNAPSHOT_PATH: &str = "wowtype-sync.json";
 thread_local! {
     static RESTORE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static RESTORE_PREPARE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static SNAPSHOT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
 #[cfg(feature = "native-credentials")]
 const KEYRING_SERVICE: &str = "com.wowtype.git-sync";
@@ -1115,20 +1116,15 @@ impl BackupRepository {
         let bytes = serde_json::to_vec_pretty(&document)?;
         let snapshot_path = self.root.join(SNAPSHOT_PATH);
         let (head_target, local_head) = self.current_head()?;
-        let mut head_lock = if head_target == "HEAD" {
+        let _head_lock = if head_target == "HEAD" {
             None
         } else {
             Some(HeadLock::acquire(&self.repo)?)
         };
-        // Keep detached HEAD locked for the entire local publication. The
-        // transaction is committed only after the file and index are ready.
-        let mut detached_head_transaction = if head_target == "HEAD" {
-            let mut transaction = self.repo.transaction()?;
-            transaction.lock_ref("HEAD")?;
-            Some(transaction)
-        } else {
-            None
-        };
+        // Hold the active reference as well as symbolic HEAD until the file
+        // and index are ready, so another Git writer cannot advance the branch.
+        let mut transaction = self.repo.transaction()?;
+        transaction.lock_ref(&head_target)?;
         if !self.head_is(&head_target, local_head)? {
             return Err(SyncError::ConcurrentHeadChange);
         }
@@ -1137,6 +1133,12 @@ impl BackupRepository {
                 return Err(SyncError::ConcurrentRestoreChange);
             }
         }
+        #[cfg(test)]
+        SNAPSHOT_TEST_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         // Capture rollback state only after the active branch is protected and
         // verified, so the file and index snapshots belong to the same branch.
         let previous_file = SnapshotBackup::capture(&self.root, &snapshot_path)?;
@@ -1176,11 +1178,7 @@ impl BackupRepository {
                 return Err(error);
             }
         };
-        let publish_result = if let Some(transaction) = detached_head_transaction.take() {
-            self.advance_detached_head_if_unchanged(local_head, oid, transaction)
-        } else {
-            self.advance_head_if_unchanged(&head_target, local_head, oid, head_lock.as_mut())
-        };
+        let publish_result = self.advance_snapshot_head(&head_target, local_head, oid, transaction);
         if let Err(error) = publish_result {
             // If another Git process switched branches after detached HEAD's
             // transaction was released on failure, its checkout owns the work
@@ -1249,17 +1247,18 @@ impl BackupRepository {
         Ok(previous)
     }
 
-    fn advance_detached_head_if_unchanged(
+    fn advance_snapshot_head(
         &self,
+        target: &str,
         expected: Option<git2::Oid>,
         oid: git2::Oid,
         mut transaction: git2::Transaction<'_>,
     ) -> Result<()> {
-        if !self.head_is("HEAD", expected)? {
+        if !self.head_is(target, expected)? {
             return Err(SyncError::ConcurrentHeadChange);
         }
         let signature = signature()?;
-        transaction.set_target("HEAD", oid, Some(&signature), "Synchronize WowType backup")?;
+        transaction.set_target(target, oid, Some(&signature), "Synchronize WowType backup")?;
         Ok(transaction.commit()?)
     }
 
@@ -1887,6 +1886,38 @@ pub fn now_ms() -> Result<u64> {
 #[cfg(test)]
 mod concurrent_open_tests {
     use super::*;
+
+    #[test]
+    fn cross_process_reference_update_helper() {
+        let Some(path) = std::env::var_os("WOWTYPE_TEST_LOCKED_REPOSITORY") else {
+            return;
+        };
+        let repository = Repository::open(path).unwrap();
+        let head = repository.head().unwrap();
+        let target = head.name().unwrap();
+        let oid = head.target().unwrap();
+        assert!(repository.reference(target, oid, true, "concurrent update").is_err());
+    }
+
+    #[test]
+    fn snapshot_holds_branch_reference_during_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo");
+        let backup = BackupRepository::open(&path).unwrap();
+        backup.snapshot(SyncDocument::empty(), "initial").unwrap();
+        SNAPSHOT_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "concurrent_open_tests::cross_process_reference_update_helper"])
+                    .env("WOWTYPE_TEST_LOCKED_REPOSITORY", path)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }));
+        });
+        let result = backup.snapshot(SyncDocument::empty(), "protected snapshot").unwrap();
+        assert_eq!(backup.repo.head().unwrap().target(), Some(result));
+    }
 
     #[test]
     fn restore_rejects_head_changed_after_rollback_snapshot() {
