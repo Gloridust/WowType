@@ -99,6 +99,12 @@ public final class Engine {
         Int(wowtype_engine_load_custom_words(handle, path))
     }
 
+    /// 重新载入五笔码表；导入或恢复默认码表后热切换。
+    @discardableResult
+    public func reloadWubi(_ path: String) -> Int {
+        Int(wowtype_engine_load_wubi(handle, path))
+    }
+
     /// 简繁对照表载入过没有（繁体输出要用，第一次打开繁体时才读）。
     public private(set) var conversionLoaded = false
     /// 五笔码表载入过没有（选了五笔才读）。

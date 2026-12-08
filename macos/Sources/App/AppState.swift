@@ -34,6 +34,8 @@ final class AppState: NSObject {
     private var nnlmStamp: FileStamp?
     private var configStamp: FileStamp?
     private var customStamp: FileStamp?
+    private var wubiStamp: FileStamp?
+    private var wubiPathInUse: String?
     private var lastCheck: TimeInterval = 0
     /// 互译本地模型现在用的 llama-server（空的是没找到）
     private var llamaServerInUse = ""
@@ -301,6 +303,11 @@ final class AppState: NSObject {
     }
 
     func resource(_ name: String) -> String? {
+        if name == "wubi86.tsv" {
+            // 用户导入的码表存放在数据目录，优先于应用资源，升级时不会被覆盖。
+            let user = supportDir.appendingPathComponent(name).path
+            if FileManager.default.fileExists(atPath: user) { return user }
+        }
         let path = resourceDir.appendingPathComponent(name).path
         return FileManager.default.fileExists(atPath: path) ? path : nil
     }
@@ -442,6 +449,8 @@ final class AppState: NSObject {
         for problem in engine.apply(config, conversion: resource("s2t.tsv"), wubi: resource("wubi86.tsv")) {
             NSLog("WowType: %@", problem)
         }
+        wubiPathInUse = resource("wubi86.tsv")
+        wubiStamp = wubiPathInUse.flatMap(FileStamp.init)
         customStamp = FileStamp(customWordsPath)
         let custom = engine.loadCustomWords(customWordsPath)
         if custom < 0 {
@@ -588,6 +597,18 @@ final class AppState: NSObject {
                 for problem in engine.apply(config, conversion: resource("s2t.tsv"), wubi: resource("wubi86.tsv")) {
                     NSLog("WowType: %@", problem)
                 }
+            }
+        }
+        // 检查用户码表的路径和文件戳，导入或恢复后可在下次输入时热加载。
+        if let engine, config.wubi, let wubi = resource("wubi86.tsv"),
+           wubi != wubiPathInUse || FileStamp(wubi) != wubiStamp {
+            let count = engine.reloadWubi(wubi)
+            wubiPathInUse = wubi
+            wubiStamp = FileStamp(wubi)
+            if count > 0 {
+                NSLog("WowType: 五笔码表已重新载入 %@，%d 条", wubi, count)
+            } else {
+                NSLog("WowType: 五笔码表重新载入失败 %@", wubi)
             }
         }
         if let engine, FileStamp(customWordsPath) != customStamp {
