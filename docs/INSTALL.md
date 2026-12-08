@@ -310,6 +310,15 @@ Wayland 的客户端支持不同：KDE / KWin 的原生 Qt 通道通常应让 `Q
 需要自启动文件的 XDG 桌面可将 `/usr/share/applications/org.fcitx.Fcitx5.desktop` 复制到 `~/.config/autostart/`；
 KDE Wayland 使用其虚拟键盘设置，避免重复启动。
 
+KDE Plasma Wayland 上设了 `QT_IM_MODULE=fcitx`，自带 fcitx 插件的 Qt 应用会自己画候选框。flatpak 应用（比如微信）
+在沙箱里读不到 fcitx5 的设置和 WowType 主题，候选框会变成插件的默认样式，还可能有拖影。处理办法：
+
+- Fedora 上这个变量多半来自 `fcitx5-autostart`（`/etc/profile.d/fcitx5.sh`）。KWin 已经在启动 fcitx5 时不需要它：
+  `sudo dnf remove fcitx5-autostart`，然后注销重新登录。在 `~/.config/plasma-workspace/env/` 里 `unset` 不一定管用，
+  登录后用 `systemctl --user show-environment | grep IM_MODULE` 核对。
+- 只改一个 flatpak 应用：`flatpak override --user --unset-env=QT_IM_MODULE com.tencent.WeChat`，彻底退出应用再打开。
+  `flatpak override --user --reset com.tencent.WeChat` 会清掉这个应用的全部用户级覆盖，包括你自己加的其他项。
+
 添加输入法：
 
 ```bash

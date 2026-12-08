@@ -11,6 +11,8 @@ import InputMethodKit
 /// reliable 为 false 时像读不到光标前文字的应用（attributedSubstring 返回 nil）。
 final class FakeTextInput: NSObject, IMKTextInput {
     let reliable: Bool
+    /// 像微信（Qt）、IntelliJ（Java）：输入法吃了键，可既没上屏、也没有编辑区时，应用自己再处理一遍这个键（#314）
+    var handlesConsumedKeysWithoutMarkedText = false
     private(set) var text = ""
     /// 编辑区在 text 里的范围（UTF-16）；没有时 location 是 NSNotFound
     private(set) var marked = NSRange(location: NSNotFound, length: 0)

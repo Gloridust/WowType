@@ -125,7 +125,11 @@ extension Composer {
         guard let frame = wowtype_session_frame(session) else { return }
         let f = frame.pointee
         let query = String(cString: f.preedit)
-        client?.setMarkedText(query, cursor: query.utf16.count)
+        // 工具栏开着、编辑区又是空的：编辑区留一个打开它的 v（#314）。微信（Qt）、IntelliJ（Java）这类应用在输入法
+        // 吃了键以后看有没有编辑区、有没有上屏，两样都没有就把这个键再交给自己处理一遍，工具栏里按的数字、
+        // 方向键就打进了输入框（Sublime 这类 NSTextView 的不会）。表情面板（Ctrl+.）的搜索词照常显示
+        let shown = query.isEmpty && openPanel != .emoji(symbols: false) ? "v" : query
+        client?.setMarkedText(shown, cursor: shown.utf16.count)
         var texts: [String] = []
         for i in 0..<f.cand_count {
             if let text = wowtype_session_candidate(session, i) {
