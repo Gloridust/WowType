@@ -59,12 +59,13 @@ case "$name" in
   # FIXTURE_DIRECT_DOWN=1 时直连 GitHub 像被重置一样失败（curl 35），
   # FIXTURE_MIRROR_FOLLOWS=1 时代理自己跟着跳转，releases/latest 不跳到 tag 地址、直接返回发布页
   curl)
+    printf '%s\n' "$*" >> "$FIXTURE_STATE/curl-arguments"
     output= url= writeout=
     while (($#)); do
       case "$1" in
         -o) output=$2; shift 2 ;;
         -w) writeout=1; shift 2 ;;
-        --connect-timeout|--max-time) shift 2 ;;
+        --connect-timeout|--max-time|--speed-limit|--speed-time) shift 2 ;;
         *) url=$1; shift ;;
       esac
     done
@@ -1042,7 +1043,9 @@ asset wowtype-0.3.8-1-x86_64.pkg.tar.zst
 test_version=
 run > "$work/output" 2>&1 || fail 'Latest release resolution failed'
 grep -Fq 'https://github.com/Gloridust/WowType/releases/latest' "$work/fetches" || fail 'Wrong release repository'
-pass 'Latest release uses the upstream repository'
+grep -Fq -- '--connect-timeout 15 --max-time 60' "$work/curl-arguments" || fail 'latest release lookup has no bounded timeout'
+grep -Fq -- '--connect-timeout 15 --speed-limit 1 --speed-time 60' "$work/curl-arguments" || fail 'asset downloads have no stalled-transfer timeout'
+pass 'Latest release uses the upstream repository with bounded network waits'
 
 reset 'ID=arch'
 test_base=

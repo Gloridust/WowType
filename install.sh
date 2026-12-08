@@ -69,9 +69,9 @@ github_hint() { # <curl / wget 的退出码>
 
 download() { # <地址> <保存到>
   if command -v curl >/dev/null; then
-    curl -fL --retry 3 --progress-bar -o "$2" "$1"
+    curl -fL --retry 3 --connect-timeout 15 --speed-limit 1 --speed-time 60 --progress-bar -o "$2" "$1"
   else
-    wget -q --show-progress -O "$2" "$1"
+    wget -q --timeout=60 --show-progress -O "$2" "$1"
   fi
 }
 
@@ -126,9 +126,9 @@ fetch_release_sums() { # <标签> <保存到>；成功时在 stdout 返回实际
 latest_tag() {
   local page="https://github.com/$REPO/releases/latest" url="" tag="" code=0
   if command -v curl >/dev/null; then
-    url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$(mirrored "$page")") || code=$?
+    url=$(curl -fsSLI --connect-timeout 15 --max-time 60 -o /dev/null -w '%{url_effective}' "$(mirrored "$page")") || code=$?
   else
-    url=$(wget -q --max-redirect=5 -S --spider "$(mirrored "$page")" 2>&1 |
+    url=$(wget -q --timeout=60 --max-redirect=5 -S --spider "$(mirrored "$page")" 2>&1 |
           sed -n 's/^ *[Ll]ocation: *//p' | tail -1) || code=4
   fi
   url=${url%$'\r'}
@@ -136,8 +136,8 @@ latest_tag() {
     tag=${url##*/tag/}
   elif [[ -n "$MIRROR" ]]; then
     # 有的代理自己跟着跳转、直接返回发布页：从页面里的 /<仓库>/releases/tag/<版本> 链接取版本
-    local -a get=(wget -qO-)
-    command -v curl >/dev/null && get=(curl -fsSL)
+    local -a get=(wget -q --timeout=60 -O-)
+    command -v curl >/dev/null && get=(curl -fsSL --connect-timeout 15 --max-time 60)
     tag=$("${get[@]}" "$(mirrored "$page")" 2>/dev/null |
           grep -o "/${REPO//./\\.}/releases/tag/[a-zA-Z0-9._+~^-]*" | head -1) || true
     tag=${tag##*/tag/}
