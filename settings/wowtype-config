@@ -3995,43 +3995,46 @@ def lexicon_self_test():
             pass
         assert remove_lexicon_pack(folder) > 0 and not os.path.exists(folder)
 
-        # 从发布页下载：本机起一个假的 Release，按 SHA256SUMS 校验后装上
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        name = "wowtype-data-wanxiang-2026.11.12.0.tar.gz"
-        make_pack(pack, {**good, "VERSION": "2026.11.12.0"})
-        with open(pack, "rb") as f:
-            files = {name: f.read()}
-        files["SHA256SUMS"] = f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n".encode()
+        if network_allowed():
+            # 从发布页下载：本机起一个假的 Release，按 SHA256SUMS 校验后装上
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+            name = "wowtype-data-wanxiang-2026.11.12.0.tar.gz"
+            make_pack(pack, {**good, "VERSION": "2026.11.12.0"})
+            with open(pack, "rb") as f:
+                files = {name: f.read()}
+            files["SHA256SUMS"] = f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n".encode()
 
-        class Release(BaseHTTPRequestHandler):
-            def do_GET(self):
-                data = files.get(self.path.lstrip("/"))
-                self.send_response(200 if data is not None else 404)
-                self.send_header("Content-Length", str(len(data or b"")))
-                self.end_headers()
-                self.wfile.write(data or b"")
+            class Release(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    data = files.get(self.path.lstrip("/"))
+                    self.send_response(200 if data is not None else 404)
+                    self.send_header("Content-Length", str(len(data or b"")))
+                    self.end_headers()
+                    self.wfile.write(data or b"")
 
-            def log_message(self, *_args):
-                pass
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Release)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        base = f"http://127.0.0.1:{server.server_address[1]}"
-        release = {"tag": "v9.9.9", "assets": {n: f"{base}/{n}" for n in files}}
-        global UPDATE_DIR
-        saved_dir, UPDATE_DIR = UPDATE_DIR, os.path.join(tmp, "updates")
-        try:
-            asset_name, url, _version = find_lexicon_asset(release)
-            path = download_updates(release, [(asset_name, url)], lambda *_a: None)[0]
-            assert install_lexicon_pack(path, folder) == "2026.11.12.0"
-            files["SHA256SUMS"] = f"{'0' * 64}  {name}\n".encode()  # 校验和对不上：不装
+                def log_message(self, *_args):
+                    pass
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Release)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            release = {"tag": "v9.9.9", "assets": {n: f"{base}/{n}" for n in files}}
+            global UPDATE_DIR
+            saved_dir, UPDATE_DIR = UPDATE_DIR, os.path.join(tmp, "updates")
             try:
-                download_updates(release, [(asset_name, url)], lambda *_a: None)
-                raise AssertionError("校验和不对应该失败")
-            except RuntimeError:
-                pass
-        finally:
-            UPDATE_DIR = saved_dir
-            server.shutdown()
+                asset_name, url, _version = find_lexicon_asset(release)
+                path = download_updates(release, [(asset_name, url)], lambda *_a: None)[0]
+                assert install_lexicon_pack(path, folder) == "2026.11.12.0"
+                files["SHA256SUMS"] = f"{'0' * 64}  {name}\n".encode()  # 校验和对不上：不装
+                try:
+                    download_updates(release, [(asset_name, url)], lambda *_a: None)
+                    raise AssertionError("校验和不对应该失败")
+                except RuntimeError:
+                    pass
+            finally:
+                UPDATE_DIR = saved_dir
+                server.shutdown()
+        else:
+            print("强制离线：跳过词库联网自检")
     assert active_lexicon({"Lexicon": ""}) == ("rime-ice", "")
     assert active_lexicon({"Lexicon": "/nonexistent/lexicon.tsv"}) == ("rime-ice", "")
     print("lexicon self-test ok")
@@ -8936,14 +8939,20 @@ if __name__ == "__main__":
         assert font_with_size("Sans 10", 14) == "Sans 14"
         assert font_with_size("Noto Sans CJK SC Bold 12", 16) == "Noto Sans CJK SC Bold 16"
         assert font_with_size("", 13) == "Sans 13"
-        download_self_test()
+        if network_allowed():
+            download_self_test()
+        else:
+            print("强制离线：跳过下载联网自检")
         llama_self_test()
         translate_engine_self_test()
         config_write_self_test()
         restart_self_test()
         setup_self_test()
         lexicon_update_self_test()
-        voice_model_self_test()
+        if network_allowed():
+            voice_model_self_test()
+        else:
+            print("强制离线：跳过语音模型联网自检")
         sync_self_test()
         lexicon_self_test()
         stale_copy_self_test()
@@ -9032,49 +9041,52 @@ if __name__ == "__main__":
             assert os.stat(key_file).st_mode & 0o777 == 0o600
             write_translate_key("", key_file)
             assert not os.path.exists(key_file) and read_translate_key(key_file) == ""
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        if network_allowed():
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        class Mock(BaseHTTPRequestHandler):
-            def reply(self, code, payload):
-                data = json.dumps(payload).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+            class Mock(BaseHTTPRequestHandler):
+                def reply(self, code, payload):
+                    data = json.dumps(payload).encode()
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
 
-            def do_GET(self):
-                self.reply(200, {"data": [{"id": "b-model"}, {"id": "A-model"}]})
+                def do_GET(self):
+                    self.reply(200, {"data": [{"id": "b-model"}, {"id": "A-model"}]})
 
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                if self.headers.get("Authorization") != "Bearer sk-ok":
-                    self.reply(401, {"error": {"message": "bad key sk-wrong"}})
-                    return
-                text = body["messages"][-1]["content"]
-                self.reply(200, {"choices": [{"message": {"content": f"<think>x</think>T:{text}"}}]})
+                def do_POST(self):
+                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    if self.headers.get("Authorization") != "Bearer sk-ok":
+                        self.reply(401, {"error": {"message": "bad key sk-wrong"}})
+                        return
+                    text = body["messages"][-1]["content"]
+                    self.reply(200, {"choices": [{"message": {"content": f"<think>x</think>T:{text}"}}]})
 
-            def log_message(self, *_args):
-                pass
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        base = f"http://127.0.0.1:{server.server_address[1]}/v1"
-        assert fetch_models(base, "sk-ok") == ["A-model", "b-model"]
-        assert test_translate(base, "sk-ok", "m")[0] == "T:你好"
-        # 自己部署的 Index-Translate（看模型名）：只发一条 user 消息，用带约束的提示词
-        assert test_translate(base, "sk-ok", "Index-Translate-2B")[0] == \
-            "T:请将以下中文文本翻译成英语，并且严格遵循所有约束要求。"
-        try:
-            test_translate(base, "sk-wrong", "m")
-            raise AssertionError("应该报 401")
-        except TranslateError as e:
-            assert "401" in str(e) and "Key 不对" in str(e) and "sk-wrong" not in str(e), e
-        server.shutdown()
-        try:
-            test_translate(base, "sk-ok", "m")
-            raise AssertionError("服务关了应该连不上")
-        except TranslateError as e:
-            assert "连不上" in str(e) or "超时" in str(e), e
+                def log_message(self, *_args):
+                    pass
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{server.server_address[1]}/v1"
+            assert fetch_models(base, "sk-ok") == ["A-model", "b-model"]
+            assert test_translate(base, "sk-ok", "m")[0] == "T:你好"
+            # 自己部署的 Index-Translate（看模型名）：只发一条 user 消息，用带约束的提示词
+            assert test_translate(base, "sk-ok", "Index-Translate-2B")[0] == \
+                "T:请将以下中文文本翻译成英语，并且严格遵循所有约束要求。"
+            try:
+                test_translate(base, "sk-wrong", "m")
+                raise AssertionError("应该报 401")
+            except TranslateError as e:
+                assert "401" in str(e) and "Key 不对" in str(e) and "sk-wrong" not in str(e), e
+            server.shutdown()
+            try:
+                test_translate(base, "sk-ok", "m")
+                raise AssertionError("服务关了应该连不上")
+            except TranslateError as e:
+                assert "连不上" in str(e) or "超时" in str(e), e
+        else:
+            print("强制离线：跳过互译联网自检")
         print("self-test ok")
         sys.exit(0)
     sys.exit((SettingsApp() if gui_supported() else OldSystemApp()).run(sys.argv))
