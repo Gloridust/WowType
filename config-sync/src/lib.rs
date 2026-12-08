@@ -602,8 +602,18 @@ fn repository_directory_available(root: &Path) -> std::io::Result<bool> {
             };
             if name == ".git" && kind.is_dir() {
                 has_git = true;
+            } else if probe && kind.is_dir() {
+                match fs::read_dir(item.path()) {
+                    Ok(mut contents) => {
+                        if contents.next().is_some() {
+                            return Ok(false);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    _ => return Ok(false),
+                }
             } else if name == INITIALIZATION_MARKER && kind.is_dir()
-                || probe && (kind.is_file() || kind.is_dir() || kind.is_symlink())
+                || probe && (kind.is_file() || kind.is_symlink())
             {
             } else {
                 return Ok(false);
@@ -1809,6 +1819,20 @@ mod concurrent_open_tests {
             "preserve"
         );
         assert!(staging.join("_git2_0123456789abcdee").is_dir());
+    }
+
+    #[test]
+    fn nonempty_probe_directory_is_rejected_and_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let probe = root.join(".wowtype-init-0123456789abcdef/_git2_0123456789abcdef");
+        fs::create_dir_all(&probe).unwrap();
+        fs::write(probe.join("data"), "preserve").unwrap();
+        assert!(matches!(
+            BackupRepository::open(&root),
+            Err(SyncError::RepositoryNotDedicated)
+        ));
+        assert_eq!(fs::read_to_string(probe.join("data")).unwrap(), "preserve");
     }
 
     #[cfg(unix)]
