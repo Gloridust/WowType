@@ -1,5 +1,9 @@
 {
   "app.name": "WowType",
+  "field.toggleKey": "Additional mode-switch shortcut",
+  "help.toggleKey": "Switch between Chinese and English. The operating system or another input method may already use this shortcut.",
+  "field.translateModeKey": "Translation mode shortcut",
+  "help.translateModeKey": "Enter or leave translation mode. Enable translation first. Shift then switches only between Chinese and English.",
   "switch.autoPairPunct": "Automatically pair Chinese punctuation",
   "help.autoPairPunct": "Insert the matching closing mark for Chinese brackets and quotes.",
   "switch.dateTime": "Date and time",

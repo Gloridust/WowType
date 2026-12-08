@@ -9,6 +9,7 @@ type Settings = {
   pageKeysTab: boolean; selectKeys: string; pickChar: boolean; association: boolean;
   inputScheme: string; shuangpinScheme: string; shuangpinShowKeys: boolean; shuangpinAbbrev: boolean;
   wubiAutoCommit: boolean; wubiHint: boolean; shiftToggle: string; initialMode: string; windowMode: string;
+  toggleKey: string; translateModeKey: string;
   traditional: boolean; punctuationStyle: string; fuzzy: boolean; fuzzyPairs: Record<string, boolean>;
   typoCorrection: boolean; rareExtChars: boolean; inlineSpaceSeparator: boolean;
   autoSpace: boolean; autoSpaceLetters: boolean; autoSpaceDigits: boolean;
@@ -67,6 +68,7 @@ let selectSearchTimer = 0;
 const selectProperties: Record<string, keyof Settings> = {
   CandidateLayout: "layout", ArrowKeys: "arrowKeys", SelectKeys: "selectKeys", InputScheme: "inputScheme",
   ShuangpinScheme: "shuangpinScheme", ShiftToggle: "shiftToggle", InitialMode: "initialMode", WindowMode: "windowMode",
+  ToggleKey: "toggleKey", TranslateModeKey: "translateModeKey",
   PunctuationStyle: "punctuationStyle", EmojiKey: "emojiKey", VoiceKey: "voiceKey", VoiceSilenceTimeout: "voiceSilenceTimeout", TranslateTarget: "translateTarget",
 };
 const booleanProperties: Record<string, keyof Settings> = {
@@ -103,6 +105,8 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "WubiAutoCommit", label: "switch.wubiAutoCommit", help: "", page: "input" },
   { target: "WubiHint", label: "switch.wubiHint", help: "", page: "input" },
   { target: "ShiftToggle", label: "field.shiftToggle", help: "help.shiftToggle", page: "input" },
+  { target: "ToggleKey", label: "field.toggleKey", help: "help.toggleKey", page: "input" },
+  { target: "TranslateModeKey", label: "field.translateModeKey", help: "help.translateModeKey", page: "input" },
   { target: "InitialMode", label: "field.initialMode", help: "", page: "input" },
   { target: "WindowMode", label: "field.windowMode", help: "help.windowMode", page: "input" },
   { target: "Traditional", label: "switch.traditional", help: "", page: "input" },
@@ -536,6 +540,10 @@ function candidatesPage() {
 
 function inputPage() {
   const fuzzyKeys: Array<[string, string]> = [["FuzzyZh","z / zh"],["FuzzyCh","c / ch"],["FuzzySh","s / sh"],["FuzzyNL","n / l"],["FuzzyFH","f / h"],["FuzzyRL","r / l"],["FuzzyAn","an / ang"],["FuzzyEn","en / eng"],["FuzzyIn","in / ing"],["FuzzyIan","ian / iang"],["FuzzyUan","uan / uang"],["FuzzyUn","un / ong"],["FuzzyAnAi","an / ai"],["FuzzyHuangWang","huang / wang"],["FuzzyUnIong","un / iong"],["FuzzyEngOng","eng / ong"]];
+  const toggleKeys: Array<[string, string]> = [["", "option.noShortcut"], ["Control+Shift+space", "Ctrl + Shift + Space"]];
+  const translateKeys: Array<[string, string]> = [["", "option.noShortcut"], ["Control+Shift+Y", "Ctrl + Shift + Y"]];
+  if (!toggleKeys.some(([value]) => value === settings.toggleKey)) toggleKeys.push([settings.toggleKey, settings.toggleKey]);
+  if (!translateKeys.some(([value]) => value === settings.translateModeKey)) translateKeys.push([settings.translateModeKey, settings.translateModeKey]);
   return `<section class="card"><h2>${icon("keyboard")}<span>${t("group.scheme")}</span></h2>
     ${selectRow("InputScheme", "field.inputScheme", "help.inputScheme", [["Quanpin","option.quanpin"],["Shuangpin","option.shuangpin"],["Wubi86","option.wubi"]], settings.inputScheme)}
     ${settings.inputScheme === "Shuangpin" ? `${selectRow("ShuangpinScheme","field.shuangpinScheme","help.shuangpinScheme",[["Ziranma","option.ziranma"],["Xiaohe","option.xiaohe"],["Microsoft","option.microsoft"],["Sogou","option.sogou"],["ABC","option.abc"],["Ziguang","option.ziguang"],["PinyinJiajia","option.pinyinJiajia"]],settings.shuangpinScheme)}${switchRow("ShuangpinShowKeys","switch.shuangpinShowKeys",settings.shuangpinShowKeys)}${switchRow("ShuangpinAbbrev","switch.shuangpinAbbrev",settings.shuangpinAbbrev)}` : ""}
@@ -543,6 +551,8 @@ function inputPage() {
   </section>
   <section class="card"><h2>${icon("tune")}<span>${t("group.inputBehavior")}</span></h2>
     ${selectRow("ShiftToggle","field.shiftToggle","help.shiftToggle",[["Both","option.bothShifts"],["Left","option.leftShift"],["Right","option.rightShift"],["Off","option.off"]],settings.shiftToggle)}
+    ${selectRow("ToggleKey", "field.toggleKey", "help.toggleKey", toggleKeys, settings.toggleKey)}
+    ${selectRow("TranslateModeKey", "field.translateModeKey", "help.translateModeKey", translateKeys, settings.translateModeKey)}
     ${selectRow("InitialMode","field.initialMode","",[["Chinese","option.chinese"],["English","option.english"],["Last","option.lastUsed"]],settings.initialMode)}
     ${selectRow("WindowMode","field.windowMode","help.windowMode",[["Same","option.sameAsInput"],["Chinese","option.chinese"],["English","option.english"]],settings.windowMode)}
     ${switchRow("Traditional","switch.traditional",settings.traditional)}

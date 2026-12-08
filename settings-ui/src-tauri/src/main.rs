@@ -52,6 +52,8 @@ struct CandidateSettings {
     wubi_auto_commit: bool,
     wubi_hint: bool,
     shift_toggle: String,
+    toggle_key: String,
+    translate_mode_key: String,
     initial_mode: String,
     window_mode: String,
     traditional: bool,
@@ -109,6 +111,8 @@ impl Default for CandidateSettings {
             wubi_auto_commit: true,
             wubi_hint: true,
             shift_toggle: "Both".into(),
+            toggle_key: String::new(),
+            translate_mode_key: String::new(),
             initial_mode: "Chinese".into(),
             window_mode: "Same".into(),
             traditional: false,
@@ -553,6 +557,13 @@ mod tests {
         assert_eq!(defaults.translate_target, "en");
         assert!(defaults.toolbar && !defaults.clipboard_history);
         assert!(!defaults.auto_pair_punct && defaults.date_time && defaults.calculator);
+        assert!(defaults.toggle_key.is_empty() && defaults.translate_mode_key.is_empty());
+        save_setting_with_policy("ToggleKey".into(), "Control+Shift+space".into(), policy).unwrap();
+        save_setting_with_policy("TranslateModeKey".into(), "Control+Shift+Y".into(), policy).unwrap();
+        let loaded = load_settings().unwrap();
+        assert_eq!(loaded.toggle_key, "Control+Shift+space");
+        assert_eq!(loaded.translate_mode_key, "Control+Shift+Y");
+        assert!(save_setting_with_policy("ToggleKey".into(), "bad\nvalue".into(), policy).is_err());
         save_setting_with_policy("Toolbar".into(), "False".into(), policy).unwrap();
         save_setting_with_policy(
             "ClipboardHistory".into(), "True".into(),
@@ -642,6 +653,12 @@ fn load_settings() -> Result<CandidateSettings, String> {
     }
     if let Some(value) = values.get("VoiceKey") {
         settings.voice_key.clone_from(value);
+    }
+    if let Some(value) = values.get("ToggleKey") {
+        settings.toggle_key.clone_from(value);
+    }
+    if let Some(value) = values.get("TranslateModeKey") {
+        settings.translate_mode_key.clone_from(value);
     }
     if let Some(value) = values.get("VoiceSilenceTimeout").and_then(|value| value.parse::<u32>().ok()) {
         if value <= 60_000 {
@@ -746,12 +763,7 @@ fn save_setting_with_policy(
     allowed.insert("PunctuationStyle", BTreeSet::from(["Fullwidth", "Halfwidth"]));
     allowed.insert("TranslateTarget", BTreeSet::from(["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "vi", "th", "id", "ar"]));
     let mut update = BTreeMap::new();
-    if key == "EmojiKey" {
-        if value.len() > 64 || !value.chars().all(|c| c.is_ascii_alphanumeric() || "_+.-".contains(c)) {
-            return Err("Invalid shortcut value".into());
-        }
-        update.insert(key, value);
-    } else if key == "VoiceKey" {
+    if matches!(key.as_str(), "EmojiKey" | "VoiceKey" | "ToggleKey" | "TranslateModeKey") {
         if value.len() > 64 || !value.chars().all(|c| c.is_ascii_alphanumeric() || "_+.-".contains(c)) {
             return Err("Invalid shortcut value".into());
         }

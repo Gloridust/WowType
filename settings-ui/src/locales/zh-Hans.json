@@ -1,5 +1,9 @@
 {
   "app.name": "WowType",
+  "field.toggleKey": "另设一个切换键",
+  "help.toggleKey": "在中文和英文之间切换。系统或其他输入法可能已占用此快捷键。",
+  "field.translateModeKey": "互译快捷键",
+  "help.translateModeKey": "进出互译模式，需先开启互译。设置后单按 Shift 只在中英文之间切换。",
   "switch.autoPairPunct": "中文标点自动配对",
   "help.autoPairPunct": "输入中文括号或引号时自动补上右半边。",
   "switch.dateTime": "日期和时间",
