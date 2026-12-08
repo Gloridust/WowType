@@ -341,8 +341,10 @@ function syncSettingControl(key: string) {
 function renderStatus() {
   const node = root.querySelector<HTMLElement>("#save-status");
   if (!node) return;
-  const retryHadFocus = document.activeElement === node.querySelector(".status-retry");
-  const restoreRetryFocus = retryHadFocus || retryFocusTarget !== null;
+  const activeElement = document.activeElement;
+  const restoreRetryFocus = activeElement === node.querySelector(".status-retry")
+    || (retryFocusTarget !== null && activeElement === node);
+  if (!restoreRetryFocus) retryFocusTarget = null;
   node.replaceChildren();
   node.textContent = saveFailures.size ? t("status.saveFailed") : pending.size ? t("status.saving") : saveMessage;
   if (saveFailures.size) {
