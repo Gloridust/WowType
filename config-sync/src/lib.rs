@@ -2151,6 +2151,26 @@ mod concurrent_open_tests {
     }
 
     #[test]
+    fn symbolic_head_reflogs_follow_snapshot_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = BackupRepository::open(dir.path().join("repo")).unwrap();
+        backup.repo.config().unwrap().set_bool("core.logAllRefUpdates", true).unwrap();
+        let initial = backup.snapshot(SyncDocument::empty(), "initial").unwrap();
+        let next = backup.snapshot(SyncDocument::empty(), "next").unwrap();
+        for name in ["HEAD", "refs/heads/main"] {
+            let log = backup.repo.reflog(name).unwrap();
+            assert!(log.iter().any(|entry| entry.id_old() == initial && entry.id_new() == next), "{name}");
+        }
+        let restored = backup.restore(&initial.to_string(), SyncDocument::empty()).unwrap();
+        let previous = backup.repo.find_commit(restored).unwrap().parent_id(0).unwrap();
+        for name in ["HEAD", "refs/heads/main"] {
+            let log = backup.repo.reflog(name).unwrap();
+            assert!(log.iter().any(|entry| entry.id_old() == next && entry.id_new() == previous), "{name}");
+            assert!(log.iter().any(|entry| entry.id_old() == previous && entry.id_new() == restored), "{name}");
+        }
+    }
+
+    #[test]
     fn restore_checkpoint_detects_another_process_snapshot() {
         for during_prepare in [true, false] {
             let dir = tempfile::tempdir().unwrap();
