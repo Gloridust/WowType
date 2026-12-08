@@ -2152,21 +2152,24 @@ def restart_reminder():
 
 
 def system_keyboard_layout():
-    """fcitx5 键盘布局的名字（us、de-nodeadkeys……），从 localectl 读，读不到用 us。"""
-    layout = variant = ""
-    try:
-        out = subprocess.run(["localectl", "status"], capture_output=True, text=True, timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
-        out = ""
-    for line in out.splitlines():
-        key, _, value = line.strip().partition(":")
-        value = value.strip().split(",")[0].strip()
-        if key == "X11 Layout":
-            layout = value
-        elif key == "X11 Variant":
-            variant = value
-    layout = layout or "us"
-    return f"{layout}-{variant}" if variant else layout
+    """读取 fcitx5 键盘布局，系统未设置时尝试当前 X11 会话。"""
+    for command, layout_key, variant_key in (
+        (["localectl", "status"], "X11 Layout", "X11 Variant"),
+        (["setxkbmap", "-query"], "layout", "variant"),
+    ):
+        try:
+            out = subprocess.run(command, capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        values = {}
+        for line in out.splitlines():
+            key, _, value = line.strip().partition(":")
+            values[key] = value.strip().split(",")[0].strip()
+        layout = values.get(layout_key, "")
+        variant = values.get(variant_key, "")
+        if re.fullmatch(r"[A-Za-z0-9_-]+", layout):
+            return f"{layout}-{variant}" if re.fullmatch(r"[A-Za-z0-9_-]+", variant) else layout
+    return "us"
 
 
 def profile_add_wowtype(path=None):
@@ -4512,6 +4515,18 @@ def setup_self_test():
     """一键设置的分支判断，第一次配置时让出左 Shift（只动临时目录，不连 fcitx5）。"""
     global PROFILE_FILE, STATE_FILE, CONFIG_FILE, LOG_FILE
     import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    with patch.object(subprocess, "run", side_effect=[
+        SimpleNamespace(stdout="X11 Layout: (unset)\nX11 Variant: (unset)\n"),
+        SimpleNamespace(stdout="layout: de\nvariant: nodeadkeys\n"),
+    ]):
+        assert system_keyboard_layout() == "de-nodeadkeys"
+    with patch.object(subprocess, "run", side_effect=[
+        SimpleNamespace(stdout="X11 Layout: (unset)\n"), OSError("无图形会话"),
+    ]):
+        assert system_keyboard_layout() == "us"
     assert setup_action(True, None) == "add" and setup_action(True, "ibus") == "add"
     assert setup_action(False, None) == "restart"
     assert setup_action(None, "ibus") == "im-config" and setup_action(None, "default") == "im-config"
