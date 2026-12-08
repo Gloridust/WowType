@@ -334,6 +334,7 @@ def run(app):
                 check(calls == [(ns["BILIBILI_URL"], "", "Index-Translate-9B")], f"测试连接发的不对：{calls}")
             else:
                 check(not win.bili_test_button.is_sensitive(), "强制离线时测试连接仍可点击")
+                check("联网功能" in (win.bili_test_row.get_subtitle() or ""), "没有说明联网功能不可用的原因")
         finally:
             scope["test_translate"] = real
         # 换回自定义：框里的地址、模型照原样写回

@@ -58,7 +58,18 @@ class UpdateTests(unittest.TestCase):
         policy_check.cache_clear()
         with patch.object(os, "access", return_value=False), patch.object(subprocess, "run") as run:
             self.assertFalse(policy_check())
+            self.assertIn("网络策略不可用", updater["OFFLINE_NOTE"])
             run.assert_not_called()
+        policy_check.cache_clear()
+        with patch.object(os, "access", side_effect=lambda path, mode: path == sibling), \
+             patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=2)):
+            self.assertFalse(policy_check())
+            self.assertIn("网络策略不可用", updater["OFFLINE_NOTE"])
+        policy_check.cache_clear()
+        with patch.object(os, "access", side_effect=lambda path, mode: path == sibling), \
+             patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=1)):
+            self.assertFalse(policy_check())
+            self.assertIn("强制离线", updater["OFFLINE_NOTE"])
         policy_check.cache_clear()
 
     def test_offline_policy_blocks_update_before_web_access(self):
