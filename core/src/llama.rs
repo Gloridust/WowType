@@ -934,18 +934,17 @@ mod tests {
 
     #[test]
     fn missing_model_or_server() {
-        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
-            eprintln!("强制离线，跳过需要允许联网策略的验证");
-            return;
-        }
-        let (_dir, mut config) = setup(0);
+        let (dir, mut config) = setup(0);
         let server = LocalServer::new();
         let mut missing = config.clone();
-        missing.model = PathBuf::from("/nonexistent/model.gguf");
-        assert!(server.acquire(&missing).err().unwrap().contains("还没下载"));
-        config.server = "/nonexistent/llama-server".to_string();
+        missing.model = dir.path().join("missing-model.gguf");
+        let missing_server = dir.path().join("missing-server");
+        assert!(!missing.model.exists() && !missing_server.exists());
+        assert!(server.acquire_with_policy(&missing, wowtype_platform_policy::NetworkPolicy::Allowed)
+            .err().unwrap().contains("还没下载"));
+        config.server = missing_server.to_string_lossy().into_owned();
         assert!(server
-            .acquire(&config)
+            .acquire_with_policy(&config, wowtype_platform_policy::NetworkPolicy::Allowed)
             .err()
             .unwrap()
             .contains("没找到 llama-server"));

@@ -12,6 +12,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -39,7 +40,7 @@ nodes = [node for node in tree.body if
              isinstance(target, ast.Name) and target.id in constants for target in node.targets)]
 window = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SettingsWindow")
 nodes.append(next(node for node in window.body if isinstance(node, ast.FunctionDef) and node.name == "run_installer"))
-updater = dict(hashlib=hashlib, json=json, os=os, re=re, shlex=shlex, subprocess=subprocess, urllib=urllib,
+updater = dict(hashlib=hashlib, json=json, os=os, re=re, shlex=shlex, subprocess=subprocess, time=time, urllib=urllib,
                lru_cache=lru_cache, __file__=str(SCRIPT))
 exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SCRIPT), "exec"), updater)
 policy_check = updater["network_allowed"]
@@ -48,6 +49,8 @@ updater["network_allowed"] = lambda: True
 
 class UpdateTests(unittest.TestCase):
     def test_policy_query_uses_installed_sibling_and_fails_closed(self):
+        self.addCleanup(updater.__setitem__, "OFFLINE_NOTE", updater["OFFLINE_NOTE"])
+        self.addCleanup(policy_check.cache_clear)
         policy_check.cache_clear()
         sibling = os.path.join(os.path.dirname(os.path.realpath(SCRIPT)), "wowtype-sync")
         with patch.object(os, "access", side_effect=lambda path, mode: path == sibling), \
@@ -72,8 +75,21 @@ class UpdateTests(unittest.TestCase):
             self.assertIn("强制离线", updater["OFFLINE_NOTE"])
         policy_check.cache_clear()
 
+    def test_policy_query_shares_timeout_across_candidates(self):
+        self.addCleanup(updater.__setitem__, "OFFLINE_NOTE", updater["OFFLINE_NOTE"])
+        self.addCleanup(policy_check.cache_clear)
+        policy_check.cache_clear()
+        with patch.object(os, "access", return_value=True), \
+             patch.object(time, "monotonic", side_effect=[10.0, 10.0, 12.0]), \
+             patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("policy", 2)) as run:
+            self.assertFalse(policy_check())
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.kwargs["timeout"], 2.0)
+            self.assertIn("网络策略不可用", updater["OFFLINE_NOTE"])
+
     def test_offline_policy_blocks_update_before_web_access(self):
-        with patch.dict(updater, network_allowed=lambda: False), patch.object(urllib.request, "urlopen") as opener:
+        with patch.dict(updater, network_allowed=lambda: False, OFFLINE_NOTE="当前系统强制离线，联网功能不可用"), \
+             patch.object(urllib.request, "urlopen") as opener:
             with self.assertRaisesRegex(PermissionError, "强制离线"):
                 updater["fetch_latest"](False)
             opener.assert_not_called()

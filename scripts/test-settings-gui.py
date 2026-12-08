@@ -109,15 +109,40 @@ def check(condition, message):
 
 
 ran = []
+startup_deadline = time.monotonic() + 20
+slow_policy = os.environ.get("WOWTYPE_TEST_SLOW_POLICY") == "1"
+loading_observed = []
+if slow_policy:
+    # 模拟策略工具慢响应，验证等待时 GTK 主循环仍可处理事件。
+    app_globals = ns["SettingsApp"].do_activate.__globals__
+    original_policy = app_globals["network_allowed"]
+    delayed = []
+    def slow_network_policy():
+        if not delayed:
+            delayed.append(True)
+            time.sleep(1.5)
+        return original_policy()
+    app_globals["network_allowed"] = slow_network_policy
+
+
+def observe_loading(app):
+    if app.policy_window is not None and app.policy_window.get_visible():
+        loading_observed.append(True)
+        return GLib.SOURCE_REMOVE
+    return time.monotonic() < startup_deadline
 
 
 def run(app):
-    ran.append(True)
     win = app.props.active_window
-    if win is None:
+    if win is None or win is app.policy_window:
+        if time.monotonic() < startup_deadline:
+            return GLib.SOURCE_CONTINUE
         errors.append("设置窗口没打开")
         app.quit()
         return GLib.SOURCE_REMOVE
+    ran.append(True)
+    if slow_policy and not loading_observed:
+        errors.append("等待联网策略时 GTK 主循环未响应")
     for page in ("general", "input", "emoji", "voice", "translate", "words", "stats", "update"):
         step(f"打开「{page}」页", lambda p=page: win.show_page(p))
 
@@ -682,7 +707,9 @@ def run(app):
 
 
 app = ns["SettingsApp"]()
-app.connect("activate", lambda a: GLib.timeout_add(800, run, a))
+if slow_policy:
+    app.connect("activate", lambda a: GLib.timeout_add(200, observe_loading, a))
+app.connect("activate", lambda a: GLib.timeout_add(200, run, a))
 app.run(["wowtype-config"])
 if not ran:
     errors.append("设置窗口没打开就退出了")

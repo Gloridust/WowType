@@ -33,13 +33,17 @@ def network_allowed():
     """由随安装包安装的 Rust 工具判断，忽略配对工具的环境变量覆盖。"""
     global OFFLINE_NOTE
     directory = os.path.dirname(os.path.realpath(__file__))
+    deadline = time.monotonic() + 2
     for tool in (os.path.join(directory, "wowtype-sync"),
                  os.path.join(directory, "..", "target", "release", "wowtype-sync")):
         if os.access(tool, os.X_OK):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
                 result = subprocess.run([tool, "network-policy"], stdin=subprocess.DEVNULL,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                        timeout=2).returncode
+                                        timeout=remaining).returncode
                 if result in (0, 1):
                     OFFLINE_NOTE = "当前系统强制离线，联网功能不可用"
                     return result == 0
@@ -8818,6 +8822,7 @@ class SettingsApp(Adw.Application):
         super().__init__(application_id=APP_ID,
                          flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.page = None
+        self.policy_window = None
         self.add_main_option("page", 0, GLib.OptionFlags.NONE, GLib.OptionArg.STRING,
                              "打开时显示的页面：general、input、emoji、voice、translate、words、stats、update", "页面")
 
@@ -8889,12 +8894,30 @@ class SettingsApp(Adw.Application):
 
     def do_activate(self):
         Gtk.Window.set_default_icon_name("wowtype")
-        window = self.props.active_window
+        window = self.policy_window if self.policy_window in self.get_windows() else self.props.active_window
         if not window:
-            window = SettingsWindow(self, self.page)
-        elif self.page:
+            window = Adw.ApplicationWindow(application=self, title="WowType 设置",
+                                           default_width=520, default_height=300)
+            window.set_content(Adw.StatusPage(title="正在检查联网策略"))
+            self.policy_window = window
+            def check_policy():
+                network_allowed()
+                GLib.idle_add(self.finish_policy_check, window)
+            threading.Thread(target=check_policy, daemon=True).start()
+        elif window is not self.policy_window and self.page:
             window.show_page(self.page)
         window.present()
+
+    def finish_policy_check(self, loading):
+        if loading not in self.get_windows():
+            if self.policy_window is loading:
+                self.policy_window = None
+            return GLib.SOURCE_REMOVE
+        window = SettingsWindow(self, self.page)
+        self.policy_window = None
+        window.present()
+        loading.close()
+        return GLib.SOURCE_REMOVE
 
 
 if __name__ == "__main__":
