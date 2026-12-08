@@ -2172,6 +2172,56 @@ def system_keyboard_layout():
     return "us"
 
 
+def legacy_invalid_layout(layout):
+    """旧版把 localectl 的 (unset) 当成布局写入 fcitx5。"""
+    return "(unset)" in layout and re.fullmatch(r"[A-Za-z0-9_()\-]+", layout) is not None
+
+
+def parse_fcitx_profile(text):
+    sections, current = {}, None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1]
+            sections.setdefault(current, {})
+        elif current and "=" in line and not line.startswith("#"):
+            key, _, value = line.partition("=")
+            sections[current][key.strip()] = value.strip()
+    return sections
+
+
+def missing_profile_inputs(group, layout, items):
+    """D-Bus 过滤了不可用的输入法；写回前检查磁盘里是否还有其他条目。"""
+    try:
+        with open(PROFILE_FILE, encoding="utf-8") as f:
+            sections = parse_fcitx_profile(f.read())
+    except (OSError, UnicodeError):
+        return None
+    groups = [name for name, keys in sections.items()
+              if re.fullmatch(r"Groups/\d+", name) and keys.get("Name") == group]
+    if len(groups) != 1 or sections[groups[0]].get("Default Layout") != layout:
+        return None
+    names = {name for name, _ in items}
+    return [keys["Name"] for section, keys in sections.items()
+            if re.fullmatch(rf"{re.escape(groups[0])}/Items/\d+", section)
+            and keys.get("Name") and keys["Name"] != f"keyboard-{layout}"
+            and keys["Name"] not in names]
+
+
+def backup_fcitx_profile(path, text):
+    """保留每一次改动前的配置，不覆盖已有备份。"""
+    backup = path + ".bak-wowtype"
+    suffix = 0
+    while True:
+        try:
+            with open(backup, "x", encoding="utf-8") as f:
+                f.write(text)
+            return backup
+        except FileExistsError:
+            suffix += 1
+            backup = path + f".bak-wowtype.{suffix}"
+
+
 def profile_add_wowtype(path=None):
     """fcitx5 没在跑时直接改它的配置文件 profile（默认 PROFILE_FILE），把 WowType 加进第一个分组。
 
@@ -2191,15 +2241,7 @@ def profile_add_wowtype(path=None):
                     "[Groups/0/Items/1]\nName=wowtype\nLayout=\n\n"
                     "[GroupOrder]\n0=Default\n")
         return f"新建了 fcitx5 输入法列表：键盘 {layout} + WowType"
-    sections, current = {}, None
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith("[") and line.endswith("]"):
-            current = line[1:-1]
-            sections.setdefault(current, {})
-        elif current and "=" in line and not line.startswith("#"):
-            key, _, value = line.partition("=")
-            sections[current][key.strip()] = value.strip()
+    sections = parse_fcitx_profile(text)
     first = sections.get("GroupOrder", {}).get("0")
     index = next((name.split("/")[1] for name, keys in sections.items()
                   if re.fullmatch(r"Groups/\d+", name) and keys.get("Name") == first), None)
@@ -2207,15 +2249,42 @@ def profile_add_wowtype(path=None):
         raise RuntimeError(f"看不懂 {path}，请在 fcitx5 配置里手动添加 WowType")
     items = [(int(name.rsplit("/", 1)[1]), keys.get("Name")) for name, keys in sections.items()
              if re.fullmatch(rf"Groups/{index}/Items/\d+", name)]
-    if any(name == "wowtype" for _, name in items):
+    old_layout = sections[f"Groups/{index}"].get("Default Layout", "")
+    invalid_items = [number for number, name in items if name == f"keyboard-{old_layout}"]
+    repaired = False
+    original = text
+    if legacy_invalid_layout(old_layout) and len(invalid_items) == 1:
+        # 只修复旧版生成的配对布局，保留所有其他分组、输入法和注释。
+        lines = text.splitlines(keepends=True)
+        section = None
+        layout_lines, keyboard_lines = [], []
+        for position, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                section = stripped[1:-1]
+            elif section == f"Groups/{index}" and stripped == f"Default Layout={old_layout}":
+                layout_lines.append(position)
+            elif section == f"Groups/{index}/Items/{invalid_items[0]}" and stripped == f"Name=keyboard-{old_layout}":
+                keyboard_lines.append(position)
+        if len(layout_lines) == len(keyboard_lines) == 1:
+            layout = system_keyboard_layout()
+            for position in layout_lines + keyboard_lines:
+                lines[position] = lines[position].replace(old_layout, layout, 1)
+            text = "".join(lines)
+            repaired = True
+    already_added = any(name == "wowtype" for _, name in items)
+    if already_added and not repaired:
         return f"WowType 已经在输入法列表「{first}」里"
-    item_numbers = {number for number, _ in items}
-    next_item = next(number for number in range(len(items) + 1) if number not in item_numbers)
-    with open(path + ".bak-wowtype", "w", encoding="utf-8") as f:
-        f.write(text)
+    if not already_added:
+        item_numbers = {number for number, _ in items}
+        next_item = next(number for number in range(len(items) + 1) if number not in item_numbers)
+        text = text.rstrip("\n") + f"\n\n[Groups/{index}/Items/{next_item}]\nName=wowtype\nLayout=\n"
+    backup = backup_fcitx_profile(path, original)
     with open(path, "w", encoding="utf-8") as f:
-        f.write(text.rstrip("\n") + f"\n\n[Groups/{index}/Items/{next_item}]\nName=wowtype\nLayout=\n")
-    return f"已把 WowType 加进输入法列表「{first}」（原来的存成 profile.bak-wowtype）"
+        f.write(text)
+    if repaired and already_added:
+        return f"已修复输入法列表「{first}」的键盘布局（原来的存成 {os.path.basename(backup)}）"
+    return f"已把 WowType 加进输入法列表「{first}」（原来的存成 {os.path.basename(backup)}）"
 
 
 def add_to_group_cli(restart, say=print):
@@ -2248,18 +2317,46 @@ def add_to_group_cli(restart, say=print):
             say("重启 fcitx5 以后还是找不到 WowType，请注销重新登录后在 fcitx5 配置里添加")
             return 1
         say("已重启 fcitx5")
-    group = fcitx_call_sync("CurrentInputMethodGroup", None, "(s)").unpack()[0]
+    current = fcitx_call_sync("CurrentInputMethodGroup", None, "(s)")
+    if current is None:
+        say("读取当前输入法列表失败，请在 fcitx5 配置里手动添加 WowType")
+        return 1
+    group = current.unpack()[0]
     info = fcitx_call_sync("InputMethodGroupInfo", GLib.Variant("(s)", (group,)), "(sa(ss))")
+    if info is None:
+        say("读取当前输入法列表失败，请在 fcitx5 配置里手动添加 WowType")
+        return 1
     layout, items = info.unpack()
-    if any(name == "wowtype" for name, _ in items):
+    items = list(items)
+    repaired = legacy_invalid_layout(layout)
+    if repaired:
+        missing = missing_profile_inputs(group, layout, items)
+        if missing is None or missing:
+            try:
+                with open(PROFILE_FILE, encoding="utf-8") as f:
+                    backup = backup_fcitx_profile(PROFILE_FILE, f.read())
+            except (OSError, UnicodeError):
+                say("键盘布局无效，无法安全读取输入法列表；请在 fcitx5 配置中手动修复")
+            else:
+                say(f"键盘布局无效，无法安全保留输入法列表；已备份为 {backup}，请手动修复")
+            return 1
+        layout = system_keyboard_layout()
+        if not any(name.startswith("keyboard-") for name, _ in items):
+            items.insert(0, (f"keyboard-{layout}", ""))
+    already_added = any(name == "wowtype" for name, _ in items)
+    if already_added and not repaired:
         say(f"WowType 已经在输入法列表「{group}」里")
         return 0
-    items = list(items) + [("wowtype", "")]
+    if not already_added:
+        items.append(("wowtype", ""))
     if fcitx_call_sync("SetInputMethodGroupInfo",
                        GLib.Variant("(ssa(ss))", (group, layout, items))) is None:
         say("添加失败，请在 fcitx5 配置里手动添加 WowType")
         return 1
-    say(f"已把 WowType 加进输入法列表「{group}」")
+    if repaired:
+        say(f"已修复输入法列表「{group}」的键盘布局")
+    if not already_added:
+        say(f"已把 WowType 加进输入法列表「{group}」")
     if first:
         free_left_shift_first_time(True, say)
     return 0
@@ -4529,6 +4626,24 @@ def setup_self_test():
         SimpleNamespace(stdout="X11 Layout: (unset)\n"), OSError("无图形会话"),
     ]):
         assert system_keyboard_layout() == "us"
+    assert legacy_invalid_layout("(unset)-(unset)") and legacy_invalid_layout("us-(unset)")
+    assert not legacy_invalid_layout("de-nodeadkeys")
+    calls = []
+    def fake_fcitx_call(method, params=None, reply=None):
+        calls.append((method, params.unpack() if params is not None else None))
+        if method == "CurrentInputMethodGroup":
+            return GLib.Variant("(s)", ("Default",))
+        if method == "InputMethodGroupInfo":
+            return GLib.Variant("(sa(ss))", ("(unset)-(unset)", [("wowtype", "")]))
+        return GLib.Variant("()", ())
+    with patch.dict(globals(), {"fcitx_first_time": lambda: False, "fcitx_knows_wowtype": lambda: True,
+                                "system_keyboard_layout": lambda: "us", "fcitx_call_sync": fake_fcitx_call,
+                                "missing_profile_inputs": lambda *_args: []}):
+        assert add_to_group_cli(False, lambda _message: None) == 0
+    assert calls[-1] == ("SetInputMethodGroupInfo", ("Default", "us", [("keyboard-us", ""), ("wowtype", "")]))
+    with patch.dict(globals(), {"fcitx_first_time": lambda: False, "fcitx_knows_wowtype": lambda: True,
+                                "fcitx_call_sync": lambda *_args: None}):
+        assert add_to_group_cli(False, lambda _message: None) == 1
     assert setup_action(True, None) == "add" and setup_action(True, "ibus") == "add"
     assert setup_action(False, None) == "restart"
     assert setup_action(None, "ibus") == "im-config" and setup_action(None, "default") == "im-config"
@@ -8951,6 +9066,7 @@ if __name__ == "__main__":
             "- 新功能\n\n升级后重启。"
         assert release_highlights("## What's Changed\n* x") == "## What's Changed\n* x"
         import tempfile
+        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmp:
             profile = os.path.join(tmp, "profile")
             assert "新建" in profile_add_wowtype(profile)
@@ -8972,6 +9088,26 @@ if __name__ == "__main__":
                 updated = f.read()
             assert "[Groups/0/Items/2]\nName=rime" in updated
             assert updated.endswith("[Groups/0/Items/1]\nName=wowtype\nLayout=\n")
+            invalid = ("[Groups/0]\nName=Default\nDefault Layout=(unset)-(unset)\nDefaultIM=wowtype\n\n"
+                       "[Groups/0/Items/0]\nName=keyboard-(unset)-(unset)\nLayout=\n\n"
+                       "[Groups/0/Items/1]\nName=wowtype\nLayout=\n\n[GroupOrder]\n0=Default\n")
+            with open(profile, "w", encoding="utf-8") as f:
+                f.write(invalid)
+            with patch(f"{__name__}.system_keyboard_layout", return_value="de-nodeadkeys"):
+                result = profile_add_wowtype(profile)
+            assert "已修复" in result
+            with open(profile, encoding="utf-8") as f:
+                updated = f.read()
+            assert "Default Layout=de-nodeadkeys" in updated
+            assert "Name=keyboard-de-nodeadkeys" in updated
+            assert updated.count("Name=wowtype") == 1
+            with open(profile + ".bak-wowtype.2", encoding="utf-8") as f:
+                assert f.read() == invalid
+            with open(profile, "w", encoding="utf-8") as f:
+                f.write(invalid.replace("[GroupOrder]", "[Groups/0/Items/2]\nName=other-im\nLayout=\n\n[GroupOrder]"))
+            with patch(f"{__name__}.PROFILE_FILE", profile):
+                assert missing_profile_inputs("Default", "(unset)-(unset)", [("wowtype", "")]) == ["other-im"]
+                assert missing_profile_inputs("Default", "us", [("wowtype", "")]) is None
         # 互译：Key 文件、地址、调用 OpenAI 格式接口（本机起一个假服务）
         assert chat_endpoint("https://x/v1/") == "https://x/v1/chat/completions"
         assert chat_endpoint("https://x/v1/chat/completions") == "https://x/v1/chat/completions"
