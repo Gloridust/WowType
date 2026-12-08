@@ -321,7 +321,7 @@ fn clear_stats() -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct CustomWord {
     code: String,
     word: String,
@@ -430,11 +430,50 @@ fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
     Ok(output)
 }
 
+fn preserve_custom_word_lines(existing: Option<&str>, words: &[CustomWord], validated: &str) -> String {
+    let Some(existing) = existing else { return validated.to_owned(); };
+    let mut remaining = BTreeMap::<CustomWord, usize>::new();
+    for word in words {
+        *remaining.entry(word.clone()).or_default() += 1;
+    }
+    let mut output = String::new();
+    for line in existing.lines() {
+        if let Some(word) = parse_custom_words(line).into_iter().next() {
+            if let Some(count) = remaining.get_mut(&word) {
+                if *count > 0 {
+                    output.push_str(line);
+                    output.push('\n');
+                    *count -= 1;
+                }
+            }
+        } else {
+            output.push_str(line);
+            output.push('\n');
+        }
+    }
+    for (word, line) in words.iter().zip(validated.lines().skip(1)) {
+        if let Some(count) = remaining.get_mut(word) {
+            if *count > 0 {
+                output.push_str(line);
+                output.push('\n');
+                *count -= 1;
+            }
+        }
+    }
+    output
+}
+
 #[tauri::command]
 fn save_custom_words(words: Vec<CustomWord>) -> Result<(), String> {
     let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
-    let output = validate_custom_words(&words)?;
+    let validated = validate_custom_words(&words)?;
     let path = custom_words_path()?;
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    let output = preserve_custom_word_lines(existing.as_deref(), &words, &validated);
     let parent = path.parent().ok_or("Custom word path has no parent")?;
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
@@ -494,6 +533,17 @@ mod tests {
         assert!(!valid_stats_date("2024-04-31"));
         assert!(!valid_stats_date("2024-13-01"));
         assert!(!valid_stats_date("2024-2-01"));
+    }
+
+    #[test]
+    fn custom_word_save_preserves_untouched_lines() {
+        let raw = "# personal comment\n  NI hao \t你好\t40\tnote\t\ninvalid line\n\nhello\t世界\t2\n";
+        let mut words = parse_custom_words(raw);
+        words.pop();
+        let validated = validate_custom_words(&words).unwrap();
+        assert_eq!(preserve_custom_word_lines(Some(raw), &words, &validated),
+            "# personal comment\n  NI hao \t你好\t40\tnote\t\ninvalid line\n\n");
+        assert_eq!(preserve_custom_word_lines(None, &words, &validated), validated);
     }
 
     #[test]
