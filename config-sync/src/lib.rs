@@ -32,6 +32,7 @@ thread_local! {
     static RESTORE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static RESTORE_PREPARE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static SNAPSHOT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static ROLLBACK_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
 #[cfg(feature = "native-credentials")]
 const KEYRING_SERVICE: &str = "com.wowtype.git-sync";
@@ -1178,11 +1179,32 @@ impl BackupRepository {
                 return Err(error);
             }
         };
+        #[cfg(test)]
+        let force_failure = ROLLBACK_TEST_HOOK.with(|hook| hook.borrow().is_some());
+        #[cfg(test)]
+        let publish_result = if force_failure {
+            drop(transaction);
+            Err(git2::Error::from_str("injected publication failure").into())
+        } else {
+            self.advance_snapshot_head(&head_target, local_head, oid, transaction)
+        };
+        #[cfg(not(test))]
         let publish_result = self.advance_snapshot_head(&head_target, local_head, oid, transaction);
         if let Err(error) = publish_result {
-            // If another Git process switched branches after detached HEAD's
-            // transaction was released on failure, its checkout owns the work
-            // tree now. Never restore the old branch's file/index over it.
+            // Publication releases the reference lock even on failure. Hold it
+            // again while checking and restoring the associated worktree state.
+            let mut rollback_transaction = self.repo.transaction()?;
+            rollback_transaction.lock_ref(&head_target).map_err(|lock_error| {
+                SyncError::SnapshotRollback(format!(
+                    "publication error: {error}; rollback reference lock error: {lock_error}"
+                ))
+            })?;
+            #[cfg(test)]
+            ROLLBACK_TEST_HOOK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
             if !self.head_is(&head_target, local_head)? {
                 return Err(error);
             }
@@ -1917,6 +1939,34 @@ mod concurrent_open_tests {
         });
         let result = backup.snapshot(SyncDocument::empty(), "protected snapshot").unwrap();
         assert_eq!(backup.repo.head().unwrap().target(), Some(result));
+    }
+
+    #[test]
+    fn failed_publication_holds_branch_reference_during_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo");
+        let backup = BackupRepository::open(&path).unwrap();
+        let head = backup.snapshot(SyncDocument::empty(), "initial").unwrap();
+        let snapshot_path = path.join(SNAPSHOT_PATH);
+        let previous = b"unsaved working snapshot";
+        fs::write(&snapshot_path, previous).unwrap();
+        ROLLBACK_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "concurrent_open_tests::cross_process_reference_update_helper"])
+                    .env("WOWTYPE_TEST_LOCKED_REPOSITORY", path)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }));
+        });
+        assert!(backup.snapshot(SyncDocument::empty(), "failed").is_err());
+        assert_eq!(backup.repo.head().unwrap().target(), Some(head));
+        assert_eq!(fs::read(snapshot_path).unwrap(), previous);
+        let index = backup.repo.index().unwrap();
+        let entry = index.get_path(Path::new(SNAPSHOT_PATH), 0).unwrap();
+        let tree = backup.repo.find_commit(head).unwrap().tree().unwrap();
+        assert_eq!(entry.id, tree.get_path(Path::new(SNAPSHOT_PATH)).unwrap().id());
     }
 
     #[test]
