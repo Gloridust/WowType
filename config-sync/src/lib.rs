@@ -836,7 +836,9 @@ impl SnapshotBackup {
             Ok(metadata) if metadata.file_type().is_file() => {
                 let backup = tempfile::NamedTempFile::new_in(root)?.into_temp_path();
                 fs::remove_file(&backup)?;
-                fs::hard_link(path, &backup)?;
+                if fs::hard_link(path, &backup).is_err() {
+                    fs::copy(path, &backup)?;
+                }
                 Ok(Self(Some(backup)))
             }
             Ok(_) => Err(SyncError::SnapshotPathNotRegular),
@@ -849,9 +851,22 @@ impl SnapshotBackup {
         match self.0 {
             Some(backup) => {
                 if let Err(error) = backup.persist(path) {
-                    return Err(SnapshotBackup(Some(error.path)).preserve_error(&format!(
-                        "working file restore error: {}", error.error
-                    )));
+                    let backup = error.path;
+                    let restore_result = (|| -> Result<()> {
+                        let parent = path.parent().ok_or_else(|| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidInput, "snapshot has no parent directory")
+                        })?;
+                        let staged = tempfile::NamedTempFile::new_in(parent)?;
+                        fs::copy(&backup, staged.path())?;
+                        staged.as_file().sync_all()?;
+                        staged.persist(path).map_err(|error| error.error)?;
+                        Ok(())
+                    })();
+                    if let Err(restore_error) = restore_result {
+                        return Err(SnapshotBackup(Some(backup)).preserve_error(&format!(
+                            "working file restore error: {}; fallback restore error: {restore_error}", error.error
+                        )));
+                    }
                 }
             }
             None => match fs::remove_file(path) {
@@ -1139,6 +1154,11 @@ impl BackupRepository {
         let bytes = serde_json::to_vec_pretty(&document)?;
         let snapshot_path = self.root.join(SNAPSHOT_PATH);
         let (head_target, local_head) = self.current_head()?;
+        if let Some((expected_target, expected_oid)) = expected_head {
+            if head_target != expected_target || local_head != expected_oid {
+                return Err(SyncError::ConcurrentRestoreChange);
+            }
+        }
         let oid = self.snapshot_with_parent(document, message, local_head, None)?;
         let commit = self.repo.find_commit(oid)?;
         let blob_id = commit.tree()?.get_path(Path::new(SNAPSHOT_PATH))?.id();
@@ -2078,6 +2098,32 @@ mod concurrent_open_tests {
         let error = backup.restore(&destination).unwrap_err();
         assert_eq!(fs::read(&backup_path).unwrap(), b"previous snapshot");
         assert!(error.to_string().contains(&backup_path.display().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires two writable filesystems"]
+    fn snapshot_backup_restores_across_filesystems() {
+        use std::os::unix::fs::MetadataExt;
+
+        let other_root = std::env::var_os("WOWTYPE_TEST_OTHER_FILESYSTEM")
+            .expect("WOWTYPE_TEST_OTHER_FILESYSTEM must name another writable filesystem");
+        let work = tempfile::tempdir().unwrap();
+        let metadata = tempfile::tempdir_in(other_root).unwrap();
+        assert_ne!(fs::metadata(work.path()).unwrap().dev(), fs::metadata(metadata.path()).unwrap().dev());
+        let path = work.path().join("snapshot");
+        fs::write(&path, b"original snapshot").unwrap();
+        let failed_backup = SnapshotBackup::capture(metadata.path(), &path).unwrap();
+        let failed_backup_path = failed_backup.0.as_ref().unwrap().to_path_buf();
+        let invalid_destination = work.path().join("directory");
+        fs::create_dir(&invalid_destination).unwrap();
+        let error = failed_backup.restore(&invalid_destination).unwrap_err();
+        assert_eq!(fs::read(&failed_backup_path).unwrap(), b"original snapshot");
+        assert!(error.to_string().contains(&failed_backup_path.display().to_string()));
+        let backup = SnapshotBackup::capture(metadata.path(), &path).unwrap();
+        fs::write(&path, b"new snapshot").unwrap();
+        backup.restore(&path).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"original snapshot");
     }
 
     #[test]
