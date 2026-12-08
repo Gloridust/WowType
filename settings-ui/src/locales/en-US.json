@@ -1,5 +1,11 @@
 {
   "app.name": "WowType",
+  "switch.autoPairPunct": "Automatically pair Chinese punctuation",
+  "help.autoPairPunct": "Insert the matching closing mark for Chinese brackets and quotes.",
+  "switch.dateTime": "Date and time",
+  "help.dateTime": "Type riqi, shijian or xingqi, with a z prefix in Wubi.",
+  "switch.calculator": "Calculator",
+  "help.calculator": "Type v before an expression, such as v1+2*3. Use uppercase V in double pinyin or Wubi.",
   "switch.toolbar": "Enable the toolbar",
   "help.toolbar": "In full pinyin, type v and press Space to open tools.",
   "switch.clipboardHistory": "Record clipboard history",

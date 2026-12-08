@@ -1,5 +1,11 @@
 {
   "app.name": "WowType",
+  "switch.autoPairPunct": "中文標點自動配對",
+  "help.autoPairPunct": "輸入中文括號或引號時自動補上右半邊。",
+  "switch.dateTime": "日期和時間",
+  "help.dateTime": "輸入 riqi、shijian 或 xingqi，五筆前面加 z。",
+  "switch.calculator": "計算機",
+  "help.calculator": "輸入 v 開頭的算式，例如 v1+2*3。雙拼和五筆使用大寫 V。",
   "switch.toolbar": "啟用工具列",
   "help.toolbar": "全拼模式下輸入 v 再按空格開啟工具列。",
   "switch.clipboardHistory": "記錄剪貼簿歷史",

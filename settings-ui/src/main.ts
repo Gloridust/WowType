@@ -12,6 +12,7 @@ type Settings = {
   traditional: boolean; punctuationStyle: string; fuzzy: boolean; fuzzyPairs: Record<string, boolean>;
   typoCorrection: boolean; rareExtChars: boolean; inlineSpaceSeparator: boolean;
   autoSpace: boolean; autoSpaceLetters: boolean; autoSpaceDigits: boolean;
+  autoPairPunct: boolean; dateTime: boolean; calculator: boolean;
   toolbar: boolean; clipboardHistory: boolean;
   emojiSuggest: boolean; emojiKey: string;
   voice: boolean; voiceKey: string; voiceSilenceTimeout: number; voiceCopy: boolean;
@@ -74,6 +75,7 @@ const booleanProperties: Record<string, keyof Settings> = {
   ShuangpinAbbrev: "shuangpinAbbrev", WubiAutoCommit: "wubiAutoCommit", WubiHint: "wubiHint", Traditional: "traditional",
   Fuzzy: "fuzzy", TypoCorrection: "typoCorrection", RareExtChars: "rareExtChars", InlineSpaceSeparator: "inlineSpaceSeparator",
   AutoSpace: "autoSpace", AutoSpaceLetters: "autoSpaceLetters", AutoSpaceDigits: "autoSpaceDigits",
+  AutoPairPunct: "autoPairPunct", DateTime: "dateTime", Calculator: "calculator",
   Toolbar: "toolbar", ClipboardHistory: "clipboardHistory",
   EmojiSuggest: "emojiSuggest", Voice: "voice", VoiceCopy: "voiceCopy", TypingStats: "typingStats", CheckUpdate: "checkUpdate", BetaUpdates: "betaUpdates", Translate: "translate", TranslateFormal: "translateFormal", TranslateOneShot: "translateOneShot",
 };
@@ -113,6 +115,9 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "AutoSpace", label: "switch.autoSpace", help: "help.autoSpace", page: "input" },
   { target: "AutoSpaceLetters", label: "switch.autoSpaceLetters", help: "", page: "input" },
   { target: "AutoSpaceDigits", label: "switch.autoSpaceDigits", help: "", page: "input" },
+  { target: "AutoPairPunct", label: "switch.autoPairPunct", help: "help.autoPairPunct", page: "input" },
+  { target: "DateTime", label: "switch.dateTime", help: "help.dateTime", page: "input" },
+  { target: "Calculator", label: "switch.calculator", help: "help.calculator", page: "input" },
   { target: "Toolbar", label: "switch.toolbar", help: "help.toolbar", page: "input" },
   { target: "ClipboardHistory", label: "switch.clipboardHistory", help: "help.clipboardHistory", page: "input" },
   { target: "EmojiSuggest", label: "switch.emojiSuggest", help: "help.emojiSuggest", page: "emoji" },
@@ -554,6 +559,9 @@ function inputPage() {
     ${switchRow("AutoSpace","switch.autoSpace",settings.autoSpace,"help.autoSpace")}
     ${switchRow("AutoSpaceLetters","switch.autoSpaceLetters",settings.autoSpaceLetters)}
     ${switchRow("AutoSpaceDigits","switch.autoSpaceDigits",settings.autoSpaceDigits)}
+    ${switchRow("AutoPairPunct","switch.autoPairPunct",settings.autoPairPunct,"help.autoPairPunct")}
+    ${switchRow("DateTime","switch.dateTime",settings.dateTime,"help.dateTime")}
+    ${switchRow("Calculator","switch.calculator",settings.calculator,"help.calculator")}
     ${switchRow("Toolbar","switch.toolbar",settings.toolbar,"help.toolbar")}
     ${switchRow("ClipboardHistory","switch.clipboardHistory",settings.clipboardHistory,"help.clipboardHistory")}
   </section>`;
