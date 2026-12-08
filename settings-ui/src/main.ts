@@ -1084,10 +1084,23 @@ function bind() {
           return;
         }
         const contents = await file.text();
-        customWords = await invoke<CustomWord[]>("import_custom_words", {
+        const previousWords = customWords;
+        const importedWords = await invoke<CustomWord[]>("import_custom_words", {
           words: customWords,
           contents: contents.replace(/^\uFEFF/, ""),
         });
+        // Preserve the identity of unchanged rows for operations already queued
+        // while the import was reading the file or waiting for the backend.
+        const previousByValue = new Map<string, CustomWord[]>();
+        const wordKey = (entry: CustomWord) => JSON.stringify([entry.code, entry.word, entry.frequency ?? null, entry.extra_columns ?? []]);
+        for (let index = previousWords.length - 1; index >= 0; index--) {
+          const entry = previousWords[index];
+          const key = wordKey(entry);
+          const matches = previousByValue.get(key) ?? [];
+          matches.push(entry);
+          previousByValue.set(key, matches);
+        }
+        customWords = importedWords.map((entry) => previousByValue.get(wordKey(entry))?.pop() ?? entry);
         await saveCustomWordsNow();
       } catch (error) {
         const message = String(error || "");
