@@ -185,6 +185,24 @@ jobs:
         run: |
           $pkg = (Get-ChildItem dist/windows -Directory | Select-Object -First 1).FullName
           $target = Join-Path $env:RUNNER_TEMP 'WowType'
+          # 损坏的安装包不能在注册或修改安装目录后才暴露缺失的设置程序。
+          $incomplete = Join-Path $env:RUNNER_TEMP 'wowtype-incomplete-package'
+          $preflightTarget = Join-Path $env:RUNNER_TEMP 'wowtype-preflight-target'
+          New-Item -ItemType Directory -Force -Path (Join-Path $incomplete 'data') | Out-Null
+          Copy-Item "$pkg\install.ps1" $incomplete
+          foreach ($file in @('wowtype.dll', 'data\lexicon.tsv', 'data\english.txt')) {
+            New-Item -ItemType File -Path (Join-Path $incomplete $file) | Out-Null
+          }
+          foreach ($case in @('缺失', '同名目录')) {
+            if ($case -eq '同名目录') {
+              New-Item -ItemType Directory -Path (Join-Path $incomplete 'wowtype-settings.exe') | Out-Null
+            }
+            $result = & powershell -NoProfile -ExecutionPolicy Bypass -File "$incomplete\install.ps1" -Target $preflightTarget 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or $result -notmatch '安装包里没有 wowtype-settings.exe') {
+              throw "设置程序${case}时预检未正确失败：$result"
+            }
+            if (Test-Path -LiteralPath $preflightTarget) { throw '预检失败后创建了安装目录' }
+          }
           powershell -NoProfile -ExecutionPolicy Bypass -File "$pkg\install.ps1" -Target $target
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 失败：$LASTEXITCODE" }
           $dll = Join-Path $target 'wowtype.dll'
