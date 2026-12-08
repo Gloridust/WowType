@@ -112,6 +112,12 @@ std::optional<KeyInput> translateVirtualKey(uint32_t v, char32_t character, uint
     case vk::next: special = keysym::pageDown; break;
     case vk::home: special = keysym::home; break;
     case vk::end: special = keysym::end; break;
+    // 小键盘的点和运算符报成小键盘的键（和 fcitx5 一样），会话给半角、不换成中文标点（#364）
+    case vk::decimal: special = keysym::keypadDecimal; break;
+    case vk::add: special = keysym::keypadAdd; break;
+    case vk::subtract: special = keysym::keypadSubtract; break;
+    case vk::multiply: special = keysym::keypadMultiply; break;
+    case vk::divide: special = keysym::keypadDivide; break;
     default: break;
     }
     if (special) {
