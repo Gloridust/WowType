@@ -32,6 +32,7 @@ thread_local! {
     static RESTORE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static RESTORE_PREPARE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static SNAPSHOT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static SNAPSHOT_PREPARED_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static ROLLBACK_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static ROLLBACK_BEFORE_LOCK_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
@@ -1135,6 +1136,18 @@ impl BackupRepository {
         let bytes = serde_json::to_vec_pretty(&document)?;
         let snapshot_path = self.root.join(SNAPSHOT_PATH);
         let (head_target, local_head) = self.current_head()?;
+        let oid = self.snapshot_with_parent(document, message, local_head, None)?;
+        let commit = self.repo.find_commit(oid)?;
+        let blob_id = commit.tree()?.get_path(Path::new(SNAPSHOT_PATH))?.id();
+        let mut staged_snapshot = tempfile::NamedTempFile::new_in(&self.root)?;
+        staged_snapshot.write_all(&bytes)?;
+        staged_snapshot.as_file().sync_all()?;
+        #[cfg(test)]
+        SNAPSHOT_PREPARED_TEST_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         let _head_lock = if head_target == "HEAD" {
             None
         } else {
@@ -1161,13 +1174,6 @@ impl BackupRepository {
         // Capture rollback state only after the active branch is protected and
         // verified, so the file and index snapshots belong to the same branch.
         let previous_file = SnapshotBackup::capture(&self.root, &snapshot_path)?;
-        let oid = self.snapshot_with_parent(document, message, local_head, None)?;
-        let commit = self.repo.find_commit(oid)?;
-        let blob_id = commit.tree()?.get_path(Path::new(SNAPSHOT_PATH))?.id();
-
-        let mut staged_snapshot = tempfile::NamedTempFile::new_in(&self.root)?;
-        staged_snapshot.write_all(&bytes)?;
-        staged_snapshot.as_file().sync_all()?;
         staged_snapshot
             .persist(&snapshot_path)
             .map_err(|error| error.error)?;
@@ -1218,17 +1224,26 @@ impl BackupRepository {
             });
             // Publication releases the reference lock even on failure. Hold it
             // again while checking and restoring the associated worktree state.
-            let mut rollback_transaction = match self.repo.transaction() {
-                Ok(transaction) => transaction,
-                Err(transaction_error) => return Err(previous_file.preserve_error(&format!(
-                    "publication error: {error}; rollback transaction error: {transaction_error}"
-                ))),
+            let mut attempts = 0;
+            let _rollback_transaction = loop {
+                let mut transaction = match self.repo.transaction() {
+                    Ok(transaction) => transaction,
+                    Err(transaction_error) => return Err(previous_file.preserve_error(&format!(
+                        "publication error: {error}; rollback transaction error: {transaction_error}"
+                    ))),
+                };
+                match transaction.lock_ref(&head_target) {
+                    Ok(()) => break transaction,
+                    Err(lock_error) if lock_error.code() == git2::ErrorCode::Locked && attempts < 20 => {
+                        drop(transaction);
+                        attempts += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(lock_error) => return Err(previous_file.preserve_error(&format!(
+                        "publication error: {error}; rollback reference lock error: {lock_error}"
+                    ))),
+                }
             };
-            if let Err(lock_error) = rollback_transaction.lock_ref(&head_target) {
-                return Err(previous_file.preserve_error(&format!(
-                    "publication error: {error}; rollback reference lock error: {lock_error}"
-                )));
-            }
             #[cfg(test)]
             ROLLBACK_TEST_HOOK.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().take() {
@@ -2046,6 +2061,33 @@ mod concurrent_open_tests {
     }
 
     #[test]
+    fn rollback_retries_temporary_reference_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo");
+        let backup = BackupRepository::open(&path).unwrap();
+        let head = backup.snapshot(SyncDocument::empty(), "initial").unwrap();
+        let previous = b"unsaved working snapshot";
+        fs::write(path.join(SNAPSHOT_PATH), previous).unwrap();
+        let reference_lock = backup.repo.path().join("refs/heads/main.lock");
+        ROLLBACK_BEFORE_LOCK_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::write(&reference_lock, "locked").unwrap();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    fs::remove_file(reference_lock).unwrap();
+                });
+            }));
+        });
+        assert!(backup.snapshot(SyncDocument::empty(), "failed").is_err());
+        assert_eq!(fs::read(path.join(SNAPSHOT_PATH)).unwrap(), previous);
+        assert_eq!(backup.repo.head().unwrap().target(), Some(head));
+        let index = backup.repo.index().unwrap();
+        let entry = index.get_path(Path::new(SNAPSHOT_PATH), 0).unwrap();
+        let tree = backup.repo.find_commit(head).unwrap().tree().unwrap();
+        assert_eq!(entry.id, tree.get_path(Path::new(SNAPSHOT_PATH)).unwrap().id());
+    }
+
+    #[test]
     fn restore_rejects_head_changed_after_rollback_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let backup = BackupRepository::open(dir.path().join("repo")).unwrap();
@@ -2078,6 +2120,34 @@ mod concurrent_open_tests {
             deleted: false,
         });
         backup.snapshot(document, "Other process snapshot").unwrap();
+    }
+
+    #[test]
+    fn snapshot_rejects_another_process_update_during_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo");
+        let backup = BackupRepository::open(&path).unwrap();
+        let initial = backup.snapshot(SyncDocument::empty(), "initial").unwrap();
+        let other_path = path.clone();
+        SNAPSHOT_PREPARED_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "concurrent_open_tests::cross_process_restore_snapshot_helper"])
+                    .env("WOWTYPE_TEST_RESTORE_REPOSITORY", other_path)
+                    .status().unwrap();
+                assert!(status.success());
+            }));
+        });
+        assert!(matches!(backup.snapshot(SyncDocument::empty(), "stale"), Err(SyncError::ConcurrentHeadChange)));
+        let head = backup.repo.head().unwrap().target().unwrap();
+        assert_ne!(head, initial);
+        assert_eq!(backup.latest().unwrap().unwrap().settings["theme"].value, "other process");
+        let tree = backup.repo.find_commit(head).unwrap().tree().unwrap();
+        let blob = tree.get_path(Path::new(SNAPSHOT_PATH)).unwrap().id();
+        let mut index = backup.repo.index().unwrap();
+        index.read(true).unwrap();
+        assert_eq!(index.get_path(Path::new(SNAPSHOT_PATH), 0).unwrap().id, blob);
+        assert_eq!(fs::read(path.join(SNAPSHOT_PATH)).unwrap(), backup.repo.find_blob(blob).unwrap().content());
     }
 
     #[test]
