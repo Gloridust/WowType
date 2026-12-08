@@ -327,6 +327,8 @@ struct CustomWord {
     word: String,
     #[serde(default)]
     frequency: Option<String>,
+    #[serde(default)]
+    extra_columns: Vec<String>,
 }
 
 #[tauri::command]
@@ -348,7 +350,7 @@ fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
         let word = fields.next()?;
         let frequency = fields.next().map(str::to_owned);
         if code.trim().is_empty() || word.trim().is_empty() { return None; }
-        Some(CustomWord { code: code.trim().to_owned(), word: word.trim().to_owned(), frequency })
+        Some(CustomWord { code: code.trim().to_owned(), word: word.trim().to_owned(), frequency, extra_columns: fields.map(str::to_owned).collect() })
     }).collect()
 }
 
@@ -366,7 +368,7 @@ fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<
         if frequency.as_ref().is_some_and(|value| value.len() > 128) {
             return Err(format!("frequency-too-long:{}", index + 1));
         }
-        let entry = CustomWord { code: code.to_owned(), word: word.to_owned(), frequency };
+        let entry = CustomWord { code: code.to_owned(), word: word.to_owned(), frequency, extra_columns: fields.map(str::to_owned).collect() };
         if let Some(&position) = positions.get(&entry.word) {
             incoming[position] = entry;
         } else {
@@ -413,6 +415,15 @@ fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
             }
             output.push('\t');
             output.push_str(frequency);
+        } else if !item.extra_columns.is_empty() {
+            output.push('\t');
+        }
+        for column in &item.extra_columns {
+            if column.chars().any(|ch| matches!(ch, '\t' | '\n' | '\r')) {
+                return Err("Invalid custom word column".into());
+            }
+            output.push('\t');
+            output.push_str(column);
         }
         output.push('\n');
     }
@@ -486,10 +497,12 @@ mod tests {
     }
 
     #[test]
-    fn custom_word_frequency_ignores_trailing_columns() {
-        let words = parse_custom_words("ni hao\t你好\t40\tlegacy-note\n");
+    fn custom_word_frequency_and_trailing_columns_round_trip() {
+        let words = parse_custom_words("ni hao\t你好\t40\tlegacy-note\t\n");
         assert_eq!(words.len(), 1);
         assert_eq!(words[0].frequency.as_deref(), Some("40"));
+        assert_eq!(words[0].extra_columns, ["legacy-note", ""]);
+        assert!(validate_custom_words(&words).unwrap().contains("ni hao\t你好\t40\tlegacy-note\t\n"));
     }
 
     #[test]
@@ -503,12 +516,13 @@ mod tests {
     #[test]
     fn custom_word_import_merge_replaces_existing_and_keeps_input_order() {
         let existing = vec![
-            CustomWord { code: "jiu".into(), word: "旧词".into(), frequency: None },
-            CustomWord { code: "ni".into(), word: "你好".into(), frequency: Some("2".into()) },
+            CustomWord { code: "jiu".into(), word: "旧词".into(), frequency: None, extra_columns: Vec::new() },
+            CustomWord { code: "ni".into(), word: "你好".into(), frequency: Some("2".into()), extra_columns: Vec::new() },
         ];
-        let merged = merge_custom_word_import(existing, "# list\nni hao\t你好\t40\nshi jie\t世界\t10\n").unwrap();
+        let merged = merge_custom_word_import(existing, "# list\nni hao\t你好\t40\tnote\nshi jie\t世界\t10\n").unwrap();
         assert_eq!(merged.iter().map(|entry| entry.word.as_str()).collect::<Vec<_>>(), ["旧词", "你好", "世界"]);
         assert_eq!(merged[1].frequency.as_deref(), Some("40"));
+        assert_eq!(merged[1].extra_columns, ["note"]);
     }
 
     #[test]
