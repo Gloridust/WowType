@@ -1087,11 +1087,20 @@ impl BackupRepository {
         Ok(format!("git-{:x}", hash.finalize()))
     }
 
-    pub fn snapshot(&self, mut document: SyncDocument, message: &str) -> Result<git2::Oid> {
+    pub fn snapshot(&self, document: SyncDocument, message: &str) -> Result<git2::Oid> {
         let _operation = self
             .operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.snapshot_locked(document, message, None).map(|(_, oid)| oid)
+    }
+
+    fn snapshot_locked(
+        &self,
+        mut document: SyncDocument,
+        message: &str,
+        expected_head: Option<(&str, git2::Oid)>,
+    ) -> Result<(String, git2::Oid)> {
         document.format_version = FORMAT_VERSION;
         document.validate()?;
         let bytes = serde_json::to_vec_pretty(&document)?;
@@ -1113,6 +1122,11 @@ impl BackupRepository {
         };
         if !self.head_is(&head_target, local_head)? {
             return Err(SyncError::ConcurrentHeadChange);
+        }
+        if let Some((expected_target, expected_oid)) = expected_head {
+            if head_target != expected_target || local_head != Some(expected_oid) {
+                return Err(SyncError::ConcurrentHeadChange);
+            }
         }
         // Capture rollback state only after the active branch is protected and
         // verified, so the file and index snapshots belong to the same branch.
@@ -1174,7 +1188,7 @@ impl BackupRepository {
             }
             return Err(error);
         }
-        Ok(oid)
+        Ok((head_target, oid))
     }
 
     fn update_snapshot_index(&self, entry: Option<&IndexEntry>) -> Result<Option<IndexEntry>> {
@@ -1288,8 +1302,13 @@ impl BackupRepository {
     }
 
     pub fn restore(&self, commit_id: &str, current: SyncDocument) -> Result<git2::Oid> {
+        let _operation = self
+            .operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Save a rollback point before restoring anything.
-        self.snapshot(current.clone(), "Before restoring backup")?;
+        let (head_target, before_restore) =
+            self.snapshot_locked(current.clone(), "Before restoring backup", None)?;
         let oid = git2::Oid::from_str(commit_id)?;
         let commit = self.repo.find_commit(oid)?;
         let tree = commit.tree()?;
@@ -1325,7 +1344,8 @@ impl BackupRepository {
             .map(|(key, entry)| (key, entry.value))
             .collect();
         let next = current.reconcile_local(settings, &words, &self.device_id, revision)?;
-        self.snapshot(next, "Restore backup")
+        self.snapshot_locked(next, "Restore backup", Some((&head_target, before_restore)))
+            .map(|(_, oid)| oid)
     }
 
     /// Fetch, semantically merge independent settings/words, create a merge
@@ -1831,6 +1851,25 @@ pub fn now_ms() -> Result<u64> {
 #[cfg(test)]
 mod concurrent_open_tests {
     use super::*;
+
+    #[test]
+    fn restore_rejects_head_changed_after_rollback_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = BackupRepository::open(dir.path().join("repo")).unwrap();
+        let (target, before_restore) = backup
+            .snapshot_locked(SyncDocument::empty(), "Before restoring backup", None)
+            .unwrap();
+        let newer = backup.snapshot(SyncDocument::empty(), "Newer snapshot").unwrap();
+        assert!(matches!(
+            backup.snapshot_locked(
+                SyncDocument::empty(),
+                "Restore backup",
+                Some((&target, before_restore))
+            ),
+            Err(SyncError::ConcurrentHeadChange)
+        ));
+        assert_eq!(backup.repo.head().unwrap().target(), Some(newer));
+    }
 
     #[test]
     fn credentials_in_http_urls_are_not_written_to_git_config() {
