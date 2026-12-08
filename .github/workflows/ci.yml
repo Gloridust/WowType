@@ -111,6 +111,7 @@ jobs:
         run: cargo test -p wowtype-core --locked
       - name: Git 同步测试
         run: |
+          git --version
           cargo test -p wowtype-config-sync --locked
           cargo test -p wowtype-config-sync --locked -- --ignored
       - name: 编核心静态库（带语音，静态 C 运行库）
