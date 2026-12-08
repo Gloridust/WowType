@@ -2572,6 +2572,7 @@ mod concurrent_open_tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "requires Git CLI; run explicitly in an environment with Git installed"]
     fn retained_initialization_repository_does_not_block_git_add() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
@@ -2650,6 +2651,17 @@ mod concurrent_open_tests {
 
     #[test]
     fn concurrent_processes_keep_one_device_id() {
+        check_concurrent_processes(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Git CLI; run explicitly in an environment with Git installed"]
+    fn concurrent_processes_support_git_cli() {
+        check_concurrent_processes(true);
+    }
+
+    fn check_concurrent_processes(check_git_cli: bool) {
         let dir = tempfile::tempdir().unwrap();
         for existing_without_id in [false, true] {
             let run = dir.path().join(if existing_without_id {
@@ -2701,12 +2713,16 @@ mod concurrent_open_tests {
                 .collect();
             assert!(statuses.iter().all(|status| status.success()));
             #[cfg(windows)]
-            assert!(std::process::Command::new("git")
-                .args(["add", "-A"])
-                .current_dir(&path)
-                .status()
-                .unwrap()
-                .success());
+            if check_git_cli {
+                assert!(std::process::Command::new("git")
+                    .args(["add", "-A"])
+                    .current_dir(&path)
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+            #[cfg(not(windows))]
+            let _ = check_git_cli;
             let stored = fs::read_to_string(path.join(".git/wowtype-device-id")).unwrap();
             assert!(Uuid::parse_str(&stored).is_ok());
             for output in outputs {
