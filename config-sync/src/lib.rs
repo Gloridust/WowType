@@ -625,7 +625,23 @@ fn repository_directory_available(root: &Path) -> std::io::Result<bool> {
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn publish_repository(source: &Path, destination: &Path) -> std::io::Result<()> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
-    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(Into::into)
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE)
+        .map_err(publication_error)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn publication_error(error: rustix::io::Errno) -> std::io::Error {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if matches!(
+        error,
+        rustix::io::Errno::INVAL | rustix::io::Errno::NOTSUP | rustix::io::Errno::NOSYS
+    ) {
+        return std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("atomic repository publication is unavailable on this filesystem; choose a supported location ({error})"),
+        );
+    }
+    error.into()
 }
 
 #[cfg(windows)]
@@ -1716,6 +1732,24 @@ pub fn now_ms() -> Result<u64> {
 #[cfg(test)]
 mod concurrent_open_tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn unsupported_publication_is_distinct_from_existing_target() {
+        for error in [
+            rustix::io::Errno::INVAL,
+            rustix::io::Errno::NOTSUP,
+            rustix::io::Errno::NOSYS,
+        ] {
+            let error = publication_error(error);
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+            assert!(error.to_string().contains("choose a supported location"));
+        }
+        assert_eq!(
+            publication_error(rustix::io::Errno::EXIST).kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+    }
 
     #[test]
     fn incomplete_staging_does_not_block_retry() {
