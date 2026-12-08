@@ -1782,6 +1782,7 @@ impl UserLexicon {
     /// 只在整个输入正好等于它时给出。词里可以写 `\n`（换行）、`\t`（制表符），上屏时才换成真的。
     /// 其他行跳过。返回收下的条数。
     pub fn set_custom_tsv(&self, data: &str) -> usize {
+        let data = data.strip_prefix('\u{feff}').unwrap_or(data);
         let mut custom = Vec::new();
         let mut codes = Vec::new();
         let mut phrases = Vec::new();
@@ -3035,6 +3036,16 @@ mod tests {
         assert_eq!(user.words().len(), 2);
         // 文件不存在还是报错（外壳靠它知道是第一次用）
         assert!(user.load_tsv(&path).is_err());
+    }
+
+    #[test]
+    fn custom_words_accept_utf8_bom() {
+        let user = user_lexicon();
+        assert_eq!(user.set_custom_tsv("\u{feff}ni hao\t你好\t40\nmail\tme@example.com\n"), 2);
+        assert!(user.is_custom("你好"));
+        assert_eq!(user.custom_code_words("mail"), ["me@example.com"]);
+        assert_eq!(user.set_custom_tsv("\u{feff}# comment\nni hao\t你好\n"), 1);
+        assert!(user.is_custom("你好"));
     }
 
     #[test]
