@@ -309,6 +309,7 @@ fcitx5-diagnose
 | 设置界面缺 `gi` / `Gtk` / `Adw` | 按第 1 节补齐当前发行版的 Python GI / GTK / libadwaita 包 |
 | 只有少量候选 | 真实词库未加载，程序退回演示词典；检查 `lexicon.tsv` 路径 |
 | 只在部分应用里无法输入 | 检查应用所用 GTK / Qt 前端、X11 / Wayland 配置，并重启应用 |
+| 输入框里有拼音、候选框不见了（重启才好） | 插件会自己救（#386）：界面插件换了人时重画一次，模式停在虚拟键盘时按物理键切回物理键盘；日志里会记「画候选框的界面插件换成 …」或「输入法模式停在虚拟键盘…」。都没有的话看 `fcitx5-diagnose` 里 classicui 是否加载 |
 | emoji 显示方框 | Debian / Ubuntu 安装 `fonts-noto-color-emoji`；Arch 安装 `noto-fonts-emoji`；Fedora 安装 `google-noto-color-emoji-fonts` |
 
 用户数据优先于系统词库；环境变量优先于设置界面配置。完整变量说明见 [CONFIG.md](CONFIG.md)，语音说明见 [VOICE.md](VOICE.md)。
