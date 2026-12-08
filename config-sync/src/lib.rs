@@ -931,6 +931,12 @@ impl BackupRepository {
                     file.sync_all()?;
                 }
                 drop(staged_repo);
+                // Persist the identity entries before publishing their directory.
+                #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+                {
+                    File::open(staging.join(".git"))?.sync_all()?;
+                    File::open(&staging)?.sync_all()?;
+                }
                 if !repository_directory_available(&root)? && !git_path.exists() {
                     return Err(SyncError::RepositoryNotDedicated);
                 }
@@ -954,6 +960,10 @@ impl BackupRepository {
         if !marker.is_file() {
             return Err(SyncError::RepositoryNotDedicated);
         }
+        // Also sync on opening an existing repository: another initializer may
+        // have published it but failed before syncing the destination directory.
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        File::open(&root)?.sync_all()?;
         let device_file = repo.path().join("wowtype-device-id");
         let device_id = match fs::read_to_string(&device_file) {
             Ok(id) => id.trim().to_owned(),
@@ -972,6 +982,10 @@ impl BackupRepository {
             }
             Err(error) => return Err(error.into()),
         };
+        // This covers both a newly published ID and a concurrent publisher
+        // whose directory sync has not yet completed.
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        File::open(repo.path())?.sync_all()?;
         if device_id.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
