@@ -427,6 +427,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn two_handles_sync_and_fill_the_clipboard_history() {
+        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
+            eprintln!("强制离线，跳过局域网同步验证");
+            return;
+        }
         let _clipboard = crate::clipboard::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::clipboard::clear();
         let dir = std::env::temp_dir().join(format!("wowtype-sync-ffi-{}", std::process::id()));
@@ -543,6 +547,16 @@ mod tests {
                 CStr::from_ptr(wowtype_sync_paired(state.as_ptr())).to_str().unwrap().to_string()
             };
             assert!(paired(&a).contains("\"paired\":false"));
+            if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
+                let host = wowtype_sync_pair_host(&config(&a, &name_a));
+                let (state, reason) = settle(host, &[SYNC_PAIR_STARTING]);
+                assert_eq!(state, SYNC_PAIR_FAILED);
+                assert!(reason.contains("强制离线"), "{reason}");
+                wowtype_sync_pairing_free(host);
+                assert!(paired(&a).contains("\"paired\":false"));
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
             // 取消：没配成不留下组密钥
             let host = wowtype_sync_pair_host(&config(&a, &name_a));
             let (state, code) = settle(host, &[SYNC_PAIR_STARTING]);

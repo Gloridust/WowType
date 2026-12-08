@@ -696,6 +696,10 @@ mod tests {
 
     #[test]
     fn starts_on_demand_and_stops_when_idle() {
+        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
+            eprintln!("强制离线，跳过需要启动本地网络服务的生命周期验证");
+            return;
+        }
         if !python_available() {
             return;
         }
@@ -727,6 +731,10 @@ mod tests {
 
     #[test]
     fn restarts_after_crash_and_shutdown_kills() {
+        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
+            eprintln!("强制离线，跳过需要启动本地网络服务的生命周期验证");
+            return;
+        }
         if !python_available() {
             return;
         }
@@ -744,6 +752,10 @@ mod tests {
 
     #[test]
     fn server_that_exits_reports_after_retries() {
+        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
+            eprintln!("强制离线，跳过需要启动本地网络服务的生命周期验证");
+            return;
+        }
         // 起来就退出（端口被抢、模型文件不对）：换端口试 3 次，还不行才报错，不会卡住
         let (dir, mut config) = setup(0);
         let (script, launches) = counting_script(dir.path(), "exits", "exit 1");
@@ -759,6 +771,10 @@ mod tests {
 
     #[test]
     fn server_that_dies_after_loading_is_not_retried() {
+        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
+            eprintln!("强制离线，跳过需要启动本地网络服务的生命周期验证");
+            return;
+        }
         // 载入了一阵才退出（模型坏了、版本不对）：重试也一样，只起一次
         let (dir, mut config) = setup(0);
         let (script, launches) = counting_script(dir.path(), "dies-late", "sleep 4; exit 1");
@@ -771,6 +787,10 @@ mod tests {
 
     #[test]
     fn retries_after_a_quick_exit_and_then_serves() {
+        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
+            eprintln!("强制离线，跳过需要启动本地网络服务的生命周期验证");
+            return;
+        }
         // 第一次起来就退出（像端口被抢），第二次正常：换端口重试后能用
         if !python_available() {
             return;
@@ -881,6 +901,10 @@ mod tests {
 
     #[test]
     fn switches_to_the_new_model_once_it_appears() {
+        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
+            eprintln!("强制离线，跳过需要允许联网策略的验证");
+            return;
+        }
         if !python_available() {
             return;
         }
@@ -910,6 +934,10 @@ mod tests {
 
     #[test]
     fn missing_model_or_server() {
+        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
+            eprintln!("强制离线，跳过需要允许联网策略的验证");
+            return;
+        }
         let (_dir, mut config) = setup(0);
         let server = LocalServer::new();
         let mut missing = config.clone();
