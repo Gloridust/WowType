@@ -113,9 +113,8 @@ public enum DevLog {
         public let hasFiles: Bool
     }
 
-    /// Reads the developer log away from the settings window's main thread.
-    /// 文件扫描在非主 actor 中串行运行。
-    public actor SummaryReader {
+    /// 统计、清空和导出在非主 actor 中串行执行。
+    public actor LogAccess {
         private var cache = SummaryCache()
 
         // 跨 actor 调用会离开主线程；在更新缓存期间不挂起，避免旧读取后返回覆盖新缓存。
@@ -123,6 +122,16 @@ public enum DevLog {
             let summary = cache.summary(path)
             return SummarySnapshot(count: summary.count, bytes: summary.bytes,
                                    hasFiles: !DevLog.files(path).isEmpty)
+        }
+
+        public func clear(_ path: String) -> Bool {
+            let cleared = DevLog.clear(path: path)
+            cache = SummaryCache()
+            return cleared
+        }
+
+        public func export(from path: String, to dest: String) throws -> Int {
+            try DevLog.export(from: path, to: dest)
         }
     }
 

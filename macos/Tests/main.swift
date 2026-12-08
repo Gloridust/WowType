@@ -3044,12 +3044,14 @@ func checkDevLogReader() async {
         return
     }
     let path = dir + "/" + DevLog.fileName
+    let exportedPath = dir + "/exported.jsonl"
     defer {
         unlink(path)
         unlink(path + ".1")
+        unlink(exportedPath)
         rmdir(dir)
     }
-    let reader = DevLog.SummaryReader()
+    let reader = DevLog.LogAccess()
     writeFile(path, "one\ntwo\n")
     let initial = await withTaskGroup(of: DevLog.SummarySnapshot.self) { group in
         for _ in 0..<8 {
@@ -3067,8 +3069,10 @@ func checkDevLogReader() async {
     let updated = await reader.read(path)
     check(updated.count == 4 && updated.bytes == 18 && updated.hasFiles, "日志更新后重新读取统计")
 
-    unlink(path)
-    unlink(path + ".1")
+    let exported = try? await reader.export(from: path, to: exportedPath)
+    check(exported == 4, "后台导出包含新旧打字记录")
+    let didClear = await reader.clear(path)
+    check(didClear, "后台清空打字记录")
     let cleared = await reader.read(path)
     check(cleared.count == 0 && cleared.bytes == 0 && !cleared.hasFiles, "清空日志后重新读取统计")
 }
