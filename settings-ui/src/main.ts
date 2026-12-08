@@ -329,10 +329,20 @@ function syncSettingControl(key: string) {
   const select = root.querySelector<HTMLSelectElement>(`select[data-key="${CSS.escape(key)}"]`)
     ?? (key === "SettingsTheme" ? root.querySelector<HTMLSelectElement>("#theme") : key === "SettingsAccent" ? root.querySelector<HTMLSelectElement>("#accent") : null);
   if (select) {
-    select.value = value;
     const wrapper = select.closest<HTMLElement>(".select-control");
+    let selectedOption = wrapper?.querySelector<HTMLButtonElement>(`.select-option[data-value="${CSS.escape(value)}"]`);
+    if (!selectedOption && wrapper && ["ToggleKey", "TranslateModeKey"].includes(key)) {
+      select.add(new Option(value, value));
+      selectedOption = document.createElement("button");
+      selectedOption.type = "button";
+      selectedOption.className = "select-option";
+      selectedOption.setAttribute("role", "option");
+      selectedOption.dataset.value = value;
+      selectedOption.textContent = value;
+      wrapper.querySelector(".select-menu")?.append(selectedOption);
+    }
+    select.value = value;
     const trigger = wrapper?.querySelector<HTMLButtonElement>(".select-trigger");
-    const selectedOption = wrapper?.querySelector<HTMLButtonElement>(`.select-option[data-value="${CSS.escape(value)}"]`);
     if (trigger && selectedOption) {
       trigger.childNodes[0]!.textContent = selectedOption.textContent ?? "";
       wrapper!.querySelectorAll<HTMLButtonElement>(".select-option").forEach((item) => item.setAttribute("aria-selected", String(item === selectedOption)));
@@ -939,19 +949,21 @@ function bind() {
     button.addEventListener("blur", stop);
     button.addEventListener("keydown", (event) => {
       if (!button.dataset.recording) return;
+      if (event.key === "Tab") { stop(); return; }
       event.preventDefault();
       event.stopPropagation();
       if (event.key === "Escape") { stop(); return; }
+      if (event.location === KeyboardEvent.DOM_KEY_LOCATION_NUMPAD || event.code.startsWith("Numpad")) {
+        button.textContent = t("shortcut.noNumpad");
+        button.setAttribute("aria-label", t("shortcut.noNumpad"));
+        return;
+      }
       const value = shortcutFromKey(event);
       if (!value || event.repeat) return;
       const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? "";
-      const property = selectProperties[key];
-      (settings as unknown as Record<string, unknown>)[property] = value;
+      applySettingValue(key, value);
       stop();
-      const operation = save(key, value, previous);
-      render();
-      root.querySelector<HTMLButtonElement>(`[data-record-shortcut="${key}"]`)?.focus();
-      void operation.then((saved) => { if (!saved && currentPage === "input") render(); });
+      void save(key, value, previous);
     });
   });
   root.querySelectorAll<HTMLInputElement>(".switch[data-key]").forEach((element) => element.addEventListener("change", () => {

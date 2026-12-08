@@ -2,6 +2,7 @@
   "app.name": "WowType",
   "shortcut.record": "Record",
   "shortcut.press": "Press shortcut (Esc cancels)",
+  "shortcut.noNumpad": "Numeric keypad keys are not supported",
   "field.toggleKey": "Additional mode-switch shortcut",
   "help.toggleKey": "Switch between Chinese and English. The operating system or another input method may already use this shortcut.",
   "field.translateModeKey": "Translation mode shortcut",
