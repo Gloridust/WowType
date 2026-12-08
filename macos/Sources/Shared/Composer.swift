@@ -901,13 +901,16 @@ public final class Composer {
             client?.showCandidates(nil)
             return
         }
-        let f = frame.pointee
-        // InlineSpaceSeparator 开着时输入框里音节之间用空格，不用 '（#247）：网页代码块的语法高亮把 '…' 当字符串，
-        // 打字时一对引号凑齐就重画这一段，浏览器跟丢正在输入的范围，前半截拼音被当成正文留下。空格也是一个字节，光标位置不变
-        let raw = String(cString: f.preedit)
-        let preedit = self.config.inlineSpaceSeparator ? raw.replacingOccurrences(of: "'", with: " ") : raw
-        client?.setMarkedText(preedit, cursor: utf16Offset(preedit, byteOffset: Int(f.preedit_cursor)))
+        let preedit = inlinePreedit(frame)
+        client?.setMarkedText(preedit, cursor: utf16Offset(preedit, byteOffset: Int(frame.pointee.preedit_cursor)))
         client?.showCandidates(candidatePage(frame))
+    }
+
+    /// 输入框里显示的拼音。InlineSpaceSeparator 开着时音节之间用空格，不用 '（#247）：网页代码块的语法高亮把 '…' 当字符串，
+    /// 打字时一对引号凑齐就重画这一段，浏览器跟丢正在输入的范围，前半截拼音被当成正文留下。空格也是一个字节，光标位置不变
+    private func inlinePreedit(_ frame: UnsafePointer<WowtypeFrame>) -> String {
+        let raw = String(cString: frame.pointee.preedit)
+        return config.inlineSpaceSeparator ? raw.replacingOccurrences(of: "'", with: " ") : raw
     }
 
     /// 会话这一页 / 展开面板这一屏的候选；没有候选是 nil。
@@ -967,7 +970,7 @@ public final class Composer {
             .map { String(cString: $0) }.joined(separator: "|") + "|\(f.translate_done)"
     }
 
-    /// 互译时画编辑区和候选框（Linux 的 fillTranslateView）：编辑区里是译文，
+    /// 互译时画编辑区和候选框（Linux 的 fillTranslateView）：编辑区里是译文（还没出来时是原文 + 拼音），
     /// 候选框顶上是「中→英 互译：」+ 原文 + 正在打的拼音，底下是状态。内容都是会话给的。
     private func refreshTranslate(_ frame: UnsafePointer<WowtypeFrame>) {
         let f = frame.pointee
@@ -975,12 +978,13 @@ public final class Composer {
         if f.wake_after_ms > 0 {
             onTranslatePoll?()
         }
-        let shown = String(cString: f.translate_text)
-        var box = String(cString: f.translate_source)
-        if isComposing {
-            box += String(cString: f.preedit)
-        }
+        let source = String(cString: f.translate_source)
+        let translated = String(cString: f.translate_text)
+        // 译文还没出来时编辑区放原文 + 正在打的拼音（#375）：编辑区空着时 Electron、微信（Qt）这类应用把输入法吃掉的键
+        // 再打一遍（同 #314），拼音字母和选词的空格就漏进了输入框
+        let shown = translated.isEmpty ? source + (isComposing ? inlinePreedit(frame) : "") : translated
         client?.setMarkedText(shown, cursor: shown.utf16.count)
+        let box = source + (isComposing ? String(cString: f.preedit) : "")
         var page = (isComposing ? candidatePage(frame) : nil)
             ?? CandidatePage(texts: [], cursor: -1, hasPrev: false, hasNext: false, expanded: false)
         page.translate = TranslatePanel(title: String(cString: f.translate_title), source: box,

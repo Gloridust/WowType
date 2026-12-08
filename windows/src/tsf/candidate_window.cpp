@@ -26,17 +26,13 @@ struct Palette {
 };
 
 Palette palette(bool dark, const std::string &accentName) {
-    Palette result{};
+    const auto highlight = D2D1::ColorF(wowtype::look::accent(accentName).strong);
     if (dark) {
-        result = {D2D1::ColorF(0x2B2B2B), D2D1::ColorF(0x454545), D2D1::ColorF(0xF2F2F2),
-                  D2D1::ColorF(0x9A9A9A), D2D1::ColorF(0x1AB37D), D2D1::ColorF(0xFFFFFF)};
-    } else {
-        result = {D2D1::ColorF(0xFFFFFF), D2D1::ColorF(0xD0D0D0), D2D1::ColorF(0x1F1F1F),
-                  D2D1::ColorF(0x8A8A8A), D2D1::ColorF(0x0A8358), D2D1::ColorF(0xFFFFFF)};
+        return {D2D1::ColorF(0x2B2B2B), D2D1::ColorF(0x454545), D2D1::ColorF(0xF2F2F2),
+                D2D1::ColorF(0x9A9A9A), highlight, D2D1::ColorF(0xFFFFFF)};
     }
-    const auto &accent = wowtype::look::accent(accentName);
-    result.highlight = D2D1::ColorF(accent.strong);
-    return result;
+    return {D2D1::ColorF(0xFFFFFF), D2D1::ColorF(0xD0D0D0), D2D1::ColorF(0x1F1F1F),
+            D2D1::ColorF(0x8A8A8A), highlight, D2D1::ColorF(0xFFFFFF)};
 }
 
 /// 系统的「应用模式」是深色时候选框也用深色。

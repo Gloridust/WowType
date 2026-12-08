@@ -4,7 +4,7 @@ import AppKit
 import Carbon
 import CWowtype
 
-final class AppState {
+final class AppState: NSObject {
     static let shared = AppState()
 
     /// 后台载入完成前是 nil；输入控制器每次按键时来取（换词库时换成新的）。
@@ -72,7 +72,9 @@ final class AppState {
         }
     }
 
-    /// 最近启用的输入控制器（最近用过的输入框）：外部命令切模式切的是它
+    /// 最近启用的输入控制器（最近用过的输入框）：外部命令切模式切的是它。
+    /// 程序化切走的兜底也只收它（见 finalizeIfSwitchedAway）：macOS 的输入源是全局的，
+    /// 被切走时正用着 WowType 的输入框一定是最近用的这个；别的输入框的组字靠系统正常的停用收尾
     weak var activeController: WowTypeInputController?
 
     /// 外部命令（WowType --mode）：request 是 zh、en、translate、toggle，空串只问。返回切完以后最近用过的输入框的模式；
@@ -101,11 +103,39 @@ final class AppState {
         windowFocus.moved(to: key)
     }
 
+    /// macOS 26 起，别的进程调 TISSelectInputSource 把输入源切走（Input Source Pro、macism、vim 的自动切换
+    /// 这类工具）时系统不再调输入控制器的 deactivateServer：候选框留在屏幕上、打了一半的拼音不上屏，
+    /// 输入框的会话状态也留在「还在用 WowType」，下次切回来时整个输入框用不了（#302，和 rime/squirrel#1140
+    /// 同一个系统问题）。输入源变更的通知照常派发，注册它兜底；deliverImmediately：输入法进程被切到后台时
+    /// 默认的挂起合并会把通知压住，等到下次激活才补，兜底就失效了。
+    /// 进程启动时调一次（main.swift）。用选择器而不是 block：deliverImmediately 只有这个注册入口有。
+    /// 选择器要在主线程的 run loop 上送，输入源变更通知是系统全局派发的。
+    func watchInputSourceChanges() {
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(inputSourceChanged(_:)),
+            name: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+            object: nil, suspensionBehavior: .deliverImmediately)
+    }
+
+    @objc private func inputSourceChanged(_ notification: Notification) {
+        finalizeIfSwitchedAway()
+    }
+
+    /// 通知到了在主线程上看：系统现在用的不是 WowType 就照 deactivateServer 的样子收尾。
+    /// 正常切换（菜单栏、系统快捷键）里 deactivateServer 已经收过了，这里是空转；
+    /// 切到 WowType、问不到当前输入源、安全输入开着（密码框里系统临时换键盘，不算切走）时不动。
+    private func finalizeIfSwitchedAway() {
+        guard Installer.isCurrentSource == false, !IsSecureEventInputEnabled() else { return }
+        switchedAway = true
+        activeController?.finalizeStrandedComposition()
+    }
+
     /// 打字统计的句柄（core 的 Recorder）：建好时是关着的（不读不建文件），loadConfig 按 TypingStats 打开。
     /// 开着时只在本机按天记计数，不记打的内容。
     private(set) var stats: OpaquePointer?
 
-    private init() {
+    private override init() {
+        super.init()
         RecentEmoji.shared.path = supportDir.appendingPathComponent("emoji-recent.txt").path
         let statsPath = supportDir.appendingPathComponent("stats.json").path
         stats = wowtype_stats_new(statsPath)

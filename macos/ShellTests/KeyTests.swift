@@ -23,6 +23,38 @@ func runKeyTests() {
     }
 
     do {
+        // #314：v + 空格开着工具栏时，按的数字、方向键不能打进输入框。微信（Qt）、IntelliJ（Java）这类应用在
+        // 输入法吃了键、可既没上屏也没有编辑区时自己再处理一遍这个键：工具栏开着时编辑区留着 v
+        let (c, f) = session()
+        f.handlesConsumedKeysWithoutMarkedText = true
+        type(c, "v")
+        press(c, .space)
+        check(panel != nil && f.markedText == "v", "v + 空格开着工具栏，编辑区留着 v", "「\(f.markedText)」")
+        for key in [Key.down, .up, .special(kVK_LeftArrow), .special(kVK_RightArrow), .char("2")] {
+            press(c, key)
+        }
+        check(f.text == "v" && f.inserted.isEmpty, "工具栏里按的方向键、数字没有打进输入框", "「\(f.text)」 \(f.inserted)")
+        press(c, .escape)
+        check(f.text.isEmpty && f.markedText.isEmpty, "Esc 收起工具栏，编辑区的 v 也收掉", "「\(f.text)」")
+    }
+
+    do {
+        // #375：「译」里译文还没出来时编辑区不能空着，不然这类应用把拼音字母、选词的空格又打进输入框
+        let translate = ["Translate": "True", "TranslateLocal": "False", "TranslateBaseUrl": "http://127.0.0.1:9/v1",
+                         "TranslateModel": "shelltest"]
+        let (c, f) = session(translate)
+        f.handlesConsumedKeysWithoutMarkedText = true
+        tapShift(c)
+        tapShift(c)
+        type(c, "nihao")
+        check(f.text == "ni'hao" && f.inserted.isEmpty, "「译」里打拼音：拼音在编辑区，没漏进输入框",
+              "「\(f.text)」 \(f.inserted)")
+        press(c, .space)
+        check(f.text == "你好" && f.inserted.isEmpty, "选词：编辑区是原文，空格没漏进输入框", "「\(f.text)」 \(f.inserted)")
+        press(c, .escape)
+    }
+
+    do {
         let (c, f) = session()
         type(c, "jintiantianqizhenbucuo")
         check(texts.first == "今天天气真不错", "长句整句第一个", "\(texts.prefix(3))")
@@ -94,14 +126,15 @@ func runKeyTests() {
         check(f.markedText == "ni", "右 Shift 也能切回中文", f.markedText)
     }
 
-    // #253：双击 Shift（JetBrains 的到处搜索）不切中英文，也不弹提示；Shift 的事件都交给应用
+    // #253：双击 Shift（JetBrains 的到处搜索）不切中英文；Shift 的事件都交给应用。
+    // 没在打字时第一下就切了（#310），第二下切回来：提示最后是「中」，不会停在「英」
     do {
         let (c, f) = session()
         // 候选框是共用的：上一段打的拼音的候选还开着，先收起来
         state.candidatePanel.hide()
         check(doubleTapShift(c), "双击 Shift：按下、松开都交给应用")
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
-        check(panel?.aux != "中" && panel?.aux != "英", "双击 Shift 不弹「中 / 英」提示",
+        check(panel?.aux != "英", "双击 Shift 提示不停在「英」",
               "\(String(describing: panel?.aux)) \(texts)")
         type(c, "ni")
         check(f.markedText == "ni", "双击 Shift 不切，还是中文", f.markedText)
@@ -529,18 +562,20 @@ private func shuangpinTests() {
     }
 }
 
-/// 系统结束组字（commitComposition / 切走输入框 deactivateServer）：打的字母原样上屏，不带隔音符。
+/// 系统结束组字（commitComposition / 切走输入框 deactivateServer / 程序化切走的兜底 finalizeStrandedComposition）：
+/// 打的字母原样上屏，不带隔音符。
 private func commitCompositionTests() {
     func both(_ name: String, _ values: [String: String], _ keys: (TestController) -> Void, expect: String) {
-        for deactivate in [false, true] {
+        // macOS 26+ 别的进程切走输入法时 deactivateServer 不来，收尾走 finalizeStrandedComposition（#302）；
+        // 三条路的上屏和收起都要一样
+        for how in ["commitComposition", "deactivateServer", "finalizeStrandedComposition"] {
             let (c, f) = session(values)
             keys(c)
-            if deactivate {
-                c.deactivateServer(f)
-            } else {
-                c.commitComposition(f)
+            switch how {
+            case "deactivateServer": c.deactivateServer(f)
+            case "finalizeStrandedComposition": c.finalizeStrandedComposition()
+            default: c.commitComposition(f)
             }
-            let how = deactivate ? "deactivateServer" : "commitComposition"
             check(f.committed == expect && !f.committed.contains("'"), "\(how)：\(name) → \(expect)",
                   "上屏「\(f.committed)」 编辑区「\(f.markedText)」")
             check(f.markedText.isEmpty && panel == nil, "\(how)：\(name) 之后编辑区、候选框收起")

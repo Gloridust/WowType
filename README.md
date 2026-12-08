@@ -406,7 +406,7 @@ vim.api.nvim_create_autocmd("InsertEnter", { callback = function() vim.fn.system
 **表情面板**：按 `Super` + `.`（Windows 键 + 句号，和 Windows 上一样）打开，再按一次或 `Esc` 关闭。
 
 - 没打字时列出全部 emoji，最近用过的排最前
-- 打拼音或英文搜索：`xiao` → 😄😂…，`gou` → 🐶，`pizza` → 🍕，`heart` → ❤️；符号名也能搜：`gou` → ✓、`youjiantou` → →、`juhao` → 。
+- 打拼音或英文搜索：`xiao` → 😄😂…，`gou` → 🐶，`pizza` → 🍕，`heart` → ❤️；符号名也能搜：`gou` → ✓、`youjiantou` → →、`juhao` → 。；序号打拼音：`quan` → ⓪①…、`liuhao` 或 `quan6` → ⑥、`luoma` → Ⅰ…。
 - 方向键挑，空格、回车或 `1`–`6` 上屏，退格删搜索词
 - 打了一半的拼音再按快捷键，直接拿它来搜（`gou` + `Super` + `.`）
 
