@@ -51,6 +51,14 @@ if(Fcitx5Core_VERSION VERSION_GREATER_EQUAL 5.1.10)
     set(WOWTYPE_HAVE_CANDIDATE_ACTIONS ON)
     target_compile_definitions(wowtype PRIVATE WOWTYPE_HAVE_CANDIDATE_ACTIONS=1)
 endif()
+# fcitx5 5.1 起界面插件按 InputMethodMode 挑（PhysicalKeyboard / OnScreenKeyboard），#386 的
+# 「候选框不见了」在这个模式下能自己救回来。5.0 没有这套 API（Instance::inputMethodMode、
+# UserInterfaceManager::isVirtualKeyboardVisible），不编、也不改行为
+set(WOWTYPE_HAVE_INPUT_METHOD_MODE OFF)
+if(Fcitx5Core_VERSION VERSION_GREATER_EQUAL 5.1.0)
+    set(WOWTYPE_HAVE_INPUT_METHOD_MODE ON)
+    target_compile_definitions(wowtype PRIVATE WOWTYPE_HAVE_INPUT_METHOD_MODE=1)
+endif()
 
 target_include_directories(wowtype PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../core/include"
@@ -226,6 +234,10 @@ if(WOWTYPE_BUILD_TESTS)
     # 候选的右键菜单（#229）：插件编进去了才测
     if(WOWTYPE_HAVE_CANDIDATE_ACTIONS)
         target_compile_definitions(wowtype-key-harness PRIVATE WOWTYPE_HAVE_CANDIDATE_ACTIONS=1)
+    endif()
+    # 界面插件按 InputMethodMode 挑（#386）：测试里把模式掰到虚拟键盘，看按物理键能不能自己回来
+    if(WOWTYPE_HAVE_INPUT_METHOD_MODE)
+        target_compile_definitions(wowtype-key-harness PRIVATE WOWTYPE_HAVE_INPUT_METHOD_MODE=1)
     endif()
 
     # 设置契约：导出 WowtypeConfig 的键、默认值、范围、可选值，scripts/test-config-contract.py 对照 spec/config.json
