@@ -748,6 +748,14 @@ assert_log 'wowtype-data-rime-ice_20260101_all.deb'
 assert_log 'wowtype-config --setup --yes --no-im-config --no-restart'
 pass 'APT installs verified local packages and legacy data'
 
+reset $'ID=ubuntu\nVERSION_ID=24.04'
+asset wowtype_0.3.8_ubuntu24.04_amd64.deb
+printf '#!/bin/sh\nexit 0\n' > "$work/bin/fc-list"
+chmod +x "$work/bin/fc-list"
+run > "$work/output" 2>&1 || fail "apt install without Chinese fonts: $(cat "$work/output")"
+grep -Fq '未检测到中文字体' "$work/output" || fail '缺少中文字体时没有提示'
+pass 'Missing Chinese fonts are reported after installation'
+
 reset $'ID=ubuntu\nVERSION_ID=22.04'
 asset wowtype_0.3.8_ubuntu22.04_amd64.deb
 run > "$work/output" 2>&1 || fail "apt install 22.04: $(cat "$work/output")"

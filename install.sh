@@ -1028,6 +1028,14 @@ main() {
   say "安装（需要时会要求输入密码）"
   install_packages
 
+  # 没有中文字体时，候选窗和设置界面会显示方框。只提示，不改变离线系统的软件源。
+  if command -v fc-list >/dev/null; then
+    local chinese_fonts
+    if chinese_fonts=$(fc-list :lang=zh 2>/dev/null) && [[ -z "$chinese_fonts" ]]; then
+      warn "未检测到中文字体，候选词可能显示为方框。请从系统软件源或可信离线介质安装中文字体后重新打开应用。"
+    fi
+  fi
+
   # 输入法框架、输入法列表交给 wowtype-config --setup（直接装包的用户在设置第一页点「一键设置」是同一套）：
   #   fcitx5 没在跑：输入法框架不是 fcitx5 时问一句再 im-config -n fcitx5，写好 fcitx5 的输入法列表，要注销重新登录
   #   在跑但还没载入 WowType：问一句再重启 fcitx5，加进输入法列表；在跑也认得：直接加
