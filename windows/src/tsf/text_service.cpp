@@ -240,10 +240,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientI
                            &threadFocusSinkCookie_);
     }
     ComPtr<ITfKeystrokeMgr> keystrokes;
-    if (SUCCEEDED(threadMgr_.As(&keystrokes))) {
-        keySinkAdvised_ =
-            SUCCEEDED(keystrokes->AdviseKeyEventSink(clientId_, static_cast<ITfKeyEventSink *>(this), TRUE));
-    }
+    adviseKeyEventSink();
     ComPtr<ITfCategoryMgr> categories;
     if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&categories)))) {
         categories->RegisterGUID(kGuidDisplayAttributeInput, &inputAttribute_);
@@ -298,6 +295,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientI
     sync();
     // 从别的输入法切过来：按「切到 WowType 时」定中 / 英（InitialMode，和另两端一样）
     composer_->applyInitialMode();
+    setConversionMode();
 
     // 任务栏上的「中 / 英」
     ComPtr<ITfLangBarItemMgr> langBarMgr;
@@ -442,6 +440,47 @@ void TextService::setKeyboardOpen(bool open) {
     compartment->SetValue(clientId_, &value);
 }
 
+void TextService::setConversionMode() {
+    if (!composer_ || !threadMgr_) {
+        return;
+    }
+    ComPtr<ITfCompartmentMgr> compartments;
+    ComPtr<ITfCompartment> compartment;
+    if (FAILED(threadMgr_.As(&compartments)) ||
+        FAILED(compartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, &compartment))) {
+        trace(L"取 Windows 输入模式 compartment 失败");
+        return;
+    }
+    VARIANT value;
+    VariantInit(&value);
+    value.vt = VT_I4;
+    value.lVal = composer_->mode() == Composer::Mode::English ? TF_CONVERSIONMODE_ALPHANUMERIC
+                                                               : TF_CONVERSIONMODE_NATIVE;
+    const HRESULT hr = compartment->SetValue(clientId_, &value);
+    if (FAILED(hr)) {
+        wchar_t message[96] = {};
+        swprintf_s(message, L"同步 Windows 输入模式失败 0x%08lX", static_cast<unsigned long>(hr));
+        trace(message);
+    }
+}
+
+void TextService::adviseKeyEventSink() {
+    if (keySinkAdvised_ || !threadMgr_) {
+        return;
+    }
+    ComPtr<ITfKeystrokeMgr> keystrokes;
+    HRESULT hr = threadMgr_.As(&keystrokes);
+    if (SUCCEEDED(hr)) {
+        hr = keystrokes->AdviseKeyEventSink(clientId_, static_cast<ITfKeyEventSink *>(this), TRUE);
+    }
+    keySinkAdvised_ = SUCCEEDED(hr);
+    if (!keySinkAdvised_) {
+        wchar_t message[96] = {};
+        swprintf_s(message, L"注册键盘事件接收器失败 0x%08lX，将在焦点变化时重试", static_cast<unsigned long>(hr));
+        trace(message);
+    }
+}
+
 // ---------------------------------------------------------------- 按键
 
 STDMETHODIMP TextService::OnTestKeyDown(ITfContext *context, WPARAM wParam, LPARAM lParam, BOOL *eaten) {
@@ -569,7 +608,7 @@ bool TextService::processKeyDown(ITfContext *context, WPARAM wParam, LPARAM lPar
         eaten = composer_->handle(*key);
         if (!eaten) {
             // 交给应用的键也记下来（读不到光标前的字时，20:22 的冒号要知道前面是数字）；快捷键之后就不知道了
-            const auto ascii = key->ascii();
+            const auto ascii = key->typedAscii();
             lastInserted_ = key->hasShortcutModifier() || !ascii ? 0 : *ascii;
         }
     }
@@ -1076,6 +1115,8 @@ void TextService::endComposition() {
 
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr *focus, ITfDocumentMgr *) {
     std::lock_guard<std::recursive_mutex> lock(EngineHost::instance().mutex());
+    // 登录时应用和 TSF 可能同时初始化；若首次注册键盘接收器失败，在真实输入焦点建立后再试。
+    adviseKeyEventSink();
     // 换了输入框：这次说的话不要了；上一个里打到一半的原样上屏，会话记的上文作废
     EngineHost::instance().voice().cancel(this);
     endComposition();
@@ -1107,6 +1148,7 @@ void TextService::noteWindow(HWND window, bool appChanged) {
     sync();
     const Composer::Mode before = composer_->mode();
     composer_->applyWindowMode();
+    setConversionMode();
     if (composer_->mode() != before && langBar_) {
         langBar_->update();
     }
@@ -1115,6 +1157,7 @@ void TextService::noteWindow(HWND window, bool appChanged) {
 
 STDMETHODIMP TextService::OnSetThreadFocus() {
     std::lock_guard<std::recursive_mutex> lock(EngineHost::instance().mutex());
+    adviseKeyEventSink();
     // 从别的应用切回来：设了「默认中/英文」就定一次（WindowMode，#254）
     ComPtr<ITfDocumentMgr> focus;
     if (threadMgr_ && SUCCEEDED(threadMgr_->GetFocus(&focus)) && focus) {
@@ -1159,6 +1202,7 @@ STDMETHODIMP TextService::GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttrib
 // ---------------------------------------------------------------- 模式、任务栏按钮、定时器
 
 void TextService::modeChanged() {
+    setConversionMode();
     if (langBar_) {
         langBar_->update();
     }
@@ -1249,6 +1293,7 @@ void TextService::toggleModeFromButton() {
     sync();
     composer_->switchMode(composer_->mode() == Composer::Mode::Chinese ? Composer::Mode::English
                                                                        : Composer::Mode::Chinese);
+    setConversionMode();
     if (langBar_) {
         langBar_->update();
     }
@@ -1309,6 +1354,7 @@ void TextService::menuCommand(UINT id) {
             composer_->switchMode(id == kMenuChinese   ? Composer::Mode::Chinese
                                   : id == kMenuEnglish ? Composer::Mode::English
                                                        : Composer::Mode::Translate);
+            setConversionMode();
             if (langBar_) {
                 langBar_->update();
             }

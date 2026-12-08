@@ -376,8 +376,8 @@ do {
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 3.0)
     check(!c.shiftChanged(down: false, otherModifiers: false, now: 3.8) && !settleShift(c, at: 4.3), "按太久不算单按")
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 5.0)
-    _ = c.shiftChanged(down: false, otherModifiers: false, now: 5.1)
-    check(settleShift(c, at: 5.5) && c.mode == .chinese, "再单按切回中文")
+    check(c.shiftChanged(down: false, otherModifiers: false, now: 5.1) && c.mode == .chinese,
+          "再单按马上切回中文（没在打字，#310）")
 }
 
 do {
@@ -402,12 +402,11 @@ do {
     _ = c.shiftChanged(down: false, otherModifiers: false, now: 6.08)
     c.otherModifierChanged()
     check(c.mode == .chinese, "等双击时按了别的修饰键：先切回中文")
-    // 过了间隔才按第二下（轮询晚了）：第一下在按下时切，第二下自己再等
+    // 没在打字：单按松开马上切（#310）；过了间隔才按的第二下不算双击，松开再切回来
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 7.0)
-    _ = c.shiftChanged(down: false, otherModifiers: false, now: 7.08)
-    check(c.shiftChanged(down: true, otherModifiers: false, now: 7.6) && c.mode == .english, "过了间隔才按第二下：第一下照切")
-    _ = c.shiftChanged(down: false, otherModifiers: false, now: 7.68)
-    check(c.mode == .english && settleShift(c, at: 8.1) && c.mode == .chinese, "第二下到时间也切")
+    check(c.shiftChanged(down: false, otherModifiers: false, now: 7.08) && c.mode == .english, "没在打字：单按松开马上切英文")
+    check(!c.shiftChanged(down: true, otherModifiers: false, now: 7.6) && c.mode == .english, "过了间隔才按第二下：第一下不撤")
+    check(c.shiftChanged(down: false, otherModifiers: false, now: 7.68) && c.mode == .chinese, "第二下松开也马上切")
 }
 
 do {
@@ -471,6 +470,13 @@ do {
     check(optE == .char("e", .option), "Option+E 不用组合出来的字符")
     let del = translateKeyDown(keyCode: VirtualKey.backspace, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", cocoaFlags: 0)
     check(del == .key(Keysym.backspace), "退格")
+    // 小键盘的点和运算符报成小键盘的键（会话给半角，#364）；小键盘数字照旧是字符
+    let kpDot = translateKeyDown(keyCode: VirtualKey.keypadDecimal, characters: ".", charactersIgnoringModifiers: ".", cocoaFlags: 1 << 21)
+    check(kpDot?.keysym == Keysym.keypadDecimal && kpDot?.typedAscii == UInt8(ascii: "."), "小键盘的点")
+    let kpPlus = translateKeyDown(keyCode: VirtualKey.keypadPlus, characters: "+", charactersIgnoringModifiers: "+", cocoaFlags: 1 << 21)
+    check(kpPlus?.keysym == Keysym.keypadAdd && kpPlus?.ascii == nil, "小键盘的加号")
+    let kp3 = translateKeyDown(keyCode: 0x55, characters: "3", charactersIgnoringModifiers: "3", cocoaFlags: 1 << 21)
+    check(kp3?.keysym == UInt32(UInt8(ascii: "3")), "小键盘 3 还是数字 3")
     let arrow = translateKeyDown(keyCode: VirtualKey.down, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", cocoaFlags: 1 << 23)
     check(arrow == .key(Keysym.down), "方向键（带 numericPad / function 标志）")
     check(utf16Offset("你好a", byteOffset: 6) == 2, "UTF-8 偏移转 UTF-16")
@@ -858,8 +864,8 @@ withConfig({ $0.shiftToggle = .right }) { c, _ in
     check(!c.shiftChanged(down: false, otherModifiers: false, now: 1.1, right: false) && !settleShift(c, at: 1.5)
               && c.mode == .chinese, "只用右 Shift：左 Shift 不切")
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 2.0, right: true)
-    _ = c.shiftChanged(down: false, otherModifiers: false, now: 2.1, right: true)
-    check(settleShift(c, at: 2.5) && c.mode == .english, "右 Shift 切英文")
+    check(c.shiftChanged(down: false, otherModifiers: false, now: 2.1, right: true) && c.mode == .english,
+          "右 Shift 切英文")
     var off = c.config
     off.shiftToggle = .off
     c.apply(off)
@@ -1176,8 +1182,9 @@ do {
 withConfig({ _ in }) { c, client in
     type(c, "v")
     check(c.handle(.char(" ")) && c.openPanel == .menu, "v + 空格打开工具栏")
-    check(client.marked.isEmpty && client.committed.isEmpty && !c.isComposing, "打开工具栏时 v 不上屏、编辑区清掉",
-          client.committed)
+    // 编辑区留着 v（#314）：微信、IntelliJ 看到编辑区空了，会把工具栏吃掉的键再打进输入框
+    check(client.marked == "v" && client.committed.isEmpty && !c.isComposing, "打开工具栏时 v 不上屏、编辑区留着 v",
+          "「\(client.marked)」 \(client.committed)")
     check(client.page?.texts == ["剪贴板", "常用语", "符号", "表情"] && client.page?.vertical == true
               && client.page?.cursor == 0 && client.page?.expanded == false,
           "工具栏竖排四项", "\(client.page?.texts ?? [])")
@@ -1588,7 +1595,7 @@ do {
     _ = r.c.shiftChanged(down: false, otherModifiers: false, now: 1.1)
     _ = r.c.shiftChanged(down: true, otherModifiers: false, now: 2.0)
     _ = r.c.shiftChanged(down: false, otherModifiers: false, now: 2.1)
-    check(settleShift(r.c, at: 2.5) && r.c.mode == .translate, "单按两次 Shift 到译（隔开一秒，不算双击）")
+    check(r.c.mode == .translate, "单按两次 Shift 到译（隔开一秒，不算双击）")
     // #253：双击不进「译」，也不动
     _ = r.c.shiftChanged(down: true, otherModifiers: false, now: 3.0)
     _ = r.c.shiftChanged(down: false, otherModifiers: false, now: 3.08)
@@ -1760,7 +1767,8 @@ do {
     let off = translateRig()
     off.c.switchMode(to: .chinese)
     off.clock.now = shiftClock + 10
-    check(!doubleTapShift(off.c, at: off.clock.now) && off.c.mode == .chinese, "关着：双击 Shift 不切")
+    _ = doubleTapShift(off.c, at: off.clock.now)
+    check(off.c.mode == .chinese, "关着：双击 Shift 两下抵掉，还是中文")
     off.tick(1)
     check(off.c.mode == .chinese, "关着：过了间隔也不切")
     tapShift(off.c)
@@ -1782,13 +1790,14 @@ do {
     // 打的字攒成原文，不上屏；停 0.5 秒才发请求，译文边出边写在编辑区，回车上屏译文
     let r = translateRig()
     type(r.c, "nihao")
-    check(r.client.marked.isEmpty && r.source == "ni'hao", "译：拼音在候选框顶上，编辑区留给译文",
+    // 译文没出来时编辑区放原文 + 拼音，不能空着：Electron、微信这类应用会把吃掉的键再打一遍（#375）
+    check(r.client.marked == "ni'hao" && r.source == "ni'hao", "译：拼音在候选框顶上，译文没出来时编辑区是拼音",
           "\(r.client.marked) / \(r.source)")
     check(r.client.page?.translate?.title == "中→英 互译：" && r.client.page?.texts.first == "你好",
           "候选框顶上是方向，下面照常是候选", "\(r.client.page?.translate?.title ?? "")")
     _ = r.c.handle(.char(" "))
-    check(r.client.committed.isEmpty && r.c.translateSource == "你好" && r.source == "你好",
-          "选的词进原文，不上屏", "\(r.client.committed) / \(r.c.translateSource)")
+    check(r.client.committed.isEmpty && r.c.translateSource == "你好" && r.source == "你好" && r.client.marked == "你好",
+          "选的词进原文，不上屏，译文没出来时编辑区是原文", "\(r.client.committed) / \(r.c.translateSource) / \(r.client.marked)")
     check(r.pollRequests.count == 1 && r.status == "翻译中…", "原文变了叫外壳开始轮询",
           "\(r.pollRequests.count) \(r.status)")
     check(r.tick(0.2) && r.t.started.isEmpty, "0.5 秒内不发请求")
@@ -1876,8 +1885,8 @@ do {
     _ = r.c.handle(.char(" "))
     r.tick(0.6)
     r.t.fail("翻译失败：连不上服务器")
-    check(!r.tick() && r.status == "翻译失败：连不上服务器（回车重试）" && r.client.marked.isEmpty,
-          "出错写在底下", r.status)
+    check(!r.tick() && r.status == "翻译失败：连不上服务器（回车重试）" && r.client.marked == "你好",
+          "出错写在底下，编辑区还是原文", "\(r.status) / \(r.client.marked)")
     _ = r.c.handle(.key(Keysym.returnKey))
     check(r.t.started == ["你好", "你好"] && r.status == "翻译中…好了就上屏", "回车重试", "\(r.t.started) \(r.status)")
     r.t.fail("翻译失败：连不上服务器")

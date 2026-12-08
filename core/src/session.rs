@@ -243,12 +243,15 @@ struct ShiftTap {
     /// 按下的是哪个 Shift（keysym）、按键码、什么时候按下的。
     down: Option<(u32, u32, u64)>,
     /// 等着看是不是双击（[`Config::shift_double_tap`]）：上一下单按松开的时刻，这一下还没切。
+    /// 只在打字途中、「译」里攒着原文时这样等：那时切了撤不回去（切英文会把打的字母上屏）。
     pending: Option<u64>,
+    /// 没在打字时单按立刻就切了（提示马上出来，#310），间隔以内又单按一下就切回去：松开的时刻、切之前的模式。
+    switched: Option<(u64, Mode)>,
 }
 
 /// 双击 Shift 的间隔（毫秒，[`Config::shift_double_tap`]）：单按松开以后这么久以内又按下 Shift、
-/// 再单按一下，两下都不算（JetBrains 的双击 Shift 是「到处搜索」，#253）。系统的双击间隔多在 300–500，
-/// 再长单按以后不接着打字时「中 / 英」提示就晚得看得出来。
+/// 再单按一下，两下都不算（JetBrains 的双击 Shift 是「到处搜索」，#253）。系统的双击间隔多在 300–500。
+/// 没在打字时第一下立刻就切、第二下切回去（[`ShiftTap::switched`]），提示不用等这么久（#310）。
 pub const SHIFT_DOUBLE_TAP_MS: u64 = 350;
 
 impl Key {
@@ -531,10 +534,10 @@ pub struct Config {
     pub shift_toggle: ShiftToggle,
     /// 按住 Shift 多久以内松开才算单按（毫秒）：按久了多半是想打大写或者犹豫了。
     pub shift_tap_ms: u32,
-    /// 双击 Shift 不切换（#253，JetBrains 的双击 Shift 是「到处搜索」）：单按以后先不切，等
-    /// [`SHIFT_DOUBLE_TAP_MS`]；这么久以内又单按一下就两下都不算，模式不变、frame 里也没有切换。
-    /// 没等到第二下：按了别的键（这个键照切了以后的模式处理）、到了时间（[`Session::tick`]）、
-    /// 第二下没算成单按时才切。外壳要会按 frame 的 `wake_after_ms` 调 tick，并且跟着 tick、
+    /// 双击 Shift 不切换（#253，JetBrains 的双击 Shift 是「到处搜索」）：[`SHIFT_DOUBLE_TAP_MS`]
+    /// 以内又单按一下就两下都不算，模式回到第一下之前。没在打字时第一下立刻就切（提示马上出来，#310），
+    /// 第二下切回去；打字途中（切了撤不回去）第一下先不切，等：按了别的键（这个键照切了以后的模式处理）、
+    /// 到了时间（[`Session::tick`]）、第二下没算成单按时才切。外壳要会按 frame 的 `wake_after_ms` 调 tick，并且跟着 tick、
     /// OBSERVE、Shift 的 frame 里的 `mode_changed`，所以默认关（C 接口里旧外壳没给这一项时也是关）。
     /// 按键没带时刻（`time_ms` 为 0）时照旧立刻切。
     pub shift_double_tap: bool,
@@ -728,6 +731,12 @@ pub struct Session<'e> {
     backspace_prev: Option<Option<char>>,
     /// 上一个键（修饰键不算）时外壳报的光标前的字；没带 [`key_hints::SURROUNDING`] 是 None。
     reported_prev: Option<Option<char>>,
+    /// 数字后面按了这个标点、保持半角交给应用的（3,000 的逗号，#336）。认「退格重打」用：
+    /// 只有一个键的寿命，别的键一来就清掉。
+    numeric_halfwidth: Option<char>,
+    /// 上一个键的退格删掉的正是那个半角标点（#336）：紧接着再按同一个标点键时当前面没有数字，
+    /// 出中文标点。删掉重打来回几次都算，按了别的键、换了输入框才清掉。
+    halfwidth_undone: Option<char>,
     /// 会话上屏那一下外壳报的光标前的字（#295）。有的应用（Electron 系）报周围文字慢好几拍，
     /// 上屏以后的键报来的还是上屏之前的那个字：只要还和它一样、又和会话自己记的上一个字不一样，
     /// 就是应用还没跟上，用会话自己记的。报来的变了（跟上了，或者光标真的挪了）就照常信应用的；
@@ -809,6 +818,8 @@ impl Default for Session<'_> {
             last_char: None,
             backspace_prev: None,
             reported_prev: None,
+            numeric_halfwidth: None,
+            halfwidth_undone: None,
             commit_prev: None,
             hints: 0,
             mode: Mode::Chinese,
@@ -947,6 +958,16 @@ impl<'e> Session<'e> {
         // 原来那个字后面也会这样当，到下一次上屏为止。光标前没有字的不算：空的输入框里上屏、
         // 应用又把它清空了（聊天框点了发送）很常见，那时上文要作废
         let modifier_key = is_modifier_keysym(key.keysym);
+        // #336：数字后面按标点保持半角（3,000），紧接着退格删掉它、再按同一个键 —— 这一次当没有数字
+        // 在前面，出中文标点（1，）。删掉重打的「不要半角」不算完：把中文标点删掉再按同一个键还是中文，
+        // 直到按了别的键
+        let kept_halfwidth = if modifier_key { self.numeric_halfwidth } else { self.numeric_halfwidth.take() };
+        let undone = if modifier_key { self.halfwidth_undone } else { self.halfwidth_undone.take() };
+        let retyped = char::from_u32(key.keysym).filter(|&c| {
+            key.action == KeyAction::None
+                && key.modifiers & (modifier::CTRL | modifier::ALT | modifier::SUPER) == 0
+                && undone == Some(c)
+        });
         let reported = (key.hints & key_hints::SURROUNDING != 0).then_some(key.prev_char);
         let lagging = key.prev_char.is_some()
             && self.commit_prev == reported
@@ -995,6 +1016,12 @@ impl<'e> Session<'e> {
         if key.prev_char.is_some() || surrounding {
             self.last_char = key.prev_char;
         }
+        if retyped.is_some() {
+            // 退格重打的那一下不按数字算（#336）：应用报来的还是那个数字，用户明摆着不要半角。
+            // 再退格删掉这个中文标点、又按同一个键，还是中文
+            self.last_char = None;
+            self.halfwidth_undone = retyped;
+        }
         if surrounding {
             self.check_context(key.prev_char);
         }
@@ -1015,6 +1042,11 @@ impl<'e> Session<'e> {
             if key.keysym == keysym::BACKSPACE && !self.composing() {
                 self.backspace_prev = Some(reported.flatten().or(key.prev_char));
                 self.last_char = None;
+                // 删掉的正是刚交给应用的那个半角标点：重打同一个键时出中文标点（#336）。
+                // 应用报了周围文字就核对一下，报的不是它说明光标早挪走了，不算。
+                // 删的是那个中文标点时接着认：删掉重打还没过去
+                self.halfwidth_undone =
+                    undone.or(kept_halfwidth.filter(|&c| !surrounding || key.prev_char == Some(c)));
             }
             // 应用自己会打上的字（数字、半角标点、英文模式的字母）会话记了；别的键（方向键、退格、回车、
             // 快捷键）以后光标前是什么会话不知道，报来的不再当成慢了的
@@ -1446,6 +1478,15 @@ impl<'e> Session<'e> {
             }
         }
         let sym = key.keysym;
+        // 开着大写锁定、没在打字、也不在「译」里攒原文：字母、数字、标点都按英文半角直接给应用，
+        // 不进拼音、不换成中文标点（#271）。打字途中照旧进编辑区；Shift + 字母不受影响
+        if key.modifiers & modifier::CAPS != 0
+            && !self.composing()
+            && !self.translating()
+            && char::from_u32(sym).is_some_and(|c| c.is_ascii_graphic())
+        {
+            return self.english_key(key);
+        }
         // 打拼音途中的隔音符（xi'an）下面单独处理；打五笔码时它是标点
         if let Some(c) = visible_symbol(sym).filter(|&c| !(c == '\'' && self.composing() && !self.wubi_code())) {
             return self.symbol_key(c, key);
@@ -1453,11 +1494,6 @@ impl<'e> Session<'e> {
         if (u32::from(b'a')..=u32::from(b'z')).contains(&sym)
             || (u32::from(b'A')..=u32::from(b'Z')).contains(&sym)
         {
-            // 开着大写锁定、没在打字时，字母照英文直接上屏（API、HTTP），不进拼音（#271、#264，和主流输入法一样）。
-            // 打字途中照旧进编辑区；Shift + 字母（Hello、iPhone）不受影响
-            if key.modifiers & modifier::CAPS != 0 && !self.composing() {
-                return self.english_key(key);
-            }
             let c = char::from(sym as u8);
             if self.wubi() && !self.temp_pinyin() {
                 self.wubi_letter(c);
@@ -2108,8 +2144,9 @@ impl<'e> Session<'e> {
     pub fn set_mode(&mut self, mode: Mode) -> Frame {
         self.last_choice = None;
         self.trace_via("mode");
-        // 外面直接定了模式：还在等双击的那一下单按不再切
+        // 外面直接定了模式：还在等双击的那一下单按不再切，先切了的那一下也不再撤
         self.shift.pending = None;
+        self.shift.switched = None;
         self.switch_mode(mode);
         self.frame(true)
     }
@@ -2209,9 +2246,13 @@ impl<'e> Session<'e> {
             if wanted && !other && !panel {
                 let held = matches!(self.shift.down, Some((s, _, _)) if s == sym) && key.repeat;
                 if !held {
-                    // 过了双击间隔才按下：上一下单按照切，这一下重新算
-                    let late = |at: u64| key.time_ms.saturating_sub(at) > SHIFT_DOUBLE_TAP_MS;
-                    if key.time_ms != 0 && self.shift.pending.is_some_and(late) {
+                    // 过了双击间隔才按下：上一下单按照切（先切了的不再撤），这一下重新算。
+                    // 时刻比上一下还早（外壳换了时钟）也不算双击
+                    let late = |at: u64| key.time_ms < at || key.time_ms - at > SHIFT_DOUBLE_TAP_MS;
+                    if key.time_ms != 0
+                        && (self.shift.pending.is_some_and(late)
+                            || self.shift.switched.is_some_and(|(at, _)| late(at)))
+                    {
                         self.flush_shift_tap();
                     }
                     self.shift.down = Some((sym, key.code, key.time_ms));
@@ -2244,6 +2285,14 @@ impl<'e> Session<'e> {
             self.flush_shift_tap();
             return Some(false);
         }
+        if let Some((_, before)) = self.shift.switched.take() {
+            // 双击，第一下已经切了：切回去，两下都不算；只翻一句（#191）时接着进出「译」
+            self.switch_mode(before);
+            if self.one_shot() {
+                self.toggle_translate();
+            }
+            return Some(true);
+        }
         if self.shift.pending.take().is_some() {
             // 双击：第二下在间隔以内按下（晚了的在按下时已经切过了），两下都不算。
             // 互译只翻一句（#191）时双击是进出「译」：和互译键一样，打到一半的拼音带进去；进不了时两下都不算
@@ -2253,7 +2302,14 @@ impl<'e> Session<'e> {
             return Some(false);
         }
         if self.config.shift_double_tap && key.time_ms != 0 {
-            // 先不切，等等看有没有第二下（frame 的 wake_after_ms 叫外壳到时间调 tick）
+            if !self.composing() && self.translation.source.is_empty() {
+                // 没在打字：切了撤得回去，立刻切，提示马上出来（#310）；间隔以内的第二下再切回去
+                let before = self.mode;
+                self.toggle_mode();
+                self.shift.switched = Some((key.time_ms, before));
+                return Some(true);
+            }
+            // 打字途中：先不切，等等看有没有第二下（frame 的 wake_after_ms 叫外壳到时间调 tick）
             self.shift.pending = Some(key.time_ms);
             return Some(false);
         }
@@ -2261,8 +2317,9 @@ impl<'e> Session<'e> {
         Some(true)
     }
 
-    /// 还在等双击的那一下单按：现在切（没等来第二下）。
+    /// 还在等双击的那一下单按：现在切（没等来第二下）；先切了的那一下不再撤。
     fn flush_shift_tap(&mut self) {
+        self.shift.switched = None;
         if self.shift.pending.take().is_some() {
             self.toggle_mode();
         }
@@ -2342,6 +2399,13 @@ impl<'e> Session<'e> {
                 true
             }
             None => {
+                // 数字写法里的标点由应用自己打上半角（3,000）：记下来，好认「退格重打」（#336）
+                if self.config.punct_style == PunctStyle::Fullwidth
+                    && self.last_char.is_some_and(|p| p.is_ascii_digit())
+                    && crate::symbols::numeric_punct(c)
+                {
+                    self.numeric_halfwidth = Some(c);
+                }
                 self.last_char = Some(c);
                 false
             }
@@ -3104,11 +3168,15 @@ impl<'e> Session<'e> {
             self.set_context("");
             self.prev_char = None;
             self.last_char = None;
+            // 光标挪到别的输入框了：数字后面那个半角标点的「退格重打」（#336）不算了
+            self.numeric_halfwidth = None;
+            self.halfwidth_undone = None;
             // 工具栏、表情面板跟着编辑区一起收：失去焦点后面板已经看不见了，会话里还开着的话，
             // 回来打的字母进了表情搜索，空格和数字上屏的是表情，单按 Shift 也切不了中英文
             self.close_tool();
-            // 按着 Shift 时切走的，回来松开不算「单按 Shift」
+            // 按着 Shift 时切走的，回来松开不算「单按 Shift」；先切了的那一下也不再撤
             self.shift.down = None;
+            self.shift.switched = None;
             self.undo_commit = None;
         }
         if commit_pending && !self.translation.source.is_empty() {
@@ -3797,7 +3865,7 @@ impl<'e> Session<'e> {
         };
         let context = self.context.clone() + &self.selected_text();
         engine.set_context(utf8_tail(&context, CONTEXT_BYTES));
-        engine.record_selection_with_pinyin(word, Some(pinyin).filter(|p| !p.is_empty()));
+        engine.record_candidate_selection(word, pinyin);
         // 外壳靠它数「有几次学习还没存」：选句首词进已选栈时也学了，之后按 Esc、失去焦点放弃，
         // 不报的话这次学习不计数，退出时可能不存
         self.learned = true;
@@ -4106,6 +4174,27 @@ mod tests {
         session.key(&caps_a);
         assert_eq!(session.input(), "niA");
         assert_eq!(typed("Hello").input(), "Hello");
+    }
+
+    #[test]
+    fn caps_lock_punctuation_goes_straight_to_the_app() {
+        // #271：开着大写锁定打 API_KEY、HTTP:，标点也要按英文半角给应用，不能换成中文标点
+        let mut session = Session::new();
+        for c in ['_', ':', ',', '.'] {
+            let caps = Key {
+                keysym: u32::from(c),
+                modifiers: modifier::CAPS,
+                ..Key::default()
+            };
+            let frame = session.key(&caps);
+            assert!(!frame.handled, "{c} 被吃掉了: {frame:?}");
+            assert_eq!(frame.commit, None, "{c} 上屏了: {frame:?}");
+            assert!(!session.composing(), "{c} 进了编辑区");
+        }
+        // 没开大写锁定时标点照旧换成中文标点
+        let mut session = Session::new();
+        let frame = session.key(&Key::char(','));
+        assert_eq!(frame.commit.as_deref(), Some("，"), "{frame:?}");
     }
 
     #[test]

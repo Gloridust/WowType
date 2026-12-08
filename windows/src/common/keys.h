@@ -28,6 +28,12 @@ inline constexpr uint32_t pageUp = 0xff55;
 inline constexpr uint32_t pageDown = 0xff56;
 inline constexpr uint32_t end = 0xff57;
 inline constexpr uint32_t keypadEnter = 0xff8d;
+/// 小键盘的运算符和点：会话一律给半角（#364）
+inline constexpr uint32_t keypadMultiply = 0xffaa;
+inline constexpr uint32_t keypadAdd = 0xffab;
+inline constexpr uint32_t keypadSubtract = 0xffad;
+inline constexpr uint32_t keypadDecimal = 0xffae;
+inline constexpr uint32_t keypadDivide = 0xffaf;
 inline constexpr uint32_t shiftLeft = 0xffe1;
 inline constexpr uint32_t shiftRight = 0xffe2;
 inline constexpr uint32_t del = 0xffff;
@@ -69,6 +75,11 @@ inline constexpr uint32_t lwin = 0x5B;
 inline constexpr uint32_t rwin = 0x5C;
 inline constexpr uint32_t numpad0 = 0x60;
 inline constexpr uint32_t numpad9 = 0x69;
+inline constexpr uint32_t multiply = 0x6A;
+inline constexpr uint32_t add = 0x6B;
+inline constexpr uint32_t subtract = 0x6D;
+inline constexpr uint32_t decimal = 0x6E; // NumLock 开着时小键盘的点（关着是 Delete）
+inline constexpr uint32_t divide = 0x6F;
 inline constexpr uint32_t lshift = 0xA0;
 inline constexpr uint32_t rshift = 0xA1;
 inline constexpr uint32_t lcontrol = 0xA2;
@@ -90,6 +101,17 @@ struct KeyInput {
             return static_cast<uint8_t>(keysym);
         }
         return std::nullopt;
+    }
+    /// 交给应用以后它会打出的 ASCII 字符：可见字符，还有小键盘的点和运算符（#364）
+    std::optional<uint8_t> typedAscii() const {
+        switch (keysym) {
+        case keysym::keypadDecimal: return static_cast<uint8_t>('.');
+        case keysym::keypadAdd: return static_cast<uint8_t>('+');
+        case keysym::keypadSubtract: return static_cast<uint8_t>('-');
+        case keysym::keypadMultiply: return static_cast<uint8_t>('*');
+        case keysym::keypadDivide: return static_cast<uint8_t>('/');
+        default: return ascii();
+        }
     }
     bool isLetter() const {
         const auto c = ascii();
