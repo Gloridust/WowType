@@ -41,8 +41,9 @@ bash install.sh --version <版本> --offline-dir <离线包目录>
 安装器只校验本地清单，并在隔离网络命名空间中调用系统包管理器，阻止包管理器事务及其直接子进程访问网络，也不会替包管理器下载软件包。这个隔离不能阻止安装脚本通过本机 IPC 请求宿主系统服务代为联网，因此不承诺拦截这类间接请求；若环境要求连宿主服务也无法联网，请在断网设备或已关闭网络接口的虚拟机中安装。请确认包与清单来自可信的授权介质；SHA256SUMS 用于完整性校验，不是数字签名。若缺少依赖或系统不支持网络命名空间，安装会失败并保留现状；请先通过授权离线介质准备依赖或由管理员启用适用的隔离能力后重试。没有可匹配目标系统的离线包时，不能用其他发行版的包代替。`--uninstall` 和 `--print-plan` 保持离线运行。
 
 也可以下载仓库根目录的 `install.ps1`，在 PowerShell 7 中运行；Windows PowerShell 5.1 也可运行，
-Windows CMD 可通过同目录的 `install.cmd` 调用。Linux 和 macOS 需要 Bash；脚本优先使用同目录的
-`install.sh`，没有时从所选仓库的 main 下载，也可用 `WOWTYPE_INSTALL_SH` 显式指定可信的本地脚本。
+Windows CMD 可通过同目录的 `install.cmd` 调用。Linux 和 macOS 需要 Bash 及同目录的本地 `install.sh`，
+也可用 `WOWTYPE_INSTALL_SH` 指定可信的本地脚本。国产系统请从授权离线介质准备这两个脚本，并用
+`./install.ps1 -Version <版本> -OfflineDir <离线包目录>` 安装或升级。
 Windows 下载并校验 x64 Inno Setup 安装程序，运行时请求管理员权限。
 Windows 直接运行下载的 PowerShell 脚本时可能受执行策略限制；可使用 `install.cmd`，或在策略允许时运行
 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Help`。
@@ -60,7 +61,7 @@ Windows 直接运行下载的 PowerShell 脚本时可能受执行策略限制；
 Windows 使用 Inno Setup 卸载器，macOS 使用当前用户安装的 WowType App，Linux 由系统包管理器移除 WowType。
 Linux 包卸载先确认操作，再由系统包管理器显示完整事务并请求最终确认；若事务包含其他软件包，请拒绝。openSUSE 源码安装卸载则按安装清单预检并移除确认无 RPM 归属的文件。
 `-Yes` / `--yes` 接受安装器默认项，但仍保留包管理器对卸载事务的确认并关闭 APT/DNF 的自动确认配置，避免静默移除依赖 WowType 的其他程序。
-Pacman 若取消卸载，安装器会复查实际状态，不会误报成功。openSUSE 源码安装不会登记为 RPM；当前不能由此入口安全自动卸载，脚本会明确停止并提示。
+Pacman 若取消卸载，安装器会复查实际状态。openSUSE 源码安装使用受保护的清单精确卸载；若旧版未生成清单，脚本会停止并提示。
 `-NoImConfig` 和 `-NoRestart` 仅适用于 Linux 首次设置；macOS 会明确拒绝这两个选项。上述选项也支持双短横线写法。`WOWTYPE_VERSION`、`WOWTYPE_YES` 和 `WOWTYPE_REPO` 仍可使用；
 Windows 入口不使用 `WOWTYPE_GITHUB_MIRROR` 或 `WOWTYPE_BASE_URL`。
 

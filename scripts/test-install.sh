@@ -69,7 +69,7 @@ case "$name" in
       esac
     done
     printf 'curl %s\n' "$url" >> "$FIXTURE_FETCH_LOG"
-    direct=$url via=direct gh=https://github.com/Gloridust/WowType
+    direct=$url via=direct gh=https://github.com/Gloridust/WowType tag=${FIXTURE_RELEASE_TAG:-v0.3.8}
     if [[ -n "${FIXTURE_MIRROR:-}" && "$url" == "$FIXTURE_MIRROR"* ]]; then direct=${url#"$FIXTURE_MIRROR"} via=mirror; fi
     if [[ "$via" == direct && "$direct" == https://* && -n "${FIXTURE_DIRECT_DOWN:-}" ]]; then
       echo 'curl: (35) Recv failure: Connection reset by peer' >&2; exit 35
@@ -82,9 +82,9 @@ case "$name" in
           if [[ -n "$writeout" ]]; then printf '%s\n' "$url"
           else printf '<a href="/Gloridust/WowType/releases/tag/v0.3.8">WowType v0.3.8</a>\n'; fi
         else
-          printf '%s\n' "${url%/latest}/tag/v0.3.8"
+          printf '%s\n' "${url%/latest}/tag/$tag"
         fi ;;
-      "$gh/releases/download/v0.3.8/"*) cp -- "$FIXTURE_ASSETS/${direct##*/}" "$output" || exit 22 ;;
+      "$gh/releases/download/$tag/"*) cp -- "$FIXTURE_ASSETS/${direct##*/}" "$output" || exit 22 ;;
       "$gh/archive/refs/tags/v0.3.8.tar.gz") cp -- "$FIXTURE_SOURCE" "$output" || exit 22 ;;
       *) printf '测试禁止联网：%s\n' "$url" >&2; exit 1 ;;
     esac
@@ -582,6 +582,7 @@ if [[ -n "$real_dpkg_deb" ]]; then
   reset $'ID=uos\nVERSION_ID="25"'
   real_deb_root="$work/real-deb-root"
   mkdir -p "$real_deb_root/DEBIAN"
+  chmod 755 "$real_deb_root/DEBIAN"
   cat > "$real_deb_root/DEBIAN/control" <<'CONTROL'
 Package: wowtype
 Version: 0.3.8
@@ -742,6 +743,8 @@ assert_apt_deb_args "${test_tmp:-$work}" wowtype_0.3.8_deepin25_amd64.deb || fai
 grep -Eq '^dpkg --install /[^ ]+/wowtype_0\.3\.8_deepin25_amd64\.deb$' "$work/commands" || fail 'Deepin 未用 dpkg 安装已校验的本地包'
 assert_log 'wowtype-config --setup --yes --no-im-config --no-restart'
 [[ ! -s "$work/fetches" ]] || fail 'deepin offline install attempted a download'
+grep -Fq '升级时请用授权离线介质' "$work/output" || fail 'offline install did not explain how to upgrade'
+if grep -Fq '新版本会自动提醒' "$work/output"; then fail 'offline install advertised automatic updates'; fi
 pass 'deepin preflights dependencies, installs its checksummed local package, and retains its IM setup'
 
 # 输入法框架、输入法列表交给 wowtype-config --setup：不设 WOWTYPE_NO_* 时不带对应的选项，退出码决定最后的提示
@@ -1009,6 +1012,26 @@ test_version=
 run > "$work/output" 2>&1 || fail 'Latest release resolution failed'
 grep -Fq 'https://github.com/Gloridust/WowType/releases/latest' "$work/fetches" || fail 'Wrong release repository'
 pass 'Latest release uses the upstream repository'
+
+reset 'ID=arch'
+test_base=
+test_version=
+asset wowtype-0.3.8-1-x86_64.pkg.tar.zst
+FIXTURE_RELEASE_TAG=0.3.8 run > "$work/output" 2>&1 || fail "latest unprefixed release: $(cat "$work/output")"
+grep -Fxq 'curl https://github.com/Gloridust/WowType/releases/download/0.3.8/wowtype-0.3.8-1-x86_64.pkg.tar.zst' "$work/fetches" ||
+  fail 'latest release download did not use the published tag'
+pass 'Latest release preserves an unprefixed tag'
+
+reset 'ID=arch'
+test_base=
+test_version=0.3.8
+asset wowtype-0.3.8-1-x86_64.pkg.tar.zst
+run > "$work/output" 2>&1 || fail "prefixed release fallback: $(cat "$work/output")"
+grep -Fxq 'curl https://github.com/Gloridust/WowType/releases/download/0.3.8/SHA256SUMS' "$work/fetches" ||
+  fail 'the explicitly requested tag was not tried'
+grep -Fxq 'curl https://github.com/Gloridust/WowType/releases/download/v0.3.8/wowtype-0.3.8-1-x86_64.pkg.tar.zst' "$work/fetches" ||
+  fail 'asset was not downloaded from the tag that provided its checksum'
+pass 'Explicit version tries the exact tag before the v-prefixed variant'
 
 # 连不上 GitHub：WOWTYPE_GITHUB_MIRROR 给 GitHub 的地址加代理前缀，不设时什么都不变
 gh_dl=https://github.com/Gloridust/WowType/releases/download/v0.3.8

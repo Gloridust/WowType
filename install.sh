@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/Gloridust/WowType/main/install.sh | bash
 #
 # macOS：下载 WowType-<版本>-macos.pkg，按 SHA256SUMS 校验，用系统的 installer 只装给当前用户
-# （~/Library/Input Methods，不要密码），装完自动加进输入法并切过去。下面的 1–4 是 Linux 的步骤。
+# （~/Library/Input Methods，不要密码），装完登记输入源，用户可从菜单栏选择。下面的 1–4 是 Linux 的步骤。
 #
 # 做这几件事：
 #   1. 从 GitHub Release 下载和你系统对应的最新安装包（词库已经在包里），按 SHA256SUMS 校验
@@ -101,6 +101,26 @@ fetch_sums() { # <资产目录> <保存到>
   download "$(mirrored "$url")" "$2" 2>/dev/null || code=$?
   if ((code)) && [[ -z "$MIRROR" ]] && is_github "$url"; then github_hint "$code"; fi
   return "$code"
+}
+
+# `latest_tag` 返回发布页使用的实际标签。只有用户指定了版本时才试另一种前缀。
+fetch_release_sums() { # <标签> <保存到>；成功时在 stdout 返回实际标签
+  local requested="$1" sums="$2" candidate
+  local -a tags=("$requested")
+  if [[ -n "${WOWTYPE_VERSION:-}" && -z "${WOWTYPE_BASE_URL:-}" ]]; then
+    if [[ "$requested" == v* ]]; then
+      tags+=("${requested#v}")
+    else
+      tags+=("v$requested")
+    fi
+  fi
+  for candidate in "${tags[@]}"; do
+    if fetch_sums "${WOWTYPE_BASE_URL:-https://github.com/$REPO/releases/download/$candidate}" "$sums" >&2; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
 }
 
 latest_tag() {
@@ -251,17 +271,16 @@ macos_install() { # <只打印计划：0 / 1>
   command -v curl >/dev/null || die "需要 curl"
   local tag version package base expected actual
   tag=${WOWTYPE_VERSION:-$(latest_tag)}
-  [[ "$tag" == v* ]] || tag="v$tag"
   version=${tag#v}
   [[ "$version" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+~^-]*$ ]] || die "无效的版本号：$version"
-  base=${WOWTYPE_BASE_URL:-"https://github.com/$REPO/releases/download/$tag"}
   package="WowType-$version-macos.pkg"
   tmp=$(mktemp -d)
   trap 'rm -rf "${tmp:-}"' EXIT
 
   say "WowType ${version}（macOS）"
-  fetch_sums "$base" "$tmp/SHA256SUMS" ||
-    die "下载 $base/SHA256SUMS 失败，请检查版本和网络；发布页：https://github.com/$REPO/releases"
+  tag=$(fetch_release_sums "$tag" "$tmp/SHA256SUMS") ||
+    die "下载 $version 的 SHA256SUMS 失败，请检查版本和网络；发布页：https://github.com/$REPO/releases"
+  base=${WOWTYPE_BASE_URL:-"https://github.com/$REPO/releases/download/$tag"}
   expected=$(manifest_hash "$package" "$tmp/SHA256SUMS") ||
     die "WowType $version 没有 macOS 安装包（${package}）；发布页：https://github.com/$REPO/releases"
   say "下载并校验 $package"
@@ -896,10 +915,8 @@ main() {
 
   local tag version package base
   tag=${WOWTYPE_VERSION:-$(latest_tag)}
-  [[ "$tag" == v* ]] || tag="v$tag"
   version=${tag#v}
   [[ "$version" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+~^-]*$ ]] || die "无效的版本号：$version"
-  base=${WOWTYPE_BASE_URL:-"https://github.com/$REPO/releases/download/$tag"}
   package=$(package_filename "$version")
 
   tmp=$(mktemp -d)   # 退出时的 trap 还要用它
@@ -918,8 +935,9 @@ main() {
     cp -- "$OFFLINE_DIR/SHA256SUMS" "$tmp/SHA256SUMS"
     files=("$package")
   else
-    fetch_sums "$base" "$tmp/SHA256SUMS" ||
-      die "下载 $base/SHA256SUMS 失败，请检查版本和网络；发布页：https://github.com/$REPO/releases"
+    tag=$(fetch_release_sums "$tag" "$tmp/SHA256SUMS") ||
+      die "下载 $version 的 SHA256SUMS 失败，请检查版本和网络；发布页：https://github.com/$REPO/releases"
+    base=${WOWTYPE_BASE_URL:-"https://github.com/$REPO/releases/download/$tag"}
     files=()
     if [[ "$manager" != zypper ]]; then
       manifest_hash "$package" "$tmp/SHA256SUMS" >/dev/null ||
@@ -1005,7 +1023,12 @@ main() {
   fi
   [[ -n "$restarted" ]] &&
     echo "    刚重启了 fcitx5：Chrome、VS Code、微信等 Chromium/Electron 程序要彻底退出再打开才能打中文。"
-  echo "    设置在应用菜单「WowType 设置」里；以后有新版本会自动提醒。"
+  echo "    设置在应用菜单「WowType 设置」里。"
+  if ((offline_required)); then
+    echo "    当前系统保持离线。升级时请用授权离线介质重新运行安装脚本。"
+  else
+    echo "    以后有新版本会自动提醒。"
+  fi
 }
 
 if [[ -z "${BASH_SOURCE[0]-}" || "${BASH_SOURCE[0]-}" == "$0" ]]; then
