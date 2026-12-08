@@ -975,6 +975,15 @@ impl BackupRepository {
                 let mut options = git2::RepositoryInitOptions::new();
                 options.initial_head("main");
                 let staged_repo = Repository::init_opts(&staging, &options)?;
+                // 并发初始化后可能保留暂存目录，发布前写入排除规则供所有进程使用。
+                let info_dir = staged_repo.path().join("info");
+                fs::create_dir_all(&info_dir)?;
+                let mut exclude = OpenOptions::new().create(true).append(true).open(info_dir.join("exclude"))?;
+                writeln!(exclude, "\n/{}{}/", INITIALIZATION_PREFIX, "[a-zA-Z0-9]".repeat(16))?;
+                exclude.sync_all()?;
+                drop(exclude);
+                #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+                File::open(&info_dir)?.sync_all()?;
                 for (name, contents) in [
                     ("wowtype-device-id", Uuid::new_v4().to_string()),
                     (
@@ -1000,8 +1009,7 @@ impl BackupRepository {
                     if !git_path.exists() {
                         return Err(error.into());
                     }
-                    // Another process published first. The cleanup guard removes
-                    // the stage only on platforms that validated its parent path.
+                    // 另一个进程已先发布，仅在父目录经过验证的平台清理暂存目录。
                 } else {
                     // Only the successfully published stage is cleaned up.
                     let _ = fs::remove_dir(staging.join(INITIALIZATION_MARKER));
@@ -2562,6 +2570,27 @@ mod concurrent_open_tests {
         ));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn retained_initialization_repository_does_not_block_git_add() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        drop(BackupRepository::open(&root).unwrap());
+        let retained = root.join(".wowtype-init-0123456789abcdef");
+        Repository::init(&retained).unwrap();
+        fs::write(root.join("user-data.txt"), "data").unwrap();
+        let status = std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repository = Repository::open(&root).unwrap();
+        let index = repository.index().unwrap();
+        assert!(index.get_path(Path::new("user-data.txt"), 0).is_some());
+        assert!(retained.join(".git").exists());
+    }
+
     #[test]
     fn concurrent_first_opens_share_one_device_id() {
         let dir = tempfile::tempdir().unwrap();
@@ -2671,6 +2700,13 @@ mod concurrent_open_tests {
                 .map(|child| child.wait().unwrap())
                 .collect();
             assert!(statuses.iter().all(|status| status.success()));
+            #[cfg(windows)]
+            assert!(std::process::Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(&path)
+                .status()
+                .unwrap()
+                .success());
             let stored = fs::read_to_string(path.join(".git/wowtype-device-id")).unwrap();
             assert!(Uuid::parse_str(&stored).is_ok());
             for output in outputs {
