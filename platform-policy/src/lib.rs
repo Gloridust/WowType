@@ -19,14 +19,10 @@ impl NetworkPolicy {
     pub fn current() -> Self {
         #[cfg(target_os = "linux")]
         {
-            match std::fs::read_to_string("/etc/os-release") {
-                Ok(contents) => policy_from_os_release(&contents, has_recognized_vendor_marker()),
-                Err(_) if has_recognized_vendor_marker() => Self::OfflineRequired,
-                // A missing/unreadable identity file alone does not identify a
-                // Chinese distribution; official packages can also build this
-                // crate with an explicit trusted target policy in the future.
-                Err(_) => Self::Allowed,
-            }
+            Self::from_os_release_reader(
+                |path| std::fs::read_to_string(path).ok(),
+                has_recognized_vendor_marker,
+            )
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -45,13 +41,39 @@ impl NetworkPolicy {
             Err(OfflineMode)
         }
     }
-}
 
-fn policy_from_os_release(contents: &str, has_vendor_marker: bool) -> NetworkPolicy {
-    if requires_offline_from_os_release(contents) || has_vendor_marker {
-        NetworkPolicy::OfflineRequired
-    } else {
-        NetworkPolicy::Allowed
+    fn from_os_release_contents(
+        primary: Option<&str>,
+        fallback: Option<&str>,
+        recognized_vendor_marker: bool,
+    ) -> Self {
+        if primary.or(fallback).is_some_and(requires_offline_from_os_release)
+            || recognized_vendor_marker
+        {
+            Self::OfflineRequired
+        } else {
+            // A missing/unreadable identity file alone does not identify a
+            // Chinese distribution; official packages can also build this
+            // crate with an explicit trusted target policy in the future.
+            Self::Allowed
+        }
+    }
+
+    fn from_os_release_reader(
+        mut read: impl FnMut(&str) -> Option<String>,
+        has_marker: impl FnOnce() -> bool,
+    ) -> Self {
+        let primary = read("/etc/os-release");
+        let fallback = if primary.is_none() {
+            read("/usr/lib/os-release")
+        } else {
+            None
+        };
+        Self::from_os_release_contents(
+            primary.as_deref(),
+            fallback.as_deref(),
+            has_marker(),
+        )
     }
 }
 
@@ -126,7 +148,7 @@ fn unquote(raw: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn has_recognized_vendor_marker() -> bool {
-    [
+    let vendor_file = [
         "/etc/deepin-version",
         "/etc/kylin-release",
         "/etc/.kyinfo",
@@ -134,7 +156,14 @@ fn has_recognized_vendor_marker() -> bool {
         "/etc/uniontechos-release",
     ]
     .into_iter()
-    .any(|path| std::path::Path::new(path).exists())
+    .any(|path| std::path::Path::new(path).exists());
+    vendor_file || std::fs::read_to_string("/etc/lsb-release").is_ok_and(|lsb| {
+        let id = value(&lsb, "DISTRIB_ID").unwrap_or_default().to_ascii_lowercase();
+        let name = value(&lsb, "DISTRIB_DESCRIPTION").unwrap_or_default().to_ascii_lowercase();
+        matches!(id.as_str(), "ubuntukylin" | "ubuntu-kylin")
+            || name == "ubuntu kylin"
+            || name.starts_with("ubuntu kylin ")
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -175,6 +204,61 @@ mod tests {
     }
 
     #[test]
+    fn falls_back_to_usr_lib_os_release_when_etc_file_is_missing() {
+        assert_eq!(
+            NetworkPolicy::from_os_release_contents(None, Some("ID=deepin\n"), false),
+            NetworkPolicy::OfflineRequired
+        );
+        assert_eq!(
+            NetworkPolicy::from_os_release_contents(None, Some("ID=ubuntu\n"), true),
+            NetworkPolicy::OfflineRequired
+        );
+        assert_eq!(
+            NetworkPolicy::from_os_release_contents(
+                Some("ID=ubuntu\n"),
+                Some("ID=deepin\n"),
+                false
+            ),
+            NetworkPolicy::Allowed
+        );
+    }
+
+    #[test]
+    fn production_reader_checks_usr_lib_after_missing_etc_release() {
+        let mut paths = Vec::new();
+        let policy = NetworkPolicy::from_os_release_reader(
+            |path| {
+                paths.push(path.to_owned());
+                (path == "/usr/lib/os-release").then(|| "ID=uos\n".to_owned())
+            },
+            || false,
+        );
+        assert_eq!(policy, NetworkPolicy::OfflineRequired);
+        assert_eq!(paths, ["/etc/os-release", "/usr/lib/os-release"]);
+
+        let policy = NetworkPolicy::from_os_release_reader(
+            |path| (path == "/usr/lib/os-release").then(|| "ID=ubuntu\n".to_owned()),
+            || true,
+        );
+        assert_eq!(
+            policy,
+            NetworkPolicy::OfflineRequired,
+            "recognized vendor markers still apply when the readable fallback ID is unknown"
+        );
+    }
+
+    #[test]
+    fn recognized_vendor_marker_overrides_a_generic_primary_release_id() {
+        assert_eq!(
+            NetworkPolicy::from_os_release_reader(
+                |path| (path == "/etc/os-release").then(|| "ID=ubuntu\n".to_owned()),
+                || true,
+            ),
+            NetworkPolicy::OfflineRequired,
+        );
+    }
+
+    #[test]
     fn does_not_infer_from_id_like_or_architecture() {
         for contents in [
             "ID=ubuntu\nID_LIKE=deepin\n",
@@ -184,18 +268,6 @@ mod tests {
         ] {
             assert!(!requires_offline_from_os_release(contents), "{contents}");
         }
-    }
-
-    #[test]
-    fn recognized_vendor_marker_blocks_unknown_readable_distribution() {
-        assert_eq!(
-            policy_from_os_release("ID=unknown-linux\n", true),
-            NetworkPolicy::OfflineRequired
-        );
-        assert_eq!(
-            policy_from_os_release("ID=ubuntu\n", false),
-            NetworkPolicy::Allowed
-        );
     }
 
     #[test]
