@@ -343,7 +343,7 @@ fn load_custom_words() -> Result<Vec<CustomWord>, String> {
 }
 
 fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
-    raw.lines().filter_map(|line| {
+    raw.strip_prefix('\u{feff}').unwrap_or(raw).lines().filter_map(|line| {
         if line.is_empty() || line.starts_with('#') { return None; }
         let mut fields = line.split('\t');
         let code = fields.next()?;
@@ -357,7 +357,7 @@ fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
 fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<CustomWord>, String> {
     let mut incoming = Vec::<CustomWord>::new();
     let mut positions = BTreeMap::<String, usize>::new();
-    for (index, line) in raw.lines().enumerate() {
+    for (index, line) in raw.strip_prefix('\u{feff}').unwrap_or(raw).lines().enumerate() {
         if line.is_empty() || line.starts_with('#') { continue; }
         let mut fields = line.split('\t');
         let (Some(code), Some(word)) = (fields.next(), fields.next()) else { continue; };
@@ -437,6 +437,12 @@ fn preserve_custom_word_lines(existing: Option<&str>, words: &[CustomWord], vali
         *remaining.entry(word.clone()).or_default() += 1;
     }
     let mut output = String::new();
+    let existing = if let Some(without_bom) = existing.strip_prefix('\u{feff}') {
+        output.push('\u{feff}');
+        without_bom
+    } else {
+        existing
+    };
     for line in existing.lines() {
         if let Some(word) = parse_custom_words(line).into_iter().next() {
             if let Some(count) = remaining.get_mut(&word) {
@@ -533,6 +539,22 @@ mod tests {
         assert!(!valid_stats_date("2024-04-31"));
         assert!(!valid_stats_date("2024-13-01"));
         assert!(!valid_stats_date("2024-2-01"));
+    }
+
+    #[test]
+    fn custom_word_bom_is_accepted_and_preserved() {
+        let raw = "\u{feff}ni hao\t你好\t40\nhello\t世界\n";
+        let mut words = parse_custom_words(raw);
+        assert_eq!(words[0].code, "ni hao");
+        words.pop();
+        let validated = validate_custom_words(&words).unwrap();
+        assert_eq!(preserve_custom_word_lines(Some(raw), &words, &validated),
+            "\u{feff}ni hao\t你好\t40\n");
+        let remaining = parse_custom_words(raw).into_iter().skip(1).collect::<Vec<_>>();
+        let validated = validate_custom_words(&remaining).unwrap();
+        assert_eq!(preserve_custom_word_lines(Some(raw), &remaining, &validated),
+            "\u{feff}hello\t世界\n");
+        assert_eq!(merge_custom_word_import(Vec::new(), "\u{feff}# comment\nni hao\t你好\n").unwrap()[0].code, "ni hao");
     }
 
     #[test]
