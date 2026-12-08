@@ -552,6 +552,75 @@ fn repository_operation_lock(root: &Path) -> Arc<Mutex<()>> {
     lock
 }
 
+const INITIALIZATION_PREFIX: &str = ".wowtype-init-";
+const INITIALIZATION_MARKER: &str = ".wowtype-owned";
+
+// Ignore only our private staging directories, and never delete interrupted ones.
+fn repository_directory_available(root: &Path) -> std::io::Result<bool> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Ok(false);
+        };
+        let Some(suffix) = name.strip_prefix(INITIALIZATION_PREFIX) else {
+            return Ok(false);
+        };
+        if suffix.len() != 16 || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            return Ok(false);
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return Ok(false),
+        }
+        let entries = match fs::read_dir(entry.path()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Ok(false),
+        };
+        let mut has_git = false;
+        for item in entries {
+            let item = match item {
+                Ok(item) => item,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let name = item.file_name();
+            // libgit2 probes filesystem capabilities with short-lived entries.
+            let probe = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("_git2_"))
+                .is_some_and(|suffix| {
+                    suffix.len() == 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                });
+            let kind = match item.file_type() {
+                Ok(kind) => kind,
+                Err(error) if probe && error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            if name == ".git" && kind.is_dir() {
+                has_git = true;
+            } else if name == INITIALIZATION_MARKER && kind.is_dir()
+                || probe && (kind.is_file() || kind.is_dir() || kind.is_symlink())
+            {
+            } else {
+                return Ok(false);
+            }
+        }
+        if has_git {
+            match fs::symlink_metadata(entry.path().join(INITIALIZATION_MARKER)) {
+                Ok(metadata) if metadata.file_type().is_dir() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+                _ => return Ok(false),
+            }
+        }
+    }
+    Ok(true)
+}
+
 // Publish only a complete repository, without replacing an unrelated .git.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn publish_repository(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -740,24 +809,21 @@ impl BackupRepository {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let git_path = root.join(".git");
         if !git_path.exists() {
-            if fs::read_dir(&root)?.next().is_some() && !git_path.exists() {
+            if !repository_directory_available(&root)? && !git_path.exists() {
                 return Err(SyncError::RepositoryNotDedicated);
             }
             if !git_path.exists() {
-                let parent = root.parent().ok_or(SyncError::RepositoryNotDedicated)?;
                 let staging = tempfile::Builder::new()
-                    .prefix(".wowtype-init-")
-                    .tempdir_in(parent)
-                    .or_else(|error| {
-                        if error.kind() == std::io::ErrorKind::PermissionDenied {
-                            tempfile::Builder::new().prefix(".wowtype-init-").tempdir()
-                        } else {
-                            Err(error)
-                        }
-                    })?;
+                    .prefix(INITIALIZATION_PREFIX)
+                    .rand_bytes(16)
+                    .tempdir_in(&root)?;
+                // Preserve incomplete stages on error so another process never
+                // observes their contents being removed before publication.
+                let staging = staging.keep();
+                fs::create_dir(staging.join(INITIALIZATION_MARKER))?;
                 let mut options = git2::RepositoryInitOptions::new();
                 options.initial_head("main");
-                let staged_repo = Repository::init_opts(staging.path(), &options)?;
+                let staged_repo = Repository::init_opts(&staging, &options)?;
                 fs::write(
                     staged_repo.path().join("wowtype-device-id"),
                     Uuid::new_v4().to_string(),
@@ -767,13 +833,19 @@ impl BackupRepository {
                     "WowType managed backup repository\n",
                 )?;
                 drop(staged_repo);
-                if fs::read_dir(&root)?.next().is_some() && !git_path.exists() {
+                if !repository_directory_available(&root)? && !git_path.exists() {
                     return Err(SyncError::RepositoryNotDedicated);
                 }
-                if let Err(error) = publish_repository(&staging.path().join(".git"), &git_path) {
+                if let Err(error) = publish_repository(&staging.join(".git"), &git_path) {
                     if !git_path.exists() {
                         return Err(error.into());
                     }
+                    // Another process published first. This stage belongs to us.
+                    let _ = fs::remove_dir_all(&staging);
+                } else {
+                    // Only the successfully published stage is cleaned up.
+                    let _ = fs::remove_dir(staging.join(INITIALIZATION_MARKER));
+                    let _ = fs::remove_dir(&staging);
                 }
             }
         }
@@ -1639,16 +1711,89 @@ mod concurrent_open_tests {
     fn incomplete_staging_does_not_block_retry() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
-        let abandoned = dir.path().join(".wowtype-init-interrupted");
-        fs::create_dir(&abandoned).unwrap();
-        fs::write(abandoned.join("partial"), "preserve").unwrap();
+        let abandoned = root.join(".wowtype-init-0123456789abcdef");
+        fs::create_dir_all(abandoned.join(".git")).unwrap();
+        fs::create_dir(abandoned.join(INITIALIZATION_MARKER)).unwrap();
+        fs::write(abandoned.join(".git/partial"), "preserve").unwrap();
 
         let repository = BackupRepository::open(&root).unwrap();
         assert!(Uuid::parse_str(repository.device_id()).is_ok());
         assert_eq!(
-            fs::read_to_string(abandoned.join("partial")).unwrap(),
+            fs::read_to_string(abandoned.join(".git/partial")).unwrap(),
             "preserve"
         );
+    }
+
+    #[test]
+    fn empty_staging_directory_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let abandoned = root.join(".wowtype-init-0123456789abcdef");
+        fs::create_dir_all(&abandoned).unwrap();
+        BackupRepository::open(&root).unwrap();
+        assert!(abandoned.is_dir());
+    }
+
+    #[test]
+    fn unknown_staging_contents_are_rejected_and_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let unknown = root.join(".wowtype-init-0123456789abcdef");
+        fs::create_dir_all(&unknown).unwrap();
+        fs::write(unknown.join("data"), "preserve").unwrap();
+        assert!(matches!(
+            BackupRepository::open(&root),
+            Err(SyncError::RepositoryNotDedicated)
+        ));
+        assert_eq!(
+            fs::read_to_string(unknown.join("data")).unwrap(),
+            "preserve"
+        );
+    }
+
+    #[test]
+    fn interrupted_libgit2_probes_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let staging = root.join(".wowtype-init-0123456789abcdef");
+        fs::create_dir_all(staging.join(INITIALIZATION_MARKER)).unwrap();
+        fs::write(staging.join("_git2_0123456789abcdef"), "preserve").unwrap();
+        fs::create_dir(staging.join("_git2_0123456789abcdee")).unwrap();
+        BackupRepository::open(&root).unwrap();
+        assert_eq!(
+            fs::read_to_string(staging.join("_git2_0123456789abcdef")).unwrap(),
+            "preserve"
+        );
+        assert!(staging.join("_git2_0123456789abcdee").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_symlink_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(dir.path(), root.join(".wowtype-init-0123456789abcdef"))
+            .unwrap();
+        assert!(matches!(
+            BackupRepository::open(&root),
+            Err(SyncError::RepositoryNotDedicated)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initialization_does_not_require_writable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        let root = parent.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = BackupRepository::open(&root);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_ok());
     }
 
     #[test]
