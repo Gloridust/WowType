@@ -803,6 +803,10 @@ private:
     fcitx::TrackableObjectReference<fcitx::InputContext> cursorTarget_;
     /// 还没发的光标挪动（负数左移），几次的加在一起。
     int pendingCursorDelta_ = 0;
+    /// 上屏后允许发送光标挪动的最早时刻（单调时钟，微秒），0 表示无需再等。
+    uint64_t cursorReadyAtUsec_ = 0;
+    /// 物理 Shift 键是否还按着：按着时发 Left/Right 会变成 Shift+方向键选中刚补全的右标点。
+    bool shiftHeld_ = false;
     std::unique_ptr<fcitx::EventSourceTime> cursorTimer_;
     /// 上次自己给应用发键的输入框和时刻（单调时钟，微秒）：GTK 挪光标、删字时会重置输入法，
     /// 紧跟着自己发的键来的重置不算用户点了别处
@@ -810,8 +814,10 @@ private:
     uint64_t appKeysAtUsec_ = 0;
     /// 这次按键开头刚把攒着的光标挪动发出去：应用报的周围文字还是挪之前的，不能拿来核对
     bool surroundingStale_ = false;
-    /// frame 要挪光标就攒上；afterCommit：这次上屏了字，等上屏落到应用再发，不然（前面没有攒着的时）马上发。
+    /// frame 要挪光标就攒上；afterCommit：这次上屏了字，等上屏落到应用再发，不然（前面没有攒着的、也没按着 Shift 时）马上发。
     void applyCursorDelta(fcitx::InputContext *ic, const WowtypeFrame *frame, bool afterCommit);
+    /// 安排 delayUsec 微秒后发送攒着的光标挪动。
+    void scheduleCursorFlush(uint64_t delayUsec);
     /// 把攒着的光标挪动发出去。发了返回 true。
     bool flushCursorDelta();
     /// 不发攒着的光标挪动（应用重置了输入法、失去焦点：光标已经在别处）。
