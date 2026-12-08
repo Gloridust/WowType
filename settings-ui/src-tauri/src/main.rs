@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     fs,
     io::Write,
@@ -342,16 +342,18 @@ fn load_custom_words() -> Result<Vec<CustomWord>, String> {
     Ok(parse_custom_words(&raw))
 }
 
+fn parse_custom_word_line(line: &str) -> Option<CustomWord> {
+    if line.is_empty() || line.starts_with('#') { return None; }
+    let mut fields = line.split('\t');
+    let code = fields.next()?;
+    let word = fields.next()?;
+    let frequency = fields.next().map(str::to_owned);
+    if code.trim().is_empty() || word.trim().is_empty() { return None; }
+    Some(CustomWord { code: code.trim().to_owned(), word: word.trim().to_owned(), frequency, extra_columns: fields.map(str::to_owned).collect() })
+}
+
 fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
-    raw.strip_prefix('\u{feff}').unwrap_or(raw).lines().filter_map(|line| {
-        if line.is_empty() || line.starts_with('#') { return None; }
-        let mut fields = line.split('\t');
-        let code = fields.next()?;
-        let word = fields.next()?;
-        let frequency = fields.next().map(str::to_owned);
-        if code.trim().is_empty() || word.trim().is_empty() { return None; }
-        Some(CustomWord { code: code.trim().to_owned(), word: word.trim().to_owned(), frequency, extra_columns: fields.map(str::to_owned).collect() })
-    }).collect()
+    raw.strip_prefix('\u{feff}').unwrap_or(raw).lines().filter_map(parse_custom_word_line).collect()
 }
 
 fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<CustomWord>, String> {
@@ -432,10 +434,6 @@ fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
 
 fn preserve_custom_word_lines(existing: Option<&str>, words: &[CustomWord], validated: &str) -> String {
     let Some(existing) = existing else { return validated.to_owned(); };
-    let mut remaining = BTreeMap::<CustomWord, usize>::new();
-    for word in words {
-        *remaining.entry(word.clone()).or_default() += 1;
-    }
     let mut output = String::new();
     let existing = if let Some(without_bom) = existing.strip_prefix('\u{feff}') {
         output.push('\u{feff}');
@@ -443,28 +441,29 @@ fn preserve_custom_word_lines(existing: Option<&str>, words: &[CustomWord], vali
     } else {
         existing
     };
+    let mut original = BTreeMap::<CustomWord, VecDeque<&str>>::new();
     for line in existing.lines() {
-        if let Some(word) = parse_custom_words(line).into_iter().next() {
-            if let Some(count) = remaining.get_mut(&word) {
-                if *count > 0 {
-                    output.push_str(line);
-                    output.push('\n');
-                    *count -= 1;
-                }
+        if let Some(word) = parse_custom_word_line(line) {
+            original.entry(word).or_default().push_back(line);
+        }
+    }
+    let mut ordered = words.iter().zip(validated.lines().skip(1)).map(|(word, validated_line)| {
+        original.get_mut(word).and_then(VecDeque::pop_front).unwrap_or(validated_line)
+    });
+    for line in existing.lines() {
+        if parse_custom_word_line(line).is_some() {
+            if let Some(next) = ordered.next() {
+                output.push_str(next);
+                output.push('\n');
             }
         } else {
             output.push_str(line);
             output.push('\n');
         }
     }
-    for (word, line) in words.iter().zip(validated.lines().skip(1)) {
-        if let Some(count) = remaining.get_mut(word) {
-            if *count > 0 {
-                output.push_str(line);
-                output.push('\n');
-                *count -= 1;
-            }
-        }
+    for line in ordered {
+        output.push_str(line);
+        output.push('\n');
     }
     output
 }
@@ -555,6 +554,21 @@ mod tests {
         assert_eq!(preserve_custom_word_lines(Some(raw), &remaining, &validated),
             "\u{feff}hello\t世界\n");
         assert_eq!(merge_custom_word_import(Vec::new(), "\u{feff}# comment\nni hao\t你好\n").unwrap()[0].code, "ni hao");
+    }
+
+    #[test]
+    fn custom_word_save_preserves_requested_order_and_midfile_bom_identity() {
+        let raw = "# header\n\u{feff}ni\t你\nni\t你\n# middle\nhao\t好\n";
+        let words = parse_custom_words(raw);
+        let remaining = vec![words[2].clone(), words[1].clone()];
+        let validated = validate_custom_words(&remaining).unwrap();
+        assert_eq!(preserve_custom_word_lines(Some(raw), &remaining, &validated),
+            "# header\nhao\t好\nni\t你\n# middle\n");
+        let raw = "aa\t甲\n# note\nbb\t乙\n";
+        let merged = merge_custom_word_import(parse_custom_words(raw), "aa\t甲\n").unwrap();
+        let validated = validate_custom_words(&merged).unwrap();
+        assert_eq!(preserve_custom_word_lines(Some(raw), &merged, &validated),
+            "bb\t乙\n# note\naa\t甲\n");
     }
 
     #[test]
