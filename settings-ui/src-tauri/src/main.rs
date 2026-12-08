@@ -354,6 +354,7 @@ fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
 
 fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<CustomWord>, String> {
     let mut incoming = Vec::<CustomWord>::new();
+    let mut positions = BTreeMap::<String, usize>::new();
     for (index, line) in raw.lines().enumerate() {
         if line.is_empty() || line.starts_with('#') { continue; }
         let mut fields = line.split('\t');
@@ -366,9 +367,10 @@ fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<
             return Err(format!("frequency-too-long:{}", index + 1));
         }
         let entry = CustomWord { code: code.to_owned(), word: word.to_owned(), frequency };
-        if let Some(position) = incoming.iter().position(|previous| previous.word == entry.word) {
+        if let Some(&position) = positions.get(&entry.word) {
             incoming[position] = entry;
         } else {
+            positions.insert(entry.word.clone(), incoming.len());
             incoming.push(entry);
         }
     }
@@ -388,7 +390,6 @@ fn import_custom_words(words: Vec<CustomWord>, contents: String) -> Result<Vec<C
 
 fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
     if words.len() > 100_000 { return Err("The custom word list is too large".into()); }
-    let mut unique = BTreeSet::new();
     let mut output = String::from("# WowType custom words: code<TAB>word. Use \\\\n to add a line break in a word.\n");
     for item in words {
         let code = item.code.trim().replace('\'', " ").replace('’', " ");
@@ -403,7 +404,6 @@ fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
             return Err("Use Pinyin letters and spaces, or an alphabetic shortcut for the input code".into());
         }
         if code.len() > 128 || word.len() > 512 { return Err("A custom word entry is too long".into()); }
-        if !unique.insert(word.to_owned()) { return Err("A word can only appear once in the list".into()); }
         output.push_str(&code);
         output.push('\t');
         output.push_str(word);
@@ -493,6 +493,14 @@ mod tests {
     }
 
     #[test]
+    fn existing_custom_words_with_multiple_codes_can_be_saved() {
+        let words = parse_custom_words("ni hao\t你好\t40\nhello\t你好\t2\n");
+        let saved = validate_custom_words(&words).unwrap();
+        assert!(saved.contains("ni hao\t你好\t40\n"));
+        assert!(saved.contains("hello\t你好\t2\n"));
+    }
+
+    #[test]
     fn custom_word_import_merge_replaces_existing_and_keeps_input_order() {
         let existing = vec![
             CustomWord { code: "jiu".into(), word: "旧词".into(), frequency: None },
@@ -508,6 +516,21 @@ mod tests {
         let too_long_frequency = format!("ni\t你好\t{}", "x".repeat(129));
         assert_eq!(merge_custom_word_import(Vec::new(), &too_long_frequency).unwrap_err(), "frequency-too-long:1");
         assert_eq!(merge_custom_word_import(Vec::new(), "# empty\ninvalid\n").unwrap_err(), "empty-import");
+    }
+
+    #[test]
+    fn custom_word_import_keeps_order_and_latest_duplicate_in_large_list() {
+        let mut input = String::new();
+        for index in 0..50_000 {
+            input.push_str(&format!("code\t词{index}\t1\n"));
+        }
+        input.push_str("newcode\t词123\t2\n");
+        let merged = merge_custom_word_import(Vec::new(), &input).unwrap();
+        assert_eq!(merged.len(), 50_000);
+        assert_eq!(merged[123].word, "词123");
+        assert_eq!(merged[123].code, "newcode");
+        assert_eq!(merged[123].frequency.as_deref(), Some("2"));
+        assert_eq!(merged[49_999].word, "词49999");
     }
 
     #[test]
