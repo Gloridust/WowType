@@ -1579,6 +1579,124 @@ pub fn now_ms() -> Result<u64> {
         .map_err(|_| SyncError::Clock)
 }
 
+#[cfg(test)]
+mod concurrent_open_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_first_opens_share_one_device_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo");
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    BackupRepository::open(path).unwrap().device_id().to_owned()
+                })
+            })
+            .collect();
+        let ids: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert!(ids.iter().all(|id| id == &ids[0]));
+        assert_eq!(
+            fs::read_to_string(path.join(".git/wowtype-device-id")).unwrap(),
+            ids[0]
+        );
+    }
+
+    #[test]
+    fn cross_process_open_helper() {
+        let Some(path) = std::env::var_os("WOWTYPE_TEST_REPOSITORY") else {
+            return;
+        };
+        let gate = PathBuf::from(std::env::var_os("WOWTYPE_TEST_GATE").unwrap());
+        let output = PathBuf::from(std::env::var_os("WOWTYPE_TEST_OUTPUT").unwrap());
+        fs::write(output.with_extension("ready"), "ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !gate.exists() {
+            assert!(std::time::Instant::now() < deadline, "start gate timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        loop {
+            match BackupRepository::open(&path) {
+                Ok(repository) => {
+                    fs::write(&output, repository.device_id()).unwrap();
+                    break;
+                }
+                Err(SyncError::RepositoryNotDedicated) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("repository open failed: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_processes_keep_one_device_id() {
+        let dir = tempfile::tempdir().unwrap();
+        for existing_without_id in [false, true] {
+            let run = dir.path().join(if existing_without_id {
+                "existing"
+            } else {
+                "new"
+            });
+            fs::create_dir(&run).unwrap();
+            let path = run.join("repo");
+            if existing_without_id {
+                let repository = BackupRepository::open(&path).unwrap();
+                drop(repository);
+                fs::remove_file(path.join(".git/wowtype-device-id")).unwrap();
+            }
+            let gate = run.join("start");
+            let mut children = Vec::new();
+            let mut outputs = Vec::new();
+            for index in 0..8 {
+                let output = run.join(format!("result-{index}"));
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "concurrent_open_tests::cross_process_open_helper",
+                        "--nocapture",
+                    ])
+                    .env("WOWTYPE_TEST_REPOSITORY", &path)
+                    .env("WOWTYPE_TEST_GATE", &gate)
+                    .env("WOWTYPE_TEST_OUTPUT", &output)
+                    .spawn()
+                    .unwrap();
+                children.push(child);
+                outputs.push(output);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !outputs
+                .iter()
+                .all(|output| output.with_extension("ready").exists())
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "children did not start"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            fs::write(&gate, "start").unwrap();
+            let statuses: Vec<_> = children
+                .iter_mut()
+                .map(|child| child.wait().unwrap())
+                .collect();
+            assert!(statuses.iter().all(|status| status.success()));
+            let stored = fs::read_to_string(path.join(".git/wowtype-device-id")).unwrap();
+            assert!(Uuid::parse_str(&stored).is_ok());
+            for output in outputs {
+                assert_eq!(fs::read_to_string(output).unwrap(), stored);
+            }
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1642,131 +1760,6 @@ mod tests {
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn concurrent_first_opens_share_one_device_id() {
-        let dir = TestDir::new();
-        let path = dir.0.join("repo");
-        let barrier = Arc::new(std::sync::Barrier::new(16));
-        let threads: Vec<_> = (0..16)
-            .map(|_| {
-                let path = path.clone();
-                let barrier = Arc::clone(&barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    BackupRepository::open_with_adapters(
-                        path,
-                        Arc::new(MemoryCredentials::default()),
-                        default_git_authenticator(),
-                    )
-                    .unwrap()
-                    .device_id()
-                    .to_owned()
-                })
-            })
-            .collect();
-        let ids: Vec<_> = threads
-            .into_iter()
-            .map(|thread| thread.join().unwrap())
-            .collect();
-        assert!(ids.iter().all(|id| id == &ids[0]));
-        assert_eq!(
-            fs::read_to_string(path.join(".git/wowtype-device-id")).unwrap(),
-            ids[0]
-        );
-    }
-
-    #[test]
-    fn cross_process_open_helper() {
-        let Some(path) = std::env::var_os("WOWTYPE_TEST_REPOSITORY") else {
-            return;
-        };
-        let gate = PathBuf::from(std::env::var_os("WOWTYPE_TEST_GATE").unwrap());
-        let output = PathBuf::from(std::env::var_os("WOWTYPE_TEST_OUTPUT").unwrap());
-        fs::write(output.with_extension("ready"), "ready").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !gate.exists() {
-            assert!(std::time::Instant::now() < deadline, "start gate timed out");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        loop {
-            match BackupRepository::open_with_adapters(
-                &path,
-                Arc::new(MemoryCredentials::default()),
-                default_git_authenticator(),
-            ) {
-                Ok(repository) => {
-                    fs::write(&output, repository.device_id()).unwrap();
-                    break;
-                }
-                Err(SyncError::RepositoryNotDedicated) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(error) => panic!("repository open failed: {error}"),
-            }
-        }
-    }
-
-    #[test]
-    fn concurrent_processes_keep_one_device_id() {
-        let dir = TestDir::new();
-        for existing_without_id in [false, true] {
-            let run = dir.0.join(if existing_without_id {
-                "existing"
-            } else {
-                "new"
-            });
-            fs::create_dir(&run).unwrap();
-            let path = run.join("repo");
-            if existing_without_id {
-                let repository = BackupRepository::open_with_adapters(
-                    &path,
-                    Arc::new(MemoryCredentials::default()),
-                    default_git_authenticator(),
-                )
-                .unwrap();
-                drop(repository);
-                fs::remove_file(path.join(".git/wowtype-device-id")).unwrap();
-            }
-            let gate = run.join("start");
-            let mut children = Vec::new();
-            let mut outputs = Vec::new();
-            for index in 0..8 {
-                let output = run.join(format!("result-{index}"));
-                let child = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "tests::cross_process_open_helper", "--nocapture"])
-                    .env("WOWTYPE_TEST_REPOSITORY", &path)
-                    .env("WOWTYPE_TEST_GATE", &gate)
-                    .env("WOWTYPE_TEST_OUTPUT", &output)
-                    .spawn()
-                    .unwrap();
-                children.push(child);
-                outputs.push(output);
-            }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while !outputs
-                .iter()
-                .all(|output| output.with_extension("ready").exists())
-            {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "children did not start"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            fs::write(&gate, "start").unwrap();
-            let statuses: Vec<_> = children
-                .iter_mut()
-                .map(|child| child.wait().unwrap())
-                .collect();
-            assert!(statuses.iter().all(|status| status.success()));
-            let stored = fs::read_to_string(path.join(".git/wowtype-device-id")).unwrap();
-            assert!(Uuid::parse_str(&stored).is_ok());
-            for output in outputs {
-                assert_eq!(fs::read_to_string(output).unwrap(), stored);
-            }
         }
     }
 
