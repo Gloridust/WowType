@@ -824,14 +824,17 @@ impl BackupRepository {
                 let mut options = git2::RepositoryInitOptions::new();
                 options.initial_head("main");
                 let staged_repo = Repository::init_opts(&staging, &options)?;
-                fs::write(
-                    staged_repo.path().join("wowtype-device-id"),
-                    Uuid::new_v4().to_string(),
-                )?;
-                fs::write(
-                    staged_repo.path().join("wowtype-sync-owned"),
-                    "WowType managed backup repository\n",
-                )?;
+                for (name, contents) in [
+                    ("wowtype-device-id", Uuid::new_v4().to_string()),
+                    (
+                        "wowtype-sync-owned",
+                        "WowType managed backup repository\n".to_owned(),
+                    ),
+                ] {
+                    let mut file = File::create(staged_repo.path().join(name))?;
+                    file.write_all(contents.as_bytes())?;
+                    file.sync_all()?;
+                }
                 drop(staged_repo);
                 if !repository_directory_available(&root)? && !git_path.exists() {
                     return Err(SyncError::RepositoryNotDedicated);
@@ -872,6 +875,13 @@ impl BackupRepository {
             }
             Err(error) => return Err(error.into()),
         };
+        if device_id.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "backup repository device ID is empty",
+            )
+            .into());
+        }
         drop(initialization);
         Ok(Self {
             repo,
@@ -1839,6 +1849,20 @@ mod concurrent_open_tests {
             fs::read_to_string(path.join(".git/wowtype-device-id")).unwrap(),
             ids[0]
         );
+    }
+
+    #[test]
+    fn empty_device_id_is_rejected_without_overwriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        drop(BackupRepository::open(&root).unwrap());
+        let device_file = root.join(".git/wowtype-device-id");
+        fs::write(&device_file, " \n").unwrap();
+        assert!(matches!(
+            BackupRepository::open(&root),
+            Err(SyncError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert_eq!(fs::read_to_string(device_file).unwrap(), " \n");
     }
 
     #[test]
