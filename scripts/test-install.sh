@@ -532,16 +532,16 @@ pass 'Ubuntu Kylin LSB marker enables offline mode when os-release NAME is gener
 for marker in deepin-version kylin-release .kyinfo uos-release uniontechos-release; do
   reset $'ID=ubuntu\nVERSION_ID="24.04"'
   touch "$work/vendor-markers/$marker"
-  result=$(run --print-plan) || fail "vendor marker $marker plan failed"
-  [[ "$result" == *'网络策略：强制离线'* ]] || fail "vendor marker $marker did not enforce offline mode"
+  if run --print-plan > "$work/output" 2>&1; then fail "vendor marker $marker selected a generic package"; fi
+  grep -Fq '系统厂商标识与 os-release 不一致' "$work/output" || fail "vendor marker $marker did not reject ambiguous identity"
   if run > "$work/output" 2>&1; then fail "vendor marker $marker allowed installation without offline media"; fi
   [[ ! -s "$work/commands" && ! -s "$work/fetches" ]] || fail "vendor marker $marker allowed network or package operations"
 done
 pass 'vendor markers enforce offline mode even with a generic distribution ID'
 reset $'ID=debian\nVERSION_ID="13"'
 printf 'DISTRIB_ID=UbuntuKylin\n' > "$work/lsb-release"
-result=$(run --print-plan) || fail 'Ubuntu Kylin LSB marker with generic ID failed'
-[[ "$result" == *'网络策略：强制离线'* ]] || fail 'generic ID bypassed Ubuntu Kylin LSB marker'
+if run --print-plan > "$work/output" 2>&1; then fail 'generic ID bypassed Ubuntu Kylin LSB marker'; fi
+grep -Fq '系统厂商标识与 os-release 不一致' "$work/output" || fail 'ambiguous Ubuntu Kylin identity was not rejected'
 if [[ "$(uname -s)" == Linux ]]; then
   reset $'ID=ubuntu\nVERSION_ID="24.04"'
   touch "$work/vendor-markers/kylin-release"

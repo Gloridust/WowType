@@ -214,11 +214,16 @@ read_os_release() {
   ID=${ID,,}
 }
 
-is_offline_distribution() {
+has_vendor_marker() {
   local marker
   for marker in deepin-version kylin-release .kyinfo uos-release uniontechos-release; do
     [[ -e "/etc/$marker" || ( -n "${WOWTYPE_VENDOR_MARKERS:-}" && -e "$WOWTYPE_VENDOR_MARKERS/$marker" ) ]] && return 0
   done
+  return 1
+}
+
+is_offline_distribution() {
+  has_vendor_marker && return 0
   is_ubuntu_kylin_lsb && return 0
   case "$ID" in
     uos|uniontech|uniontechos|deepin|kylin|kylin-desktop|openkylin|ubuntukylin|ubuntu-kylin)
@@ -906,6 +911,13 @@ main() {
     fi
     macos_install "$plan"
     return
+  fi
+  if ((!uninstall)) && { has_vendor_marker || is_ubuntu_kylin_lsb; }; then
+    case "$ID" in
+      uos|uniontech|uniontechos|deepin|kylin|kylin-desktop|openkylin|ubuntukylin|ubuntu-kylin) ;;
+      ubuntu) is_ubuntu_kylin || die "系统厂商标识与 os-release 不一致，无法安全选择安装包" ;;
+      *) die "系统厂商标识与 os-release 不一致，无法安全选择安装包" ;;
+    esac
   fi
   select_platform "$uninstall"
   if ((plan)); then
