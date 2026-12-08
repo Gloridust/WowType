@@ -6,8 +6,8 @@ WowType 的 Windows 安装 / 卸载脚本（第一阶段，没有图形安装程
   卸载：powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 
 装到 %ProgramFiles%\WowType（商店应用、开始菜单的搜索框只能载入这种位置的输入法），用 regsvr32 注册，
-注册时就默认启用；装好以后用 Win + 空格切到 WowType。正在用着输入法的应用会锁着旧的 wowtype.dll：
-旧的改名留着（下次安装时删），新的照样装上，这些应用重开以后用新的。用户数据（%LOCALAPPDATA%\WowType）不动。
+注册时就默认启用；装好以后用 Win + 空格切到 WowType。正在使用的 DLL 和设置程序会先改名留着，
+下次安装时清理已退出的旧文件；新文件正常安装。用户数据（%LOCALAPPDATA%\WowType）不动。
 #>
 param(
     [switch]$Uninstall,
@@ -62,13 +62,15 @@ foreach ($f in @('wowtype.dll', 'wowtype-settings.exe', 'data\lexicon.tsv', 'dat
 }
 
 New-Item -ItemType Directory -Force -Path (Join-Path $Target 'data') | Out-Null
-# 上次换下来的旧 DLL：现在没人用了就删掉
-Get-ChildItem -Path $Target -Filter 'wowtype.dll.old-*' -ErrorAction SilentlyContinue | ForEach-Object {
-    try { Remove-Item -Force $_.FullName } catch {}
-}
-if (Test-Path $dll) {
-    # 被应用载入着的 DLL 不能覆盖，但能改名
-    Rename-Item -Path $dll -NewName ("wowtype.dll.old-" + (Get-Date -Format 'yyyyMMddHHmmss'))
+# 运行中的 DLL 和设置程序不能覆盖，但可以改名；下次安装时清理已退出的旧文件。
+foreach ($binary in @('wowtype.dll', 'wowtype-settings.exe')) {
+    Get-ChildItem -Path $Target -Filter "$binary.old-*" -ErrorAction SilentlyContinue | ForEach-Object {
+        try { Remove-Item -Force $_.FullName } catch {}
+    }
+    $installed = Join-Path $Target $binary
+    if (Test-Path -LiteralPath $installed -PathType Leaf) {
+        Rename-Item -LiteralPath $installed -NewName ("$binary.old-" + [guid]::NewGuid().ToString('N'))
+    }
 }
 Copy-Item -Force (Join-Path $source 'wowtype.dll') $dll
 Copy-Item -Force -Recurse (Join-Path $source 'data\*') (Join-Path $Target 'data')

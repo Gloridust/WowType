@@ -218,9 +218,19 @@ jobs:
           $service = [Activator]::CreateInstance([type]::GetTypeFromCLSID([guid]'A895B83F-8F60-4990-A48F-17821E3BC14A'))
           if ($null -eq $service) { throw '建不了文本服务对象' }
           [void][Runtime.InteropServices.Marshal]::ReleaseComObject($service)
-          # 再装一遍（DLL 被这个进程载入着：旧的改名，新的照样装上）
-          powershell -NoProfile -ExecutionPolicy Bypass -File "$pkg\install.ps1" -Target $target
-          if ($LASTEXITCODE -ne 0) { throw "第二次 install.ps1 失败：$LASTEXITCODE" }
+          # 旧 DLL 和设置程序都在使用中时，升级仍应替换成新文件。
+          $settingsProcess = Start-Process -FilePath (Join-Path $target 'wowtype-settings.exe') -WindowStyle Hidden -PassThru
+          try {
+            Start-Sleep -Seconds 1
+            if ($settingsProcess.HasExited) { throw '设置程序未保持运行，无法验证升级' }
+            powershell -NoProfile -ExecutionPolicy Bypass -File "$pkg\install.ps1" -Target $target
+            if ($LASTEXITCODE -ne 0) { throw "第二次 install.ps1 失败：$LASTEXITCODE" }
+            if (-not (Get-ChildItem -Path $target -Filter 'wowtype-settings.exe.old-*')) {
+              throw '运行中的设置程序未保留为旧文件'
+            }
+          } finally {
+            Stop-Process -Id $settingsProcess.Id -Force -ErrorAction SilentlyContinue
+          }
           powershell -NoProfile -ExecutionPolicy Bypass -File "$pkg\install.ps1" -Uninstall -Target $target
           if ($LASTEXITCODE -ne 0) { throw "卸载失败：$LASTEXITCODE" }
           if (Test-Path $clsid) { throw '卸载以后 CLSID 还在' }
