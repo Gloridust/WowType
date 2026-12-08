@@ -1173,7 +1173,7 @@ impl BackupRepository {
         });
         // Capture rollback state only after the active branch is protected and
         // verified, so the file and index snapshots belong to the same branch.
-        let previous_file = SnapshotBackup::capture(&self.root, &snapshot_path)?;
+        let previous_file = SnapshotBackup::capture(self.repo.path(), &snapshot_path)?;
         staged_snapshot
             .persist(&snapshot_path)
             .map_err(|error| error.error)?;
@@ -2028,7 +2028,8 @@ mod concurrent_open_tests {
         backup.snapshot(SyncDocument::empty(), "initial").unwrap();
         let previous = b"unsaved working snapshot";
         fs::write(path.join(SNAPSHOT_PATH), previous).unwrap();
-        let before = fs::read_dir(&path).unwrap()
+        let metadata_dir = backup.repo.path().to_path_buf();
+        let before = fs::read_dir(&metadata_dir).unwrap()
             .map(|entry| entry.unwrap().path()).collect::<std::collections::HashSet<_>>();
         let reference_lock = backup.repo.path().join("refs/heads/main.lock");
         let external_lock = reference_lock.clone();
@@ -2037,7 +2038,7 @@ mod concurrent_open_tests {
         });
         let error = backup.snapshot(SyncDocument::empty(), "failed").unwrap_err();
         fs::remove_file(reference_lock).unwrap();
-        let preserved = fs::read_dir(&path).unwrap()
+        let preserved = fs::read_dir(&metadata_dir).unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|entry| !before.contains(entry))
             .collect::<Vec<_>>();
