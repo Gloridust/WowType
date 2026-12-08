@@ -8,6 +8,7 @@
   Debian/Ubuntu: sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
 """
 
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -24,6 +25,30 @@ import urllib.parse
 import urllib.request
 
 
+OFFLINE_NOTE = "当前系统强制离线，联网功能不可用"
+
+
+@lru_cache(maxsize=1)
+def network_allowed():
+    """由随安装包安装的 Rust 工具判断，忽略配对工具的环境变量覆盖。"""
+    directory = os.path.dirname(os.path.realpath(__file__))
+    for tool in (os.path.join(directory, "wowtype-sync"),
+                 os.path.join(directory, "..", "target", "release", "wowtype-sync")):
+        if os.access(tool, os.X_OK):
+            try:
+                return subprocess.run([tool, "network-policy"], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      timeout=2).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                return False
+    return False
+
+
+def require_network():
+    if not network_allowed():
+        raise PermissionError(OFFLINE_NOTE)
+
+
 def missing_gui_libraries(error):
     """PyGObject / GTK 4 / libadwaita 没装全（--no-install-recommends、手动删了包）：告诉用户缺什么、怎么装，
     不要静默退出（从应用菜单点「WowType 设置」会毫无反应）。有终端就打印；没有终端时用 zenity、kdialog、
@@ -38,7 +63,9 @@ def missing_gui_libraries(error):
         except OSError:
             continue
     words = ids.split()
-    if any(w in words for w in ("debian", "ubuntu", "deepin")):
+    if not network_allowed():
+        command = "请通过授权离线介质安装 PyGObject、GTK 4 和 libadwaita"
+    elif any(w in words for w in ("debian", "ubuntu", "deepin")):
         command = "sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1"
     elif any(w in words for w in ("fedora", "rhel")):
         command = "sudo dnf install python3-gobject gtk4 libadwaita gobject-introspection"
@@ -2716,7 +2743,8 @@ def collect_diagnostics():
     values, _extra = read_config()
     values["TranslateBaseUrl"] = mask_url(values["TranslateBaseUrl"])
     add(", ".join(f"{k}={v}" for k, v in values.items()))
-    add(f"互译 Key：{'已设置' if read_translate_key() else '没设置'}")
+    if network_allowed():
+        add(f"互译 Key：{'已设置' if read_translate_key() else '没设置'}")
     add("")
 
     add("## 数据文件")
@@ -2952,6 +2980,7 @@ def install_commands(manager, paths):
 
 
 def http_open(url, timeout=30):
+    require_network()
     request = urllib.request.Request(url, headers={
         "User-Agent": f"WowType-Updater/{current_version()}",
         "Accept": "application/vnd.github+json" if "api.github.com" in url else "*/*",
@@ -3074,6 +3103,7 @@ def fetch_latest(beta=None):
     """GitHub 上最新的正式版；Beta 计划开着时是最新的版本（预发布也算）。beta 不给时按设置。
 
     先走网页（fetch_latest_web，不算接口次数）；网页那条路走不通时（GitHub 改了页面之类）再问接口。"""
+    require_network()
     if beta is None:
         beta = beta_updates()
     try:
@@ -3263,6 +3293,8 @@ def background_check():
 
     最多一小时查一次；有新版本就发一条桌面通知（同一版本只提醒一次），点开进设置的「更新」页。
     """
+    if not network_allowed():
+        return 0
     values, _ = read_config()
     if values.get("CheckUpdate") != "True":
         return 0
@@ -4209,6 +4241,9 @@ def download_model(dest, url=None, sha256=None, progress=None, cancelled=None, t
     progress(已下载, 总大小) 时不时调一下；cancelled() 返回 True 时停下（.part 留着下次续）。
     校验不过就删掉 .part 抛 ValueError；网络出错抛 OSError。"""
     url = url or LOCAL_MODEL_URL
+    source = urllib.parse.urlsplit(url)
+    if source.scheme != "file" or source.netloc not in ("", "localhost"):
+        require_network()
     sha256 = (sha256 or LOCAL_MODEL_SHA256).lower()
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     part = dest + ".part"
@@ -5104,6 +5139,8 @@ class TranslateError(Exception):
 
 def api_request(url, key, body=None, timeout=20):
     """调一次 OpenAI 格式的接口，返回解析好的 JSON；出错抛 TranslateError（给人看的话，抹掉了 Key）。"""
+    if not network_allowed():
+        raise TranslateError(OFFLINE_NOTE)
     headers = {"User-Agent": f"WowType/{current_version()}", "Accept": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -5231,6 +5268,9 @@ def add_suffix(row, widget):
 
 
 def launch_uri(window, uri):
+    if not network_allowed():
+        window.toast(OFFLINE_NOTE)
+        return
     if hasattr(Gtk, "UriLauncher"):  # GTK 4.10
         Gtk.UriLauncher.new(uri).launch(window, None, None)
     else:
@@ -6455,6 +6495,9 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def start_lexicon_install(self, tarball=None):
         """下载（或者从 tarball 文件）装万象词库，装好后切过去。"""
+        if tarball is None and not network_allowed():
+            self.toast(OFFLINE_NOTE)
+            return
         if self.lexicon_busy:
             return
         self.lexicon_busy = True
@@ -6753,6 +6796,9 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def build_sync(self):
         group = Adw.PreferencesGroup(title="跨设备复制粘贴")
+        if not network_allowed():
+            group.add(Adw.ActionRow(title=OFFLINE_NOTE))
+            return group
         group.set_header_suffix(self.info_button(
             "一台电脑上复制的文字，在另一台装了 WowType 的电脑上直接粘贴：按 Ctrl+V，"
             "或者打 v 再按空格，在「剪贴板」里选。只传文字（最多 16 KB），不传图片和文件。\n\n"
@@ -7570,6 +7616,9 @@ class SettingsWindow(Adw.ApplicationWindow):
         if self.voice_cancel is not None:
             self.voice_cancel.set()
             return
+        if not network_allowed():
+            self.toast(OFFLINE_NOTE)
+            return
         cancel = threading.Event()
         self.voice_cancel = cancel
         self.voice_error = None
@@ -7694,7 +7743,8 @@ class SettingsWindow(Adw.ApplicationWindow):
         service.add(self.url_row)
 
         self.key_entry = PasswordEntryRow(title="API Key（本机服务可以不填）")
-        self.key_entry.set_text(read_translate_key())
+        if network_allowed():
+            self.key_entry.set_text(read_translate_key())
         self.key_entry.connect("changed", self.on_key_changed)
         service.add(self.key_entry)
 
@@ -7905,6 +7955,9 @@ class SettingsWindow(Adw.ApplicationWindow):
         if self.local_cancel is not None:
             self.local_cancel.set()
             return
+        if not network_allowed():
+            self.toast(OFFLINE_NOTE)
+            return
         # 模型能用、只差 llama-server 时先把它补上；都齐了、还在用上一代模型，点的就是「升级」
         want_model, want_llama, size = self.local_missing()
         upgrade = not want_model and not want_llama and bool(legacy_model_path(self.values))
@@ -8030,6 +8083,9 @@ class SettingsWindow(Adw.ApplicationWindow):
         return not query or query in row.model_id.lower()
 
     def load_models(self):
+        if not network_allowed():
+            self.fill_models(None, OFFLINE_NOTE)
+            return
         base = self.url_row.get_text().strip()
         key = self.key_entry.get_text().strip()
         self.model_search.set_text("")
@@ -8181,6 +8237,9 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.translate_row.set_subtitle("单按 Shift：中 → 英 → 译 → 中")
 
     def on_test_translate(self, _button):
+        if not network_allowed():
+            self.toast(OFFLINE_NOTE)
+            return
         if self.translate_engine_selected() == 1:
             # 哔哩哔哩：不带 Key（test_translate 也会去掉）
             base, key = BILIBILI_URL, ""
@@ -8470,6 +8529,11 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def on_check_update(self, *_args):
         self.check_button.set_sensitive(False)
+        if not network_allowed():
+            self.latest_row.set_title(OFFLINE_NOTE)
+            self.latest_row.set_subtitle("通过授权离线介质更新")
+            self.install_row.set_visible(False)
+            return
         self.latest_row.set_title("正在检查更新…")
         self.latest_row.set_subtitle("")
 
@@ -8549,6 +8613,9 @@ class SettingsWindow(Adw.ApplicationWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def run_installer(self, paths):
+        if not network_allowed():
+            self.install_failed(OFFLINE_NOTE)
+            return GLib.SOURCE_REMOVE
         self.progress.set_text("等待授权，正在安装…")
         self.progress.pulse()
         try:

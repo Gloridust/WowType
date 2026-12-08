@@ -377,6 +377,9 @@ fn run_with_policy(
         say(usage());
         return 2;
     };
+    if command == "network-policy" {
+        return if policy.allows_network() { 0 } else { 1 };
+    }
     if matches!(command, "pair-host" | "pair-join" | "listen" | "ping" | "send") {
         if let Err(error) = policy.ensure_network() {
             say(format!("error {error}"));
@@ -756,6 +759,12 @@ mod tests {
 
     #[test]
     fn offline_policy_rejects_cli_network_commands_before_secret_or_state_access() {
+        let policy_command = vec!["network-policy".to_string()];
+        let mut policy_output = Vec::new();
+        assert_eq!(run_with_policy(&policy_command, &mut policy_output,
+                                   wowtype_platform_policy::NetworkPolicy::OfflineRequired), 1);
+        assert_eq!(run_with_policy(&policy_command, &mut policy_output,
+                                   wowtype_platform_policy::NetworkPolicy::Allowed), 0);
         let args = vec![
             "send".to_string(),
             "text".to_string(),

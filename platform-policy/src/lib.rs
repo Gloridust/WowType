@@ -47,18 +47,9 @@ impl NetworkPolicy {
         fallback: Option<&str>,
         recognized_vendor_marker: bool,
     ) -> Self {
-        if let Some(contents) = primary {
-            if requires_offline_from_os_release(contents) {
-                return Self::OfflineRequired;
-            }
-            return Self::Allowed;
-        }
-
-        if fallback.is_some_and(requires_offline_from_os_release) {
-            return Self::OfflineRequired;
-        }
-
-        if recognized_vendor_marker {
+        if primary.or(fallback).is_some_and(requires_offline_from_os_release)
+            || recognized_vendor_marker
+        {
             Self::OfflineRequired
         } else {
             // A missing/unreadable identity file alone does not identify a
@@ -81,7 +72,7 @@ impl NetworkPolicy {
         Self::from_os_release_contents(
             primary.as_deref(),
             fallback.as_deref(),
-            primary.is_none() && has_marker(),
+            has_marker(),
         )
     }
 }
@@ -157,7 +148,7 @@ fn unquote(raw: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn has_recognized_vendor_marker() -> bool {
-    [
+    let vendor_file = [
         "/etc/deepin-version",
         "/etc/kylin-release",
         "/etc/.kyinfo",
@@ -165,7 +156,14 @@ fn has_recognized_vendor_marker() -> bool {
         "/etc/uniontechos-release",
     ]
     .into_iter()
-    .any(|path| std::path::Path::new(path).exists())
+    .any(|path| std::path::Path::new(path).exists());
+    vendor_file || std::fs::read_to_string("/etc/lsb-release").is_ok_and(|lsb| {
+        let id = value(&lsb, "DISTRIB_ID").unwrap_or_default().to_ascii_lowercase();
+        let name = value(&lsb, "DISTRIB_DESCRIPTION").unwrap_or_default().to_ascii_lowercase();
+        matches!(id.as_str(), "ubuntukylin" | "ubuntu-kylin")
+            || name == "ubuntu kylin"
+            || name.starts_with("ubuntu kylin ")
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -246,6 +244,17 @@ mod tests {
             policy,
             NetworkPolicy::OfflineRequired,
             "recognized vendor markers still apply when the readable fallback ID is unknown"
+        );
+    }
+
+    #[test]
+    fn recognized_vendor_marker_overrides_a_generic_primary_release_id() {
+        assert_eq!(
+            NetworkPolicy::from_os_release_reader(
+                |path| (path == "/etc/os-release").then(|| "ID=ubuntu\n".to_owned()),
+                || true,
+            ),
+            NetworkPolicy::OfflineRequired,
         );
     }
 
