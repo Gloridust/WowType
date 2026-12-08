@@ -39,9 +39,23 @@ public enum DevLog {
         wowtype_devlog_set_app(name)
     }
 
-    /// 记录文件，旧的在前（换下来的 .1、现在的）；只列存在的。
+    // 用 lstat 区分不存在、不可访问和悬空符号链接，避免静默丢掉一份记录。
+    private static func existingFiles(_ path: String) throws -> [String] {
+        var result: [String] = []
+        for file in [path + ".1", path] {
+            var info = stat()
+            if lstat(file, &info) == 0 {
+                result.append(file)
+            } else if errno != ENOENT {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+        return result
+    }
+
+    /// 记录文件，旧的在前（换下来的 .1、现在的）；只列存在的目录项。
     public static func files(_ path: String) -> [String] {
-        [path + ".1", path].filter { FileManager.default.fileExists(atPath: $0) }
+        (try? existingFiles(path)) ?? []
     }
 
     /// 有多少条（一行一条）、一共多大。
@@ -53,7 +67,8 @@ public enum DevLog {
         var count = 0
         var bytes = 0
         var complete = true
-        for file in files(path) {
+        guard let sources = try? existingFiles(path) else { return ((0, 0), false) }
+        for file in sources {
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: URL(fileURLWithPath: file).resolvingSymlinksInPath().path),
                   attrs[.type] as? FileAttributeType == .typeRegular,
                   let data = try? Data(contentsOf: URL(fileURLWithPath: file)) else {
@@ -82,7 +97,8 @@ public enum DevLog {
 
         private func signature(_ path: String) -> [Signature]? {
             var result: [Signature] = []
-            for file in DevLog.files(path) {
+            guard let sources = try? DevLog.existingFiles(path) else { return nil }
+            for file in sources {
                 let targetPath = URL(fileURLWithPath: file).resolvingSymlinksInPath().path
                 guard let attrs = try? FileManager.default.attributesOfItem(atPath: targetPath),
                       attrs[.type] as? FileAttributeType == .typeRegular,
@@ -157,7 +173,7 @@ public enum DevLog {
     @discardableResult
     public static func export(from path: String, to dest: String) throws -> Int {
         var all = Data()
-        let sources = files(path)
+        let sources = try existingFiles(path)
         var targetInfo = stat()
         if stat(dest, &targetInfo) == 0 {
             for file in sources {
