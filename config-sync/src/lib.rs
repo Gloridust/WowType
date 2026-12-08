@@ -555,6 +555,30 @@ fn repository_operation_lock(root: &Path) -> Arc<Mutex<()>> {
 const INITIALIZATION_PREFIX: &str = ".wowtype-init-";
 const INITIALIZATION_MARKER: &str = ".wowtype-owned";
 
+// Keep the ownership marker until the staged Git directory is removed, so
+// concurrent openers can recognize the stage throughout cleanup.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+struct InitializationCleanup(PathBuf);
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+impl Drop for InitializationCleanup {
+    fn drop(&mut self) {
+        let git = self.0.join(".git");
+        match fs::remove_dir_all(git) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return,
+        }
+        match fs::remove_dir(self.0.join(INITIALIZATION_MARKER)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return,
+        }
+        // Never remove unexpected entries, even from our own stage.
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
 // Reject paths where another account can replace a component while libgit2
 // initializes its staging repository using path-based APIs.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -886,9 +910,11 @@ impl BackupRepository {
                     .prefix(INITIALIZATION_PREFIX)
                     .rand_bytes(16)
                     .tempdir_in(&root)?;
-                // Preserve incomplete stages on error so another process never
-                // observes their contents being removed before publication.
+                // Preserve stages on unsupported platforms where the parent
+                // directory has not been checked against replacement.
                 let staging = staging.keep();
+                #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+                let _cleanup = InitializationCleanup(staging.clone());
                 fs::create_dir(staging.join(INITIALIZATION_MARKER))?;
                 let mut options = git2::RepositoryInitOptions::new();
                 options.initial_head("main");
@@ -912,7 +938,9 @@ impl BackupRepository {
                     if !git_path.exists() {
                         return Err(error.into());
                     }
-                    // Another process published first. This stage belongs to us.
+                    // Another process published first. On validated paths,
+                    // the cleanup guard removes Git before the marker.
+                    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
                     let _ = fs::remove_dir_all(&staging);
                 } else {
                     // Only the successfully published stage is cleaned up.
@@ -1827,6 +1855,27 @@ mod concurrent_open_tests {
         assert_eq!(
             publication_error(rustix::io::Errno::EXIST).kind(),
             std::io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn failed_initialization_cleans_only_its_known_staging_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("stage");
+        fs::create_dir_all(staging.join(".git")).unwrap();
+        fs::create_dir(staging.join(INITIALIZATION_MARKER)).unwrap();
+        fs::write(staging.join(".git/partial"), "temporary").unwrap();
+        drop(InitializationCleanup(staging.clone()));
+        assert!(!staging.exists());
+
+        fs::create_dir_all(staging.join(".git")).unwrap();
+        fs::create_dir(staging.join(INITIALIZATION_MARKER)).unwrap();
+        fs::write(staging.join("unexpected"), "preserve").unwrap();
+        drop(InitializationCleanup(staging.clone()));
+        assert_eq!(
+            fs::read_to_string(staging.join("unexpected")).unwrap(),
+            "preserve"
         );
     }
 
