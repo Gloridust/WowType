@@ -832,6 +832,10 @@ mod tests {
                         _ => return served,
                     }
                 };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
                 let mut buffer = [0; 8192];
                 let Ok(read) = stream.read(&mut buffer) else {
                     return served;
@@ -914,6 +918,7 @@ mod tests {
                     _ => return None,
                 }
             };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
