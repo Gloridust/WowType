@@ -949,7 +949,7 @@ function bind() {
     button.addEventListener("blur", stop);
     button.addEventListener("keydown", (event) => {
       if (!button.dataset.recording) return;
-      if (event.key === "Tab" || event.code === "Tab") { stop(); return; }
+      if (event.key === "Tab" || (event.key === "Unidentified" && event.code === "Tab")) { stop(); return; }
       event.preventDefault();
       event.stopPropagation();
       if (event.key === "Escape") { stop(); return; }
