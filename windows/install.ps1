@@ -63,18 +63,55 @@ foreach ($f in @('wowtype.dll', 'wowtype-settings.exe', 'data\lexicon.tsv', 'dat
 
 New-Item -ItemType Directory -Force -Path (Join-Path $Target 'data') | Out-Null
 # 运行中的 DLL 和设置程序不能覆盖，但可以改名；下次安装时清理已退出的旧文件。
-foreach ($binary in @('wowtype.dll', 'wowtype-settings.exe')) {
+$binaries = @('wowtype.dll', 'wowtype-settings.exe')
+foreach ($binary in $binaries) {
     Get-ChildItem -Path $Target -Filter "$binary.old-*" -ErrorAction SilentlyContinue | ForEach-Object {
         try { Remove-Item -Force $_.FullName } catch {}
     }
-    $installed = Join-Path $Target $binary
-    if (Test-Path -LiteralPath $installed -PathType Leaf) {
-        Rename-Item -LiteralPath $installed -NewName ("$binary.old-" + [guid]::NewGuid().ToString('N'))
+}
+$renamed = @{}
+$copyAttempted = @()
+try {
+    foreach ($binary in $binaries) {
+        $installed = Join-Path $Target $binary
+        if (Test-Path -LiteralPath $installed -PathType Leaf) {
+            $oldName = "$binary.backup-" + [guid]::NewGuid().ToString('N')
+            Rename-Item -LiteralPath $installed -NewName $oldName
+            $renamed[$binary] = Join-Path $Target $oldName
+        }
+    }
+    foreach ($binary in $binaries) {
+        $copyAttempted += $binary
+        Copy-Item -Force -LiteralPath (Join-Path $source $binary) -Destination (Join-Path $Target $binary)
+    }
+} catch {
+    $installError = $_
+    foreach ($binary in $copyAttempted) {
+        $installed = Join-Path $Target $binary
+        try { Remove-Item -Force -LiteralPath $installed -ErrorAction Stop } catch {
+            if (Test-Path -LiteralPath $installed) { Write-Warning "无法清理未完成的安装文件 $installed：$($_.Exception.Message)" }
+        }
+    }
+    foreach ($binary in $binaries) {
+        if ($renamed.ContainsKey($binary)) {
+            try { Rename-Item -LiteralPath $renamed[$binary] -NewName $binary -ErrorAction Stop } catch {
+                Write-Warning "无法恢复 $binary，旧文件保留在 $($renamed[$binary])：$($_.Exception.Message)"
+            }
+        }
+    }
+    throw $installError
+}
+# 只有安装成功的旧文件才能在下次安装时清理；恢复失败的备份保留供用户处理。
+foreach ($binary in $binaries) {
+    if ($renamed.ContainsKey($binary)) {
+        $oldName = "$binary.old-" + [guid]::NewGuid().ToString('N')
+        try { Rename-Item -LiteralPath $renamed[$binary] -NewName $oldName -ErrorAction Stop } catch {
+            Write-Warning "旧文件保留在 $($renamed[$binary])：$($_.Exception.Message)"
+        }
     }
 }
-Copy-Item -Force (Join-Path $source 'wowtype.dll') $dll
 Copy-Item -Force -Recurse (Join-Path $source 'data\*') (Join-Path $Target 'data')
-foreach ($f in @('wowtype-settings.exe', 'install.ps1', 'LICENSE', 'README.txt')) {
+foreach ($f in @('install.ps1', 'LICENSE', 'README.txt')) {
     if (Test-Path (Join-Path $source $f)) { Copy-Item -Force (Join-Path $source $f) $Target }
 }
 

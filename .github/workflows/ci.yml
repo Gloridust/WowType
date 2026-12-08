@@ -183,6 +183,7 @@ jobs:
       - name: 用安装脚本装一遍、建一个文本服务对象、再卸载
         shell: pwsh
         run: |
+          ./scripts/test-windows-install-rollback.ps1
           $pkg = (Get-ChildItem dist/windows -Directory | Select-Object -First 1).FullName
           $target = Join-Path $env:RUNNER_TEMP 'WowType'
           # 损坏的安装包不能在注册或修改安装目录后才暴露缺失的设置程序。
