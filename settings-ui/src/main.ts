@@ -672,7 +672,7 @@ function translatePage() {
 
 function wordsPage() {
   const query = wordQuery.trim().toLocaleLowerCase(locale);
-  const visible = [...customWords].reverse().filter(({ code, word }) =>
+  const visible = customWords.map((entry, index) => ({ ...entry, index })).reverse().filter(({ code, word }) =>
     !query || word.toLocaleLowerCase(locale).includes(query) || code.replaceAll(" ", "").toLocaleLowerCase(locale).includes(query.replaceAll(" ", "")));
   const pageSize = 50;
   const pageCount = Math.max(1, Math.ceil(visible.length / pageSize));
@@ -686,8 +686,8 @@ function wordsPage() {
   <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span>${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${t("action.import")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.export")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
     <p id="word-import-status" class="word-import-status" role="status" aria-live="polite">${escape(wordImportMessage)}</p>
     <label class="word-search">${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>
-    <div class="word-list" id="word-list">${pageWords.length ? pageWords.map(({code, word}) =>
-      `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${escape(word)}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
+    <div class="word-list" id="word-list">${pageWords.length ? pageWords.map(({code, word, index}) =>
+      `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${index}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
     ).join("") : `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`}</div>
     ${visible.length > pageSize ? `<div class="word-pagination"><span>${t("pagination.page").replace("{current}", String(wordPage + 1)).replace("{total}", String(pageCount))}</span><button type="button" data-word-page="-1" ${wordPage === 0 ? "disabled" : ""}>${t("action.previous")}</button><button type="button" data-word-page="1" ${wordPage >= pageCount - 1 ? "disabled" : ""}>${t("action.next")}</button></div>` : ""}
     </section>`;
@@ -1052,14 +1052,7 @@ function bind() {
       return true;
     });
   });
-  root.querySelectorAll<HTMLButtonElement>("[data-remove-word]").forEach((button) => button.addEventListener("click", () => {
-    const word = button.dataset.removeWord;
-    void persistCustomWords(() => {
-      if (!customWords.some((entry) => entry.word === word)) return false;
-      customWords = customWords.filter((entry) => entry.word !== word);
-      return true;
-    });
-  }));
+  bindWordDeleteButtons();
   root.querySelector<HTMLButtonElement>("#clear-stats")?.addEventListener("click", async () => {
     if (!await confirmAction(t("confirm.clearStats"))) return;
     try {
@@ -1133,11 +1126,11 @@ function refreshWordList() {
   const list = root.querySelector<HTMLElement>("#word-list");
   if (!list) return;
   const query = wordQuery.trim().toLocaleLowerCase(locale);
-  const visible = [...customWords].reverse().filter(({ code, word }) => !query || word.toLocaleLowerCase(locale).includes(query) || code.replaceAll(" ", "").toLocaleLowerCase(locale).includes(query.replaceAll(" ", "")));
+  const visible = customWords.map((entry, index) => ({ ...entry, index })).reverse().filter(({ code, word }) => !query || word.toLocaleLowerCase(locale).includes(query) || code.replaceAll(" ", "").toLocaleLowerCase(locale).includes(query.replaceAll(" ", "")));
   const pageCount = Math.max(1, Math.ceil(visible.length / 50));
   wordPage = Math.min(wordPage, pageCount - 1);
-  list.innerHTML = visible.slice(wordPage * 50, (wordPage + 1) * 50).map(({code, word}) =>
-    `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${escape(word)}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
+  list.innerHTML = visible.slice(wordPage * 50, (wordPage + 1) * 50).map(({code, word, index}) =>
+    `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${index}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
   ).join("") || `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`;
   root.querySelectorAll<HTMLButtonElement>("[data-word-page]").forEach((button) => {
     button.disabled = button.dataset.wordPage === "-1" ? wordPage === 0 : wordPage >= pageCount - 1;
@@ -1148,11 +1141,16 @@ function refreshWordList() {
     const label = pagination.querySelector("span");
     if (label) label.textContent = t("pagination.page").replace("{current}", String(wordPage + 1)).replace("{total}", String(pageCount));
   }
+  bindWordDeleteButtons();
+}
+
+function bindWordDeleteButtons() {
   root.querySelectorAll<HTMLButtonElement>("[data-remove-word]").forEach(button => button.addEventListener("click", () => {
-    const word = button.dataset.removeWord;
+    const entry = customWords[Number(button.dataset.removeWord)];
     void persistCustomWords(() => {
-      if (!customWords.some((entry) => entry.word === word)) return false;
-      customWords = customWords.filter((entry) => entry.word !== word);
+      const index = customWords.indexOf(entry);
+      if (index < 0) return false;
+      customWords.splice(index, 1);
       return true;
     });
   }));
