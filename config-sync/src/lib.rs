@@ -1000,10 +1000,8 @@ impl BackupRepository {
                     if !git_path.exists() {
                         return Err(error.into());
                     }
-                    // Another process published first. On validated paths,
-                    // the cleanup guard removes Git before the marker.
-                    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-                    let _ = fs::remove_dir_all(&staging);
+                    // Another process published first. The cleanup guard removes
+                    // the stage only on platforms that validated its parent path.
                 } else {
                     // Only the successfully published stage is cleaned up.
                     let _ = fs::remove_dir(staging.join(INITIALIZATION_MARKER));
