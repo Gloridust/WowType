@@ -2006,6 +2006,8 @@ namespace {
 /// 上屏以后等多久再发挪光标的键。Wayland 上上屏走 text-input、发键走虚拟键盘，同时发的话方向键常比
 /// 上屏先到；下一个键来的时候不等这么久，先把攒着的发掉（别让应用先收到下一个字）。
 constexpr uint64_t kCursorDelayUsec = 15000;
+/// Shift 松开事件在 keyEvent 返回后才转发给应用，等它先落到应用再发方向键。
+constexpr uint64_t kShiftReleaseDelayUsec = 5000;
 /// 自己给应用发键以后多久内来的重置算是应用对这几下键的反应。
 constexpr uint64_t kOwnKeysResetUsec = 300000;
 } // namespace
@@ -2037,6 +2039,7 @@ bool WowtypeEngine::flushCursorDelta() {
     if (cursorTimer_) {
         cursorTimer_->setEnabled(false);
     }
+    cursorReadyAtUsec_ = 0;
     const int delta = std::exchange(pendingCursorDelta_, 0);
     auto *target = cursorTarget_.get();
     if (!target || delta == 0) {
@@ -2054,6 +2057,24 @@ void WowtypeEngine::dropCursorDelta(fcitx::InputContext *ic) {
         cursorTimer_->setEnabled(false);
     }
     pendingCursorDelta_ = 0;
+    cursorReadyAtUsec_ = 0;
+}
+
+void WowtypeEngine::scheduleCursorFlush(uint64_t delayUsec) {
+    if (!cursorTimer_) {
+        cursorTimer_ = instance_->eventLoop().addTimeEvent(
+            CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + delayUsec, kTimerAccuracyUsec,
+            [this](fcitx::EventSourceTime *, uint64_t) {
+                if (shiftHeld_) {
+                    return true;
+                }
+                flushCursorDelta();
+                return true;
+            });
+    } else {
+        cursorTimer_->setNextInterval(delayUsec);
+    }
+    cursorTimer_->setOneShot();
 }
 
 void WowtypeEngine::applyCursorDelta(fcitx::InputContext *ic, const WowtypeFrame *frame,
@@ -2068,25 +2089,19 @@ void WowtypeEngine::applyCursorDelta(fcitx::InputContext *ic, const WowtypeFrame
     }
     cursorTarget_ = ic->watch();
     pendingCursorDelta_ += frame->cursor_delta;
+    if (afterCommit) {
+        cursorReadyAtUsec_ = fcitx::now(CLOCK_MONOTONIC) + kCursorDelayUsec;
+    }
     const bool waiting = cursorTimer_ && cursorTimer_->isEnabled();
     if (!afterCommit) {
-        // 没上屏（跳过右标点）：前面攒着的还在等上屏落到应用就一起发，不抢在前面；没有就马上发
-        if (!waiting) {
+        // 没上屏（跳过右标点）：前面攒着的还在等上屏落到应用就一起发，不抢在前面；
+        // Shift 还按着时等松开再发，避免变成 Shift+Right 选中文本
+        if (!waiting && !shiftHeld_) {
             flushCursorDelta();
         }
         return;
     }
-    if (!cursorTimer_) {
-        cursorTimer_ = instance_->eventLoop().addTimeEvent(
-            CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + kCursorDelayUsec, kTimerAccuracyUsec,
-            [this](fcitx::EventSourceTime *, uint64_t) {
-                flushCursorDelta();
-                return true;
-            });
-    } else {
-        cursorTimer_->setNextInterval(kCursorDelayUsec);
-    }
-    cursorTimer_->setOneShot();
+    scheduleCursorFlush(kCursorDelayUsec);
 }
 
 bool WowtypeEngine::pairDelete(fcitx::InputContext *ic, const WowtypeFrame *frame,
@@ -2749,8 +2764,32 @@ void WowtypeEngine::keyEvent(const fcitx::InputMethodEntry & /*entry*/,
         }
     }
     // 上屏后还没发的挪光标（自动配对）先发：应用要先把光标放好，再收到这个键或这个键上屏的字。
-    // 这时应用报的周围文字还是挪之前的
-    surroundingStale_ = flushCursorDelta();
+    // 如果物理 Shift 还按着，不能发方向键（否则应用会当成 Shift+Left 选中刚补全的右标点），
+    // 等 Shift 松开后再由定时器延后发出。
+    surroundingStale_ = false;
+    const bool isShift = sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R;
+    if (event.isRelease()) {
+        if (isShift) {
+            shiftHeld_ = false;
+            if (pendingCursorDelta_ != 0) {
+                const uint64_t now = fcitx::now(CLOCK_MONOTONIC);
+                const uint64_t wait = cursorReadyAtUsec_ > now
+                                          ? std::max(cursorReadyAtUsec_ - now, kShiftReleaseDelayUsec)
+                                          : kShiftReleaseDelayUsec;
+                scheduleCursorFlush(wait);
+            }
+        } else if (!shiftHeld_) {
+            surroundingStale_ = flushCursorDelta();
+        }
+    } else {
+        if (isShift) {
+            shiftHeld_ = true;
+        } else {
+            shiftHeld_ =
+                (event.rawKey().states() | event.origKey().states()).test(fcitx::KeyState::Shift);
+            surroundingStale_ = flushCursorDelta();
+        }
+    }
     // 联想开着时按了别的键：会话关掉了联想、键交给了应用（没有 frame 要画）时，候选框上的联想也收起来。
     // 放在最后（各条路都处理完、frame 用完以后）
     struct AfterKey {
@@ -2980,6 +3019,7 @@ void WowtypeEngine::deactivate(const fcitx::InputMethodEntry &entry,
     // 按住语音键时焦点切走（或者换了输入法）：松开的那一下到不了这里。不清掉的话，回来后第一次按语音键
     // 会被当成还按着时的自动重复吃掉，没有反应
     voiceKeyDown_ = false;
+    shiftHeld_ = false;
     reset(entry, event);
     maybeSaveUserDict(true);
     flushStats();
