@@ -2205,14 +2205,16 @@ def profile_add_wowtype(path=None):
                   if re.fullmatch(r"Groups/\d+", name) and keys.get("Name") == first), None)
     if index is None:
         raise RuntimeError(f"看不懂 {path}，请在 fcitx5 配置里手动添加 WowType")
-    items = [keys.get("Name") for name, keys in sections.items()
+    items = [(int(name.rsplit("/", 1)[1]), keys.get("Name")) for name, keys in sections.items()
              if re.fullmatch(rf"Groups/{index}/Items/\d+", name)]
-    if "wowtype" in items:
+    if any(name == "wowtype" for _, name in items):
         return f"WowType 已经在输入法列表「{first}」里"
+    item_numbers = {number for number, _ in items}
+    next_item = next(number for number in range(len(items) + 1) if number not in item_numbers)
     with open(path + ".bak-wowtype", "w", encoding="utf-8") as f:
         f.write(text)
     with open(path, "w", encoding="utf-8") as f:
-        f.write(text.rstrip("\n") + f"\n\n[Groups/{index}/Items/{len(items)}]\nName=wowtype\nLayout=\n")
+        f.write(text.rstrip("\n") + f"\n\n[Groups/{index}/Items/{next_item}]\nName=wowtype\nLayout=\n")
     return f"已把 WowType 加进输入法列表「{first}」（原来的存成 profile.bak-wowtype）"
 
 
@@ -8962,6 +8964,14 @@ if __name__ == "__main__":
                 assert f.read().endswith("[Groups/0/Items/2]\nName=wowtype\nLayout=\n")
             assert "已经在" in profile_add_wowtype(profile)
             assert os.path.exists(profile + ".bak-wowtype")
+            with open(profile, "w", encoding="utf-8") as f:
+                f.write("[Groups/0]\nName=Default\n\n[Groups/0/Items/0]\nName=keyboard-us\n\n"
+                        "[Groups/0/Items/2]\nName=rime\n\n[GroupOrder]\n0=Default\n")
+            assert "已把" in profile_add_wowtype(profile)
+            with open(profile, encoding="utf-8") as f:
+                updated = f.read()
+            assert "[Groups/0/Items/2]\nName=rime" in updated
+            assert updated.endswith("[Groups/0/Items/1]\nName=wowtype\nLayout=\n")
         # 互译：Key 文件、地址、调用 OpenAI 格式接口（本机起一个假服务）
         assert chat_endpoint("https://x/v1/") == "https://x/v1/chat/completions"
         assert chat_endpoint("https://x/v1/chat/completions") == "https://x/v1/chat/completions"
