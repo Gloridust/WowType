@@ -574,6 +574,9 @@ pub struct Config {
     /// （[`Frame::cursor_delta`]），在里面打完再按右半边跳过补好的那个，空的一对按退格两个一起删
     /// （[`Frame::delete_next`]）。默认关（外壳要会挪光标才开，设置里也是默认关）。
     pub auto_pair_punct: bool,
+    /// 全角中文标点下，按主键盘 `/` 键直接输入顿号「、」（默认关）。
+    /// 小键盘 `/`（`KP_DIVIDE`）、`?`、半角标点不受影响。
+    pub slash_to_dunhao: bool,
 }
 
 impl Default for Config {
@@ -604,6 +607,7 @@ impl Default for Config {
             wubi_hint: true,
             association: false,
             auto_pair_punct: false,
+            slash_to_dunhao: false,
         }
     }
 }
@@ -2372,13 +2376,13 @@ impl<'e> Session<'e> {
             if self.auto_pair_key(c, prev) {
                 return true;
             }
-            let text = self.punct_text(c, prev).unwrap_or_else(|| c.to_string());
+            let text = self.punct_text(c, key.keysym, prev).unwrap_or_else(|| c.to_string());
             self.emit(&text);
             return true;
         }
         if self.translating() {
             // 互译时打的字都进原文：数字、没有中文写法的符号、数字写法里的点（3.14）也是
-            let text = self.punct_text(c, self.last_char).unwrap_or_else(|| c.to_string());
+            let text = self.punct_text(c, key.keysym, self.last_char).unwrap_or_else(|| c.to_string());
             self.emit(&text);
             return true;
         }
@@ -2393,7 +2397,7 @@ impl<'e> Session<'e> {
         if self.auto_pair_key(c, self.last_char) {
             return true;
         }
-        match self.punct_text(c, self.last_char) {
+        match self.punct_text(c, key.keysym, self.last_char) {
             Some(text) => {
                 self.emit(&text);
                 true
@@ -2521,7 +2525,13 @@ impl<'e> Session<'e> {
     }
 
     /// c 在全角样式下换成的中文标点；半角样式、数字写法里的符号、没有中文标点的是 None。
-    fn punct_text(&mut self, c: char, prev: Option<char>) -> Option<String> {
+    fn punct_text(&mut self, c: char, keysym: u32, prev: Option<char>) -> Option<String> {
+        if keysym == keysym::SLASH
+            && self.config.slash_to_dunhao
+            && self.config.punct_style == PunctStyle::Fullwidth
+        {
+            return Some("、".to_owned());
+        }
         crate::symbols::punct_with(c, self.config.punct_style, prev, &mut self.quotes).map(str::to_owned)
     }
 

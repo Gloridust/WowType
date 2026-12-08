@@ -250,6 +250,8 @@ pub struct WowtypeSessionConfig {
     /// 1.17 起：互译只翻一句（#191），默认 0：双击 Shift（要开着 `shift_double_tap`）、互译键进的「译」翻完一句
     /// 回到进来前的模式，单按 Shift 只在中 ↔ 英之间切。翻完回去可能在 tick 的 frame 里（按过回车、译好了才上屏）。
     pub translate_one_shot: c_int,
+    /// 1.21 起：全角中文标点下，主键盘 `/` 键输入顿号「、」，默认 0。
+    pub slash_to_dunhao: c_int,
 }
 
 impl Default for WowtypeSessionConfig {
@@ -294,6 +296,7 @@ impl Default for WowtypeSessionConfig {
             auto_pair_punct: c_int::from(config.auto_pair_punct),
             shift_double_tap: c_int::from(config.shift_double_tap),
             translate_one_shot: c_int::from(config.translate_one_shot),
+            slash_to_dunhao: c_int::from(config.slash_to_dunhao),
         }
     }
 }
@@ -351,6 +354,7 @@ impl WowtypeSessionConfig {
             auto_pair_punct: self.auto_pair_punct != 0,
             shift_double_tap: self.shift_double_tap != 0,
             translate_one_shot: self.translate_one_shot != 0,
+            slash_to_dunhao: self.slash_to_dunhao != 0,
         }
     }
 }
