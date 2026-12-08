@@ -55,7 +55,7 @@ wowtype-check --lexicon /tmp/rime/lexicon.tsv --s2t core/data/s2t.tsv
 [ok]   简繁表: 2742 条映射
 [warn] 用户词库: 未配置
 [ok]   基本输入: shi -> 是 / 时 / 事
-[ok]   符号表: 57 个符号，juhao -> 。
+[ok]   符号表: 289 个符号，juhao -> 。
 [ok]   双拼: zhong -> vs
 [ok]   模糊音: zhang -> zan
 结果：6 项通过，2 项警告，0 项失败

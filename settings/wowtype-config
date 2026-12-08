@@ -1935,6 +1935,17 @@ def kwin_input_method():
     return value if "fcitx" in value.lower() else None
 
 
+# 会话里设了 QT_IM_MODULE=fcitx 时，Qt 应用不走 KWin 的输入法通道，由自己带的 fcitx 插件画候选框
+QT_IM_MODULE_HINT = ("会话里设了 QT_IM_MODULE=fcitx，部分 Qt 应用会自己画候选框；flatpak 应用（比如微信）里"
+                     "读不到 WowType 主题，样式会变，还可能有拖影。KDE Wayland 上建议不设它："
+                     "Fedora 上多半来自软件包 fcitx5-autostart，卸载后注销重新登录")
+
+
+def qt_im_module_conflict(value, launcher=kwin_input_method):
+    """KDE Wayland 由 KWin 启动 fcitx5，会话里却设了 QT_IM_MODULE=fcitx。launcher 只在变量有问题时才调。"""
+    return (value or "").strip().lower() in ("fcitx", "fcitx5") and bool(launcher())
+
+
 def _kwinrc_has_user_input_method():
     """用户自己的 kwinrc 里有没有写 InputMethod（没有的话值来自 /etc/xdg 等系统默认）。"""
     try:
@@ -2446,6 +2457,8 @@ def setup_cli(args):
                  or ask_terminal(question, yes))
     code = run_setup(action, confirmed, first, lambda text: print(f"WowType：{text}"),
                      allow_restart, framework_hint(im_allowed))
+    if qt_im_module_conflict(os.environ.get("QT_IM_MODULE")):
+        print(f"WowType：{QT_IM_MODULE_HINT}。见 {INSTALL_GUIDE}")
     log(f"一键设置（命令行）：{action}，结果 {code}")
     return code
 
@@ -2650,6 +2663,8 @@ def collect_diagnostics():
     for key in ("XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "LANG", "GTK_IM_MODULE",
                 "QT_IM_MODULE", "XMODIFIERS"):
         add(f"{key}={os.environ.get(key, '')}")
+    if qt_im_module_conflict(os.environ.get("QT_IM_MODULE")):
+        add("注意：KWin 启动的 fcitx5，不该设 QT_IM_MODULE=fcitx")
     add("")
 
     add("## fcitx5")
@@ -4491,6 +4506,13 @@ def setup_self_test():
     assert setup_hint(True, True) is None
     assert "「添加」" in setup_hint(True, False)[1] and "「重启并添加」" in setup_hint(False, False)[1]
     assert "「一键设置」" in setup_hint(None, False)[1]
+    # KDE Wayland 由 KWin 启动 fcitx5 时，会话里不该有 QT_IM_MODULE=fcitx
+    launcher = "/usr/share/applications/fcitx5-wayland-launcher.desktop"
+    assert qt_im_module_conflict("fcitx", lambda: launcher) and qt_im_module_conflict("fcitx5", lambda: launcher)
+    assert not qt_im_module_conflict("fcitx", lambda: None)  # 不是 KWin 启动的（X11、GNOME…）
+    for value in (None, "", "wayland", "ibus"):  # 变量没问题就不去跑 kreadconfig
+        assert not qt_im_module_conflict(value, lambda: 1 / 0), value
+    assert "QT_IM_MODULE" in QT_IM_MODULE_HINT and "fcitx5-autostart" in QT_IM_MODULE_HINT
     # fcitx5 全局配置：换掉 AltTriggerKeys，别的原样
     text = ("[Hotkey]\nTriggerKeys=\nEnumerateWithTriggerKeys=True\n\n[Hotkey/AltTriggerKeys]\n0=Shift_L\n\n"
             "[Behavior]\nActiveByDefault=False\n")
@@ -6138,6 +6160,12 @@ class SettingsWindow(Adw.ApplicationWindow):
         restart_hint_button.connect("clicked", self.on_restart_hint)
         self.restart_hint_row.add_suffix(restart_hint_button)
         status.add(self.restart_hint_row)
+        # KDE Wayland 上多设了 QT_IM_MODULE（refresh_qt_im_module_hint）
+        self.qt_im_module_row = Adw.ActionRow(title="QT_IM_MODULE 影响候选框样式", visible=False,
+                                              subtitle=GLib.markup_escape_text(QT_IM_MODULE_HINT))
+        self.qt_im_module_row.add_css_class("wt-warning")
+        status.add(self.qt_im_module_row)
+        self.refresh_qt_im_module_hint()
         page.add(status)
 
         cands = Adw.PreferencesGroup(title="候选词")
@@ -7460,6 +7488,13 @@ class SettingsWindow(Adw.ApplicationWindow):
                     f"正在用的还是 {running or '旧版'}，装好的是 {current_version()}"))
         bus.call(*ADDON_BUS, "Version", None, GLib.VariantType("(s)"),
                  Gio.DBusCallFlags.NO_AUTO_START, 2000, None, finished)
+
+    def refresh_qt_im_module_hint(self):
+        """KDE Wayland 上会话设了 QT_IM_MODULE=fcitx 时，第一页说一声（要跑 kreadconfig，放到线程里）。"""
+        def work():
+            if qt_im_module_conflict(os.environ.get("QT_IM_MODULE")):
+                GLib.idle_add(lambda: self.qt_im_module_row.set_visible(True) and False)
+        threading.Thread(target=work, daemon=True).start()
 
     def on_restart_hint(self, _button):
         def restart():
