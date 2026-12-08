@@ -3061,13 +3061,22 @@ func checkDevLogReader() async {
         for await snapshot in group { snapshots.append(snapshot) }
         return snapshots
     }
-    check(initial.count == 8 && initial.allSatisfy { $0.count == 2 && $0.bytes == 8 && $0.hasFiles },
+    check(initial.count == 8 && initial.allSatisfy { $0.count == 2 && $0.bytes == 8 && $0.hasFiles && $0.complete },
           "并发读取日志统计一致")
 
     writeFile(path + ".1", "old\n")
     writeFile(path, "one\ntwo\nthree\n")
     let updated = await reader.read(path)
     check(updated.count == 4 && updated.bytes == 18 && updated.hasFiles, "日志更新后重新读取统计")
+
+    unlink(path + ".1")
+    mkdir(path + ".1", 0o700)
+    let incomplete = await reader.read(path)
+    check(!incomplete.complete, "日志读取失败时报告统计不完整")
+    rmdir(path + ".1")
+    writeFile(path + ".1", "old\n")
+    let recovered = await reader.read(path)
+    check(recovered.complete && recovered.count == 4, "日志恢复后重新统计")
 
     let exported = try? await reader.export(from: path, to: exportedPath)
     check(exported == 4, "后台导出包含新旧打字记录")

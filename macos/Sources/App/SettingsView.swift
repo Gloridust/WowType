@@ -723,8 +723,10 @@ private struct DeveloperGroup: View {
         Task { @MainActor in
             let summary = await logAccess.read(path)
             if generation == summaryGeneration {
-                status = DevLog.statusText(summary: (count: summary.count, bytes: summary.bytes),
-                                           enabled: model.config.developerMode)
+                status = summary.complete
+                    ? DevLog.statusText(summary: (count: summary.count, bytes: summary.bytes),
+                                        enabled: model.config.developerMode)
+                    : "日志读取失败，统计可能不完整"
                 hasRecords = summary.count > 0
                 hasFiles = summary.hasFiles
             }

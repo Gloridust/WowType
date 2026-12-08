@@ -49,7 +49,9 @@ public enum DevLog {
         var bytes = 0
         var complete = true
         for file in files(path) {
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: file)) else {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: URL(fileURLWithPath: file).resolvingSymlinksInPath().path),
+                  attrs[.type] as? FileAttributeType == .typeRegular,
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: file)) else {
                 complete = false
                 continue
             }
@@ -91,8 +93,12 @@ public enum DevLog {
         }
 
         public mutating func summary(_ path: String) -> (count: Int, bytes: Int) {
+            summaryWithStatus(path).result
+        }
+
+        public mutating func summaryWithStatus(_ path: String) -> (result: (count: Int, bytes: Int), complete: Bool) {
             let before = signature(path)
-            if let before, cachedPath == path, before == signatures { return cached }
+            if let before, cachedPath == path, before == signatures { return (cached, true) }
             let (result, complete) = DevLog.summaryWithCompleteness(path)
             let after = signature(path)
             if complete, let before, let after, before == after {
@@ -103,7 +109,7 @@ public enum DevLog {
                 signatures = nil
                 cachedPath = nil
             }
-            return result
+            return (result, complete)
         }
     }
 
@@ -111,6 +117,7 @@ public enum DevLog {
         public let count: Int
         public let bytes: Int
         public let hasFiles: Bool
+        public let complete: Bool
     }
 
     /// 统计、清空和导出在非主 actor 中串行执行。
@@ -119,9 +126,10 @@ public enum DevLog {
 
         // 跨 actor 调用会离开主线程；在更新缓存期间不挂起，避免旧读取后返回覆盖新缓存。
         public func read(_ path: String) -> SummarySnapshot {
-            let summary = cache.summary(path)
+            let (summary, complete) = cache.summaryWithStatus(path)
             return SummarySnapshot(count: summary.count, bytes: summary.bytes,
-                                   hasFiles: !DevLog.files(path).isEmpty)
+                                   hasFiles: !DevLog.files(path).isEmpty,
+                                   complete: complete)
         }
 
         public func clear(_ path: String) -> Bool {
