@@ -683,13 +683,13 @@ function wordsPage() {
     <div class="word-form"><label><span>${t("field.word")}</span><input id="new-word" type="text" maxlength="512" autocomplete="off" value="${escape(newWordDraft)}"></label>
     <label><span>${t("field.wordCode")}</span><input id="new-code" type="text" maxlength="128" autocomplete="off" value="${escape(newCodeDraft)}"></label>
     <button id="add-word" type="button">${icon("add")}<span>${t("action.add")}</span></button></div></section>
-  <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span>${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${t("action.import")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.export")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
+  <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span id="word-count">${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${t("action.import")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.export")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
     <p id="word-import-status" class="word-import-status" role="status" aria-live="polite">${escape(wordImportMessage)}</p>
     <label class="word-search">${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>
     <div class="word-list" id="word-list">${pageWords.length ? pageWords.map(({code, word, index}) =>
       `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${index}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
     ).join("") : `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`}</div>
-    ${visible.length > pageSize ? `<div class="word-pagination"><span>${t("pagination.page").replace("{current}", String(wordPage + 1)).replace("{total}", String(pageCount))}</span><button type="button" data-word-page="-1" ${wordPage === 0 ? "disabled" : ""}>${t("action.previous")}</button><button type="button" data-word-page="1" ${wordPage >= pageCount - 1 ? "disabled" : ""}>${t("action.next")}</button></div>` : ""}
+    <div class="word-pagination" ${visible.length <= pageSize ? "hidden" : ""}><span>${t("pagination.page").replace("{current}", String(wordPage + 1)).replace("{total}", String(pageCount))}</span><button type="button" data-word-page="-1" ${wordPage === 0 ? "disabled" : ""}>${t("action.previous")}</button><button type="button" data-word-page="1" ${wordPage >= pageCount - 1 ? "disabled" : ""}>${t("action.next")}</button></div>
     </section>`;
 }
 
@@ -1125,6 +1125,8 @@ function refreshWordList() {
   if (currentPage !== "words") return;
   const list = root.querySelector<HTMLElement>("#word-list");
   if (!list) return;
+  const count = root.querySelector<HTMLElement>("#word-count");
+  if (count) count.textContent = `${t("group.customWords")} (${customWords.length})`;
   const query = wordQuery.trim().toLocaleLowerCase(locale);
   const visible = customWords.map((entry, index) => ({ ...entry, index })).reverse().filter(({ code, word }) => !query || word.toLocaleLowerCase(locale).includes(query) || code.replaceAll(" ", "").toLocaleLowerCase(locale).includes(query.replaceAll(" ", "")));
   const pageCount = Math.max(1, Math.ceil(visible.length / 50));
