@@ -215,38 +215,50 @@ read_os_release() {
 }
 
 is_offline_distribution() {
+  local marker
+  for marker in deepin-version kylin-release .kyinfo uos-release uniontechos-release; do
+    [[ -e "/etc/$marker" || ( -n "${WOWTYPE_VENDOR_MARKERS:-}" && -e "$WOWTYPE_VENDOR_MARKERS/$marker" ) ]] && return 0
+  done
+  is_ubuntu_kylin_lsb && return 0
   case "$ID" in
     uos|uniontech|uniontechos|deepin|kylin|kylin-desktop|openkylin|ubuntukylin|ubuntu-kylin)
       return 0 ;;
-    ubuntu)
-      is_ubuntu_kylin ;;
-    *) return 1 ;;
+    *) is_ubuntu_kylin ;;
   esac
 }
 
 is_ubuntu_kylin() {
   [[ "$ID" == ubuntukylin || "$ID" == ubuntu-kylin ]] && return 0
   [[ "$ID" == ubuntu ]] || return 1
-  [[ "${NAME,,}" == "ubuntu kylin"* || "${PRETTY_NAME,,}" == "ubuntu kylin"* ]] && return 0
+  if [[ "${NAME,,}" == "ubuntu kylin"* || "${PRETTY_NAME,,}" == "ubuntu kylin"* ]]; then
+    return 0
+  fi
+  is_ubuntu_kylin_lsb
+}
 
+is_ubuntu_kylin_lsb() {
   # Ubuntu Kylin may keep the Ubuntu os-release ID and NAME. Read its local
   # LSB description as an additional explicit distribution marker; never infer
   # it from locale, desktop environment, or the generic Ubuntu base.
-  local release=${WOWTYPE_LSB_RELEASE:-/etc/lsb-release} key value distrib_id= distrib_description=
-  [[ -r "$release" ]] || return 1
-  while IFS='=' read -r key value || [[ -n "$key" ]]; do
-    case "$key" in
-      DISTRIB_ID|DISTRIB_DESCRIPTION)
-        case "$value" in
-          \"*\") value=${value:1:${#value}-2} ;;
-          \'*\') value=${value:1:${#value}-2} ;;
-        esac
-        [[ "$value" =~ ^[[:print:][:space:]]*$ ]] || continue
-        if [[ "$key" == DISTRIB_ID ]]; then distrib_id=${value,,}; else distrib_description=${value,,}; fi
-        ;;
-    esac
-  done < "$release"
-  [[ "$distrib_id" == ubuntukylin || "$distrib_id" == ubuntu-kylin || "$distrib_description" == *"ubuntu kylin"* ]]
+  local release key value distrib_id distrib_description
+  for release in /etc/lsb-release "${WOWTYPE_LSB_RELEASE:-/etc/lsb-release}"; do
+    [[ -r "$release" ]] || continue
+    distrib_id= distrib_description=
+    while IFS='=' read -r key value || [[ -n "$key" ]]; do
+      case "$key" in
+        DISTRIB_ID|DISTRIB_DESCRIPTION)
+          case "$value" in
+            \"*\") value=${value:1:${#value}-2} ;;
+            \'*\') value=${value:1:${#value}-2} ;;
+          esac
+          [[ "$value" =~ ^[[:print:][:space:]]*$ ]] || continue
+          if [[ "$key" == DISTRIB_ID ]]; then distrib_id=${value,,}; else distrib_description=${value,,}; fi
+          ;;
+      esac
+    done < "$release"
+    [[ "$distrib_id" == ubuntukylin || "$distrib_id" == ubuntu-kylin || "$distrib_description" == "ubuntu kylin" || "$distrib_description" == "ubuntu kylin "* ]] && return 0
+  done
+  return 1
 }
 
 source_install() {
@@ -852,9 +864,24 @@ main() {
     die "无效的版本号：$WOWTYPE_VERSION"
   fi
   [[ "$REPO" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || die "WOWTYPE_REPO 必须是 owner/repo"
-  if [[ "${WOWTYPE_SYSTEM:-$(uname -s)}" == Linux ]]; then
+  if [[ "$(uname -s)" == Linux && "${WOWTYPE_SYSTEM:-Linux}" != Linux ]] && (
+    unset WOWTYPE_OS_RELEASE
     read_os_release
-    if is_offline_distribution; then
+    is_offline_distribution
+  ); then
+    die "此操作系统强制离线，不能通过测试参数切换安装平台"
+  fi
+  if [[ "${WOWTYPE_SYSTEM:-$(uname -s)}" == Linux ]]; then
+    # Test fixtures can add a match but cannot override the actual system policy.
+    if [[ -n "${WOWTYPE_OS_RELEASE:-}" ]] && (
+      unset WOWTYPE_OS_RELEASE
+      read_os_release
+      is_offline_distribution
+    ); then
+      offline_required=1
+    fi
+    read_os_release
+    if ((offline_required)) || is_offline_distribution; then
       offline_required=1
       if ((!uninstall && !plan)) && [[ -n "$MIRROR" ]]; then
         die "此操作系统强制离线，不能配置 GitHub 代理或其他联网例外"

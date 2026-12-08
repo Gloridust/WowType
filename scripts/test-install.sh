@@ -320,7 +320,7 @@ run() {
   if [[ "${test_session:-}" == 1 ]]; then session=(setsid --wait); fi
   "${session[@]}" env -u SUDO_USER TMPDIR="${test_tmp:-$work}" PATH="$work/bin:$PATH" \
     FIXTURE_LOG="$work/commands" FIXTURE_FETCH_LOG="$work/fetches" FIXTURE_STATE="$work" FIXTURE_SYSROOT="$work/sysroot" \
-    WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_LSB_RELEASE="$work/lsb-release" WOWTYPE_ARCH="$test_arch" \
+    WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_LSB_RELEASE="$work/lsb-release" WOWTYPE_VENDOR_MARKERS="$work/vendor-markers" WOWTYPE_ARCH="$test_arch" \
     WOWTYPE_VERSION="$test_version" WOWTYPE_REPO=Gloridust/WowType \
     WOWTYPE_BASE_URL="$test_base" WOWTYPE_SOURCE_URL="$test_source" WOWTYPE_YES=1 \
     WOWTYPE_OFFLINE_DIR="$test_offline_dir" \
@@ -389,7 +389,7 @@ sys.exit(os.waitstatus_to_exitcode(status))' "${test_tty_input:-y}" "${test_tty_
     FIXTURE_SYSROOT="$work/sysroot" \
     FIXTURE_REQUIRE_TRANSACTION_CONFIRMATION="${test_require_transaction_confirmation:-}" \
   FIXTURE_TRANSACTION_READY_FILE="${test_transaction_ready_file:-}" \
-    WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_LSB_RELEASE="$work/lsb-release" WOWTYPE_ARCH="$test_arch" \
+    WOWTYPE_SYSTEM="$test_system" WOWTYPE_OS_RELEASE="$work/os-release" WOWTYPE_LSB_RELEASE="$work/lsb-release" WOWTYPE_VENDOR_MARKERS="$work/vendor-markers" WOWTYPE_ARCH="$test_arch" \
     WOWTYPE_REPO=Gloridust/WowType WOWTYPE_YES="${test_yes:-}" HOME="$work/home" \
     bash "$root/install.sh" "$@"
 }
@@ -419,6 +419,8 @@ reset() {
   unset FIXTURE_SUDO_RUNCWD FIXTURE_SUDO_LOG
   unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE FIXTURE_OLD_MANIFEST FIXTURE_CAPTURE_MANIFEST
   rm -f "$work/removed" "$work/transaction-ready" "$work/rpm-queries" "$work/APT本地DEB参数记录.log"
+  rm -rf "$work/vendor-markers"
+  mkdir -p "$work/vendor-markers"
   : > "$work/lsb-release"
   printf '%s\n' "$1" > "$work/os-release"
 }
@@ -527,6 +529,27 @@ result=$(run --print-plan) || fail "Ubuntu Kylin local marker plan failed: $(cat
 [[ "$result" == *'网络策略：强制离线'* ]] || fail "Ubuntu Kylin local marker did not enable offline mode: $result"
 [[ ! -s "$work/commands" && ! -s "$work/fetches" ]] || fail 'Ubuntu Kylin plan accessed the network or package manager'
 pass 'Ubuntu Kylin LSB marker enables offline mode when os-release NAME is generic'
+for marker in deepin-version kylin-release .kyinfo uos-release uniontechos-release; do
+  reset $'ID=ubuntu\nVERSION_ID="24.04"'
+  touch "$work/vendor-markers/$marker"
+  result=$(run --print-plan) || fail "vendor marker $marker plan failed"
+  [[ "$result" == *'网络策略：强制离线'* ]] || fail "vendor marker $marker did not enforce offline mode"
+  if run > "$work/output" 2>&1; then fail "vendor marker $marker allowed installation without offline media"; fi
+  [[ ! -s "$work/commands" && ! -s "$work/fetches" ]] || fail "vendor marker $marker allowed network or package operations"
+done
+pass 'vendor markers enforce offline mode even with a generic distribution ID'
+reset $'ID=debian\nVERSION_ID="13"'
+printf 'DISTRIB_ID=UbuntuKylin\n' > "$work/lsb-release"
+result=$(run --print-plan) || fail 'Ubuntu Kylin LSB marker with generic ID failed'
+[[ "$result" == *'网络策略：强制离线'* ]] || fail 'generic ID bypassed Ubuntu Kylin LSB marker'
+if [[ "$(uname -s)" == Linux ]]; then
+  reset $'ID=ubuntu\nVERSION_ID="24.04"'
+  touch "$work/vendor-markers/kylin-release"
+  test_system=Darwin
+  if run --print-plan > "$work/output" 2>&1; then fail 'platform fixture bypassed the actual Linux offline policy'; fi
+  grep -Fq '不能通过测试参数切换安装平台' "$work/output" || fail 'missing platform override rejection'
+fi
+pass 'offline markers cannot be bypassed by generic identity or platform fixtures'
 plan $'ID=ubuntu\nVERSION_ID="24.04"\nNAME="Ubuntu"\nPRETTY_NAME="Ubuntu 24.04"' wowtype_0.3.8_ubuntu24.04_amd64.deb apt-get 'generic Ubuntu remains online-compatible'
 rejected $'ID=uos\nVERSION_ID="20"' '尚未验证' 'UOS 20 remains outside the V25 offline target'
 reset $'ID=uos\nVERSION_ID="25"'
