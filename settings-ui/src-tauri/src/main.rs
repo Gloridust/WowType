@@ -420,8 +420,11 @@ fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
         } else if !item.extra_columns.is_empty() {
             output.push('\t');
         }
+        if item.extra_columns.last().is_some_and(|column| column.ends_with('\r')) {
+            return Err("Invalid custom word column".into());
+        }
         for column in &item.extra_columns {
-            if column.chars().any(|ch| matches!(ch, '\t' | '\n' | '\r')) {
+            if column.chars().any(|ch| matches!(ch, '\t' | '\n')) {
                 return Err("Invalid custom word column".into());
             }
             output.push('\t');
@@ -617,6 +620,16 @@ mod tests {
         let validated = validate_custom_words(&words).unwrap();
         assert_eq!(preserve_custom_word_lines(Some(&raw), &words, &validated),
             format!("\u{feff}{comment}\nni\t你\t1\ninvalid\r\n"));
+    }
+
+    #[test]
+    fn custom_word_save_preserves_legacy_carriage_return_in_extra_column() {
+        let raw = "ni\t你\t1\told\rnote\nhao\t好\t2\n";
+        let mut words = parse_custom_words(raw);
+        words.pop();
+        let validated = validate_custom_words(&words).unwrap();
+        assert_eq!(preserve_custom_word_lines(Some(raw), &words, &validated),
+            "ni\t你\t1\told\rnote\n");
     }
 
     #[test]
