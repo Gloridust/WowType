@@ -27,6 +27,10 @@ pub mod providers;
 const FORMAT_VERSION: u32 = 2;
 const LEGACY_FORMAT_VERSION: u32 = 1;
 const SNAPSHOT_PATH: &str = "wowtype-sync.json";
+#[cfg(test)]
+thread_local! {
+    static RESTORE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
 #[cfg(feature = "native-credentials")]
 const KEYRING_SERVICE: &str = "com.wowtype.git-sync";
 
@@ -1306,13 +1310,6 @@ impl BackupRepository {
     }
 
     pub fn restore(&self, commit_id: &str, current: SyncDocument) -> Result<git2::Oid> {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Save a rollback point before restoring anything.
-        let (head_target, before_restore) =
-            self.snapshot_locked(current.clone(), "Before restoring backup", None)?;
         let oid = git2::Oid::from_str(commit_id)?;
         let commit = self.repo.find_commit(oid)?;
         let tree = commit.tree()?;
@@ -1348,6 +1345,19 @@ impl BackupRepository {
             .map(|(key, entry)| (key, entry.value))
             .collect();
         let next = current.reconcile_local(settings, &words, &self.device_id, revision)?;
+        let _operation = self
+            .operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Save a rollback point before restoring anything.
+        let (head_target, before_restore) =
+            self.snapshot_locked(current, "Before restoring backup", None)?;
+        #[cfg(test)]
+        RESTORE_TEST_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         self.snapshot_locked(next, "Restore backup", Some((&head_target, before_restore)))
             .map(|(_, oid)| oid)
             .map_err(|error| match error {
@@ -1885,7 +1895,14 @@ mod concurrent_open_tests {
             return;
         };
         let backup = BackupRepository::open(path).unwrap();
-        backup.snapshot(SyncDocument::empty(), "Other process snapshot").unwrap();
+        let mut document = SyncDocument::empty();
+        document.settings.insert("theme".into(), VersionedSetting {
+            value: "other process".into(),
+            changed_at_ms: 1,
+            device_id: "test".into(),
+            deleted: false,
+        });
+        backup.snapshot(document, "Other process snapshot").unwrap();
     }
 
     #[test]
@@ -1893,27 +1910,31 @@ mod concurrent_open_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("repo");
         let backup = BackupRepository::open(&path).unwrap();
-        let (target, before_restore) = backup
-            .snapshot_locked(SyncDocument::empty(), "Before restoring backup", None)
-            .unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "concurrent_open_tests::cross_process_restore_snapshot_helper"])
-            .env("WOWTYPE_TEST_RESTORE_REPOSITORY", &path)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let newer = backup.repo.head().unwrap().target().unwrap();
-        assert_ne!(newer, before_restore);
+        let old = backup.snapshot(SyncDocument::empty(), "Old snapshot").unwrap();
+        let child_path = path.clone();
+        RESTORE_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "concurrent_open_tests::cross_process_restore_snapshot_helper"])
+                    .env("WOWTYPE_TEST_RESTORE_REPOSITORY", child_path)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }));
+        });
         assert!(matches!(
-            backup.snapshot_locked(
-                SyncDocument::empty(),
-                "Restore backup",
-                Some((&target, before_restore))
-            ),
+            backup.restore(&old.to_string(), SyncDocument::empty()),
             Err(SyncError::ConcurrentRestoreChange)
         ));
-        assert_eq!(backup.repo.head().unwrap().target(), Some(newer));
-        assert_eq!(backup.repo.find_commit(newer).unwrap().message(), Some("Other process snapshot"));
+        let newer = backup.repo.head().unwrap().target().unwrap();
+        let commit = backup.repo.find_commit(newer).unwrap();
+        assert_eq!(commit.message(), Some("Other process snapshot"));
+        let expected_blob = commit.tree().unwrap().get_path(Path::new(SNAPSHOT_PATH)).unwrap().id();
+        let mut index = backup.repo.index().unwrap();
+        index.read(true).unwrap();
+        assert_eq!(index.get_path(Path::new(SNAPSHOT_PATH), 0).unwrap().id, expected_blob);
+        let blob = backup.repo.find_blob(expected_blob).unwrap();
+        assert_eq!(fs::read(path.join(SNAPSHOT_PATH)).unwrap(), blob.content());
     }
 
     #[test]
