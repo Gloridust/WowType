@@ -536,6 +536,16 @@ mod tests {
             let loaded = load_settings().unwrap();
             assert_eq!((loaded.page_size, loaded.font_size, loaded.voice_silence_timeout), expected);
         }
+        for (text, expected) in [
+            ("Shuangpin=True\n", "Shuangpin"),
+            ("Shuangpin=False\n", "Quanpin"),
+            ("Shuangpin=True\nInputScheme=Quanpin\n", "Quanpin"),
+            ("Shuangpin=True\nInputScheme=invalid\n", "Quanpin"),
+            ("[Other]\nShuangpin=True\n", "Quanpin"),
+        ] {
+            fs::write(&config, text).unwrap();
+            assert_eq!(load_settings().unwrap().input_scheme, expected);
+        }
         fs::remove_file(config).unwrap();
         let custom = dir.path().join("external").join("words.tsv");
         env::set_var("WOWTYPE_CUSTOM", &custom);
@@ -684,6 +694,9 @@ fn load_settings() -> Result<CandidateSettings, String> {
                 target.clone_from(value);
             }
         }
+    }
+    if !values.contains_key("InputScheme") && values.get("Shuangpin").map(String::as_str) == Some("True") {
+        settings.input_scheme = "Shuangpin".into();
     }
     for (key, target) in [
         ("ShuangpinShowKeys", &mut settings.shuangpin_show_keys),
