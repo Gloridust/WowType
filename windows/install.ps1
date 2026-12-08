@@ -57,8 +57,8 @@ if ($Uninstall) {
     return
 }
 
-foreach ($f in @('wowtype.dll', 'data\lexicon.tsv', 'data\english.txt')) {
-    if (-not (Test-Path (Join-Path $source $f))) { throw "安装包里没有 $f" }
+foreach ($f in @('wowtype.dll', 'wowtype-settings.exe', 'data\lexicon.tsv', 'data\english.txt')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $source $f) -PathType Leaf)) { throw "安装包里没有 $f" }
 }
 
 New-Item -ItemType Directory -Force -Path (Join-Path $Target 'data') | Out-Null
@@ -79,9 +79,7 @@ foreach ($f in @('wowtype-settings.exe', 'install.ps1', 'LICENSE', 'README.txt')
 Invoke-Regsvr32 @('/s', "`"$dll`"")
 # 加进当前用户的键盘列表（和安装程序一样）
 $settings = Join-Path $Target 'wowtype-settings.exe'
-if (Test-Path $settings) {
-    Invoke-InputListChange $settings '--enable-input'
-}
+Invoke-InputListChange $settings '--enable-input'
 # 开始菜单里放一个「WowType 设置」
 $settings = Join-Path $Target 'wowtype-settings.exe'
 if (Test-Path $settings) {
