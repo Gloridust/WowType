@@ -7784,6 +7784,9 @@ class SettingsWindow(Adw.ApplicationWindow):
     def make_test_row(self):
         row = Adw.ActionRow(title="测试连接", subtitle="用「你好」试一下")
         button = Gtk.Button(label="测试", valign=Gtk.Align.CENTER)
+        if not network_allowed():
+            row.set_subtitle(OFFLINE_NOTE)
+            button.set_sensitive(False)
         button.connect("clicked", self.on_test_translate)
         row.add_suffix(button)
         return row, button

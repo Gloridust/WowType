@@ -327,12 +327,15 @@ def run(app):
         scope["test_translate"] = lambda base, key, model, target="en", text="你好", formal=False: (
             calls.append((base, key, model)) or ("Hello", 0.3))
         try:
-            win.bili_test_button.emit("clicked")
-            check(pump_until(lambda: "Hello" in (win.bili_test_row.get_subtitle() or "")),
-                  f"测试连接没出结果：{win.bili_test_row.get_subtitle()}")
+            if ns["network_allowed"]():
+                win.bili_test_button.emit("clicked")
+                check(pump_until(lambda: "Hello" in (win.bili_test_row.get_subtitle() or "")),
+                      f"测试连接没出结果：{win.bili_test_row.get_subtitle()}")
+                check(calls == [(ns["BILIBILI_URL"], "", "Index-Translate-9B")], f"测试连接发的不对：{calls}")
+            else:
+                check(not win.bili_test_button.is_sensitive(), "强制离线时测试连接仍可点击")
         finally:
             scope["test_translate"] = real
-        check(calls == [(ns["BILIBILI_URL"], "", "Index-Translate-9B")], f"测试连接发的不对：{calls}")
         # 换回自定义：框里的地址、模型照原样写回
         engine.set_selected(2)
         check(win.values["TranslateBaseUrl"] == "https://api.example.com/v1"
@@ -379,6 +382,9 @@ def run(app):
     dialog("下载离线翻译模型（取消）", lambda: win.on_local_download(None))
 
     def local_upgrade():
+        if not ns["network_allowed"]():
+            print("skip 翻译模型联网升级（当前系统强制离线）")
+            return
         # 升级前下载过上一代翻译模型：照旧算下载好了，按钮变成「升级」，确认框能取消
         models = ns["MODELS_DIR"]
         os.makedirs(models, exist_ok=True)
@@ -450,16 +456,22 @@ def run(app):
         import subprocess
 
         # 本地凭据文件的保存权限和清理不依赖联网；离线发行版也应覆盖这部分。
-        win.sync_token_row.set_text("relay-token")
-        pump(0.8)
         key_file = ns["SYNC_RELAY_KEY_FILE"]
+        if not ns["network_allowed"]():
+            ns["write_translate_key"]("relay-token", key_file)
+        else:
+            win.sync_token_row.set_text("relay-token")
+            pump(0.8)
         check(open(key_file).read() == "relay-token\n" and os.stat(key_file).st_mode & 0o777 == 0o600,
               "访问口令没存成只有自己能读的文件")
-        win.sync_token_row.set_text("")
-        pump(0.8)
+        if not ns["network_allowed"]():
+            ns["write_translate_key"]("", key_file)
+        else:
+            win.sync_token_row.set_text("")
+            pump(0.8)
         check(not os.path.exists(key_file), "口令清空以后文件应该删掉")
 
-        if os.environ.get("WOWTYPE_HARNESS_SKIP_SYNC") == "1":
+        if not ns["network_allowed"]() or os.environ.get("WOWTYPE_HARNESS_SKIP_SYNC") == "1":
             print("skip 跨设备复制粘贴（当前平台按产品策略强制离线）")
             return
         tool = ns["sync_tool"]()
