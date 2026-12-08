@@ -13,7 +13,7 @@
   "switch.toolbar": "啟用工具列",
   "help.toolbar": "全拼模式下輸入 v 再按空格開啟工具列。",
   "switch.clipboardHistory": "記錄剪貼簿歷史",
-  "help.clipboardHistory": "複製的密碼也可能被記錄在記憶體中。",
+  "help.clipboardHistory": "複製的密碼也可能被記錄在記憶體中。Linux 上，輸入法行程的 WOWTYPE_CLIPBOARD_HISTORY 環境變數可能覆蓋此開關，強制開啟時關閉此開關仍會繼續記錄。",
   "group.updates": "更新",
   "page.update.description": "管理更新檢查和預發布版本。",
   "switch.checkUpdate": "自動檢查更新",
