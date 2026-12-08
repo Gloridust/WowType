@@ -40,6 +40,8 @@ pub enum SyncError {
         "invalid remote URL: credentials must be stored in the operating system credential store"
     )]
     CredentialsInUrl,
+    #[error("远端地址包含片段，请删除 # 及其后内容，重新保存地址并重新设置凭据")]
+    RemoteUrlFragment,
     #[error("unsupported sync format version {0}")]
     UnsupportedFormat(u32),
     #[error("remote and local histories cannot be reconciled safely: {0}")]
@@ -54,6 +56,8 @@ pub enum SyncError {
     PlatformOffline,
     #[error("the local Git branch changed during synchronization; the remote was updated but the local snapshot was left untouched")]
     ConcurrentHeadChange,
+    #[error("恢复期间备份仓库发生变化，已保留较新的快照，请检查后重试")]
+    ConcurrentRestoreChange,
     #[error("the remote and local backup reference were updated, but the active branch changed before the working snapshot could be checked out")]
     LocalRefAdvancedNotCheckedOut,
     #[error("snapshot publication failed and local state could not be fully rolled back: {0}")]
@@ -1125,7 +1129,7 @@ impl BackupRepository {
         }
         if let Some((expected_target, expected_oid)) = expected_head {
             if head_target != expected_target || local_head != Some(expected_oid) {
-                return Err(SyncError::ConcurrentHeadChange);
+                return Err(SyncError::ConcurrentRestoreChange);
             }
         }
         // Capture rollback state only after the active branch is protected and
@@ -1346,6 +1350,10 @@ impl BackupRepository {
         let next = current.reconcile_local(settings, &words, &self.device_id, revision)?;
         self.snapshot_locked(next, "Restore backup", Some((&head_target, before_restore)))
             .map(|(_, oid)| oid)
+            .map_err(|error| match error {
+                SyncError::ConcurrentHeadChange => SyncError::ConcurrentRestoreChange,
+                other => other,
+            })
     }
 
     /// Fetch, semantically merge independent settings/words, create a merge
@@ -1812,7 +1820,7 @@ fn validate_remote_url(url: &str) -> Result<()> {
             let parsed = reqwest::Url::parse(url)
                 .map_err(|_| git2::Error::from_str("invalid HTTP remote URL"))?;
             if parsed.fragment().is_some() {
-                return Err(git2::Error::from_str("HTTP remote URL must not contain a fragment").into());
+                return Err(SyncError::RemoteUrlFragment);
             }
             if parsed.query_pairs().any(|(name, _)| {
                 matches!(
@@ -1866,7 +1874,7 @@ mod concurrent_open_tests {
                 "Restore backup",
                 Some((&target, before_restore))
             ),
-            Err(SyncError::ConcurrentHeadChange)
+            Err(SyncError::ConcurrentRestoreChange)
         ));
         assert_eq!(backup.repo.head().unwrap().target(), Some(newer));
     }
@@ -1915,6 +1923,30 @@ mod concurrent_open_tests {
         assert!(repo
             .add_remote("origin", "ssh://git@example.com/repo", true)
             .is_ok());
+    }
+
+    #[test]
+    fn old_remote_fragment_reports_how_to_fix_without_echoing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = BackupRepository::open(dir.path().join("repo")).unwrap();
+        repo.repo.remote("origin", "https://example.com/repo#secret").unwrap();
+        let error = repo
+            .synchronize_with_policy(
+                "origin",
+                true,
+                wowtype_platform_policy::NetworkPolicy::Allowed,
+            )
+            .unwrap_err();
+        assert!(matches!(error, SyncError::RemoteUrlFragment));
+        let message = error.to_string();
+        assert!(message.contains("删除 #"));
+        assert!(message.contains("重新保存"));
+        assert!(!message.contains("secret"));
+        repo.add_remote("origin", "https://example.com/repo", true).unwrap();
+        let corrected = repo.repo.find_remote("origin").unwrap();
+        assert_eq!(corrected.url(), Some("https://example.com/repo"));
+        validate_remote_url(corrected.url().unwrap()).unwrap();
+        assert!(matches!(validate_remote_url("https://example.com/repo#"), Err(SyncError::RemoteUrlFragment)));
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
