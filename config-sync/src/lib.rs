@@ -1788,29 +1788,22 @@ fn validate_remote_url(url: &str) -> Result<()> {
                 return Err(SyncError::CredentialsInUrl);
             }
         }
-        if matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
-            && rest
-                .split_once('?')
-                .map(|(_, query)| {
-                    query.split('&').any(|pair| {
-                        matches!(
-                            pair.split('=')
-                                .next()
-                                .unwrap_or_default()
-                                .to_ascii_lowercase()
-                                .as_str(),
-                            "token"
-                                | "access_token"
-                                | "password"
-                                | "auth"
-                                | "authorization"
-                                | "private_token"
-                        )
-                    })
-                })
-                .unwrap_or(false)
-        {
-            return Err(SyncError::CredentialsInUrl);
+        if matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+            let parsed = reqwest::Url::parse(url)
+                .map_err(|_| git2::Error::from_str("invalid HTTP remote URL"))?;
+            if parsed.query_pairs().any(|(name, _)| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "token"
+                        | "access_token"
+                        | "password"
+                        | "auth"
+                        | "authorization"
+                        | "private_token"
+                )
+            }) {
+                return Err(SyncError::CredentialsInUrl);
+            }
         }
     }
     Ok(())
@@ -1835,6 +1828,41 @@ pub fn now_ms() -> Result<u64> {
 #[cfg(test)]
 mod concurrent_open_tests {
     use super::*;
+
+    #[test]
+    fn credentials_in_http_urls_are_not_written_to_git_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = BackupRepository::open(dir.path().join("repo")).unwrap();
+        for url in [
+            "https://token@example.com/repo",
+            "https://user:secret@example.com/repo",
+            "https://tok%65n@example.com/repo",
+            "https://example.com/repo?token=secret",
+            "https://example.com/repo?%74oken=secret",
+            "https://example.com/repo?ACCESS%5FToken=secret",
+            "https://example.com/repo?branch=main&pass%77ord=secret",
+        ] {
+            assert!(matches!(
+                repo.add_remote("origin", url, true),
+                Err(SyncError::CredentialsInUrl)
+            ));
+        }
+        assert!(repo.repo.find_remote("origin").is_err());
+        assert!(repo
+            .add_remote("origin", "https://example.com/repo?branch=main", true)
+            .is_ok());
+        assert!(matches!(
+            repo.add_remote("origin", "https://example.com/repo?%74oken=secret", true),
+            Err(SyncError::CredentialsInUrl)
+        ));
+        assert_eq!(
+            repo.repo.find_remote("origin").unwrap().url(),
+            Some("https://example.com/repo?branch=main")
+        );
+        assert!(repo
+            .add_remote("origin", "ssh://git@example.com/repo", true)
+            .is_ok());
+    }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
@@ -2317,26 +2345,6 @@ mod tests {
             "https://example.com/a.git",
             "http://example.com/a.git"
         ));
-    }
-
-    #[test]
-    fn https_userinfo_is_not_written_to_git_config() {
-        let dir = TestDir::new();
-        let repo = BackupRepository::open(dir.0.join("repo")).unwrap();
-        for url in [
-            "https://token@example.com/repo",
-            "https://user:secret@example.com/repo",
-            "https://tok%65n@example.com/repo",
-        ] {
-            assert!(matches!(
-                repo.add_remote("origin", url, true),
-                Err(SyncError::CredentialsInUrl)
-            ));
-        }
-        assert!(repo.repo.find_remote("origin").is_err());
-        assert!(repo
-            .add_remote("origin", "ssh://git@example.com/repo", true)
-            .is_ok());
     }
 
     #[test]
