@@ -342,14 +342,19 @@ fn load_custom_words() -> Result<Vec<CustomWord>, String> {
     Ok(parse_custom_words(&raw))
 }
 
-fn parse_custom_word_line(line: &str) -> Option<CustomWord> {
+fn custom_word_fields(line: &str) -> Option<(&str, &str, std::str::Split<'_, char>)> {
     if line.is_empty() || line.starts_with('#') { return None; }
     let mut fields = line.split('\t');
-    let code = fields.next()?;
-    let word = fields.next()?;
+    let code = fields.next()?.trim();
+    let word = fields.next()?.trim();
+    if code.is_empty() || word.is_empty() { return None; }
+    Some((code, word, fields))
+}
+
+fn parse_custom_word_line(line: &str) -> Option<CustomWord> {
+    let (code, word, mut fields) = custom_word_fields(line)?;
     let frequency = fields.next().map(str::to_owned);
-    if code.trim().is_empty() || word.trim().is_empty() { return None; }
-    Some(CustomWord { code: code.trim().to_owned(), word: word.trim().to_owned(), frequency, extra_columns: fields.map(str::to_owned).collect() })
+    Some(CustomWord { code: code.to_owned(), word: word.to_owned(), frequency, extra_columns: fields.map(str::to_owned).collect() })
 }
 
 fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
@@ -470,7 +475,7 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
                 content
             } else { content }
         } else { content };
-        if parse_custom_word_line(content).is_some() {
+        if custom_word_fields(content).is_some() {
             if let Some(next) = ordered.next() { writeln!(output, "{next}")?; }
         } else {
             writeln!(output, "{content}")?;
