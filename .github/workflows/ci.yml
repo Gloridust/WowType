@@ -51,17 +51,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: 检查共享设置前端锁文件
-        if: ${{ hashFiles('settings-ui/package.json') != '' }}
-        run: test -f settings-ui/package-lock.json || { echo '共享设置前端缺少 package-lock.json' >&2; exit 1; }
+      - name: 检查共享设置前端清单和锁文件
+        if: ${{ hashFiles('settings-ui/package.json') != '' || hashFiles('settings-ui/package-lock.json') != '' }}
+        run: |
+          test -f settings-ui/package.json || { echo '共享设置前端缺少 package.json' >&2; exit 1; }
+          test -f settings-ui/package-lock.json || { echo '共享设置前端缺少 package-lock.json' >&2; exit 1; }
       - uses: actions/setup-node@v4
-        if: ${{ hashFiles('settings-ui/package.json') != '' }}
+        if: ${{ hashFiles('settings-ui/package.json') != '' && hashFiles('settings-ui/package-lock.json') != '' }}
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: settings-ui/package-lock.json
       - name: 构建共享设置前端（存在时）
-        if: ${{ hashFiles('settings-ui/package.json') != '' }}
+        if: ${{ hashFiles('settings-ui/package.json') != '' && hashFiles('settings-ui/package-lock.json') != '' }}
         working-directory: settings-ui
         run: |
           npm ci
