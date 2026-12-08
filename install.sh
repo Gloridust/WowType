@@ -865,9 +865,12 @@ main() {
   fi
   [[ "$REPO" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || die "WOWTYPE_REPO 必须是 owner/repo"
   if [[ "$(uname -s)" == Linux && "${WOWTYPE_SYSTEM:-Linux}" != Linux ]] && (
-    unset WOWTYPE_OS_RELEASE
-    read_os_release
-    is_offline_distribution
+    ID= NAME= PRETTY_NAME=
+    is_offline_distribution || {
+      unset WOWTYPE_OS_RELEASE
+      read_os_release
+      is_offline_distribution
+    }
   ); then
     die "此操作系统强制离线，不能通过测试参数切换安装平台"
   fi
