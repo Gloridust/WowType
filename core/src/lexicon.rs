@@ -3046,6 +3046,10 @@ mod tests {
         assert_eq!(user.custom_code_words("mail"), ["me@example.com"]);
         assert_eq!(user.set_custom_tsv("\u{feff}# comment\nni hao\t你好\n"), 1);
         assert!(user.is_custom("你好"));
+        let path = temp_lexicon("custom_bom", "\u{feff}ni hao\t你好\n");
+        assert_eq!(user.load_custom(&path).unwrap(), 1);
+        assert!(user.is_custom("你好"));
+        cleanup(&path);
     }
 
     #[test]
