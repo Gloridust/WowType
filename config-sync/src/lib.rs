@@ -33,6 +33,7 @@ thread_local! {
     static RESTORE_PREPARE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static SNAPSHOT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static ROLLBACK_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static ROLLBACK_BEFORE_LOCK_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
 #[cfg(feature = "native-credentials")]
 const KEYRING_SERVICE: &str = "com.wowtype.git-sync";
@@ -843,7 +844,11 @@ impl SnapshotBackup {
     fn restore(self, path: &Path) -> Result<()> {
         match self.0 {
             Some(backup) => {
-                backup.persist(path).map_err(|error| error.error)?;
+                if let Err(error) = backup.persist(path) {
+                    return Err(SnapshotBackup(Some(error.path)).preserve_error(&format!(
+                        "working file restore error: {}", error.error
+                    )));
+                }
             }
             None => match fs::remove_file(path) {
                 Ok(()) => {}
@@ -852,6 +857,19 @@ impl SnapshotBackup {
             },
         }
         Ok(())
+    }
+
+    fn preserve_error(self, reason: &str) -> SyncError {
+        match self.0 {
+            Some(mut backup) => {
+                let path = backup.to_path_buf();
+                backup.disable_cleanup(true);
+                SyncError::SnapshotRollback(format!(
+                    "{reason}; 原工作快照保存在 {}", path.display()
+                ))
+            }
+            None => SyncError::SnapshotRollback(reason.to_owned()),
+        }
     }
 }
 
@@ -1180,7 +1198,8 @@ impl BackupRepository {
             }
         };
         #[cfg(test)]
-        let force_failure = ROLLBACK_TEST_HOOK.with(|hook| hook.borrow().is_some());
+        let force_failure = ROLLBACK_TEST_HOOK.with(|hook| hook.borrow().is_some())
+            || ROLLBACK_BEFORE_LOCK_TEST_HOOK.with(|hook| hook.borrow().is_some());
         #[cfg(test)]
         let publish_result = if force_failure {
             drop(transaction);
@@ -1191,22 +1210,39 @@ impl BackupRepository {
         #[cfg(not(test))]
         let publish_result = self.advance_snapshot_head(&head_target, local_head, oid, transaction);
         if let Err(error) = publish_result {
+            #[cfg(test)]
+            ROLLBACK_BEFORE_LOCK_TEST_HOOK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
             // Publication releases the reference lock even on failure. Hold it
             // again while checking and restoring the associated worktree state.
-            let mut rollback_transaction = self.repo.transaction()?;
-            rollback_transaction.lock_ref(&head_target).map_err(|lock_error| {
-                SyncError::SnapshotRollback(format!(
+            let mut rollback_transaction = match self.repo.transaction() {
+                Ok(transaction) => transaction,
+                Err(transaction_error) => return Err(previous_file.preserve_error(&format!(
+                    "publication error: {error}; rollback transaction error: {transaction_error}"
+                ))),
+            };
+            if let Err(lock_error) = rollback_transaction.lock_ref(&head_target) {
+                return Err(previous_file.preserve_error(&format!(
                     "publication error: {error}; rollback reference lock error: {lock_error}"
-                ))
-            })?;
+                )));
+            }
             #[cfg(test)]
             ROLLBACK_TEST_HOOK.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().take() {
                     hook();
                 }
             });
-            if !self.head_is(&head_target, local_head)? {
-                return Err(error);
+            match self.head_is(&head_target, local_head) {
+                Ok(true) => {}
+                Ok(false) => return Err(previous_file.preserve_error(&format!(
+                    "publication error: {error}; HEAD changed before rollback"
+                ))),
+                Err(check_error) => return Err(previous_file.preserve_error(&format!(
+                    "publication error: {error}; rollback HEAD check error: {check_error}"
+                ))),
             }
             if let Err(rollback_error) =
                 self.rollback_snapshot(&snapshot_path, previous_file, previous_index_entry)
@@ -1967,6 +2003,46 @@ mod concurrent_open_tests {
         let entry = index.get_path(Path::new(SNAPSHOT_PATH), 0).unwrap();
         let tree = backup.repo.find_commit(head).unwrap().tree().unwrap();
         assert_eq!(entry.id, tree.get_path(Path::new(SNAPSHOT_PATH)).unwrap().id());
+    }
+
+    #[test]
+    fn rollback_lock_contention_preserves_previous_working_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo");
+        let backup = BackupRepository::open(&path).unwrap();
+        backup.snapshot(SyncDocument::empty(), "initial").unwrap();
+        let previous = b"unsaved working snapshot";
+        fs::write(path.join(SNAPSHOT_PATH), previous).unwrap();
+        let before = fs::read_dir(&path).unwrap()
+            .map(|entry| entry.unwrap().path()).collect::<std::collections::HashSet<_>>();
+        let reference_lock = backup.repo.path().join("refs/heads/main.lock");
+        let external_lock = reference_lock.clone();
+        ROLLBACK_BEFORE_LOCK_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || fs::write(external_lock, "locked").unwrap()));
+        });
+        let error = backup.snapshot(SyncDocument::empty(), "failed").unwrap_err();
+        fs::remove_file(reference_lock).unwrap();
+        let preserved = fs::read_dir(&path).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| !before.contains(entry))
+            .collect::<Vec<_>>();
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(fs::read(&preserved[0]).unwrap(), previous);
+        assert!(error.to_string().contains(&preserved[0].display().to_string()));
+    }
+
+    #[test]
+    fn failed_working_file_restore_preserves_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        fs::write(&original, b"previous snapshot").unwrap();
+        let backup = SnapshotBackup::capture(dir.path(), &original).unwrap();
+        let backup_path = backup.0.as_ref().unwrap().to_path_buf();
+        let destination = dir.path().join("directory");
+        fs::create_dir(&destination).unwrap();
+        let error = backup.restore(&destination).unwrap_err();
+        assert_eq!(fs::read(&backup_path).unwrap(), b"previous snapshot");
+        assert!(error.to_string().contains(&backup_path.display().to_string()));
     }
 
     #[test]
