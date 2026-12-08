@@ -4,6 +4,11 @@
 // 这里不依赖 AppKit，Linux 上的按键测试也能编译。
 import Foundation
 import CWowtype
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 public enum DevLog {
     public static let fileName = "devlog.jsonl"
@@ -152,11 +157,41 @@ public enum DevLog {
     @discardableResult
     public static func export(from path: String, to dest: String) throws -> Int {
         var all = Data()
-        for file in files(path) {
+        let sources = files(path)
+        var targetInfo = stat()
+        if stat(dest, &targetInfo) == 0 {
+            for file in sources {
+                var sourceInfo = stat()
+                if stat(file, &sourceInfo) == 0 && sourceInfo.st_dev == targetInfo.st_dev
+                    && sourceInfo.st_ino == targetInfo.st_ino {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL))
+                }
+            }
+        }
+        for file in sources {
             all.append(try Data(contentsOf: URL(fileURLWithPath: file)))
         }
-        try all.write(to: URL(fileURLWithPath: dest), options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest)
+        let directory = URL(fileURLWithPath: dest).deletingLastPathComponent()
+        var template = Array(directory.appendingPathComponent(".wowtype-devlog-XXXXXX").path.utf8CString)
+        try template.withUnsafeMutableBufferPointer { buffer in
+            guard let name = buffer.baseAddress else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)) }
+            let fd = mkstemp(name)
+            guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            var open = true
+            var published = false
+            defer {
+                if open { _ = close(fd) }
+                if !published { _ = unlink(name) }
+            }
+            guard fchmod(fd, 0o600) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: all)
+            open = false
+            guard close(fd) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            guard dest.withCString({ rename(name, $0) }) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            published = true
+        }
         return all.reduce(0) { $1 == 0x0a ? $0 + 1 : $0 }
     }
 
