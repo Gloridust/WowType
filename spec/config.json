@@ -201,6 +201,8 @@
      "note": "中文标点自动配对：中文标点下打 ( [ < { \" ' 上屏成对的（）【】《》「」“”‘’，光标放到中间；在里面打完再按右半边跳过补好的那个（数字后面也跳），里面空着时退格两个一起删。默认关（会改打出来的标点）。macOS 靠应用按位置换字来挪光标、删右半边：应用说不清光标在哪、读不到光标旁边的字（比如终端）时这一下不配对，照常一个一个上屏"},
     {"key": "Voice", "type": "bool", "default": true,
      "platforms": ["fcitx5", "settings", "macos", "windows"], "note": "语音输入"},
+    {"key": "VoiceCommand", "type": "string", "default": "",
+     "platforms": ["fcitx5", "settings"], "note": "外部语音识别命令，留空用微信离线模型。命令输出 UTF-8 文本，可用 {wav} 指定录音路径的位置"},
     {"key": "VoiceKey", "type": "key", "default": "Alt_R",
      "presets": {"settings": ["Alt_R", "Control_R", "Menu", "F8", "F9", "F10"],
                  "macos": ["Alt_R", "Control_R", "F8", "F9", "F10"]},

@@ -62,3 +62,6 @@ wowtype-sync = { path = "../sync", optional = true }
 default = ["voice", "sync"]
 voice = ["dep:wowtype-voice"]
 sync = ["dep:wowtype-sync"]
+
+[dev-dependencies]
+tempfile = "3"

@@ -398,6 +398,7 @@ DEFAULTS = {
     "AutoSpaceDigits": "True",
     "AutoPairPunct": "False",
     "Voice": "True",
+    "VoiceCommand": "",
     "VoiceCopy": "False",
     "VoiceKey": "Alt_R",
     # 点按说话时没声音多久自动结束，毫秒；0 不自动结束（见 VOICE_SILENCE_TIMEOUTS）
@@ -1312,9 +1313,9 @@ def write_atomic(path, text):
     os.replace(tmp, path)
 
 
-def quote_value(value):
+def quote_value(value, force=False):
     """写回时要加引号的值（两边是引号、带换行、前后有空格）加上引号并转义，读回来还是它（fcitx5 也这么写）。"""
-    if (len(value) >= 2 and value[0] == '"' and value[-1] == '"') or "\n" in value or value != value.strip():
+    if force or (len(value) >= 2 and value[0] == '"' and value[-1] == '"') or "\n" in value or value != value.strip():
         return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
     return value
 
@@ -1332,7 +1333,7 @@ def config_lines(values):
         if value == DEFAULTS[key] and not (key == "TranslateLocal"
                                            and values.get("TranslateBaseUrl", "").strip()):
             continue
-        lines.append(f"{key}={quote_value(value)}")
+        lines.append(f"{key}={quote_value(value, force=key == 'VoiceCommand')}")
     return lines
 
 
@@ -2715,6 +2716,7 @@ def collect_diagnostics():
     add("## WowType 设置（wowtype.conf）")
     values, _extra = read_config()
     values["TranslateBaseUrl"] = mask_url(values["TranslateBaseUrl"])
+    values["VoiceCommand"] = "已设置（已隐藏）" if values["VoiceCommand"].strip() else ""
     add(", ".join(f"{k}={v}" for k, v in values.items()))
     add(f"互译 Key：{'已设置' if read_translate_key() else '没设置'}")
     add("")
@@ -4824,11 +4826,12 @@ def remove_voice_model(folder=None):
 
 def voice_model_cli(args):
     """命令行：--install-voice-model [语音包.apk] 下载（或从文件）装上语音模型并打开语音输入，
-    --remove-voice-model 删掉模型并关掉语音输入。"""
+    --remove-voice-model 删掉微信模型；使用它时也关掉语音输入。"""
     values, extra = read_config()
     if args[0] == "--remove-voice-model":
         size = remove_voice_model()
-        values["Voice"] = "False"
+        if not values["VoiceCommand"].strip():
+            values["Voice"] = "False"
         print(f"已删除语音模型，空出 {human_size(size)}" if size else "没有语音模型")
         log("删掉了语音模型（命令行）")
     else:
@@ -7515,8 +7518,16 @@ class SettingsWindow(Adw.ApplicationWindow):
 
         model = Adw.PreferencesGroup(title="识别模型")
         model.set_header_suffix(self.info_button(
-            f"在本机识别，录音不上传。{VOICE_MODEL_NOTE}\n\n模型放在 {_home(VOICE_MODEL_DIR)}。"))
-        self.model_row = Adw.ActionRow(title="语音模型")
+            f"默认在本机用微信模型识别，录音不上传。{VOICE_MODEL_NOTE}\n\n"
+            f"模型放在 {_home(VOICE_MODEL_DIR)}。外部命令会收到录音，只填写你信任的程序。"
+            "可用 {wav} 指定录音路径的位置，识别结果由程序输出到标准输出。"))
+        self.voice_command_row = EntryRow(title="外部识别命令（留空用微信模型）")
+        self.voice_command_row.set_text(self.values["VoiceCommand"])
+        self.voice_command_row.connect("changed", lambda row: (
+            self.set_value("VoiceCommand", row.get_text().strip()),
+            self.refresh_voice_model()))
+        model.add(self.voice_command_row)
+        self.model_row = Adw.ActionRow(title="微信离线语音模型")
         self.voice_download = Gtk.Button(label="下载", valign=Gtk.Align.CENTER)
         self.voice_download.add_css_class("suggested-action")
         self.voice_download.connect("clicked", self.on_voice_download)
@@ -7534,10 +7545,12 @@ class SettingsWindow(Adw.ApplicationWindow):
         return page
 
     def refresh_voice_model(self, progress=None):
-        """模型在不在决定语音输入能不能打开：没有模型时开关灰掉、显示成关着（不改配置）。"""
+        """可以用外部命令或微信模型时才允许打开语音输入。"""
         if not hasattr(self, "model_row"):
             return
         ready = voice_model_ready()
+        external = bool(self.values["VoiceCommand"].strip())
+        usable = external or ready
         busy = self.voice_cancel is not None
         if progress:
             subtitle = progress
@@ -7559,12 +7572,13 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.voice_download.set_visible(busy or not ready)
         self.voice_download.set_sensitive(progress != "正在解包…")
         self.voice_delete.set_visible(ready and not busy)
+        self.model_row.set_visible(not external or busy)
         # 开关：有模型才能开；显示的样子跟着模型走，但不在这里写配置
         self.quiet_switch = True
-        self.voice_row.set_active(ready and self.values["Voice"] == "True")
+        self.voice_row.set_active(usable and self.values["Voice"] == "True")
         self.quiet_switch = False
-        self.voice_row.set_sensitive(ready)
-        self.voice_row.set_subtitle("" if ready else "先在下面下载语音模型")
+        self.voice_row.set_sensitive(usable)
+        self.voice_row.set_subtitle("" if usable else "先下载语音模型或填写外部识别命令")
 
     def on_voice_download(self, _button):
         if self.voice_cancel is not None:
@@ -8682,6 +8696,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.fuzzy_row.set_enable_expansion(False)
             self.select_row.set_selected(0)
             self.key_row.set_selected(self.voice_keys.index(DEFAULTS["VoiceKey"]))
+            self.voice_command_row.set_text(DEFAULTS["VoiceCommand"])
             self.refresh_voice_model()
             self.emoji_key_row.set_selected(self.emoji_keys.index(DEFAULTS["EmojiKey"]))
             for key, row in self.key_rows.items():
