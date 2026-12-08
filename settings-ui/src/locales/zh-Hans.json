@@ -1,5 +1,9 @@
 {
   "app.name": "WowType",
+  "switch.toolbar": "启用工具栏",
+  "help.toolbar": "全拼模式下输入 v 再按空格打开工具栏。",
+  "switch.clipboardHistory": "记录剪贴板历史",
+  "help.clipboardHistory": "复制的密码也可能被记录在内存中。",
   "group.updates": "更新",
   "page.update.description": "管理更新检查和预发布版本。",
   "switch.checkUpdate": "自动检查更新",

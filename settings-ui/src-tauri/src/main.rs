@@ -64,6 +64,8 @@ struct CandidateSettings {
     auto_space: bool,
     auto_space_letters: bool,
     auto_space_digits: bool,
+    toolbar: bool,
+    clipboard_history: bool,
     emoji_suggest: bool,
     emoji_key: String,
     voice: bool,
@@ -122,6 +124,8 @@ impl Default for CandidateSettings {
             auto_space: false,
             auto_space_letters: true,
             auto_space_digits: true,
+            toolbar: true,
+            clipboard_history: false,
             emoji_suggest: true,
             emoji_key: if cfg!(any(target_os = "macos", target_os = "windows")) {
                 "Control+period".into()
@@ -541,6 +545,15 @@ mod tests {
         let defaults = load_settings().unwrap();
         assert!(!defaults.translate && !defaults.translate_formal && !defaults.translate_one_shot);
         assert_eq!(defaults.translate_target, "en");
+        assert!(defaults.toolbar && !defaults.clipboard_history);
+        save_setting_with_policy("Toolbar".into(), "False".into(), policy).unwrap();
+        save_setting_with_policy(
+            "ClipboardHistory".into(), "True".into(),
+            wowtype_platform_policy::NetworkPolicy::OfflineRequired,
+        ).unwrap();
+        let loaded = load_settings().unwrap();
+        assert!(!loaded.toolbar && loaded.clipboard_history);
+        assert!(save_setting_with_policy("ClipboardHistory".into(), "invalid".into(), policy).is_err());
         for (key, value) in [("Translate", "True"), ("TranslateFormal", "True"), ("TranslateOneShot", "True"), ("TranslateTarget", "ja")] {
             save_setting_with_policy(key.into(), value.into(), policy).unwrap();
         }
@@ -651,6 +664,8 @@ fn load_settings() -> Result<CandidateSettings, String> {
         ("AutoSpace", &mut settings.auto_space),
         ("AutoSpaceLetters", &mut settings.auto_space_letters),
         ("AutoSpaceDigits", &mut settings.auto_space_digits),
+        ("Toolbar", &mut settings.toolbar),
+        ("ClipboardHistory", &mut settings.clipboard_history),
         ("EmojiSuggest", &mut settings.emoji_suggest),
         ("Voice", &mut settings.voice),
         ("VoiceCopy", &mut settings.voice_copy),
@@ -737,7 +752,7 @@ fn save_setting_with_policy(
             | "ShuangpinShowKeys" | "ShuangpinAbbrev" | "WubiAutoCommit" | "WubiHint" | "Traditional" | "Fuzzy"
             | "FuzzyZh" | "FuzzyCh" | "FuzzySh" | "FuzzyNL" | "FuzzyFH" | "FuzzyRL" | "FuzzyAn" | "FuzzyEn"
             | "FuzzyIn" | "FuzzyIan" | "FuzzyUan" | "FuzzyUn" | "FuzzyAnAi" | "FuzzyHuangWang" | "FuzzyUnIong"
-            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "AutoSpace" | "AutoSpaceLetters" | "AutoSpaceDigits" | "EmojiSuggest" | "Voice" | "VoiceCopy" | "TypingStats" | "CheckUpdate" | "BetaUpdates" | "Translate" | "TranslateFormal" | "TranslateOneShot"
+            | "FuzzyEngOng" | "TypoCorrection" | "RareExtChars" | "InlineSpaceSeparator" | "AutoSpace" | "AutoSpaceLetters" | "AutoSpaceDigits" | "Toolbar" | "ClipboardHistory" | "EmojiSuggest" | "Voice" | "VoiceCopy" | "TypingStats" | "CheckUpdate" | "BetaUpdates" | "Translate" | "TranslateFormal" | "TranslateOneShot"
     ) {
         if !matches!(value.as_str(), "True" | "False") {
             return Err("Invalid boolean setting".into());

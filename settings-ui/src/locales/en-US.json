@@ -1,5 +1,9 @@
 {
   "app.name": "WowType",
+  "switch.toolbar": "Enable the toolbar",
+  "help.toolbar": "In full pinyin, type v and press Space to open tools.",
+  "switch.clipboardHistory": "Record clipboard history",
+  "help.clipboardHistory": "Copied passwords may also be recorded in memory.",
   "group.updates": "Updates",
   "page.update.description": "Manage update checks and prereleases.",
   "switch.checkUpdate": "Check for updates automatically",
