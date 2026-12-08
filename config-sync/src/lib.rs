@@ -606,43 +606,51 @@ fn validate_initialization_path(root: &Path) -> std::io::Result<()> {
 }
 
 // Ignore only our private staging directories, and never delete interrupted ones.
-fn repository_directory_available(root: &Path) -> std::io::Result<bool> {
-    // libgit2 can change or remove a probe while another process scans it.
-    // A persistent unknown entry is still rejected after the bounded retries.
-    for _ in 0..5 {
-        if repository_directory_scan(root)? {
-            return Ok(true);
-        }
-        if root.join(".git").exists() {
-            return Ok(false);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    repository_directory_scan(root)
+#[derive(Debug, PartialEq, Eq)]
+enum DirectoryScan {
+    Available,
+    Retry,
+    Rejected,
 }
 
-fn repository_directory_scan(root: &Path) -> std::io::Result<bool> {
+fn repository_directory_available(root: &Path) -> std::io::Result<bool> {
+    // Retry only states that can occur while libgit2 probes or another process
+    // cleans its stage. Clearly unrelated files should fail immediately.
+    for attempt in 0..=5 {
+        match repository_directory_scan(root)? {
+            DirectoryScan::Available => return Ok(true),
+            DirectoryScan::Rejected => return Ok(false),
+            DirectoryScan::Retry if attempt < 5 && !root.join(".git").exists() => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            DirectoryScan::Retry => return Ok(false),
+        }
+    }
+    unreachable!()
+}
+
+fn repository_directory_scan(root: &Path) -> std::io::Result<DirectoryScan> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
-            return Ok(false);
+            return Ok(DirectoryScan::Rejected);
         };
         let Some(suffix) = name.strip_prefix(INITIALIZATION_PREFIX) else {
-            return Ok(false);
+            return Ok(DirectoryScan::Rejected);
         };
         if suffix.len() != 16 || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-            return Ok(false);
+            return Ok(DirectoryScan::Rejected);
         }
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            _ => return Ok(false),
+            _ => return Ok(DirectoryScan::Rejected),
         }
         let entries = match fs::read_dir(entry.path()) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Ok(false),
+            Err(_) => return Ok(DirectoryScan::Retry),
         };
         let mut has_git = false;
         for item in entries {
@@ -662,7 +670,7 @@ fn repository_directory_scan(root: &Path) -> std::io::Result<bool> {
             let kind = match item.file_type() {
                 Ok(kind) => kind,
                 Err(error) if probe && error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(DirectoryScan::Retry),
                 Err(error) => return Err(error),
             };
             if name == ".git" && kind.is_dir() {
@@ -671,29 +679,29 @@ fn repository_directory_scan(root: &Path) -> std::io::Result<bool> {
                 match fs::read_dir(item.path()) {
                     Ok(mut contents) => {
                         if contents.next().is_some() {
-                            return Ok(false);
+                            return Ok(DirectoryScan::Retry);
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    _ => return Ok(false),
+                    _ => return Ok(DirectoryScan::Retry),
                 }
             } else if name == INITIALIZATION_MARKER && kind.is_dir()
                 || probe && (kind.is_file() || kind.is_symlink())
             {
             } else {
-                return Ok(false);
+                return Ok(DirectoryScan::Rejected);
             }
         }
         if has_git {
             match fs::symlink_metadata(entry.path().join(INITIALIZATION_MARKER)) {
                 Ok(metadata) if metadata.file_type().is_dir() => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(DirectoryScan::Retry),
                 Err(error) => return Err(error),
-                _ => return Ok(false),
+                _ => return Ok(DirectoryScan::Rejected),
             }
         }
     }
-    Ok(true)
+    Ok(DirectoryScan::Available)
 }
 
 // Publish only a complete repository, without replacing an unrelated .git.
@@ -1918,6 +1926,15 @@ mod concurrent_open_tests {
         fs::create_dir_all(&abandoned).unwrap();
         BackupRepository::open(&root).unwrap();
         assert!(abandoned.is_dir());
+    }
+
+    #[test]
+    fn unrelated_files_are_rejected_without_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("user-data"), "preserve").unwrap();
+        assert_eq!(repository_directory_scan(dir.path()).unwrap(), DirectoryScan::Rejected);
+        assert!(!repository_directory_available(dir.path()).unwrap());
+        assert_eq!(fs::read_to_string(dir.path().join("user-data")).unwrap(), "preserve");
     }
 
     #[test]
