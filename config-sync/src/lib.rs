@@ -552,6 +552,42 @@ fn repository_operation_lock(root: &Path) -> Arc<Mutex<()>> {
     lock
 }
 
+// Publish only a complete repository, without replacing an unrelated .git.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn publish_repository(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+#[cfg(windows)]
+fn publish_repository(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    if unsafe { MoveFileW(source.as_ptr(), destination.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+)))]
+fn publish_repository(_source: &Path, _destination: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic repository publication is unavailable",
+    ))
+}
+
 struct HeadLock {
     path: PathBuf,
     file: Option<File>,
@@ -702,28 +738,48 @@ impl BackupRepository {
         let initialization = operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let is_new = !root.join(".git").exists();
-        if is_new && fs::read_dir(&root)?.next().is_some() {
-            return Err(SyncError::RepositoryNotDedicated);
-        }
-        let repo = if is_new {
-            // Reserving .git is atomic across processes. Another opener may
-            // retry after initialization has published the ownership marker.
-            match fs::create_dir(root.join(".git")) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        let git_path = root.join(".git");
+        if !git_path.exists() {
+            if fs::read_dir(&root)?.next().is_some() && !git_path.exists() {
+                return Err(SyncError::RepositoryNotDedicated);
+            }
+            if !git_path.exists() {
+                let parent = root.parent().ok_or(SyncError::RepositoryNotDedicated)?;
+                let staging = tempfile::Builder::new()
+                    .prefix(".wowtype-init-")
+                    .tempdir_in(parent)
+                    .or_else(|error| {
+                        if error.kind() == std::io::ErrorKind::PermissionDenied {
+                            tempfile::Builder::new().prefix(".wowtype-init-").tempdir()
+                        } else {
+                            Err(error)
+                        }
+                    })?;
+                let mut options = git2::RepositoryInitOptions::new();
+                options.initial_head("main");
+                let staged_repo = Repository::init_opts(staging.path(), &options)?;
+                fs::write(
+                    staged_repo.path().join("wowtype-device-id"),
+                    Uuid::new_v4().to_string(),
+                )?;
+                fs::write(
+                    staged_repo.path().join("wowtype-sync-owned"),
+                    "WowType managed backup repository\n",
+                )?;
+                drop(staged_repo);
+                if fs::read_dir(&root)?.next().is_some() && !git_path.exists() {
                     return Err(SyncError::RepositoryNotDedicated);
                 }
-                Err(error) => return Err(error.into()),
+                if let Err(error) = publish_repository(&staging.path().join(".git"), &git_path) {
+                    if !git_path.exists() {
+                        return Err(error.into());
+                    }
+                }
             }
-            let mut options = git2::RepositoryInitOptions::new();
-            options.initial_head("main");
-            Repository::init_opts(&root, &options)?
-        } else {
-            Repository::open(&root).map_err(|_| SyncError::RepositoryNotDedicated)?
-        };
+        }
+        let repo = Repository::open(&root).map_err(|_| SyncError::RepositoryNotDedicated)?;
         let marker = repo.path().join("wowtype-sync-owned");
-        if !is_new && !marker.is_file() {
+        if !marker.is_file() {
             return Err(SyncError::RepositoryNotDedicated);
         }
         let device_file = repo.path().join("wowtype-device-id");
@@ -744,10 +800,6 @@ impl BackupRepository {
             }
             Err(error) => return Err(error.into()),
         };
-        // Other processes may open the repository only after the ID is complete.
-        if is_new {
-            fs::write(marker, "WowType managed backup repository\n")?;
-        }
         drop(initialization);
         Ok(Self {
             repo,
@@ -1584,6 +1636,41 @@ mod concurrent_open_tests {
     use super::*;
 
     #[test]
+    fn incomplete_staging_does_not_block_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let abandoned = dir.path().join(".wowtype-init-interrupted");
+        fs::create_dir(&abandoned).unwrap();
+        fs::write(abandoned.join("partial"), "preserve").unwrap();
+
+        let repository = BackupRepository::open(&root).unwrap();
+        assert!(Uuid::parse_str(repository.device_id()).is_ok());
+        assert_eq!(
+            fs::read_to_string(abandoned.join("partial")).unwrap(),
+            "preserve"
+        );
+    }
+
+    #[test]
+    fn publication_does_not_replace_foreign_git_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let foreign = root.join(".git");
+        let staged = dir.path().join("staged");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("owned"), "staged").unwrap();
+
+        assert!(publish_repository(&staged, &foreign).is_err());
+        assert!(foreign.is_dir());
+        assert!(staged.join("owned").is_file());
+        assert!(matches!(
+            BackupRepository::open(&root),
+            Err(SyncError::RepositoryNotDedicated)
+        ));
+    }
+
+    #[test]
     fn concurrent_first_opens_share_one_device_id() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("repo");
@@ -1622,18 +1709,8 @@ mod concurrent_open_tests {
             assert!(std::time::Instant::now() < deadline, "start gate timed out");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        loop {
-            match BackupRepository::open(&path) {
-                Ok(repository) => {
-                    fs::write(&output, repository.device_id()).unwrap();
-                    break;
-                }
-                Err(SyncError::RepositoryNotDedicated) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(error) => panic!("repository open failed: {error}"),
-            }
-        }
+        let repository = BackupRepository::open(&path).unwrap();
+        fs::write(&output, repository.device_id()).unwrap();
     }
 
     #[test]
