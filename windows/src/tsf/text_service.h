@@ -156,6 +156,8 @@ private:
     bool keyboardDisabled(ITfContext *context);
     bool keyboardOpen();
     void setKeyboardOpen(bool open);
+    void setConversionMode();
+    void adviseKeyEventSink();
     ITfContext *currentContext();
 
     LONG refs_ = 1;

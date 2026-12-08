@@ -18,6 +18,12 @@ public enum Keysym {
     public static let pageDown: UInt32 = 0xff56
     public static let end: UInt32 = 0xff57
     public static let keypadEnter: UInt32 = 0xff8d
+    /// 小键盘的运算符和点：会话一律给半角（#364）
+    public static let keypadMultiply: UInt32 = 0xffaa
+    public static let keypadAdd: UInt32 = 0xffab
+    public static let keypadSubtract: UInt32 = 0xffad
+    public static let keypadDecimal: UInt32 = 0xffae
+    public static let keypadDivide: UInt32 = 0xffaf
     public static let shiftLeft: UInt32 = 0xffe1
     public static let shiftRight: UInt32 = 0xffe2
     public static let delete: UInt32 = 0xffff
@@ -55,6 +61,11 @@ public enum VirtualKey {
     public static let shiftLeft: UInt16 = 0x38
     public static let shiftRight: UInt16 = 0x3C
     public static let keypadEnter: UInt16 = 0x4C
+    public static let keypadDecimal: UInt16 = 0x41
+    public static let keypadMultiply: UInt16 = 0x43
+    public static let keypadPlus: UInt16 = 0x45
+    public static let keypadDivide: UInt16 = 0x4B
+    public static let keypadMinus: UInt16 = 0x4E
     public static let home: UInt16 = 0x73
     public static let pageUp: UInt16 = 0x74
     public static let forwardDelete: UInt16 = 0x75
@@ -81,6 +92,18 @@ public struct KeyInput: Equatable, Sendable {
     /// 可见的 ASCII 字符（字母、数字、标点、空格）；功能键为 nil。
     public var ascii: UInt8? {
         keysym >= 0x20 && keysym <= 0x7e ? UInt8(keysym) : nil
+    }
+
+    /// 交给应用以后它会打出的 ASCII 字符：可见字符，还有小键盘的点和运算符（#364）
+    public var typedAscii: UInt8? {
+        switch keysym {
+        case Keysym.keypadDecimal: return UInt8(ascii: ".")
+        case Keysym.keypadAdd: return UInt8(ascii: "+")
+        case Keysym.keypadSubtract: return UInt8(ascii: "-")
+        case Keysym.keypadMultiply: return UInt8(ascii: "*")
+        case Keysym.keypadDivide: return UInt8(ascii: "/")
+        default: return ascii
+        }
     }
 
     public var isLetter: Bool {
@@ -111,6 +134,13 @@ public func translateKeyDown(keyCode: UInt16, characters: String?, charactersIgn
         switch keyCode {
         case VirtualKey.returnKey: return Keysym.returnKey
         case VirtualKey.keypadEnter: return Keysym.keypadEnter
+        // 小键盘的点和运算符报成小键盘的键（和 fcitx5 一样），会话给半角、不换成中文标点（#364）。
+        // 小键盘数字照旧按字符报：和主键盘数字一样选词、进算式
+        case VirtualKey.keypadDecimal: return Keysym.keypadDecimal
+        case VirtualKey.keypadMultiply: return Keysym.keypadMultiply
+        case VirtualKey.keypadPlus: return Keysym.keypadAdd
+        case VirtualKey.keypadDivide: return Keysym.keypadDivide
+        case VirtualKey.keypadMinus: return Keysym.keypadSubtract
         case VirtualKey.tab: return Keysym.tab
         case VirtualKey.space: return 0x20
         case VirtualKey.backspace: return Keysym.backspace

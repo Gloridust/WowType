@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,7 @@ constexpr LANGID kLangId = MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED);
 HWND g_window = nullptr;
 HWND g_edit = nullptr;
 int g_failures = 0;
+bool g_startupProfile = false;
 ComPtr<ITfThreadMgr> g_threadMgr;
 // GUID_LBI_INPUTMODE：任务栏输入指示器上的按钮（和 windows/src/tsf/globals.cpp 一样）
 const GUID kLbiInputMode = {0x2c77a81e, 0x41cc, 0x4178, {0xa3, 0xa7, 0x5f, 0x8a, 0x98, 0x75, 0x68, 0xe6}};
@@ -207,6 +209,19 @@ std::wstring langBarText() {
     return out;
 }
 
+std::optional<LONG> conversionMode() {
+    ComPtr<ITfCompartmentMgr> compartments;
+    ComPtr<ITfCompartment> compartment;
+    VARIANT value;
+    VariantInit(&value);
+    if (!g_threadMgr || FAILED(g_threadMgr.As(&compartments)) ||
+        FAILED(compartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, &compartment)) ||
+        FAILED(compartment->GetValue(&value)) || value.vt != VT_I4) {
+        return std::nullopt;
+    }
+    return value.lVal;
+}
+
 /// 截任务栏右边那一段（输入指示器在那里）
 void shootTaskbar(const wchar_t *name) {
     if (const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
@@ -360,20 +375,22 @@ void edgeTest() {
     GetWindowRect(g_edge, &r);
     bringToFront(g_edge);
     clickAt((r.left + r.right) / 2, r.top + 120);
-    // 用户的切法：Win + 空格在键盘列表里往下切，直到打字时出来的是 WowType 的候选框（不是系统自带的微软拼音）
+    // 默认测试验证用户用 Win + 空格切入 WowType；启动回归模式则保持 WowType 已选中，验证首次激活路径。
     bool wowtype = false;
-    for (int attempt = 0; attempt < 5 && !wowtype; ++attempt) {
+    const int attempts = g_startupProfile ? 1 : 5;
+    for (int attempt = 0; attempt < attempts && !wowtype; ++attempt) {
         bringToFront(g_edge);
         typeKeys("ni");
         pump(600);
         wowtype = candidatesShown();
         tap(VK_ESCAPE);
         edgeClear();
-        if (!wowtype) {
+        if (!wowtype && !g_startupProfile) {
             winSpace();
         }
     }
-    check(wowtype, "Edge 里用 Win + 空格切到了 WowType（打字时出来的是 WowType 的候选框）");
+    check(wowtype, g_startupProfile ? "Edge 首次激活 WowType 后直接出现候选框"
+                                    : "Edge 里用 Win + 空格切到了 WowType（打字时出来的是 WowType 的候选框）");
     if (wowtype) {
         // 词库在 Edge 的进程里另载一份：等一会儿
         bool typed = false;
@@ -562,6 +579,7 @@ int main(int argc, char **argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // 输入法把每个按键回调记进日志：没过的时候 CI 打出来看
     SetEnvironmentVariableW(L"WOWTYPE_DEBUG_KEYS", L"1");
+    g_startupProfile = argc == 2 && std::string(argv[1]) == "--startup-profile";
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     WNDCLASSEXW wc{};
@@ -596,6 +614,8 @@ int main(int argc, char **argv) {
     HRESULT hr = CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&profiles));
     check(SUCCEEDED(hr), "建 ITfInputProcessorProfileMgr");
     if (FAILED(hr)) {
+        g_threadMgr.Reset();
+        CoUninitialize();
         return 1;
     }
     ComPtr<ITfInputProcessorProfiles> legacy;
@@ -611,11 +631,29 @@ int main(int argc, char **argv) {
         }
         std::printf("\n");
         TF_INPUTPROCESSORPROFILE info{};
-        if (SUCCEEDED(profiles->GetProfile(TF_PROFILETYPE_INPUTPROCESSOR, kLangId, kClsid, kProfile, nullptr, &info))) {
+        const HRESULT profileHr = profiles->GetProfile(TF_PROFILETYPE_INPUTPROCESSOR, kLangId, kClsid, kProfile,
+                                                       nullptr, &info);
+        if (SUCCEEDED(profileHr)) {
             std::printf("WowType 配置：flags=%lx（1 是开着）\n", static_cast<unsigned long>(info.dwFlags));
         } else {
-            std::printf("WowType 配置：取不到\n");
+            std::printf("WowType 配置：GetProfile hr=%08lx\n", static_cast<unsigned long>(profileHr));
         }
+        ComPtr<IEnumTfInputProcessorProfiles> profileEnum;
+        const HRESULT enumHr = profiles->EnumProfiles(kLangId, &profileEnum);
+        std::printf("枚举中文输入法：hr=%08lx\n", static_cast<unsigned long>(enumHr));
+        if (SUCCEEDED(enumHr)) {
+            TF_INPUTPROCESSORPROFILE listed{};
+            ULONG fetched = 0;
+            while (profileEnum->Next(1, &listed, &fetched) == S_OK && fetched == 1) {
+                std::printf("  profile clsid=%08lx lang=%04x profile=%08lx flags=%lx\n",
+                            static_cast<unsigned long>(listed.clsid.Data1), listed.langid,
+                            static_cast<unsigned long>(listed.guidProfile.Data1), static_cast<unsigned long>(listed.dwFlags));
+            }
+        }
+        TF_INPUTPROCESSORPROFILE active{};
+        const HRESULT activeHr = profiles->GetActiveProfile(GUID_TFCAT_TIP_KEYBOARD, &active);
+        std::printf("当前输入法：hr=%08lx clsid=%08lx profile=%08lx\n", static_cast<unsigned long>(activeHr),
+                    static_cast<unsigned long>(active.clsid.Data1), static_cast<unsigned long>(active.guidProfile.Data1));
         std::fflush(stdout);
     }
 
@@ -631,7 +669,11 @@ int main(int argc, char **argv) {
         std::fflush(stdout);
         return isActive();
     };
-    bool switched = attempt("ActivateProfile", profiles->ActivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, kLangId, kClsid,
+    const bool alreadyActive = isActive();
+    if (g_startupProfile) {
+        check(alreadyActive, "启动回归模式：WowType 已是当前输入法");
+    }
+    bool switched = g_startupProfile ? alreadyActive : attempt("ActivateProfile", profiles->ActivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, kLangId, kClsid,
                                                                           kProfile, nullptr,
                                                                           TF_IPPMF_FORPROCESS | TF_IPPMF_ENABLEPROFILE |
                                                                               TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE));
@@ -649,6 +691,18 @@ int main(int argc, char **argv) {
                                                      TF_IPPMF_FORPROCESS | TF_IPPMF_ENABLEPROFILE));
     }
     check(switched, "切到 WowType");
+    if (!switched) {
+        // 激活失败时后续打字测试没有意义。先关掉测试窗口并释放 COM 对象，避免在
+        // CoUninitialize 之后由全局/局部 ComPtr 再调用 Release 导致测试程序崩溃。
+        DestroyWindow(g_window);
+        pump(200);
+        legacy.Reset();
+        profiles.Reset();
+        g_threadMgr.Reset();
+        std::printf("\n%d 项没过\n", g_failures);
+        CoUninitialize();
+        return g_failures;
+    }
     focus();
 
     // 词库在后台载入：先按一个拼音试试，出来的还是字母就是还没载好，等一会儿再试（最多 60 秒）
@@ -741,15 +795,16 @@ int main(int argc, char **argv) {
     clear();
     focus();
     check(langBarText() == L"中", "任务栏的输入指示器：中", langBarText());
+    check(conversionMode() == TF_CONVERSIONMODE_NATIVE, "Windows TSF 转换模式：中文");
     shootTaskbar(L"taskbar-zh");
-    // 单按先等 0.35 秒看是不是双击（#253）：没有第二下、也没接着打字时，到时间在定时器里切，
-    // 任务栏和光标下面的提示这时跟上
+    // 没在打字时单按松开就切（#310），任务栏和光标下面的提示马上跟上；0.35 秒内的第二下才切回去（#253）
     tap(VK_LSHIFT);
     pump(100);
-    check(langBarText() == L"中", "单按 Shift 先等双击：任务栏的输入指示器还是中", langBarText());
+    check(langBarText() == L"英", "单按 Shift 马上切：任务栏的输入指示器是英", langBarText());
     pump(500);
     shootWithCandidates(g_window, L"edit-mode-hint");
     check(langBarText() == L"英", "单按 Shift 以后任务栏的输入指示器：英", langBarText());
+    check(conversionMode() == TF_CONVERSIONMODE_ALPHANUMERIC, "Windows TSF 转换模式：英文");
     shootTaskbar(L"taskbar-en");
     typeKeys("abc ");
     pump(200);
@@ -760,8 +815,9 @@ int main(int argc, char **argv) {
     pump(300);
     check(text() == L"abc 你好", "再单按 Shift 切回中文", text());
     check(langBarText() == L"中", "切回来以后任务栏的输入指示器：中", langBarText());
+    check(conversionMode() == TF_CONVERSIONMODE_NATIVE, "Windows TSF 转换模式切回中文");
 
-    // 双击 Shift（JetBrains 的到处搜索，#253）：不切，任务栏一直是中，接着打的还是中文
+    // 双击 Shift（JetBrains 的到处搜索，#253）：第一下切了英、第二下切回来，最后还是中，接着打的还是中文
     clear();
     focus();
     tap(VK_LSHIFT);
@@ -814,6 +870,9 @@ int main(int argc, char **argv) {
     edgeTest();
 
     std::printf(g_failures ? "\n%d 项没过\n" : "\nwindows typing ok\n", g_failures);
+    legacy.Reset();
+    profiles.Reset();
+    g_threadMgr.Reset();
     CoUninitialize();
     return g_failures;
 }

@@ -23,6 +23,8 @@ namespace {
 const GUID *const kCategories[] = {
     &GUID_TFCAT_TIP_KEYBOARD,
     &GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+    // 标准中 / 英转换状态要同步到 Windows 输入指示器及应用的 TSF 上下文
+    &GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
     // Windows 8 起：沉浸式应用（UWP、开始菜单的搜索框）里也能用；任务栏的输入指示器
     &GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
     &GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,

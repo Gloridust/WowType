@@ -195,6 +195,10 @@ Windows 程序（`b12110` 的 CPU 包，钉死 SHA256，解到 `llama\`；PATH �
 - 两个进程（两个应用）之间：B 开着，A 学到 shi 的第三个候选，B 不用重开再打一次就是它；A 用 Ctrl+退格忘掉它，
   B 也忘了，B 存过盘以后 A 也没有回来。清空输入框以后不拿上一次上屏的字当上文（和 fcitx5、macOS 一样）
 
+启动时已选中 WowType 的首次激活路径可单独检查：先在 Windows 输入法列表中选中 WowType，再运行
+`wowtype-windows-typing-test.exe --startup-profile`。此模式不调用切换 API，也不会在 Edge 测试里用 Win + 空格补切，
+会直接验证新启动的 Chromium 进程能否通过 WowType 输入；日志同时记录键盘事件接收器注册失败及焦点恢复时的重试。
+
 下载续传另有一个测试（`windows/tests/download_test.cpp` 配 `windows/tests/range_server.py`，一个会掐断连接的服务器）：
 一次下载里断了好几次自动接上；服务器不认续传时从头下；这一次下不完留着 `.part`，下一次从断的地方接着下完、校验对得上。
 
