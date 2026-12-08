@@ -555,8 +555,49 @@ fn repository_operation_lock(root: &Path) -> Arc<Mutex<()>> {
 const INITIALIZATION_PREFIX: &str = ".wowtype-init-";
 const INITIALIZATION_MARKER: &str = ".wowtype-owned";
 
+// Reject paths where another account can replace a component while libgit2
+// initializes its staging repository using path-based APIs.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn validate_initialization_path(root: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let current_user = rustix::process::geteuid().as_raw();
+    for (index, path) in root.ancestors().enumerate() {
+        let metadata = fs::symlink_metadata(path)?;
+        let mode = metadata.mode();
+        let trusted_owner = metadata.uid() == current_user || metadata.uid() == 0;
+        let shared_writable = mode & 0o022 != 0;
+        let protected_sticky_parent = index > 0 && mode & 0o1000 != 0;
+        if !metadata.is_dir() || !trusted_owner || (shared_writable && !protected_sticky_parent) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "backup initialization requires a directory protected from other users: {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 // Ignore only our private staging directories, and never delete interrupted ones.
 fn repository_directory_available(root: &Path) -> std::io::Result<bool> {
+    // libgit2 can change or remove a probe while another process scans it.
+    // A persistent unknown entry is still rejected after the bounded retries.
+    for _ in 0..5 {
+        if repository_directory_scan(root)? {
+            return Ok(true);
+        }
+        if root.join(".git").exists() {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    repository_directory_scan(root)
+}
+
+fn repository_directory_scan(root: &Path) -> std::io::Result<bool> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -839,6 +880,8 @@ impl BackupRepository {
                 return Err(SyncError::RepositoryNotDedicated);
             }
             if !git_path.exists() {
+                #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+                validate_initialization_path(&root)?;
                 let staging = tempfile::Builder::new()
                     .prefix(INITIALIZATION_PREFIX)
                     .rand_bytes(16)
@@ -1742,6 +1785,32 @@ pub fn now_ms() -> Result<u64> {
 #[cfg(test)]
 mod concurrent_open_tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn shared_writable_initialization_path_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        let root = parent.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            BackupRepository::open(&root),
+            Err(SyncError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(!root.join(".git").exists());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            BackupRepository::open(&root),
+            Err(SyncError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(!root.join(".git").exists());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(BackupRepository::open(&root).is_ok());
+    }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
