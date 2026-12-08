@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     fs,
-    io::Write,
+    io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -432,40 +432,59 @@ fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
     Ok(output)
 }
 
+fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
+    mut existing: R, words: &[CustomWord], validated: &str, output: &mut W,
+) -> io::Result<()> {
+    let mut wanted = BTreeMap::<&CustomWord, usize>::new();
+    for word in words { *wanted.entry(word).or_default() += 1; }
+    let mut original = BTreeMap::<CustomWord, VecDeque<String>>::new();
+    let mut line = String::new();
+    let mut first = true;
+    while existing.read_line(&mut line)? != 0 {
+        let content = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
+        let content = if first { content.strip_prefix('\u{feff}').unwrap_or(content) } else { content };
+        if let Some(word) = parse_custom_word_line(content) {
+            if let Some(remaining) = wanted.get_mut(&word) {
+                if *remaining > 0 {
+                    original.entry(word).or_default().push_back(content.to_owned());
+                    *remaining -= 1;
+                }
+            }
+        }
+        first = false;
+        line.clear();
+    }
+    existing.seek(SeekFrom::Start(0))?;
+    let mut ordered = words.iter().zip(validated.lines().skip(1)).map(|(word, validated_line)| {
+        original.get_mut(word).and_then(VecDeque::pop_front).unwrap_or_else(|| validated_line.to_owned())
+    });
+    let mut first = true;
+    while existing.read_line(&mut line)? != 0 {
+        let content = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
+        let content = if first {
+            if let Some(content) = content.strip_prefix('\u{feff}') {
+                output.write_all("\u{feff}".as_bytes())?;
+                content
+            } else { content }
+        } else { content };
+        if parse_custom_word_line(content).is_some() {
+            if let Some(next) = ordered.next() { writeln!(output, "{next}")?; }
+        } else {
+            writeln!(output, "{content}")?;
+        }
+        first = false;
+        line.clear();
+    }
+    for line in ordered { writeln!(output, "{line}")?; }
+    Ok(())
+}
+
+#[cfg(test)]
 fn preserve_custom_word_lines(existing: Option<&str>, words: &[CustomWord], validated: &str) -> String {
     let Some(existing) = existing else { return validated.to_owned(); };
-    let mut output = String::new();
-    let existing = if let Some(without_bom) = existing.strip_prefix('\u{feff}') {
-        output.push('\u{feff}');
-        without_bom
-    } else {
-        existing
-    };
-    let mut original = BTreeMap::<CustomWord, VecDeque<&str>>::new();
-    for line in existing.lines() {
-        if let Some(word) = parse_custom_word_line(line) {
-            original.entry(word).or_default().push_back(line);
-        }
-    }
-    let mut ordered = words.iter().zip(validated.lines().skip(1)).map(|(word, validated_line)| {
-        original.get_mut(word).and_then(VecDeque::pop_front).unwrap_or(validated_line)
-    });
-    for line in existing.lines() {
-        if parse_custom_word_line(line).is_some() {
-            if let Some(next) = ordered.next() {
-                output.push_str(next);
-                output.push('\n');
-            }
-        } else {
-            output.push_str(line);
-            output.push('\n');
-        }
-    }
-    for line in ordered {
-        output.push_str(line);
-        output.push('\n');
-    }
-    output
+    let mut output = Vec::new();
+    write_custom_word_lines(io::Cursor::new(existing.as_bytes()), words, validated, &mut output).unwrap();
+    String::from_utf8(output).unwrap()
 }
 
 #[tauri::command]
@@ -473,16 +492,23 @@ fn save_custom_words(words: Vec<CustomWord>) -> Result<(), String> {
     let validated = validate_custom_words(&words)?;
     let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
     let path = custom_words_path()?;
-    let existing = match fs::read_to_string(&path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.to_string()),
-    };
-    let output = preserve_custom_word_lines(existing.as_deref(), &words, &validated);
     let parent = path.parent().ok_or("Custom word path has no parent")?;
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-    staged.write_all(output.as_bytes()).map_err(|error| error.to_string())?;
+    match fs::File::open(&path) {
+        Ok(mut existing) => {
+            // Both passes use the same snapshot even if another process edits the file.
+            let mut snapshot = tempfile::tempfile_in(parent).map_err(|error| error.to_string())?;
+            io::copy(&mut existing, &mut snapshot).map_err(|error| error.to_string())?;
+            snapshot.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+            write_custom_word_lines(BufReader::new(snapshot), &words, &validated, &mut staged)
+                .map_err(|error| error.to_string())?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            staged.write_all(validated.as_bytes()).map_err(|error| error.to_string())?;
+        }
+        Err(error) => return Err(error.to_string()),
+    }
     staged.as_file().sync_all().map_err(|error| error.to_string())?;
     staged.persist(path).map_err(|error| error.error.to_string())?;
     reload_input_method_config();
@@ -580,6 +606,17 @@ mod tests {
         assert_eq!(preserve_custom_word_lines(Some(raw), &words, &validated),
             "# personal comment\n  NI hao \t你好\t40\tnote\t\ninvalid line\n\n");
         assert_eq!(preserve_custom_word_lines(None, &words, &validated), validated);
+    }
+
+    #[test]
+    fn custom_word_save_preserves_large_comments_and_duplicate_order() {
+        let comment = format!("# {}", "注".repeat(100_000));
+        let raw = format!("\u{feff}{comment}\r\nni\t你\t1\r\nni\t你\t1\r\ninvalid\r");
+        let mut words = parse_custom_words(&raw);
+        words.pop();
+        let validated = validate_custom_words(&words).unwrap();
+        assert_eq!(preserve_custom_word_lines(Some(&raw), &words, &validated),
+            format!("\u{feff}{comment}\nni\t你\t1\ninvalid\r\n"));
     }
 
     #[test]
