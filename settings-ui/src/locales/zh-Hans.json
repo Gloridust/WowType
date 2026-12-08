@@ -1,5 +1,7 @@
 {
   "app.name": "WowType",
+  "shortcut.record": "录入",
+  "shortcut.press": "按下组合键（Esc 取消）",
   "field.toggleKey": "另设一个切换键",
   "help.toggleKey": "在中文和英文之间切换。系统或其他输入法可能已占用此快捷键。",
   "field.translateModeKey": "互译快捷键",

@@ -454,6 +454,20 @@ function selectRow(key: string, label: string, help: string, values: Array<[stri
   return `<label class="setting-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap">${dropdown("", key, label, values, selected)}</span></label>`;
 }
 
+function shortcutRow(key: string, label: string, help: string, values: Array<[string, string]>, selected: string) {
+  return `<div class="setting-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span><span class="row-help">${t(help)}</span></span><span class="control-wrap shortcut-controls">${dropdown("", key, label, values, selected)}<button type="button" class="text-button" data-record-shortcut="${key}" aria-label="${escape(t("shortcut.record") + " · " + t(label))}">${t("shortcut.record")}</button></span></div>`;
+}
+
+function shortcutFromKey(event: KeyboardEvent): string | undefined {
+  if (event.metaKey || !(event.ctrlKey || event.altKey || event.shiftKey)) return undefined;
+  const names = ["space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand", "apostrophe", "parenleft", "parenright", "asterisk", "plus", "comma", "minus", "period", "slash"];
+  const symbols: Record<string, string> = { ":": "colon", ";": "semicolon", "<": "less", "=": "equal", ">": "greater", "?": "question", "@": "at", "[": "bracketleft", "\\": "backslash", "]": "bracketright", "^": "asciicircum", "_": "underscore", "`": "grave", "{": "braceleft", "|": "bar", "}": "braceright", "~": "asciitilde" };
+  if (event.key.length !== 1 || event.key.charCodeAt(0) < 32 || event.key.charCodeAt(0) > 126) return undefined;
+  const code = event.key.charCodeAt(0);
+  const key = code <= 47 ? names[code - 32] : symbols[event.key] ?? event.key;
+  return [event.ctrlKey ? "Control" : "", event.altKey ? "Alt" : "", event.shiftKey ? "Shift" : "", key].filter(Boolean).join("+");
+}
+
 function switchRow(key: string, label: string, checked: boolean, help = "") {
   const networkSetting = ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"].includes(key);
   const paused = networkSetting && !networkAllowed && checked;
@@ -551,8 +565,8 @@ function inputPage() {
   </section>
   <section class="card"><h2>${icon("tune")}<span>${t("group.inputBehavior")}</span></h2>
     ${selectRow("ShiftToggle","field.shiftToggle","help.shiftToggle",[["Both","option.bothShifts"],["Left","option.leftShift"],["Right","option.rightShift"],["Off","option.off"]],settings.shiftToggle)}
-    ${selectRow("ToggleKey", "field.toggleKey", "help.toggleKey", toggleKeys, settings.toggleKey)}
-    ${selectRow("TranslateModeKey", "field.translateModeKey", "help.translateModeKey", translateKeys, settings.translateModeKey)}
+    ${shortcutRow("ToggleKey", "field.toggleKey", "help.toggleKey", toggleKeys, settings.toggleKey)}
+    ${shortcutRow("TranslateModeKey", "field.translateModeKey", "help.translateModeKey", translateKeys, settings.translateModeKey)}
     ${selectRow("InitialMode","field.initialMode","",[["Chinese","option.chinese"],["English","option.english"],["Last","option.lastUsed"]],settings.initialMode)}
     ${selectRow("WindowMode","field.windowMode","help.windowMode",[["Same","option.sameAsInput"],["Chinese","option.chinese"],["English","option.english"]],settings.windowMode)}
     ${switchRow("Traditional","switch.traditional",settings.traditional)}
@@ -909,6 +923,37 @@ function bind() {
     if (key === "CandidateLayout") refreshCandidatePreview();
     void save(key, element.value, previous);
   }));
+  root.querySelectorAll<HTMLButtonElement>("[data-record-shortcut]").forEach((button) => {
+    const key = button.dataset.recordShortcut!;
+    const label = button.getAttribute("aria-label") ?? "";
+    const stop = () => {
+      delete button.dataset.recording;
+      button.textContent = t("shortcut.record");
+      button.setAttribute("aria-label", label);
+    };
+    button.addEventListener("click", () => {
+      button.dataset.recording = "true";
+      button.textContent = t("shortcut.press");
+      button.setAttribute("aria-label", t("shortcut.press"));
+    });
+    button.addEventListener("blur", stop);
+    button.addEventListener("keydown", (event) => {
+      if (!button.dataset.recording) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === "Escape") { stop(); return; }
+      const value = shortcutFromKey(event);
+      if (!value || event.repeat) return;
+      const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? "";
+      const property = selectProperties[key];
+      (settings as unknown as Record<string, unknown>)[property] = value;
+      stop();
+      const operation = save(key, value, previous);
+      render();
+      root.querySelector<HTMLButtonElement>(`[data-record-shortcut="${key}"]`)?.focus();
+      void operation.then((saved) => { if (!saved && currentPage === "input") render(); });
+    });
+  });
   root.querySelectorAll<HTMLInputElement>(".switch[data-key]").forEach((element) => element.addEventListener("change", () => {
     const key = element.dataset.key!;
     const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? "False";
