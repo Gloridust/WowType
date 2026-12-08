@@ -238,6 +238,18 @@ impl LocalServer {
     ///
     /// 会阻塞到模型载入完（第一次要几秒），只能在后台线程里调。
     pub fn acquire(&self, config: &LocalConfig) -> Result<Lease, String> {
+        self.acquire_with_policy(config, wowtype_platform_policy::NetworkPolicy::current())
+    }
+
+    fn acquire_with_policy(
+        &self,
+        config: &LocalConfig,
+        policy: wowtype_platform_policy::NetworkPolicy,
+    ) -> Result<Lease, String> {
+        if let Err(error) = policy.ensure_network() {
+            self.shutdown();
+            return Err(error.to_string());
+        }
         // 记下的是实际载入的文件：旧模型换成新模型以后和正在跑的对不上，下面会停掉重起
         let config = &LocalConfig {
             model: config.model_file(),
@@ -635,6 +647,17 @@ mod tests {
             idle_secs,
         };
         (dir, config)
+    }
+
+    #[test]
+    fn offline_policy_rejects_local_server_before_starting_it() {
+        let (_dir, config) = setup(0);
+        let server = LocalServer::new();
+        let error = server
+            .acquire_with_policy(&config, wowtype_platform_policy::NetworkPolicy::OfflineRequired)
+            .err().unwrap();
+        assert!(error.contains("强制离线"), "{error}");
+        assert!(!server.is_running());
     }
 
     /// 测试用的临时目录（不引入 tempfile 依赖）。
