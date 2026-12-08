@@ -1880,6 +1880,43 @@ mod concurrent_open_tests {
     }
 
     #[test]
+    fn cross_process_restore_snapshot_helper() {
+        let Some(path) = std::env::var_os("WOWTYPE_TEST_RESTORE_REPOSITORY") else {
+            return;
+        };
+        let backup = BackupRepository::open(path).unwrap();
+        backup.snapshot(SyncDocument::empty(), "Other process snapshot").unwrap();
+    }
+
+    #[test]
+    fn restore_checkpoint_detects_another_process_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo");
+        let backup = BackupRepository::open(&path).unwrap();
+        let (target, before_restore) = backup
+            .snapshot_locked(SyncDocument::empty(), "Before restoring backup", None)
+            .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "concurrent_open_tests::cross_process_restore_snapshot_helper"])
+            .env("WOWTYPE_TEST_RESTORE_REPOSITORY", &path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let newer = backup.repo.head().unwrap().target().unwrap();
+        assert_ne!(newer, before_restore);
+        assert!(matches!(
+            backup.snapshot_locked(
+                SyncDocument::empty(),
+                "Restore backup",
+                Some((&target, before_restore))
+            ),
+            Err(SyncError::ConcurrentRestoreChange)
+        ));
+        assert_eq!(backup.repo.head().unwrap().target(), Some(newer));
+        assert_eq!(backup.repo.find_commit(newer).unwrap().message(), Some("Other process snapshot"));
+    }
+
+    #[test]
     fn credentials_in_http_urls_are_not_written_to_git_config() {
         let dir = tempfile::tempdir().unwrap();
         let repo = BackupRepository::open(dir.path().join("repo")).unwrap();
