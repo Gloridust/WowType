@@ -2677,6 +2677,20 @@ void runCases(Instance &instance) {
     check(ic->committed == "（" && ic->forwarded.empty(), "默认不配对：" + pairReport());
     pairFresh();
 
+    // 中文标点下「/」键输入顿号「、」（SlashToDunhao）：默认透传 /，打开后上屏「、」
+    type(ic.get(), "/");
+    check(ic->committed.empty() && ic->passed == "/", "SlashToDunhao 默认关时 / 透传：" + pairReport());
+    {
+        std::ofstream(configDir + "/wowtype.conf") << "SlashToDunhao=True\nEmojiSuggest=False\n";
+    }
+    addon->reloadConfig();
+    pairFresh();
+    type(ic.get(), "/");
+    check(ic->committed == "、" && ic->passed.empty(), "SlashToDunhao 开启后 / 上屏顿号：" + pairReport());
+    std::filesystem::remove(configDir + "/wowtype.conf");
+    addon->reloadConfig();
+    pairFresh();
+
     // 打字统计（TypingStats）：默认关，打了字、失焦也不建 stats.json；打开以后只记计数（不记打的字），
     // 密码框里的上屏不算；写文件在核心的后台线程，这里等一会儿再看
     {
