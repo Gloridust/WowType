@@ -470,8 +470,8 @@ fn preserve_custom_word_lines(existing: Option<&str>, words: &[CustomWord], vali
 
 #[tauri::command]
 fn save_custom_words(words: Vec<CustomWord>) -> Result<(), String> {
-    let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
     let validated = validate_custom_words(&words)?;
+    let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
     let path = custom_words_path()?;
     let existing = match fs::read_to_string(&path) {
         Ok(text) => Some(text),
