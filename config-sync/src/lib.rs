@@ -1791,6 +1791,9 @@ fn validate_remote_url(url: &str) -> Result<()> {
         if matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
             let parsed = reqwest::Url::parse(url)
                 .map_err(|_| git2::Error::from_str("invalid HTTP remote URL"))?;
+            if parsed.fragment().is_some() {
+                return Err(git2::Error::from_str("HTTP remote URL must not contain a fragment").into());
+            }
             if parsed.query_pairs().any(|(name, _)| {
                 matches!(
                     name.to_ascii_lowercase().as_str(),
@@ -1849,12 +1852,23 @@ mod concurrent_open_tests {
         }
         assert!(repo.repo.find_remote("origin").is_err());
         assert!(repo
+            .add_remote("origin", "https://example.com/repo#?token=secret", true)
+            .is_err());
+        assert!(repo.repo.find_remote("origin").is_err());
+        assert!(repo
             .add_remote("origin", "https://example.com/repo?branch=main", true)
             .is_ok());
         assert!(matches!(
             repo.add_remote("origin", "https://example.com/repo?%74oken=secret", true),
             Err(SyncError::CredentialsInUrl)
         ));
+        assert_eq!(
+            repo.repo.find_remote("origin").unwrap().url(),
+            Some("https://example.com/repo?branch=main")
+        );
+        assert!(repo
+            .add_remote("origin", "https://example.com/repo#token=secret", true)
+            .is_err());
         assert_eq!(
             repo.repo.find_remote("origin").unwrap().url(),
             Some("https://example.com/repo?branch=main")
