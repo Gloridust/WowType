@@ -10,11 +10,12 @@ try {
 function Rename-Item {
     param($LiteralPath, $NewName, $ErrorAction)
     if ($env:WOWTYPE_TEST_FAILURE -eq 'rename' -and $NewName -like 'wowtype-settings.exe.backup-*') { throw 'Injected rename failure' }
+    if ($env:WOWTYPE_TEST_FAILURE -eq 'restore' -and $NewName -eq 'wowtype-settings.exe') { throw 'Injected restore failure' }
     Microsoft.PowerShell.Management\Rename-Item @PSBoundParameters
 }
 function Copy-Item {
     param([switch]$Force, $LiteralPath, $Destination)
-    if ($env:WOWTYPE_TEST_FAILURE -eq 'copy' -and $LiteralPath -like '*wowtype-settings.exe') { throw 'Injected copy failure' }
+    if ($env:WOWTYPE_TEST_FAILURE -in @('copy', 'restore') -and $LiteralPath -like '*wowtype-settings.exe') { throw 'Injected copy failure' }
     Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters
 }
 '@
@@ -36,6 +37,20 @@ function Copy-Item {
         if ((Get-Content -Raw (Join-Path $target 'wowtype-settings.exe')).Trim() -ne 'old settings') { throw "Settings program was not restored after $failure failure" }
         if (@(Get-ChildItem $target -Filter '*.backup-*').Count -ne 0) { throw "Old files were not restored after $failure failure" }
     }
+    $target = Join-Path $testDir 'restore'
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    Set-Content (Join-Path $target 'wowtype.dll') 'old dll'
+    Set-Content (Join-Path $target 'wowtype-settings.exe') 'old settings'
+    $env:WOWTYPE_TEST_FAILURE = 'restore'
+    $result = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $package 'install.ps1') -Target $target 2>&1 | Out-String -Width 4096
+    $backups = @(Get-ChildItem $target -Filter 'wowtype-settings.exe.backup-*')
+    if ($LASTEXITCODE -eq 0 -or $result -notmatch 'Injected copy failure' -or $backups.Count -ne 1) { throw "Expected preserved backup, got: $result" }
+    $normalizedOutput = $result -replace '\s', ''
+    $normalizedPath = $backups[0].FullName -replace '\s', ''
+    if ((Get-Content -Raw $backups[0].FullName).Trim() -ne 'old settings' -or -not $normalizedOutput.Contains($normalizedPath)) { throw 'Backup content or reported path is incorrect' }
+    $env:WOWTYPE_TEST_FAILURE = 'copy'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $package 'install.ps1') -Target $target 2>&1 | Out-Null
+    if (-not (Test-Path -LiteralPath $backups[0].FullName)) { throw 'A later install removed the recovery backup' }
 } finally {
     Remove-Item Env:WOWTYPE_TEST_FAILURE -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $testDir -Recurse -Force -ErrorAction SilentlyContinue
