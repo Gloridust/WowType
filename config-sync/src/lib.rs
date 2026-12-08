@@ -697,6 +697,11 @@ impl BackupRepository {
         fs::create_dir_all(&root)?;
         let root = fs::canonicalize(root)?;
         let operation_lock = repository_operation_lock(&root);
+        // Initialization and device ID creation must be serialized with other
+        // opens in this process, before testing whether the repository exists.
+        let initialization = operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let is_new = !root.join(".git").exists();
         if is_new && fs::read_dir(&root)?.next().is_some() {
             return Err(SyncError::RepositoryNotDedicated);
@@ -723,6 +728,7 @@ impl BackupRepository {
             fs::write(&device_file, &id)?;
             id
         };
+        drop(initialization);
         Ok(Self {
             repo,
             root,
@@ -1617,6 +1623,39 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn concurrent_first_opens_share_one_device_id() {
+        let dir = TestDir::new();
+        let path = dir.0.join("repo");
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    BackupRepository::open_with_adapters(
+                        path,
+                        Arc::new(MemoryCredentials::default()),
+                        default_git_authenticator(),
+                    )
+                    .unwrap()
+                    .device_id()
+                    .to_owned()
+                })
+            })
+            .collect();
+        let ids: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert!(ids.iter().all(|id| id == &ids[0]));
+        assert_eq!(
+            fs::read_to_string(path.join(".git/wowtype-device-id")).unwrap(),
+            ids[0]
+        );
     }
 
     #[test]
