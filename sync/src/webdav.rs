@@ -201,8 +201,11 @@ pub fn parse_propfind(xml: &str, base: &str) -> Result<Vec<Entry>, Error> {
                             let value = decode_entities(text.trim());
                             match local {
                                 "href" => entry.href = Some(value),
-                                "getetag" => entry.etag = Some(value),
-                                "getlastmodified" => entry.modified = Some(value),
+                                // 空值当缺失；后面的 404 propstat 不能覆盖 200 propstat 的值。
+                                "getetag" if !value.is_empty() => entry.etag = Some(value),
+                                "getlastmodified" if !value.is_empty() => {
+                                    entry.modified = Some(value);
+                                }
                                 "getcontentlength" => entry.size = value.parse().ok(),
                                 _ => {}
                             }
@@ -236,26 +239,18 @@ pub fn parse_propfind(xml: &str, base: &str) -> Result<Vec<Entry>, Error> {
             }
         }
 
-        // 自闭合的空元素：`<d:collection/>` 已经在上面处理，其余的当空值。
+        // 自闭合的空元素：`<d:collection/>` 已经在上面处理。缺省的属性和空值一样，
+        // 不能把前面 200 propstat 里的有效值覆盖掉。
         if !closing && self_closing {
             if local == "response" {
                 pending = None;
             }
-            if let Some(entry) = pending.as_mut() {
-                match local {
-                    "href" | "getetag" | "getlastmodified" | "getcontentlength" => {
-                        field = None;
-                        text.clear();
-                        match local {
-                            "href" => entry.href = Some(String::new()),
-                            "getetag" => entry.etag = Some(String::new()),
-                            "getlastmodified" => entry.modified = Some(String::new()),
-                            "getcontentlength" => entry.size = None,
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
+            if matches!(
+                local,
+                "href" | "getetag" | "getlastmodified" | "getcontentlength"
+            ) {
+                field = None;
+                text.clear();
             }
         }
     }
@@ -279,8 +274,9 @@ impl PendingEntry {
     fn into_entry(self, path: String) -> Entry {
         Entry {
             path,
-            etag: self.etag,
-            modified: self.modified,
+            // 空字符串不是有效的 ETag / 修改时间，统一归一成缺失。
+            etag: self.etag.filter(|value| !value.is_empty()),
+            modified: self.modified.filter(|value| !value.is_empty()),
             size: self.size,
             is_dir: self.is_dir,
         }
@@ -596,5 +592,35 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "wowtype-sync/v1/dict/a b.wts");
         assert_eq!(entries[0].size, None);
+    }
+
+    #[test]
+    fn empty_etag_and_modified_are_none_and_do_not_overwrite() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/dav/a.wts</d:href>
+            <d:propstat><d:prop><d:getetag/><d:getlastmodified></d:getlastmodified></d:prop>
+              <d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>
+          </d:response>
+          <d:response><d:href>/dav/b.wts</d:href>
+            <d:propstat><d:prop><d:getetag>"real"</d:getetag>
+              <d:getlastmodified>Mon, 08 Dec 2026 10:00:00 GMT</d:getlastmodified></d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+            <d:propstat><d:prop><d:getetag/><d:getlastmodified/></d:prop>
+              <d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>
+          </d:response>
+        </d:multistatus>"#;
+        let entries = parse_propfind(xml, "https://x/dav/").unwrap();
+        assert_eq!(entries.len(), 2);
+
+        // 单独的空元素就是缺失，不能变成 Some("")。
+        assert_eq!(entries[0].etag, None);
+        assert_eq!(entries[0].modified, None);
+
+        // 200 propstat 的有效值不能被后面的 404 propstat 空元素覆盖。
+        assert_eq!(entries[1].etag.as_deref(), Some("\"real\""));
+        assert_eq!(
+            entries[1].modified.as_deref(),
+            Some("Mon, 08 Dec 2026 10:00:00 GMT")
+        );
     }
 }
