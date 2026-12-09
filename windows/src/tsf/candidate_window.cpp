@@ -6,6 +6,7 @@
 #include <algorithm>
 
 #include "globals.h"
+#include "../common/look.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -24,13 +25,14 @@ struct Palette {
     D2D1_COLOR_F background, border, text, muted, highlight, highlightText;
 };
 
-Palette palette(bool dark) {
+Palette palette(bool dark, const std::string &accentName) {
+    const auto highlight = D2D1::ColorF(wowtype::look::accent(accentName).strong);
     if (dark) {
         return {D2D1::ColorF(0x2B2B2B), D2D1::ColorF(0x454545), D2D1::ColorF(0xF2F2F2),
-                D2D1::ColorF(0x9A9A9A), D2D1::ColorF(0x13B57C), D2D1::ColorF(0xFFFFFF)};
+                D2D1::ColorF(0x9A9A9A), highlight, D2D1::ColorF(0xFFFFFF)};
     }
     return {D2D1::ColorF(0xFFFFFF), D2D1::ColorF(0xD0D0D0), D2D1::ColorF(0x1F1F1F),
-            D2D1::ColorF(0x8A8A8A), D2D1::ColorF(0x0EAF76), D2D1::ColorF(0xFFFFFF)};
+            D2D1::ColorF(0x8A8A8A), highlight, D2D1::ColorF(0xFFFFFF)};
 }
 
 /// 系统的「应用模式」是深色时候选框也用深色。
@@ -242,12 +244,13 @@ void CandidateWindow::layout() {
     height_ = y + kPad;
 }
 
-void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, int fontSize) {
+void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, int fontSize, const std::string &accentName) {
     if (!ensureWindow()) {
         return;
     }
     page_ = page;
     fontSize_ = std::clamp(fontSize, 10, 40);
+    accentName_ = accentName;
     dark_ = systemDark();
     if (!ensureResources()) {
         return;
@@ -313,7 +316,7 @@ void CandidateWindow::paint() {
             return;
         }
     }
-    const Palette colors = palette(dark_);
+    const Palette colors = palette(dark_, accentName_);
     ComPtr<ID2D1SolidColorBrush> brush;
     target_->CreateSolidColorBrush(colors.text, brush.GetAddressOf());
     if (!brush) {
