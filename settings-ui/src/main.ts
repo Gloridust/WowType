@@ -76,6 +76,7 @@ let newWordDraft = "";
 let newCodeDraft = "";
 let removedWord: { word: string; lines: string[] } | undefined;
 let wordWriteQueue: Promise<void> = Promise.resolve();
+let wordExporting = false;
 let wordImportsInFlight = 0;
 let wordOperationVersion = 0;
 let saveMessage = "";
@@ -426,6 +427,8 @@ function renderStatus() {
   const wordEditingUnavailable = pending.has("CustomWords") || Boolean(retryWordEdit);
   root.querySelectorAll<HTMLButtonElement>("#add-word, #import-words, #undo-word-delete, [data-remove-word]")
     .forEach(button => { button.disabled = wordEditingUnavailable; });
+  const exportButton = root.querySelector<HTMLButtonElement>("#export-words");
+  if (exportButton) exportButton.disabled = wordExporting || pending.has("CustomWords");
   const node = root.querySelector<HTMLElement>("#save-status");
   if (!node) return;
   const previousRetry = node.querySelector<HTMLButtonElement>(".status-retry");
@@ -1527,8 +1530,17 @@ function bind() {
     input.value = "";
     if (file) void importWords(file);
   });
-  root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => {
-    const contents = [CUSTOM_WORD_BACKUP_HEADER, ...customWords.map(({code, word, frequency, extra_columns}) => {
+  root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => void exportWords());
+}
+
+async function exportWords() {
+  if (wordExporting || pending.has("CustomWords")) return;
+  wordExporting = true;
+  renderStatus();
+  try {
+    // Back up the on-disk dictionary, including changes made by another window or editor.
+    const words = await invoke<CustomWord[]>("load_custom_words");
+    const contents = [CUSTOM_WORD_BACKUP_HEADER, ...words.map(({code, word, frequency, extra_columns}) => {
       const fields = [code, word];
       if (frequency != null || extra_columns != null) fields.push(frequency ?? "");
       if (extra_columns != null) fields.push(extra_columns);
@@ -1540,7 +1552,12 @@ function bind() {
     link.download = "wowtype-custom-words.tsv";
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  });
+  } catch {
+    status(t("status.exportFailed"));
+  } finally {
+    wordExporting = false;
+    renderStatus();
+  }
 }
 
 function importWords(file: File) {

@@ -253,6 +253,7 @@
   "action.decrease": "減少數值",
   "action.increase": "增加數值",
   "action.import": "匯入",
+  "status.exportFailed": "無法匯出詞庫。請確認個人詞庫檔案可讀取後重試。",
   "action.exportWords": "匯出詞庫",
   "status.importEmpty": "沒有可匯入的詞條。請確認檔案每行包含以定位字元分隔的編碼和詞語。",
   "status.importWriteFailed": "無法寫入個人詞庫。請檢查儲存空間和寫入權限後重試。待匯入的檔案已保留。",

@@ -352,8 +352,10 @@ fn deserialize_extra_columns<'de, D: serde::Deserializer<'de>>(deserializer: D) 
 }
 
 #[tauri::command]
-fn load_custom_words() -> Result<Vec<CustomWord>, String> {
-    read_custom_words(&custom_words_path()?)
+async fn load_custom_words() -> Result<Vec<CustomWord>, String> {
+    tauri::async_runtime::spawn_blocking(|| read_custom_words(&custom_words_path()?))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 fn read_custom_words(path: &Path) -> Result<Vec<CustomWord>, String> {
@@ -1329,7 +1331,7 @@ mod tests {
         assert_eq!(custom_words_path().unwrap(), custom);
         fs::create_dir_all(custom.parent().unwrap()).unwrap();
         fs::write(&custom, "ni hao\t你好\t0.4\nshi jie\t世界\t40\n").unwrap();
-        let words = load_custom_words().unwrap();
+        let words = read_custom_words(&custom_words_path().unwrap()).unwrap();
         assert_eq!(words[0].frequency.as_deref(), Some("0.4"));
         save_custom_words(words).unwrap();
         let saved = fs::read_to_string(&custom).unwrap();

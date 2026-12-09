@@ -253,6 +253,7 @@
   "action.decrease": "Decrease value",
   "action.increase": "Increase value",
   "action.import": "Import",
+  "status.exportFailed": "Could not export the dictionary. Check that the personal dictionary file is readable, then retry.",
   "action.exportWords": "Export dictionary",
   "status.importEmpty": "No entries to import. Check that each line contains a code and a word separated by a tab.",
   "status.importWriteFailed": "Could not write to your personal dictionary. Check disk space and write access, then retry. Your selected file is kept.",
