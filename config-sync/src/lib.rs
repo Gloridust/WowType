@@ -946,11 +946,11 @@ fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()
     })();
     if !matches!(migration, Ok(true)) {
         let mut rollback_error = None;
-        for (previous, retained) in moved.iter().rev() {
-            if let Err(error) = publish_repository(retained, previous) {
+        for staged in moved.iter().rev() {
+            if let Err(error) = staged.restore() {
                 rollback_error.get_or_insert_with(|| std::io::Error::other(format!(
-                    "could not restore {} after deferring legacy repository migration; metadata was retained at {}: {error}",
-                    previous.display(), retained.display()
+                    "could not restore {} after deferring legacy repository migration; check retained metadata at {}: {error}",
+                    staged.original.display(), staged.archive.display()
                 )));
             }
         }
@@ -961,10 +961,124 @@ fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()
     Ok(())
 }
 
+struct LegacyMetadataMove {
+    original: PathBuf,
+    archive: PathBuf,
+    original_parent: File,
+    archive_parent: File,
+}
+
+impl LegacyMetadataMove {
+    fn new(original: PathBuf, archive: PathBuf) -> std::io::Result<Self> {
+        let original_parent = open_metadata_parent(original.parent().unwrap())?;
+        let archive_parent = open_metadata_parent(archive.parent().unwrap())?;
+        Ok(Self { original, archive, original_parent, archive_parent })
+    }
+
+    fn move_to_archive(&self) -> std::io::Result<()> {
+        move_legacy_metadata(&self.original_parent, &self.original, &self.archive_parent, &self.archive)
+    }
+
+    fn restore(&self) -> std::io::Result<()> {
+        // Verify the paths still identify the recorded directories before restoring.
+        verify_metadata_parent(&self.original_parent, self.original.parent().unwrap())?;
+        verify_metadata_parent(&self.archive_parent, self.archive.parent().unwrap())?;
+        move_legacy_metadata(&self.archive_parent, &self.archive, &self.original_parent, &self.original)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn open_metadata_parent(path: &Path) -> std::io::Result<File> {
+    use rustix::fs::{open, Mode, OFlags};
+    Ok(open(path, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY, Mode::empty())?.into())
+}
+
+#[cfg(windows)]
+fn open_metadata_parent(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    // Keep the directory open without FILE_SHARE_DELETE while using path-based moves.
+    let file = OpenOptions::new().read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let attributes = file.metadata()?.file_attributes();
+    if attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != FILE_ATTRIBUTE_DIRECTORY {
+        return Err(std::io::Error::other("Git metadata parent is not a regular directory"));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn open_metadata_parent(_path: &Path) -> std::io::Result<File> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "atomic repository publication is unavailable"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn verify_metadata_parent(original: &File, path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let actual = fs::symlink_metadata(path)?;
+    let expected = original.metadata()?;
+    if !actual.is_dir() || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        return Err(std::io::Error::other("Git metadata parent directory changed"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_metadata_parent(original: &File, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let identify = |file: &File| -> std::io::Result<_> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // Both handles were opened as normal directories above.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    };
+    if identify(&open_metadata_parent(path)?)? != identify(original)? {
+        return Err(std::io::Error::other("Git metadata parent directory changed"));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn verify_metadata_parent(_original: &File, path: &Path) -> std::io::Result<()> {
+    open_metadata_parent(path).map(|_| ())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn move_legacy_metadata(
+    source_parent: &File, source: &Path, destination_parent: &File, destination: &Path,
+) -> std::io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags};
+    renameat_with(
+        source_parent, source.file_name().unwrap(),
+        destination_parent, destination.file_name().unwrap(),
+        RenameFlags::NOREPLACE,
+    ).map_err(publication_error)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn move_legacy_metadata(
+    _source_parent: &File, source: &Path, _destination_parent: &File, destination: &Path,
+) -> std::io::Result<()> {
+    publish_repository(source, destination)
+}
+
 // 旧版中断可能遗留没有提交的嵌套仓库。先保留其 Git 元数据，
 // 再取消通配排除，用户文件可以继续由外层 Git 正常暂存。
 fn move_legacy_initialization_metadata(
-    repository: &Repository, moved: &mut Vec<(PathBuf, PathBuf)>,
+    repository: &Repository, moved: &mut Vec<LegacyMetadataMove>,
 ) -> std::io::Result<()> {
     if let Some(root) = repository.workdir() {
         let is_missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
@@ -1004,11 +1118,11 @@ fn move_legacy_initialization_metadata(
             }
             #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
             validate_initialization_path(&retained)?;
-            let destination = retained.join(&name);
-            publish_repository(&source, &destination)?;
-            moved.push((source, destination));
+            let staged = LegacyMetadataMove::new(source, retained.join(&name))?;
+            staged.move_to_archive()?;
+            moved.push(staged);
             #[cfg(unix)]
-            File::open(entry.path())?.sync_all()?;
+            moved.last().unwrap().original_parent.sync_all()?;
         }
         #[cfg(unix)]
         if !moved.is_empty() {
@@ -2835,7 +2949,7 @@ mod concurrent_open_tests {
         assert!(root.join(".git/wowtype-retained-initialization/.wowtype-init-abcdef0123456789/HEAD").is_file());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(windows, unix))]
     #[test]
     fn deferring_legacy_exclude_migration_restores_the_staged_repository() {
         let dir = tempfile::tempdir().unwrap();
@@ -2871,6 +2985,45 @@ mod concurrent_open_tests {
         assert_eq!(fs::read_to_string(exclude).unwrap(), "/keep-personal\n");
         assert!(retained.join("HEAD").is_file());
         assert_eq!(fs::read_to_string(staging.join("personal.txt")).unwrap(), "keep me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deferring_legacy_exclude_migration_never_restores_to_a_replacement_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let repo = BackupRepository::open(&root).unwrap();
+        let exclude = repo.repo.path().join("info/exclude");
+        let legacy_rule = format!("/{INITIALIZATION_PREFIX}{}/\n", "[a-zA-Z0-9]".repeat(16));
+        fs::write(&exclude, &legacy_rule).unwrap();
+
+        let name = ".wowtype-init-0123456789abcdef";
+        let staged = root.join(name);
+        let renamed = root.join("renamed");
+        let retained = repo.repo.path().join("wowtype-retained-initialization").join(name);
+        fs::create_dir_all(staged.join(INITIALIZATION_MARKER)).unwrap();
+        Repository::init(&staged).unwrap();
+        fs::write(staged.join("personal.txt"), "keep me").unwrap();
+
+        let original_path = staged.clone();
+        let renamed_path = renamed.clone();
+        let exclude_path = exclude.clone();
+        let revised = format!("{legacy_rule}/new-rule\n");
+        let revised_at_hook = revised.clone();
+        EXCLUDE_MIGRATION_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::rename(&original_path, &renamed_path).unwrap();
+                fs::create_dir(&original_path).unwrap();
+                fs::write(exclude_path, revised_at_hook).unwrap();
+            }));
+        });
+
+        let failure = migrate_initialization_exclude(&repo.repo).unwrap_err();
+        assert!(failure.to_string().contains("Git metadata parent directory changed"));
+        assert_eq!(fs::read_to_string(exclude).unwrap(), revised);
+        assert!(!staged.join(".git").exists());
+        assert!(retained.join("HEAD").is_file());
+        assert_eq!(fs::read_to_string(renamed.join("personal.txt")).unwrap(), "keep me");
     }
 
     #[cfg(unix)]
