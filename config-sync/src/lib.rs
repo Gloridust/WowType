@@ -23,6 +23,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub mod providers;
+#[cfg(target_os = "macos")]
+mod macos_acl;
 
 const FORMAT_VERSION: u32 = 2;
 const LEGACY_FORMAT_VERSION: u32 = 1;
@@ -617,7 +619,8 @@ fn validate_initialization_path(root: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let current_user = rustix::process::geteuid().as_raw();
-    for path in root.ancestors() {
+    let components: Vec<_> = root.ancestors().collect();
+    for path in components.into_iter().rev() {
         let metadata = fs::symlink_metadata(path)?;
         let mode = metadata.mode();
         let trusted_owner = metadata.uid() == current_user || metadata.uid() == 0;
@@ -631,6 +634,13 @@ fn validate_initialization_path(root: &Path) -> std::io::Result<()> {
                     "Choose a backup location protected from writes by other users: {}",
                     path.display()
                 ),
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        if !matches!(macos_acl::allows_only_read_access(path), Ok(true)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Could not verify that the backup location is private: {}", path.display()),
             ));
         }
     }
@@ -870,6 +880,51 @@ impl Drop for RepositoryFileLock {
     }
 }
 
+fn read_legacy_exclude(path: &Path) -> std::io::Result<Option<(fs::Metadata, Vec<u8>)>> {
+    use std::io::Read;
+
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    let opened = {
+        use rustix::fs::{open, Mode, OFlags};
+        match open(path, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK, Mode::empty()) {
+            Ok(file) => Ok(File::from(file)),
+            Err(rustix::io::Errno::LOOP) => return Ok(None),
+            Err(error) => Err(std::io::Error::from(error)),
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    let opened = File::open(path);
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let opened_metadata = file.metadata()?;
+    if !opened_metadata.is_file() || !same_exclude_file(&metadata, &opened_metadata)? {
+        return Ok(None);
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    Ok(Some((opened_metadata, contents)))
+}
+
+fn same_exclude_file(before: &fs::Metadata, after: &fs::Metadata) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            return Ok(false);
+        }
+    }
+    Ok(before.modified()? == after.modified()? && before.permissions() == after.permissions())
+}
+
 // 早期备份仓库会忽略整个初始化暂存目录，包括其中后来写入的用户文件。
 fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()> {
     let info = repository.path().join("info");
@@ -881,15 +936,9 @@ fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()
         Err(error) if is_missing(&error) => return Ok(()),
         Err(error) => return Err(error),
     }
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-    validate_initialization_path(&info)?;
-    let original_metadata = match fs::symlink_metadata(&exclude) {
-        Ok(metadata) if metadata.is_file() => metadata,
-        Ok(_) => return Ok(()),
-        Err(error) if is_missing(&error) => return Ok(()),
-        Err(error) => return Err(error),
+    let Some((original_metadata, original)) = read_legacy_exclude(&exclude)? else {
+        return Ok(());
     };
-    let original = fs::read(&exclude)?;
     let legacy = format!("/{INITIALIZATION_PREFIX}{}/", "[a-zA-Z0-9]".repeat(16));
     let migrated: Vec<u8> = original
         .split_inclusive(|&byte| byte == b'\n')
@@ -903,12 +952,15 @@ fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()
     if migrated == original {
         return Ok(());
     }
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    validate_initialization_path(&info)?;
     let _lock = match RepositoryFileLock::acquire(info.join("exclude.lock")) {
         Ok(lock) => lock,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
         Err(error) => return Err(error),
     };
-    if fs::read(&exclude)? != original {
+    let Some((current_metadata, current)) = read_legacy_exclude(&exclude)? else { return Ok(()); };
+    if current != original || !same_exclude_file(&original_metadata, &current_metadata)? {
         return Ok(());
     }
     let mut pending = tempfile::NamedTempFile::new_in(&info)?;
@@ -926,23 +978,10 @@ fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()
             }
         });
         // 编辑器通常不会持有 Git 的锁。临时文件就绪后复核排除规则。
-        let current_metadata = match fs::symlink_metadata(&exclude) {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => return Ok(false),
-            Err(error) if is_missing(&error) => return Ok(false),
-            Err(error) => return Err(error),
+        let Some((current_metadata, current)) = read_legacy_exclude(&exclude)? else {
+            return Ok(false);
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if (current_metadata.dev(), current_metadata.ino()) != (original_metadata.dev(), original_metadata.ino()) {
-                return Ok(false);
-            }
-        }
-        if current_metadata.modified()? != original_metadata.modified()?
-            || current_metadata.permissions() != original_metadata.permissions()
-            || fs::read(&exclude)? != original
-        {
+        if current != original || !same_exclude_file(&original_metadata, &current_metadata)? {
             return Ok(false);
         }
         if let Some(archive) = &archive_parent {
@@ -3283,9 +3322,13 @@ mod concurrent_open_tests {
         let revision = repo.snapshot(SyncDocument::empty(), "initial").unwrap();
         let exclude = repo.repo.path().join("info/exclude");
         let original = format!("/{INITIALIZATION_PREFIX}{}/\n/keep\n", "[a-zA-Z0-9]".repeat(16));
-        fs::write(&exclude, &original).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o770)).unwrap();
 
+        fs::write(&exclude, "/keep\n").unwrap();
+        migrate_initialization_exclude(&repo.repo).unwrap();
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), "/keep\n");
+
+        fs::write(&exclude, &original).unwrap();
         assert!(matches!(
             migrate_initialization_exclude(&repo.repo),
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
@@ -3296,6 +3339,39 @@ mod concurrent_open_tests {
 
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         BackupRepository::open(&root).unwrap();
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), "/keep\n");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_exclude_migration_checks_extended_directory_permissions() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = BackupRepository::open(dir.path().join("repo")).unwrap();
+        let info = repo.repo.path().join("info");
+        let exclude = info.join("exclude");
+        let original = format!("/{INITIALIZATION_PREFIX}{}/\n/keep\n", "[a-zA-Z0-9]".repeat(16));
+        fs::write(&exclude, &original).unwrap();
+        let chmod = |arguments: &[&str]| {
+            assert!(Command::new("/bin/chmod").args(arguments).arg(&info).status().unwrap().success());
+        };
+
+        chmod(&["+a", "everyone allow list,search"]);
+        migrate_initialization_exclude(&repo.repo).unwrap();
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), "/keep\n");
+
+        fs::write(&exclude, &original).unwrap();
+        chmod(&["+a", "everyone allow add_file,delete_child"]);
+        assert!(matches!(
+            migrate_initialization_exclude(&repo.repo),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(!info.join("exclude.lock").exists());
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), original);
+
+        chmod(&["-N"]);
+        migrate_initialization_exclude(&repo.repo).unwrap();
         assert_eq!(fs::read_to_string(&exclude).unwrap(), "/keep\n");
     }
 
