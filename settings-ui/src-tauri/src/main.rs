@@ -473,6 +473,7 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
     for word in words { *wanted.entry(word).or_default() += 1; }
     let mut original = BTreeMap::<CustomWord, VecDeque<OriginalWord>>::new();
     let mut retained_positions = BTreeSet::new();
+    let mut orphaned_comment_positions = BTreeSet::new();
     let mut moved_comments = BTreeMap::<u64, u64>::new();
     let mut comment_block: Option<(u64, u64)> = None;
     let mut line = String::new();
@@ -506,6 +507,9 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
                     retained_positions.insert(start);
                     *remaining -= 1;
                 }
+            }
+            if comment_block.is_some() && !retained_positions.contains(&start) {
+                orphaned_comment_positions.insert(start);
             }
             comment_block = None;
         } else {
@@ -547,6 +551,9 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
                     }
                     writeln!(output, "{}", next.line)?;
                 }
+            } else if orphaned_comment_positions.contains(&start) {
+                // Keep deleted entries' comments separate from the next entry.
+                writeln!(output)?;
             }
         } else {
             writeln!(output, "{content}")?;
@@ -675,7 +682,7 @@ mod tests {
         let remaining = vec![words[2].clone(), words[1].clone()];
         let validated = validate_custom_words(&remaining).unwrap();
         assert_eq!(preserve_custom_word_lines(Some(raw), &remaining, &validated),
-            "# header\n# middle\nhao\t好\nni\t你\n");
+            "# header\n\n# middle\nhao\t好\nni\t你\n");
         let raw = "aa\t甲\n# note\nbb\t乙\n";
         let merged = merge_custom_word_import(parse_custom_words(raw), "aa\t甲\n").unwrap();
         let validated = validate_custom_words(&merged).unwrap();
@@ -701,12 +708,18 @@ mod tests {
         words.remove(0);
         let validated = validate_custom_words(&words).unwrap();
         assert_eq!(preserve_custom_word_lines(Some(raw), &words, &validated),
-            "\u{feff}# 甲的备注\n# 乙的备注\nbb\t乙\n# 丙的备注\ncc\t丙\n");
+            "\u{feff}# 甲的备注\n\n# 乙的备注\nbb\t乙\n# 丙的备注\ncc\t丙\n");
+
+        let first_save = preserve_custom_word_lines(Some(raw), &words, &validated);
+        let last_word = vec![words[1].clone()];
+        let validated_last = validate_custom_words(&last_word).unwrap();
+        assert_eq!(preserve_custom_word_lines(Some(&first_save), &last_word, &validated_last),
+            "\u{feff}# 甲的备注\n\n# 乙的备注\n\n# 丙的备注\ncc\t丙\n");
 
         words.reverse();
         let validated = validate_custom_words(&words).unwrap();
         assert_eq!(preserve_custom_word_lines(Some(raw), &words, &validated),
-            "\u{feff}# 甲的备注\n# 丙的备注\ncc\t丙\n# 乙的备注\nbb\t乙\n");
+            "\u{feff}# 甲的备注\n\n# 丙的备注\ncc\t丙\n# 乙的备注\nbb\t乙\n");
     }
 
     #[test]
