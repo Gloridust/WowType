@@ -1184,8 +1184,8 @@ do {
     check(Shortcut(name: "Control+.")?.matches(.char(".", [.control, .caps])) == true, "键名可以是字符本身，CapsLock 不算")
     check(Shortcut.emojiDefault.matches(.char(".", [.control, .command])) == false, "多按了 Command 不算")
     let labels = ["Control+period", "Control+Shift+space", "Alt+x", "Control+Shift+E"].compactMap { Shortcut(name: $0)?.label }
-    check(labels == ["Control + .", "Control + Shift + 空格", "Option + X", "Control + Shift + E"],
-          "设置窗口里快捷键用 Mac 键盘上的叫法", "\(labels)")
+    check(labels == ["⌃.", "⌃⇧␣", "⌥X", "⌃⇧E"],
+          "设置窗口里快捷键使用 macOS 原生键盘符号", "\(labels)")
 }
 
 withConfig({ _ in }) { c, client in
