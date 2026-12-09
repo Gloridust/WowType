@@ -630,19 +630,19 @@ enum DirectoryScan {
 }
 
 fn repository_directory_available(root: &Path) -> std::io::Result<bool> {
-    // Retry only states that can occur while libgit2 probes or another process
-    // cleans its stage. Clearly unrelated files should fail immediately.
-    for attempt in 0..=5 {
+    // Concurrent libgit2 initialization can leave transient probe entries for
+    // longer than a few filesystem operations, especially on busy systems.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
         match repository_directory_scan(root)? {
             DirectoryScan::Available => return Ok(true),
             DirectoryScan::Rejected => return Ok(false),
-            DirectoryScan::Retry if attempt < 5 && !root.join(".git").exists() => {
+            DirectoryScan::Retry if std::time::Instant::now() < deadline && !root.join(".git").exists() => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             DirectoryScan::Retry => return Ok(false),
         }
     }
-    unreachable!()
 }
 
 fn repository_directory_scan(root: &Path) -> std::io::Result<DirectoryScan> {
@@ -2506,6 +2506,22 @@ mod concurrent_open_tests {
             "preserve"
         );
         assert!(staging.join("_git2_0123456789abcdee").is_dir());
+    }
+
+    #[test]
+    fn initialization_waits_for_slow_concurrent_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join(".wowtype-init-0123456789abcdef/_git2_0123456789abcdef");
+        fs::create_dir_all(&probe).unwrap();
+        let temporary = probe.join("temporary");
+        fs::write(&temporary, "probe").unwrap();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            fs::remove_file(temporary).unwrap();
+        });
+        assert!(repository_directory_available(dir.path()).unwrap());
+        worker.join().unwrap();
+        assert!(probe.is_dir());
     }
 
     #[test]
