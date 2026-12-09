@@ -212,7 +212,6 @@
   "action.export": "匯出",
   "status.importEmpty": "檔案中沒有可匯入的詞條。每行請使用「編碼<TAB>詞語」格式。",
   "status.importFailed": "無法匯入檔案。請使用 UTF-8 文字檔，並以「編碼<TAB>詞語」格式填寫。",
-  "status.importExtraColumnLimit": "第 {line} 行：檔案附加欄總數超過 100 萬欄。",
   "status.importFrequencyTooLong": "第 {line} 行：詞頻欄位不得超過 128 個 UTF-8 位元組。",
   "status.importTooLarge": "匯入檔案過大，請選擇小於 80 MiB 的檔案。",
   "status.importWordLimit": "匯入後詞庫將超過 100,000 條上限，請減少詞條後重試。",

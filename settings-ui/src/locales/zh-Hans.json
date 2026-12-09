@@ -212,7 +212,6 @@
   "action.export": "导出",
   "status.importEmpty": "文件中没有可导入的词条。每行请使用“编码<TAB>词语”格式。",
   "status.importFailed": "无法导入文件。请使用 UTF-8 文本文件，并按“编码<TAB>词语”格式填写。",
-  "status.importExtraColumnLimit": "第 {line} 行：文件附加列总数超过 100 万列。",
   "status.importFrequencyTooLong": "第 {line} 行：词频字段不得超过 128 个 UTF-8 字节。",
   "status.importTooLarge": "导入文件过大，请选择小于 80 MiB 的文件。",
   "status.importWordLimit": "导入后词库将超过 100,000 条上限，请减少词条后重试。",

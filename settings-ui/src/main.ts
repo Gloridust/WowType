@@ -21,7 +21,7 @@ type Settings = {
   typingStats: boolean; checkUpdate: boolean; betaUpdates: boolean;
   settingsTheme: string; settingsAccent: string; fontSizeEditable: boolean; platform: string;
 };
-type CustomWord = { code: string; word: string; frequency?: string | null; extra_columns?: string[] };
+type CustomWord = { code: string; word: string; frequency?: string | null; extra_columns?: string | null };
 type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;activeMs:number}>; totalChars:number; activeMs:number };
 type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | "translate" | "words" | "stats" | "update";
 
@@ -1113,7 +1113,7 @@ function bind() {
         // Preserve the identity of unchanged rows for operations already queued
         // while the import was reading the file or waiting for the backend.
         const previousByValue = new Map<string, CustomWord[]>();
-        const wordKey = (entry: CustomWord) => JSON.stringify([entry.code, entry.word, entry.frequency ?? null, entry.extra_columns ?? []]);
+        const wordKey = (entry: CustomWord) => JSON.stringify([entry.code, entry.word, entry.frequency ?? null, entry.extra_columns ?? null]);
         for (let index = previousWords.length - 1; index >= 0; index--) {
           const entry = previousWords[index];
           const key = wordKey(entry);
@@ -1127,8 +1127,6 @@ function bind() {
         const message = String(error || "");
         if (message.startsWith("frequency-too-long:")) {
           wordImportStatus(t("status.importFrequencyTooLong").replace("{line}", message.slice("frequency-too-long:".length)), version);
-        } else if (message.startsWith("extra-column-limit:")) {
-          wordImportStatus(t("status.importExtraColumnLimit").replace("{line}", message.slice("extra-column-limit:".length)), version);
         } else if (message.includes("word-limit") || message.includes("too large")) {
           wordImportStatus(t("status.importWordLimit"), version);
         } else if (message.includes("empty-import")) {
@@ -1149,8 +1147,9 @@ function bind() {
   root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => {
     const contents = ["# WowType custom words: code<TAB>word[<TAB>frequency]", ...customWords.map(({code, word, frequency, extra_columns}) => {
       const fields = [code, word];
-      if (frequency != null || extra_columns?.length) fields.push(frequency ?? "");
-      return fields.concat(extra_columns ?? []).join("\t");
+      if (frequency != null || extra_columns != null) fields.push(frequency ?? "");
+      if (extra_columns != null) fields.push(extra_columns);
+      return fields.join("\t");
     })].join("\n") + "\n";
     const url = URL.createObjectURL(new Blob([contents], { type: "text/tab-separated-values;charset=utf-8" }));
     const link = document.createElement("a");

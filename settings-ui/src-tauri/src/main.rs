@@ -327,8 +327,23 @@ struct CustomWord {
     word: String,
     #[serde(default)]
     frequency: Option<String>,
-    #[serde(default)]
-    extra_columns: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_extra_columns")]
+    extra_columns: Option<String>,
+}
+
+// Older clients may still send the original array representation.
+fn deserialize_extra_columns<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Columns { Compact(String), Legacy(Vec<String>), None }
+    Ok(match Columns::deserialize(deserializer)? {
+        Columns::Compact(value) => Some(value),
+        Columns::Legacy(values) if values.iter().any(|value| value.contains(['\t', '\n'])) => {
+            return Err(serde::de::Error::custom("Invalid custom word column"));
+        }
+        Columns::Legacy(values) if !values.is_empty() => Some(values.join("\t")),
+        Columns::Legacy(_) | Columns::None => None,
+    })
 }
 
 #[tauri::command]
@@ -352,9 +367,13 @@ fn custom_word_fields(line: &str) -> Option<(&str, &str, std::str::Split<'_, cha
 }
 
 fn parse_custom_word_line(line: &str) -> Option<CustomWord> {
-    let (code, word, mut fields) = custom_word_fields(line)?;
+    let (code, word, _) = custom_word_fields(line)?;
+    let mut fields = line.splitn(4, '\t');
+    fields.next();
+    fields.next();
     let frequency = fields.next().map(str::to_owned);
-    Some(CustomWord { code: code.to_owned(), word: word.to_owned(), frequency, extra_columns: fields.map(str::to_owned).collect() })
+    let extra_columns = fields.next().map(str::to_owned);
+    Some(CustomWord { code: code.to_owned(), word: word.to_owned(), frequency, extra_columns })
 }
 
 fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
@@ -362,13 +381,11 @@ fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
 }
 
 fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<CustomWord>, String> {
-    const MAX_IMPORT_EXTRA_COLUMNS: usize = 1_000_000;
-    let mut extra_column_count = 0usize;
     let mut incoming = Vec::<CustomWord>::new();
     let mut positions = BTreeMap::<String, usize>::new();
     for (index, line) in raw.strip_prefix('\u{feff}').unwrap_or(raw).lines().enumerate() {
         if line.is_empty() || line.starts_with('#') { continue; }
-        let mut fields = line.split('\t');
+        let mut fields = line.splitn(4, '\t');
         let (Some(code), Some(word)) = (fields.next(), fields.next()) else { continue; };
         let code = code.trim();
         let word = word.trim();
@@ -377,12 +394,8 @@ fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<
         if frequency.as_ref().is_some_and(|value| value.len() > 128) {
             return Err(format!("frequency-too-long:{}", index + 1));
         }
-        let column_count = fields.clone().count();
-        extra_column_count = extra_column_count.saturating_add(column_count);
-        if extra_column_count > MAX_IMPORT_EXTRA_COLUMNS {
-            return Err(format!("extra-column-limit:{}", index + 1));
-        }
-        let entry = CustomWord { code: code.to_owned(), word: word.to_owned(), frequency, extra_columns: fields.map(str::to_owned).collect() };
+        let extra_columns = fields.next().map(str::to_owned);
+        let entry = CustomWord { code: code.to_owned(), word: word.to_owned(), frequency, extra_columns };
         if let Some(&position) = positions.get(&entry.word) {
             incoming[position] = entry;
         } else {
@@ -429,18 +442,15 @@ fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
             }
             output.push('\t');
             output.push_str(frequency);
-        } else if !item.extra_columns.is_empty() {
+        } else if item.extra_columns.is_some() {
             output.push('\t');
         }
-        if item.extra_columns.last().is_some_and(|column| column.ends_with('\r')) {
-            return Err("Invalid custom word column".into());
-        }
-        for column in &item.extra_columns {
-            if column.chars().any(|ch| matches!(ch, '\t' | '\n')) {
+        if let Some(columns) = &item.extra_columns {
+            if columns.ends_with('\r') || columns.contains('\n') {
                 return Err("Invalid custom word column".into());
             }
             output.push('\t');
-            output.push_str(column);
+            output.push_str(columns);
         }
         output.push('\n');
     }
@@ -760,7 +770,7 @@ mod tests {
             raw.push_str(&format!("# 备注 {index}\n# 第二行\naa\t词{index}\n"));
         }
         let mut words = parse_custom_words(&raw);
-        words.push(CustomWord { code: "bb".into(), word: "新增".into(), frequency: None, extra_columns: Vec::new() });
+        words.push(CustomWord { code: "bb".into(), word: "新增".into(), frequency: None, extra_columns: None });
         let validated = validate_custom_words(&words).unwrap();
         let seeks = Rc::new(Cell::new(0));
         let reader = CountingReader { inner: io::Cursor::new(raw.as_bytes()), seeks: seeks.clone() };
@@ -796,7 +806,7 @@ mod tests {
         let words = parse_custom_words("ni hao\t你好\t40\tlegacy-note\t\n");
         assert_eq!(words.len(), 1);
         assert_eq!(words[0].frequency.as_deref(), Some("40"));
-        assert_eq!(words[0].extra_columns, ["legacy-note", ""]);
+        assert_eq!(words[0].extra_columns.as_deref(), Some("legacy-note\t"));
         assert!(validate_custom_words(&words).unwrap().contains("ni hao\t你好\t40\tlegacy-note\t\n"));
     }
 
@@ -811,22 +821,46 @@ mod tests {
     #[test]
     fn custom_word_import_merge_replaces_existing_and_keeps_input_order() {
         let existing = vec![
-            CustomWord { code: "jiu".into(), word: "旧词".into(), frequency: None, extra_columns: Vec::new() },
-            CustomWord { code: "ni".into(), word: "你好".into(), frequency: Some("2".into()), extra_columns: Vec::new() },
+            CustomWord { code: "jiu".into(), word: "旧词".into(), frequency: None, extra_columns: None },
+            CustomWord { code: "ni".into(), word: "你好".into(), frequency: Some("2".into()), extra_columns: None },
         ];
         let merged = merge_custom_word_import(existing, "# list\nni hao\t你好\t40\tnote\nshi jie\t世界\t10\n").unwrap();
         assert_eq!(merged.iter().map(|entry| entry.word.as_str()).collect::<Vec<_>>(), ["旧词", "你好", "世界"]);
         assert_eq!(merged[1].frequency.as_deref(), Some("40"));
-        assert_eq!(merged[1].extra_columns, ["note"]);
+        assert_eq!(merged[1].extra_columns.as_deref(), Some("note"));
     }
 
     #[test]
     fn custom_word_import_merge_rejects_frequency_and_empty_input() {
         let too_long_frequency = format!("ni\t你好\t{}", "x".repeat(129));
         assert_eq!(merge_custom_word_import(Vec::new(), &too_long_frequency).unwrap_err(), "frequency-too-long:1");
-        let excessive_columns = format!("a\t词\t1{}", "\t".repeat(1_000_001));
-        assert_eq!(merge_custom_word_import(Vec::new(), &excessive_columns).unwrap_err(), "extra-column-limit:1");
         assert_eq!(merge_custom_word_import(Vec::new(), "# empty\ninvalid\n").unwrap_err(), "empty-import");
+    }
+
+    #[test]
+    fn custom_word_import_restores_combined_backup_with_many_extra_columns() {
+        let first = format!("aa\t甲\t1{}\n", "\t".repeat(600_000));
+        let second = format!("bb\t乙\t2{}\n", "\t".repeat(600_000));
+        let words = merge_custom_word_import(Vec::new(), &first).unwrap();
+        let words = merge_custom_word_import(words, &second).unwrap();
+        let backup = validate_custom_words(&words).unwrap();
+        let restored = merge_custom_word_import(Vec::new(), &backup).unwrap();
+        assert_eq!(restored, words);
+        assert_eq!(validate_custom_words(&restored).unwrap(), backup);
+    }
+
+    #[test]
+    fn custom_word_extra_columns_accept_legacy_json_arrays() {
+        let legacy = r#"{"code":"ni","word":"你","frequency":"1","extra_columns":["note",""]}"#;
+        let compact = r#"{"code":"ni","word":"你","frequency":"1","extra_columns":"note\t"}"#;
+        let from_legacy: CustomWord = serde_json::from_str(legacy).unwrap();
+        let from_compact: CustomWord = serde_json::from_str(compact).unwrap();
+        assert_eq!(from_legacy, from_compact);
+        assert_eq!(serde_json::to_value(&from_legacy).unwrap()["extra_columns"], "note\t");
+        let invalid = r#"{"code":"ni","word":"你","extra_columns":["a\tb"]}"#;
+        assert!(serde_json::from_str::<CustomWord>(invalid).is_err());
+        let empty = r#"{"code":"ni","word":"你","extra_columns":[]}"#;
+        assert_eq!(serde_json::from_str::<CustomWord>(empty).unwrap().extra_columns, None);
     }
 
     #[test]
