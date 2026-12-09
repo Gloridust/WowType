@@ -130,8 +130,8 @@ jobs:
           name: data
           path: dist/data
       - name: 代码签名（仓库配了证书才签）
-        # 仓库的 Secrets 里放 WINDOWS_SIGNING_PFX（.pfx 的 base64）和 WINDOWS_SIGNING_PASSWORD 就会签 DLL、设置窗口，
-        # 后面编完安装程序也签；没配就跳过（安装程序没签名，SmartScreen 会拦一下，见 docs/WINDOWS.md）
+        # 仓库的 Secrets 里放 WINDOWS_SIGNING_PFX（.pfx 的 base64）和 WINDOWS_SIGNING_PASSWORD 就会签 DLL、设置窗口、
+        # wowtype-sync.exe，后面编完安装程序也签；没配就跳过（安装程序没签名，SmartScreen 会拦一下，见 docs/WINDOWS.md）
         shell: pwsh
         env:
           SIGN_PFX: ${{ secrets.WINDOWS_SIGNING_PFX }}
@@ -144,7 +144,7 @@ jobs:
           "SIGNTOOL=$signtool" >> $env:GITHUB_ENV
           "SIGN_PFX_PATH=$pfx" >> $env:GITHUB_ENV
           & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:SIGN_PASSWORD `
-            build/windows/Release/wowtype.dll build/windows/Release/wowtype-settings.exe
+            build/windows/Release/wowtype.dll build/windows/Release/wowtype-settings.exe target/windows/release/wowtype-sync.exe
           if ($LASTEXITCODE -ne 0) { throw "签名失败：$LASTEXITCODE" }
       - name: 按键测试（和 macOS、fcitx5 的同名用例一样；小词库 + 真实词库）
         run: |
@@ -256,6 +256,12 @@ jobs:
           if (-not (Test-Path $uninstallKey)) { throw '「设置 → 应用」里没有卸载项' }
           if (-not (Test-Path (Join-Path $app 'data\lexicon.tsv'))) { throw '没装词库' }
           if (-not (Test-Path (Join-Path $app 'wowtype-sync.exe'))) { throw '安装程序没装 wowtype-sync.exe' }
+          $sync = Join-Path $app 'wowtype-sync.exe'
+          $webdavState = Join-Path $env:RUNNER_TEMP 'webdav-smoke.json'
+          $webdavOut = (& $sync webdav-status --state $webdavState) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "wowtype-sync.exe 跑不起来：$LASTEXITCODE" }
+          if ($webdavOut -notmatch '"configured":false') { throw "wowtype-sync.exe 的输出不对：$webdavOut" }
+          Write-Host $webdavOut
           (Get-ItemProperty $uninstallKey).DisplayName
           # 端到端打字：开一个输入框，切到 WowType，用 SendInput 按真的键，看输入框里的字和候选框
           $typing = (Resolve-Path build/windows/Release/wowtype-windows-typing-test.exe).Path
@@ -407,6 +413,9 @@ jobs:
           # WebDAV 数据同步的辅助程序：两个架构都要有，而且可执行
           test -x "$helper" || { echo "安装包里没有可执行的 Contents/Helpers/wowtype-sync"; exit 1; }
           lipo "$helper" -verify_arch arm64 x86_64
+          # 真的跑一下发出去的 helper：webdav-status 在还没配置时输出 JSON
+          "$helper" webdav-status --state "$RUNNER_TEMP/wowtype-webdav-smoke.json" > "$RUNNER_TEMP/wowtype-webdav-smoke.out"
+          grep -q '"configured":false' "$RUNNER_TEMP/wowtype-webdav-smoke.out"
           otool -L "$bin"
           # 只能链接系统自带的库
           # 通用二进制每个架构有一行「…(architecture arm64):」标题，跳过

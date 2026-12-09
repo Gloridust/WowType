@@ -340,7 +340,7 @@ Lexicon=
 
 | | 设置项 |
 |---|---|
-| 同步（偏好项） | `CandidateLayout`、`ArrowKeys`、`PageSize`、`CandidateFontSize`、`PageKeys*`、`Fuzzy` 和 `Fuzzy*` 各组、`TypoCorrection`、`RareExtChars`、`InputScheme`、`ShuangpinScheme`、`ShuangpinShowKeys`、`ShuangpinAbbrev`、`WubiAutoCommit`、`WubiHint`、`InlineSpaceSeparator`、`ShiftToggle`、`InitialMode`、`WindowMode`、`Traditional`、`PunctuationStyle`、`SelectKeys`、`PickChar`、`AutoPairPunct`、`Association`、`DateTime`、`Calculator`、`Toolbar`、`ClipboardHistory`、`AutoSpace*`、`Voice`、`VoiceSilenceTimeout`、`VoiceCopy`、`EmojiSuggest`、`Translate` 和 `Translate*` 各项、`CheckUpdate`、`BetaUpdates`、`SettingsTheme`、`SettingsAccent` |
+| 同步（偏好项） | `CandidateLayout`、`ArrowKeys`、`PageSize`、`CandidateFontSize`、`PageKeys*`、`Fuzzy` 和 `Fuzzy*` 各组、`TypoCorrection`、`RareExtChars`、`InputScheme`、`ShuangpinScheme`、`ShuangpinShowKeys`、`ShuangpinAbbrev`、`WubiAutoCommit`、`WubiHint`、`InlineSpaceSeparator`、`ShiftToggle`、`InitialMode`、`WindowMode`、`Traditional`、`PunctuationStyle`、`SelectKeys`、`PickChar`、`AutoPairPunct`、`Association`、`DateTime`、`Calculator`、`Toolbar`、`ClipboardHistory`、`AutoSpace*`、`Voice`、`VoiceSilenceTimeout`、`VoiceCopy`、`EmojiSuggest`、`Translate`、`TranslateTarget`、`TranslateFormal`、`TranslateOneShot`、`TranslateLocal`、`TranslateIdleMinutes`、`TranslateBaseUrl`、`TranslateModel`、`CheckUpdate`、`BetaUpdates`、`SettingsTheme`、`SettingsAccent` |
 | 只在本机（不同步） | 路径：`Lexicon`、`TranslateLocalModel`、`TranslateLlamaServer`；快捷键：`VoiceKey`、`EmojiKey`、`ToggleKey`、`TranslateModeKey`；设备/网络：`ClipboardSync*`；隐私/行为：`TypingStats`、`DeveloperMode`；以及所有密钥、密码、`translate.key` |
 
 某端没有的键（比如 `CandidateFontSize` 只在 macOS/Windows）在那一端忽略，不会因为云端有就写进去。同步规则是

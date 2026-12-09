@@ -58,9 +58,17 @@ New-Item -ItemType Directory -Force -Path (Join-Path $Target 'data') | Out-Null
 Get-ChildItem -Path $Target -Filter 'wowtype.dll.old-*' -ErrorAction SilentlyContinue | ForEach-Object {
     try { Remove-Item -Force $_.FullName } catch {}
 }
+Get-ChildItem -Path $Target -Filter 'wowtype-sync.exe.old-*' -ErrorAction SilentlyContinue | ForEach-Object {
+    try { Remove-Item -Force $_.FullName } catch {}
+}
 if (Test-Path $dll) {
     # 被应用载入着的 DLL 不能覆盖，但能改名
     Rename-Item -Path $dll -NewName ("wowtype.dll.old-" + (Get-Date -Format 'yyyyMMddHHmmss'))
+}
+# 辅助程序可能正被自动同步或设置窗口用着：和 DLL 一样先改名换下来，新的照样装上
+$sync = Join-Path $Target 'wowtype-sync.exe'
+if (Test-Path $sync) {
+    Rename-Item -Path $sync -NewName ("wowtype-sync.exe.old-" + (Get-Date -Format 'yyyyMMddHHmmss'))
 }
 Copy-Item -Force (Join-Path $source 'wowtype.dll') $dll
 Copy-Item -Force -Recurse (Join-Path $source 'data\*') (Join-Path $Target 'data')
