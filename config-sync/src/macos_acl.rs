@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     ffi::{c_char, c_int, c_void, CString},
     io,
     os::unix::ffi::OsStrExt,
@@ -13,7 +14,8 @@ const ACL_NEXT_ENTRY: c_int = -1;
 const ACL_EXTENDED_ALLOW: u32 = 1;
 const ACL_EXTENDED_DENY: u32 = 2;
 const EINVAL: i32 = 22;
-const READ_ONLY_PERMISSIONS: u64 = (1 << 1) | (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11) | (1 << 20);
+const READ_ONLY_PERMISSIONS: u64 =
+    (1 << 1) | (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11) | (1 << 20);
 
 extern "C" {
     fn acl_get_link_np(path: *const c_char, acl_type: c_int) -> *mut c_void;
@@ -35,24 +37,55 @@ impl Drop for AclAllocation {
     }
 }
 
-fn trusts_writer(entry: *mut c_void, user: u32) -> bool {
-    // Darwin 的授权主体是 16 字节 UUID。只匹配已知用户，组授权不能通过。
-    let Some(qualifier) = NonNull::new(unsafe { acl_get_qualifier(entry) }) else { return false; };
-    let qualifier = AclAllocation(qualifier);
-    let principal = unsafe { &*qualifier.0.cast::<[u8; 16]>().as_ptr() };
-    [user, 0].into_iter().any(|uid| {
-        let mut uuid = [0; 16];
-        let status = unsafe { mbr_uid_to_uuid(uid, uuid.as_mut_ptr()) };
-        status == 0 && uuid == *principal
-    })
+pub(crate) struct TrustedWriters {
+    user: u32,
+    uuids: OnceCell<[Option<[u8; 16]>; 2]>,
 }
 
-pub(crate) fn has_trusted_writers(path: &Path, user: u32) -> io::Result<bool> {
+impl TrustedWriters {
+    pub(crate) fn new(user: u32) -> Self {
+        Self {
+            user,
+            uuids: OnceCell::new(),
+        }
+    }
+
+    fn matches(&self, principal: &[u8; 16]) -> bool {
+        // 只有允许写入的条目才需要查询目录服务。同一次路径检查复用查询结果。
+        let uuids = self.uuids.get_or_init(|| {
+            [Some(self.user), (self.user != 0).then_some(0)].map(|uid| {
+                uid.and_then(|uid| {
+                    let mut uuid = [0; 16];
+                    let status = unsafe { mbr_uid_to_uuid(uid, uuid.as_mut_ptr()) };
+                    (status == 0).then_some(uuid)
+                })
+            })
+        });
+        uuids.iter().flatten().any(|uuid| uuid == principal)
+    }
+}
+
+fn trusts_writer(entry: *mut c_void, writers: &TrustedWriters) -> bool {
+    // Darwin 的授权主体是 16 字节 UUID。只匹配已知用户，组授权不能通过。
+    let Some(qualifier) = NonNull::new(unsafe { acl_get_qualifier(entry) }) else {
+        return false;
+    };
+    let qualifier = AclAllocation(qualifier);
+    let principal = unsafe { &*qualifier.0.cast::<[u8; 16]>().as_ptr() };
+    writers.matches(principal)
+}
+
+pub(crate) fn has_trusted_writers(path: &Path, writers: &TrustedWriters) -> io::Result<bool> {
     let name = CString::new(path.as_os_str().as_bytes())?;
     // The directory mode and owner are checked by the caller. Do not follow a symlink here.
-    let Some(acl) = NonNull::new(unsafe { acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED) }) else {
+    let Some(acl) = NonNull::new(unsafe { acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED) })
+    else {
         let error = io::Error::last_os_error();
-        return if error.kind() == io::ErrorKind::NotFound { Ok(true) } else { Err(error) };
+        return if error.kind() == io::ErrorKind::NotFound {
+            Ok(true)
+        } else {
+            Err(error)
+        };
     };
     let acl = AclAllocation(acl);
     if unsafe { acl_valid(acl.0.as_ptr()) } != 0 {
@@ -64,7 +97,11 @@ pub(crate) fn has_trusted_writers(path: &Path, user: u32) -> io::Result<bool> {
         if unsafe { acl_get_entry(acl.0.as_ptr(), position, &mut entry) } != 0 {
             let error = io::Error::last_os_error();
             // Darwin reports EINVAL when iteration reaches the end of a valid ACL.
-            return if error.raw_os_error() == Some(EINVAL) { Ok(true) } else { Err(error) };
+            return if error.raw_os_error() == Some(EINVAL) {
+                Ok(true)
+            } else {
+                Err(error)
+            };
         }
         position = ACL_NEXT_ENTRY;
         let mut tag = 0;
@@ -78,7 +115,7 @@ pub(crate) fn has_trusted_writers(path: &Path, user: u32) -> io::Result<bool> {
                 if unsafe { acl_get_permset_mask_np(entry, &mut mask) } != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if mask & !READ_ONLY_PERMISSIONS != 0 && !trusts_writer(entry, user) {
+                if mask & !READ_ONLY_PERMISSIONS != 0 && !trusts_writer(entry, writers) {
                     return Ok(false);
                 }
             }

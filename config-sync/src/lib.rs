@@ -619,6 +619,8 @@ fn validate_initialization_path(root: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let current_user = rustix::process::geteuid().as_raw();
+    #[cfg(target_os = "macos")]
+    let writers = macos_acl::TrustedWriters::new(current_user);
     let components: Vec<_> = root.ancestors().collect();
     for path in components.into_iter().rev() {
         let metadata = fs::symlink_metadata(path)?;
@@ -637,7 +639,7 @@ fn validate_initialization_path(root: &Path) -> std::io::Result<()> {
             ));
         }
         #[cfg(target_os = "macos")]
-        if !matches!(macos_acl::has_trusted_writers(path, current_user), Ok(true)) {
+        if !matches!(macos_acl::has_trusted_writers(path, &writers), Ok(true)) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!("Could not verify that the backup location is private: {}", path.display()),
