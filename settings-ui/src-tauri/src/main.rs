@@ -357,6 +357,51 @@ fn load_custom_words() -> Result<Vec<CustomWord>, String> {
     Ok(parse_custom_words(&raw))
 }
 
+#[tauri::command]
+async fn guess_custom_word_code(word: String) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let word = word.trim();
+        if word.is_empty() || word.len() > 512 { return None; }
+        let mut candidates = Vec::new();
+        if let Some(path) = env::var_os("WOWTYPE_LEXICON") {
+            candidates.push(PathBuf::from(path));
+        }
+        if let Ok(values) = config_path().and_then(|path| read_top_level(&path)) {
+            if let Some(path) = values.get("Lexicon").filter(|path| !path.is_empty()) {
+                candidates.push(PathBuf::from(path));
+            }
+        }
+        if let Ok(directory) = data_dir() {
+            candidates.push(directory.join("lexicon.tsv"));
+        }
+        #[cfg(target_os = "linux")]
+        candidates.push(PathBuf::from("/usr/share/wowtype/lexicon.tsv"));
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(executable) = env::current_exe() {
+                if let Some(directory) = executable.parent() {
+                    candidates.push(directory.join("data/lexicon.tsv"));
+                }
+            }
+            if let Some(directory) = env::var_os("ProgramFiles") {
+                candidates.push(PathBuf::from(directory).join("WowType/data/lexicon.tsv"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(executable) = env::current_exe() {
+                candidates.push(executable.with_file_name("../Resources/lexicon.tsv"));
+            }
+            if let Some(home) = env::var_os("HOME") {
+                candidates.push(PathBuf::from(home).join("Library/Input Methods/WowType.app/Contents/Resources/lexicon.tsv"));
+            }
+            candidates.push(PathBuf::from("/Library/Input Methods/WowType.app/Contents/Resources/lexicon.tsv"));
+        }
+        let lexicon = candidates.into_iter().find_map(|path| fs::read(path).ok())?;
+        wowtype_core::lexicon::guess_pinyin(&lexicon, word)
+    }).await.ok().flatten()
+}
+
 fn custom_word_fields(line: &str) -> Option<(&str, &str, std::str::Split<'_, char>)> {
     if line.is_empty() || line.starts_with('#') { return None; }
     let mut fields = line.split('\t');
@@ -1332,6 +1377,7 @@ fn main() {
             default_settings,
             save_setting,
             load_custom_words,
+            guess_custom_word_code,
             import_custom_words,
             save_custom_words,
             load_stats,

@@ -52,6 +52,8 @@ let searchQuery = "";
 let wordQuery = "";
 let newWordDraft = "";
 let newCodeDraft = "";
+let wordCodeEdited = false;
+let wordCodeTimer: number | undefined;
 let removedWords: CustomWord[] = [];
 let wordWriteQueue: Promise<void> = Promise.resolve();
 let wordImportsInFlight = 0;
@@ -1153,17 +1155,34 @@ function bind() {
       return true;
     });
   });
-  root.querySelector<HTMLInputElement>("#new-word")?.addEventListener("input", event => { newWordDraft = (event.currentTarget as HTMLInputElement).value; });
-  root.querySelector<HTMLInputElement>("#new-code")?.addEventListener("input", event => { newCodeDraft = (event.currentTarget as HTMLInputElement).value; });
-  root.querySelector<HTMLFormElement>(".word-form")?.addEventListener("submit", event => {
+  root.querySelector<HTMLInputElement>("#new-word")?.addEventListener("input", event => {
+    newWordDraft = (event.currentTarget as HTMLInputElement).value;
+    window.clearTimeout(wordCodeTimer);
+    const word = newWordDraft.trim();
+    if (!wordCodeEdited) {
+      newCodeDraft = "";
+      root.querySelector<HTMLInputElement>("#new-code")!.value = "";
+      wordCodeTimer = window.setTimeout(() => void fillWordCode(word), 150);
+    }
+  });
+  root.querySelector<HTMLInputElement>("#new-code")?.addEventListener("input", event => {
+    newCodeDraft = (event.currentTarget as HTMLInputElement).value;
+    wordCodeEdited = Boolean(newCodeDraft.trim());
+    if (wordCodeEdited) window.clearTimeout(wordCodeTimer);
+  });
+  root.querySelector<HTMLFormElement>(".word-form")?.addEventListener("submit", async event => {
     event.preventDefault();
     const word = document.querySelector<HTMLInputElement>("#new-word")!.value.trim();
-    const code = document.querySelector<HTMLInputElement>("#new-code")!.value.trim();
+    window.clearTimeout(wordCodeTimer);
+    if (!wordCodeEdited && !newCodeDraft.trim()) await fillWordCode(word);
+    if (currentPage !== "words" || newWordDraft.trim() !== word) return;
+    const code = newCodeDraft.trim();
     if (!word || !code || /[\t\r\n]/.test(word) || /[\t\r\n]/.test(code)) {
       status(t("status.wordRequired"));
       return;
     }
     newWordDraft = ""; newCodeDraft = "";
+    wordCodeEdited = false;
     root.querySelector<HTMLInputElement>("#new-word")!.value = "";
     root.querySelector<HTMLInputElement>("#new-code")!.value = "";
     root.querySelector<HTMLInputElement>("#new-word")!.focus();
@@ -1252,6 +1271,14 @@ async function isCustomWordBackup(file: Blob): Promise<boolean> {
   const bytes = await file.slice(0, CUSTOM_WORD_BACKUP_HEADER.length + 5).arrayBuffer();
   const firstLine = new TextDecoder().decode(bytes).split(/\r?\n/, 1)[0];
   return firstLine === CUSTOM_WORD_BACKUP_HEADER;
+}
+
+async function fillWordCode(word: string) {
+  const guess = word ? await invoke<string | null>("guess_custom_word_code", { word }).catch(() => null) : null;
+  if (wordCodeEdited || newWordDraft.trim() !== word) return;
+  newCodeDraft = guess ?? "";
+  const input = root.querySelector<HTMLInputElement>("#new-code");
+  if (input) input.value = newCodeDraft;
 }
 
 function refreshWordList() {

@@ -4715,6 +4715,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tempfile",
+ "wowtype-core",
  "wowtype-platform-policy",
 ]
 
