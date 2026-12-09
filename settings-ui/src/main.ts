@@ -1199,7 +1199,7 @@ function confirmAction(message: string): Promise<boolean> {
 
 function numberInStorageUnits(input: HTMLInputElement, scale: number) {
   if (scale === 1) return input.valueAsNumber;
-  const decimal = input.value.trim().replace(",", ".");
+  const decimal = input.value.normalize("NFKC").trim().replace(/[,。]/g, ".");
   if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(decimal)) return NaN;
   return Number(`${decimal}e${Math.log10(scale)}`);
 }
