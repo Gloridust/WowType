@@ -47,7 +47,6 @@ let wordImportMessage = "";
 let wordImportVersion = 0;
 let wordImportFailureVersion = 0;
 let statsReport: StatsReport = { enabled: false, days: [], totalChars: 0, activeMs: 0 };
-let previewPinyin = "nihao";
 let searchQuery = "";
 let wordQuery = "";
 let newWordDraft = "";
@@ -364,7 +363,6 @@ function syncSettingControl(key: string) {
     stepper.querySelector<HTMLButtonElement>('[data-step="-1"]')!.disabled = number <= min;
     stepper.querySelector<HTMLButtonElement>('[data-step="1"]')!.disabled = number >= max;
   }
-  refreshCandidatePreview();
 }
 
 function renderStatus() {
@@ -573,37 +571,6 @@ function numberRow(key: string, label: string, help: string, value: number, min:
   return `<div class="setting-row number-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap stepper"><button type="button" data-step="-1" data-target="${key}" aria-label="${t("action.decrease")}" ${disabled || value <= min ? "disabled" : ""}>${icon("remove")}</button><input type="number" data-number="${key}" aria-label="${t(label)}" min="${min}" max="${max}" step="1" value="${value}" ${disabled ? "disabled" : ""}><button type="button" data-step="1" data-target="${key}" aria-label="${t("action.increase")}" ${disabled || value >= max ? "disabled" : ""}>${icon("add")}</button></span></div>`;
 }
 
-const previewSamples: Record<string, string[]> = {
-  nihao: ["你好", "拟好", "倪好", "你号", "尼好", "泥好", "逆好", "妮好", "溺好"],
-  women: ["我们", "我门", "窝们", "握闷"],
-  zhongguo: ["中国", "忠国"],
-  xiexie: ["谢谢", "写写", "歇歇"],
-};
-
-function previewCandidateMarkup(pinyin: string) {
-  const key = pinyin.trim().toLowerCase();
-  const words = Object.hasOwn(previewSamples, key) ? previewSamples[key]! : (pinyin ? [] : previewSamples.nihao);
-  const shown = words.slice(0, settings.pageSize);
-  return shown.map((word, index) => `<span class="preview-candidate ${index === 0 ? "selected" : ""}"><kbd>${index + 1}</kbd>${escape(word)}</span>`).join("")
-    || `<span class="preview-empty">${t("preview.noCandidates")}</span>`;
-}
-
-function refreshCandidatePreview() {
-  const preview = root.querySelector<HTMLElement>(".candidate-preview");
-  if (!preview) return;
-  preview.dataset.layout = settings.layout.toLowerCase();
-  preview.style.setProperty("--preview-font-size", `${settings.fontSize}px`);
-  preview.querySelector<HTMLElement>(".preview-composition")!.textContent = previewPinyin || t("preview.placeholder");
-  preview.querySelector<HTMLElement>(".preview-candidates")!.innerHTML = previewCandidateMarkup(previewPinyin);
-}
-
-function candidatePreview() {
-  const candidates = previewCandidateMarkup(previewPinyin);
-  return `<section class="card preview-card" aria-labelledby="preview-title"><h2 id="preview-title">${icon("visibility")}<span>${t("preview.title")}</span></h2>
-    <label class="preview-input"><span>${t("preview.inputLabel")}</span><input id="preview-pinyin" type="text" value="${escape(previewPinyin)}" autocomplete="off" spellcheck="false" aria-label="${t("preview.inputLabel")}"></label>
-    <div class="candidate-preview" data-layout="${settings.layout.toLowerCase()}" style="--preview-font-size:${settings.fontSize}px" aria-live="polite"><div class="preview-composition">${escape(previewPinyin || t("preview.placeholder"))}</div><div class="preview-candidates">${candidates}</div></div>
-    <p class="preview-caption">${t("preview.caption")}</p></section>`;
-}
 
 const pageTitleKeys: Record<SettingsPage, string> = {
   candidates: "page.candidates.title", input: "page.input.title", appearance: "page.appearance.title", emoji: "page.emoji.title",
@@ -696,7 +663,7 @@ function inputPage() {
 }
 
 function appearancePage() {
-  return `${candidatePreview()}<section class="card"><h2>${icon("palette")}<span>${t("page.appearance.title")}</span></h2>
+  return `<section class="card"><h2>${icon("palette")}<span>${t("page.appearance.title")}</span></h2>
     ${selectRow("SettingsTheme", "field.theme", "", [["System","option.system"],["Light","option.light"],["Dark","option.dark"]], settings.settingsTheme)}
     ${selectRow("SettingsAccent", "field.accent", "", [["Green","accent.Green"],["Blue","accent.Blue"],["Purple","accent.Purple"],["Orange","accent.Orange"],["Pink","accent.Pink"]], settings.settingsAccent)}
   </section>`;
@@ -1003,10 +970,6 @@ function bind() {
       search.setAttribute("aria-expanded", "false");
     }
   });
-  root.querySelector<HTMLInputElement>("#preview-pinyin")?.addEventListener("input", (event) => {
-    previewPinyin = (event.currentTarget as HTMLInputElement).value;
-    refreshCandidatePreview();
-  });
   root.querySelectorAll<HTMLButtonElement>("[data-page]").forEach((button) => button.addEventListener("click", () => {
     currentPage = button.dataset.page as SettingsPage;
     localStorage.setItem("wowtype.settings.page", currentPage);
@@ -1035,7 +998,6 @@ function bind() {
     document.documentElement.dataset.theme = settings.settingsTheme.toLowerCase();
     document.documentElement.dataset.accent = settings.settingsAccent.toLowerCase();
     if (key === "InputScheme") render();
-    if (key === "CandidateLayout") refreshCandidatePreview();
     void save(key, element.value, previous);
   }));
   root.querySelectorAll<HTMLButtonElement>("[data-record-shortcut]").forEach((button) => {
@@ -1098,7 +1060,6 @@ function bind() {
     if (input) input.value = String(next);
     card.querySelector<HTMLButtonElement>('[data-step="-1"]')!.disabled = next <= (key === "PageSize" ? 3 : 10);
     card.querySelector<HTMLButtonElement>('[data-step="1"]')!.disabled = next >= (key === "PageSize" ? 9 : 40);
-    refreshCandidatePreview();
     void save(key, String(next), previous);
   }));
   root.querySelectorAll<HTMLInputElement>("input[data-number]").forEach((input) => input.addEventListener("change", () => {
@@ -1115,7 +1076,6 @@ function bind() {
     const stepper = input.closest<HTMLElement>(".stepper")!;
     stepper.querySelector<HTMLButtonElement>('[data-step="-1"]')!.disabled = next <= min;
     stepper.querySelector<HTMLButtonElement>('[data-step="1"]')!.disabled = next >= max;
-    refreshCandidatePreview();
     void save(key, String(next), previous);
   }));
   root.querySelector<HTMLSelectElement>("#locale")!.addEventListener("change", (event) => {
