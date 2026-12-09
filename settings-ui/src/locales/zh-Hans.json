@@ -39,6 +39,7 @@
   "shortcut.press": "请按组合键",
   "shortcut.hint": "支持 Ctrl、Alt 或 Shift 与主键组合。Esc 取消，Tab 可切换焦点。",
   "shortcut.invalid": "请使用当前平台支持的 Ctrl、Alt 或 Shift 与主键组合。",
+  "shortcut.resetConflict": "无法恢复「{setting}」。默认快捷键与「{other}」冲突，请先更改其中一项。",
   "shortcut.conflict": "该组合已用于「{setting}」。",
   "shortcut.captured": "已录入，可以确认保存。",
   "action.importWords": "导入词库",

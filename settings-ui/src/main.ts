@@ -498,6 +498,15 @@ function addResetControl(anchor: HTMLElement, label: string, keys: string[], pag
       const value = resetValue(key);
       return value === undefined ? [] : [{key, value, previous: key === "locale" ? manualLanguage : currentConfigValue(key)}];
     });
+    const resetBindings = new Map(changes.map(({key, value}) => [key, value]));
+    for (const {key, value, previous} of changes) {
+      if (!Object.hasOwn(shortcutSettingLabels, key) || shortcutBinding(value) === shortcutBinding(previous ?? "")) continue;
+      const conflict = shortcutConflict(key, value, resetBindings);
+      if (conflict) {
+        status(t("shortcut.resetConflict").replace("{setting}", t(shortcutSettingLabels[key])).replace("{other}", conflict));
+        return;
+      }
+    }
     for (const {key, value, previous} of changes) {
       if (key === "locale") {
         setLanguage(value);
@@ -599,13 +608,17 @@ function shortcutRow(key: string, label: string, help: string, values: Array<[st
   return `<div class="setting-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span><span class="row-help">${t(help)}</span></span><span class="control-wrap">${dropdown("", key, label, values, selected, false, selected ? shortcutDisplay(selected) : undefined, true)}</span></div>`;
 }
 
-function shortcutFromKey(event: KeyboardEvent): string | undefined {
-  if (event.metaKey || event.getModifierState("AltGraph") || !(event.ctrlKey || event.altKey || event.shiftKey)) return undefined;
+function shortcutKeyName(key: string) {
   const names = ["space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand", "apostrophe", "parenleft", "parenright", "asterisk", "plus", "comma", "minus", "period", "slash"];
   const symbols: Record<string, string> = { ":": "colon", ";": "semicolon", "<": "less", "=": "equal", ">": "greater", "?": "question", "@": "at", "[": "bracketleft", "\\": "backslash", "]": "bracketright", "^": "asciicircum", "_": "underscore", "`": "grave", "{": "braceleft", "|": "bar", "}": "braceright", "~": "asciitilde" };
+  const code = key.charCodeAt(0);
+  return code >= 32 && code <= 47 ? names[code - 32] : symbols[key] ?? key;
+}
+
+function shortcutFromKey(event: KeyboardEvent): string | undefined {
+  if (event.metaKey || event.getModifierState("AltGraph") || !(event.ctrlKey || event.altKey || event.shiftKey)) return undefined;
   if (event.key.length !== 1 || event.key.charCodeAt(0) < 32 || event.key.charCodeAt(0) > 126) return undefined;
-  const code = event.key.charCodeAt(0);
-  const key = code <= 47 ? names[code - 32] : symbols[event.key] ?? event.key;
+  const key = shortcutKeyName(event.key);
   return [event.ctrlKey ? "Control" : "", event.altKey ? "Alt" : "", event.shiftKey ? "Shift" : "", key].filter(Boolean).join("+");
 }
 
@@ -614,18 +627,26 @@ function shortcutDisplay(value: string) {
   return value.split("+").map(part => labels[part] ?? (part.length === 1 ? part.toUpperCase() : part)).join(" + ");
 }
 
-function shortcutConflict(key: string, value: string) {
-  const labels: Record<string, string> = {
-    ToggleKey: "field.toggleKey", TranslateModeKey: "field.translateModeKey",
-    EmojiKey: "field.emojiKey", VoiceKey: "field.voiceKey",
-  };
-  const normalize = (shortcut: string) => {
-    const parts = shortcut.toLowerCase().split("+");
-    const button = parts.pop();
-    return [...parts.map(part => part === "ctrl" ? "control" : part).sort(), button].join("+");
-  };
-  for (const [other, label] of Object.entries(labels)) {
-    if (other !== key && normalize(currentConfigValue(other) ?? "") === normalize(value)) return t(label);
+const shortcutSettingLabels: Record<string, string> = {
+  ToggleKey: "field.toggleKey", TranslateModeKey: "field.translateModeKey",
+  EmojiKey: "field.emojiKey", VoiceKey: "field.voiceKey",
+};
+
+function shortcutBinding(value: string) {
+  const parts = value.trim().toLowerCase().split("+").map(part => part.trim());
+  const button = parts.pop()!;
+  const platformAliases: Record<string, string> = settings.platform === "linux"
+    ? { ctrl: "control" }
+    : { ctrl: "control", super: "control", option: "alt" };
+  const modifiers = [...new Set(parts.map(part => platformAliases[part] ?? part))].sort();
+  return [...modifiers, button.length === 1 ? shortcutKeyName(button) : button].join("+");
+}
+
+function shortcutConflict(key: string, value: string, overrides?: ReadonlyMap<string, string>) {
+  if (!value.trim() || !Object.hasOwn(shortcutSettingLabels, key)) return undefined;
+  const binding = shortcutBinding(value);
+  for (const [other, label] of Object.entries(shortcutSettingLabels)) {
+    if (other !== key && shortcutBinding(overrides?.get(other) ?? currentConfigValue(other) ?? "") === binding) return t(label);
   }
 }
 

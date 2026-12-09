@@ -39,6 +39,7 @@
   "shortcut.press": "Press a key combination",
   "shortcut.hint": "Use Ctrl, Alt, or Shift with a main key. Esc cancels and Tab moves focus.",
   "shortcut.invalid": "Use Ctrl, Alt, or Shift with a main key supported on this platform.",
+  "shortcut.resetConflict": "Cannot reset {setting}. Its default shortcut conflicts with {other}. Change one of the shortcuts first.",
   "shortcut.conflict": "This combination is already used by {setting}.",
   "shortcut.captured": "Shortcut captured. Confirm to save it.",
   "action.importWords": "Import dictionary",
