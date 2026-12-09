@@ -306,11 +306,33 @@ jobs:
           $tipProfile = 'HKLM:\SOFTWARE\Microsoft\CTF\TIP\{A895B83F-8F60-4990-A48F-17821E3BC14A}\LanguageProfile\0x00000804\{8106DB80-2DC6-4558-B368-86D26F78EC68}'
           $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8AF92801-E722-42A0-A358-07EFD5436DF4}_is1'
           $link = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WowType 设置.lnk'
+          $wowtypeTip = '0804:{A895B83F-8F60-4990-A48F-17821E3BC14A}{8106DB80-2DC6-4558-B368-86D26F78EC68}'
+          function Get-UserKeyboardTips {
+            foreach ($language in (Get-WinUserLanguageList)) {
+              $language.InputMethodTips
+            }
+          }
+          function Assert-UserKeyboardTips([int]$expected, [string]$phase) {
+            $tips = @(Get-UserKeyboardTips)
+            $count = @($tips | Where-Object { $_ -eq $wowtypeTip }).Count
+            if ($count -ne $expected) { throw "${phase}：用户键盘列表中有 $count 个 WowType，预期为 $expected" }
+            foreach ($tip in $originalTips) {
+              if ($tips -notcontains $tip) { throw "${phase}：原有用户键盘被移除：$tip" }
+            }
+          }
+          $originalTips = @(Get-UserKeyboardTips | Where-Object { $_ -ne $wowtypeTip })
+          $originalOverride = [string](Get-WinDefaultInputMethodOverride).InputMethodTip
           function Invoke-Setup([string]$log) {
             $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
             if ($p.ExitCode -ne 0) { Get-Content $log -ErrorAction SilentlyContinue; throw "安装程序失败：$($p.ExitCode)" }
           }
+          Assert-UserKeyboardTips 0 '安装前'
           Invoke-Setup "$env:RUNNER_TEMP\setup1.log"
+          # 在打字测试运行前核实。打字测试会主动启用并切换输入法。
+          Assert-UserKeyboardTips 1 '首次安装'
+          if ([string](Get-WinDefaultInputMethodOverride).InputMethodTip -ne $originalOverride) {
+            throw '首次安装改变了用户的默认输入法覆盖'
+          }
           if ((Get-ItemProperty "$clsid\InprocServer32").'(default)' -ne $dll) { throw 'InprocServer32 不对' }
           if (-not (Test-Path $tipProfile)) { throw '没注册到 TSF' }
           if (-not (Test-Path -LiteralPath $link)) { throw '开始菜单里没有「WowType 设置」' }
@@ -371,6 +393,7 @@ jobs:
           $service = [Activator]::CreateInstance([type]::GetTypeFromCLSID([guid]'A895B83F-8F60-4990-A48F-17821E3BC14A'))
           if ($null -eq $service) { throw '建不了文本服务对象' }
           Invoke-Setup "$env:RUNNER_TEMP\setup2.log"
+          Assert-UserKeyboardTips 1 '升级'
           if (-not (Get-ChildItem $app -Filter 'wowtype.dll.old-*')) { throw '升级时被用着的旧 DLL 没改名换下来' }
           if ((Get-ItemProperty "$clsid\InprocServer32").'(default)' -ne $dll) { throw '升级以后 InprocServer32 不对' }
           [void][Runtime.InteropServices.Marshal]::ReleaseComObject($service)
@@ -380,6 +403,7 @@ jobs:
           if (Test-Path $uninstallKey) { throw '卸载以后卸载项还在' }
           if (Test-Path $clsid) { throw '卸载以后 CLSID 还在' }
           if (Test-Path $tipProfile) { throw '卸载以后 TSF 里还有这个输入法' }
+          Assert-UserKeyboardTips 0 '卸载'
           if (Test-Path -LiteralPath $link) { throw '卸载以后开始菜单里还有快捷方式' }
       - uses: actions/upload-artifact@v4
         if: always()
