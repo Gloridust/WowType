@@ -375,6 +375,14 @@ fn custom_words_revision(mut reader: impl Read) -> io::Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+fn custom_words_path_revision(path: &Path) -> io::Result<String> {
+    match fs::File::open(path) {
+        Ok(file) => custom_words_revision(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok("missing".into()),
+        Err(error) => Err(error),
+    }
+}
+
 struct RevisionWriter<'a, W> {
     output: W,
     digest: &'a mut Sha256,
@@ -808,6 +816,12 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
     {
         return Err("Invalid custom word edit".into());
     }
+    if let Some(expected) = expected_revision.as_deref() {
+        // Reject stale selections before creating or writing the replacement file.
+        if custom_words_path_revision(path).map_err(|error| error.to_string())? != expected {
+            return Err("custom-word-edit-conflict".into());
+        }
+    }
     let serialized = validate_custom_words(&new_entry)?;
     let rows = if restore {
         removed_lines.iter().map(String::as_str).collect::<Vec<_>>()
@@ -901,11 +915,7 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
     }
     staged.as_file().sync_all().map_err(|error| error.to_string())?;
     result.revision = Some(format!("{:x}", output_digest.finalize()));
-    let current = match fs::File::open(path) {
-        Ok(file) => custom_words_revision(file).map_err(|error| error.to_string())?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => "missing".into(),
-        Err(error) => return Err(error.to_string()),
-    };
+    let current = custom_words_path_revision(path).map_err(|error| error.to_string())?;
     if result.source_revision.as_deref() != Some(current.as_str()) {
         return Err("custom-word-edit-conflict".into());
     }
@@ -1303,6 +1313,24 @@ mod tests {
         assert_eq!(removed.removed.len(), 3);
         assert_eq!(fs::read_to_string(&path).unwrap(), "other\t别人\n");
         assert_eq!(removed.revision, read_custom_words_snapshot(&path).unwrap().revision);
+    }
+
+    #[test]
+    fn word_delete_from_stale_view_does_not_recreate_removed_dictionary_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("dictionary");
+        fs::create_dir(&subdir).unwrap();
+        let path = subdir.join("custom.tsv");
+        fs::write(&path, "ni\t你\n").unwrap();
+        let visible = read_custom_words_snapshot(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&subdir).unwrap();
+
+        let rejected = edit_custom_words_at(&path, CustomWordEdit::Delete {
+            word: "你".into(), expected_revision: visible.revision,
+        });
+        assert_eq!(rejected.err().as_deref(), Some("custom-word-edit-conflict"));
+        assert!(!subdir.exists());
     }
 
     #[test]
