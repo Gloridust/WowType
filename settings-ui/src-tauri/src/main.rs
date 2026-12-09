@@ -375,6 +375,23 @@ fn custom_words_revision(mut reader: impl Read) -> io::Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+struct RevisionWriter<'a, W> {
+    output: W,
+    digest: &'a mut Sha256,
+}
+
+impl<W: Write> Write for RevisionWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.output.write(bytes)?;
+        self.digest.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
 #[tauri::command]
 async fn load_custom_words() -> Result<CustomWordsSnapshot, String> {
     tauri::async_runtime::spawn_blocking(|| read_custom_words_snapshot(&custom_words_path()?))
@@ -724,7 +741,11 @@ async fn import_custom_words(contents: String) -> Result<CustomWordsSnapshot, St
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum CustomWordEdit {
     Add { word: String, code: String },
-    Delete { word: String },
+    Delete {
+        word: String,
+        #[serde(default, rename = "expectedRevision")]
+        expected_revision: Option<String>,
+    },
     Restore { word: String, lines: Vec<String> },
 }
 
@@ -767,14 +788,14 @@ fn custom_word_content(line: &str) -> &str {
 fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordEditResult, String> {
     let delete = matches!(edit, CustomWordEdit::Delete { .. });
     let restore = matches!(edit, CustomWordEdit::Restore { .. });
-    let (word, new_entry, removed_lines) = match edit {
+    let (word, new_entry, removed_lines, expected_revision) = match edit {
         CustomWordEdit::Add { word, code } => {
             let word = word.trim().to_owned();
             let entry = CustomWord { code, word: word.clone(), frequency: None, extra_columns: None };
-            (word, vec![entry], vec![])
+            (word, vec![entry], vec![], None)
         }
-        CustomWordEdit::Delete { word } => (word, vec![], vec![]),
-        CustomWordEdit::Restore { word, lines } => (word, vec![], lines),
+        CustomWordEdit::Delete { word, expected_revision } => (word, vec![], vec![], expected_revision),
+        CustomWordEdit::Restore { word, lines } => (word, vec![], lines, None),
     };
     // Undo uses the original TSV, including legacy codes and optional columns.
     // A restore request may only append rows for the deleted word.
@@ -800,8 +821,9 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
     let mut matched = false;
     let mut newline = "\n";
     let mut needs_separator = false;
+    let mut output_digest = Sha256::new();
     {
-        let mut output = BufWriter::new(&mut staged);
+        let mut output = RevisionWriter { output: BufWriter::new(&mut staged), digest: &mut output_digest };
         match fs::File::open(path) {
             Ok(file) => {
                 let mut source = BufReader::new(file);
@@ -848,12 +870,16 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 result.source_revision = Some("missing".into());
                 result.revision = result.source_revision.clone();
-                if delete { return Ok(result); }
-                if let Some(header) = serialized.lines().next() {
-                    writeln!(output, "{header}").map_err(|error| error.to_string())?;
+                if !delete {
+                    if let Some(header) = serialized.lines().next() {
+                        writeln!(output, "{header}").map_err(|error| error.to_string())?;
+                    }
                 }
             }
             Err(error) => return Err(error.to_string()),
+        }
+        if expected_revision.as_ref().is_some_and(|expected| result.source_revision.as_ref() != Some(expected)) {
+            return Err("custom-word-edit-conflict".into());
         }
         // 撤销删除时保留窗口外新写入的同名词，避免覆盖更新。
         if (restore && matched) || (delete && !matched) {
@@ -874,8 +900,7 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
         output.flush().map_err(|error| error.to_string())?;
     }
     staged.as_file().sync_all().map_err(|error| error.to_string())?;
-    staged.rewind().map_err(|error| error.to_string())?;
-    result.revision = Some(custom_words_revision(staged.as_file()).map_err(|error| error.to_string())?);
+    result.revision = Some(format!("{:x}", output_digest.finalize()));
     let current = match fs::File::open(path) {
         Ok(file) => custom_words_revision(file).map_err(|error| error.to_string())?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => "missing".into(),
@@ -1214,7 +1239,7 @@ mod tests {
         assert_ne!(added.revision, seen.revision);
         assert_eq!(fs::read_to_string(&path).unwrap(), format!("{original}\r\nhao\t好\r\n"));
 
-        let deleted = edit_custom_words_at(&path, CustomWordEdit::Delete { word: "你".into() }).unwrap();
+        let deleted = edit_custom_words_at(&path, CustomWordEdit::Delete { word: "你".into(), expected_revision: None }).unwrap();
         assert_eq!(deleted.removed.len(), 2);
         assert_eq!(deleted.removed.concat(), legacy_rows);
         assert_eq!(fs::read_to_string(&path).unwrap(), format!("\u{feff}{unchanged}# no trailing newline\r\nhao\t好\r\n"));
@@ -1254,6 +1279,30 @@ mod tests {
         assert_eq!(edit.revision, latest.revision);
         assert_eq!(latest.rows.iter().map(|row| row.word.as_str()).collect::<Vec<_>>(),
                    ["first", "external", "local"]);
+    }
+
+    #[test]
+    fn word_delete_requires_reselection_after_an_external_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.tsv");
+        fs::write(&path, "ni\t你\nold\t你\nother\t别人\n").unwrap();
+        let visible = read_custom_words_snapshot(&path).unwrap();
+        let updated = "ni\t你\nold\t你\nother\t别人\nnew\t你\n";
+        fs::write(&path, updated).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "kind": "delete", "word": "你", "expectedRevision": visible.revision,
+        })).unwrap();
+        let rejected = edit_custom_words_at(&path, request);
+        assert_eq!(rejected.err().as_deref(), Some("custom-word-edit-conflict"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+
+        let current = read_custom_words_snapshot(&path).unwrap();
+        let removed = edit_custom_words_at(&path, CustomWordEdit::Delete {
+            word: "你".into(), expected_revision: current.revision,
+        }).unwrap();
+        assert_eq!(removed.removed.len(), 3);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "other\t别人\n");
+        assert_eq!(removed.revision, read_custom_words_snapshot(&path).unwrap().revision);
     }
 
     #[test]

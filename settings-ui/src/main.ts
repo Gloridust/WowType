@@ -26,7 +26,7 @@ type Settings = {
 type CustomWord = { code: string; word: string };
 type CustomWordEdit =
   | { kind: "add"; word: string; code: string }
-  | { kind: "delete"; word: string }
+  | { kind: "delete"; word: string; expectedRevision?: string }
   | { kind: "restore"; word: string; lines: string[] };
 type CustomWordsSnapshot = { rows: CustomWord[]; revision: string | null };
 type CustomWordEditResult = CustomWordsSnapshot & { removed: string[]; sourceRevision: string | null };
@@ -76,7 +76,7 @@ let updateInstallerError = "";
 let statsReport: StatsReport = { enabled: false, days: [], totalChars: 0, activeMs: 0 };
 let searchQuery = "";
 let wordQuery = "";
-let windowsWordSelection: { index: number; occurrences: number } | undefined;
+let windowsWordSelection = -1;
 let windowsWordScroll = 0;
 const windowsWordRowHeight = 46;
 let newWordDraft = "";
@@ -1211,21 +1211,15 @@ function updateWindowsWordAction() {
   const button = root.querySelector<HTMLButtonElement>("#delete-selected-word");
   const description = root.querySelector<HTMLElement>("#windows-word-selection");
   if (!button || !description) return;
-  const selection = windowsWordSelection;
-  const entry = selection && customWords[selection.index];
-  button.disabled = pending.has("CustomWords") || Boolean(retryWordEdit) || !entry;
+  const entry = customWords[windowsWordSelection];
+  button.disabled = pending.has("CustomWords") || Boolean(retryWordEdit) || !entry || !customWordsRevision;
   description.hidden = !entry;
-  if (!selection || !entry) {
+  if (!entry) {
     description.textContent = "";
     return;
   }
-  const fields: Record<string, string> = {
-    word: entry.word.replaceAll("\\n", "↵"),
-    code: entry.code,
-    count: selection.occurrences.toLocaleString(locale),
-  };
-  const key = selection.occurrences > 1 ? "status.selectedWordGroup" : "status.selectedWord";
-  const message = t(key).replace(/\{(word|code|count)\}/g, (_, field: string) => fields[field]!);
+  const message = t("status.selectedWord").replace(/\{(word|code)\}/g,
+    (_, field) => field === "word" ? entry.word.replaceAll("\\n", "↵") : entry.code);
   if (description.textContent !== message) description.textContent = message;
 }
 
@@ -1237,7 +1231,7 @@ function paintWindowsWordList(list: HTMLElement) {
   list.hidden = !customWords.length;
   const first = Math.max(0, Math.floor(list.scrollTop / windowsWordRowHeight) - 2);
   const end = Math.min(customWords.length, Math.ceil((list.scrollTop + list.clientHeight) / windowsWordRowHeight) + 2);
-  const selectedIndex = windowsWordSelection?.index ?? -1;
+  const selectedIndex = windowsWordSelection;
   const rows = customWords.slice(first, end).map(({code, word}, offset) => {
     const index = first + offset;
     const shown = word.replaceAll("\\n", "↵");
@@ -1273,13 +1267,8 @@ function bindWindowsWordList(list: HTMLElement) {
   }, { passive: true });
   function select(index: number) {
     const selectedIndex = Math.max(0, Math.min(index, customWords.length - 1));
-    const entry = customWords[selectedIndex];
-    if (!entry) return;
-    let occurrences = 0;
-    for (const row of customWords) {
-      if (row.word === entry.word) occurrences += 1;
-    }
-    windowsWordSelection = { index: selectedIndex, occurrences };
+    if (!customWords[selectedIndex]) return;
+    windowsWordSelection = selectedIndex;
     const top = selectedIndex * windowsWordRowHeight;
     if (top < list.scrollTop) list.scrollTop = top;
     else if (top + windowsWordRowHeight > list.scrollTop + list.clientHeight) {
@@ -1297,7 +1286,7 @@ function bindWindowsWordList(list: HTMLElement) {
   list.addEventListener("keydown", event => {
     if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
     const page = Math.max(1, Math.floor(list.clientHeight / windowsWordRowHeight));
-    const selectedIndex = windowsWordSelection?.index ?? -1;
+    const selectedIndex = windowsWordSelection;
     const index = Math.max(0, selectedIndex);
     const destinations: Record<string, number> = {
       ArrowDown: selectedIndex + 1, ArrowUp: index - 1,
@@ -1309,10 +1298,11 @@ function bindWindowsWordList(list: HTMLElement) {
     select(destinations[event.key]!);
   });
   root.querySelector<HTMLButtonElement>("#delete-selected-word")?.addEventListener("click", () => {
-    const entry = windowsWordSelection && customWords[windowsWordSelection.index];
-    if (!entry || pending.has("CustomWords") || retryWordEdit) return;
+    const entry = customWords[windowsWordSelection];
+    const expectedRevision = customWordsRevision;
+    if (!entry || !expectedRevision || pending.has("CustomWords") || retryWordEdit) return;
     list.focus({ preventScroll: true });
-    void editWords({ kind: "delete", word: entry.word });
+    void editWords({ kind: "delete", word: entry.word, expectedRevision });
   });
 }
 
@@ -1954,7 +1944,7 @@ function queueWordOperation(run: () => Promise<void>) {
 function replaceCustomWords(snapshot: CustomWordsSnapshot) {
   customWords = snapshot.rows;
   customWordsRevision = snapshot.revision;
-  windowsWordSelection = undefined;
+  windowsWordSelection = -1;
 }
 
 async function reloadCustomWords() {
@@ -1992,7 +1982,24 @@ function editWords(edit: CustomWordEdit, onSaved?: () => void) {
         root.querySelector<HTMLInputElement>("#new-code")?.focus();
         return;
       }
-      if (error === "custom-word-edit-conflict") wordEditStatus("status.wordEditConflict");
+      if (error === "custom-word-edit-conflict") {
+        if (edit.kind === "delete" && edit.expectedRevision) {
+          retryWordEdit = undefined;
+          saveFailures.delete("CustomWords");
+          saveMessage = "";
+          windowsWordSelection = -1;
+          customWordsRevision = null;
+          try {
+            await reloadCustomWords();
+            wordEditStatus("status.wordDeleteReselect");
+          } catch {
+            wordEditStatus("status.wordDeleteReloadFailed");
+          }
+          refreshWordList();
+          return;
+        }
+        wordEditStatus("status.wordEditConflict");
+      }
       retryWordEdit = run;
       saveFailures.set("CustomWords", { value: "", reason: String(error || "") });
       saveMessage = "";
