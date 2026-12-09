@@ -1507,6 +1507,32 @@ void runCases(Instance &instance) {
     std::filesystem::create_directories(std::filesystem::path(customFile).parent_path());
     auto *addon = instance.addonManager().addon("wowtype");
     check(addon && addon->getConfig(), "插件有配置项");
+    // 词库 WebDAV 同步：插件启动时在后台线程里调一次 wowtype-sync --startup
+    // （addon-test.sh 放了一个假命令行，把参数记进日志）
+    if (const char *syncLog = std::getenv("WOWTYPE_HARNESS_DATASYNC_LOG"); syncLog && *syncLog) {
+        const auto readLog = [syncLog]() {
+            std::ifstream in(syncLog);
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        std::string log;
+        for (int i = 0; i < 250; ++i) {
+            log = readLog();
+            if (log.find("--startup") != std::string::npos) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const std::string config = std::getenv("XDG_CONFIG_HOME");
+        const std::string dataHome = std::getenv("WOWTYPE_USER_DICT");
+        const std::string dataDir = std::filesystem::path(dataHome).parent_path().string();
+        check(log.find("webdav-dict-sync --startup --state " + config + "/wowtype/webdav.json") !=
+                  std::string::npos,
+              "启动时调用 wowtype-sync --startup：" + log);
+        check(log.find(" --data-dir " + dataDir + " ") != std::string::npos &&
+                  log.find(" --conf " + config + "/fcitx5/conf/wowtype.conf") != std::string::npos,
+              "同步命令带上 --data-dir 和 --conf：" + log);
+        check(log.find("--force") == std::string::npos, "自动同步不带 --force：" + log);
+    }
     {
         std::ofstream(configDir + "/wowtype.conf")
             << "CandidateLayout=Vertical\nPageSize=5\nVoice=False\nEmojiSuggest=False\n"
@@ -2870,6 +2896,74 @@ void runCases(Instance &instance) {
         check(restored, "去掉 Lexicon 后换回默认词库：" + join(page(ic.get())));
         fresh(ic.get());
         std::filesystem::remove_all(std::filesystem::path(dictFile).parent_path());
+    }
+
+    // 保存前合并：别的进程（wowtype-sync 刚同步好）改了 user.tsv / history.tsv，
+    // 存盘之前要先读回来合并，不能拿只有这次运行里学到的内容把同步下来的词盖掉。
+    {
+        const std::filesystem::path userDict = std::getenv("WOWTYPE_USER_DICT");
+        const std::filesystem::path historyFile = userDict.parent_path() / "history.tsv";
+        const auto slurp = [](const std::filesystem::path &file) {
+            std::ifstream in(file, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        const auto stampOf = [](const std::filesystem::path &file) {
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(file, ec);
+            const auto time = std::filesystem::last_write_time(file, ec);
+            return std::make_pair(size, time.time_since_epoch().count());
+        };
+        // 先把手头攒着的存完（失焦就存），再模拟外部写入
+        fresh(ic.get());
+        ic->focusOut();
+        ic->focusIn();
+        for (int i = 0; i < 300 && !(std::filesystem::exists(userDict) &&
+                                     std::filesystem::exists(historyFile));
+             ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        // 等后台存盘彻底写完（文件时间连续两次一样），免得外面的改动刚写就被上一次存盘盖掉
+        for (int i = 0; i < 100; ++i) {
+            const auto userBefore = stampOf(userDict);
+            const auto historyBefore = stampOf(historyFile);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (userBefore == stampOf(userDict) && historyBefore == stampOf(historyFile)) {
+                break;
+            }
+        }
+        // 外部（同步）追加一个这次运行还没学过的词
+        const std::string syncedWord = "同步习惯词";
+        {
+            std::ofstream out(historyFile, std::ios::app | std::ios::binary);
+            out << "w\t" << syncedWord << "\t4\t1900000000000\n";
+        }
+        {
+            std::ofstream out(userDict, std::ios::app | std::ios::binary);
+            out << "tong bu xi guan ci\t" << syncedWord << "\t900000\n";
+        }
+        const auto historyBeforeSave = stampOf(historyFile);
+        const auto dictBeforeSave = stampOf(userDict);
+        // 学一个词，失焦时强制存盘（平时攒 20 次）
+        fresh(ic.get());
+        type(ic.get(), "nihao<sp>");
+        check(ic->committed == "你好", "合并用例里照常上屏：" + ic->committed);
+        ic->focusOut();
+        ic->focusIn();
+        // 存盘在核心的后台线程上：等两个文件真的被重写（最多 3 秒）
+        for (int i = 0; i < 300 && (stampOf(historyFile) == historyBeforeSave ||
+                                    stampOf(userDict) == dictBeforeSave);
+             ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const std::string historyNow = slurp(historyFile);
+        const std::string dictNow = slurp(userDict);
+        check(stampOf(historyFile) != historyBeforeSave && stampOf(userDict) != dictBeforeSave,
+              "存盘重写了 history.tsv 和 user.tsv");
+        check(historyNow.find(syncedWord) != std::string::npos,
+              "外部改过的 history.tsv 存盘前合并回来（同步下来的词没丢）：" + historyNow);
+        check(dictNow.find(syncedWord) != std::string::npos,
+              "外部改过的 user.tsv 存盘前合并回来（同步下来的词没丢）：" + dictNow);
+        fresh(ic.get());
     }
 
     ic.reset();
@@ -4524,6 +4618,16 @@ int main(int argc, char **argv) {
     mainDispatcher.attach(&instance.eventLoop());
     dispatcher = &mainDispatcher;
     mainDispatcher.schedule([&instance]() {
+        // 只确认插件载得起来：没装 wowtype-sync（WOWTYPE_SYNC_BIN 指了不存在的文件）时
+        // 引擎构造不能崩、不能起线程。scripts/addon-test.sh 单独跑一遍这个模式。
+        const char *smoke = std::getenv("WOWTYPE_HARNESS_DATASYNC_SMOKE");
+        if (smoke && *smoke) {
+            auto *addon = instance.addonManager().addon("wowtype");
+            check(addon != nullptr, "找不到 wowtype-sync 时插件照常载入");
+            std::printf(failures ? "DATASYNC SMOKE FAILED (%d)\n" : "DATASYNC SMOKE OK\n", failures);
+            instance.exit();
+            return;
+        }
         runCases(instance);
         runDataFileCase();
         runClipboardCase();

@@ -18,6 +18,10 @@ cargo build --release -p wowtype-core
 cmake -S fcitx5-addon -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DWOWTYPE_BUILD_TESTS=ON >/dev/null
 cmake --build "$BUILD" -j
 
+# 词库 WebDAV 同步定时器的单元测试（纯标准库，不依赖 fcitx5）：找不到命令行时不起线程、
+# 找到时先 --startup 再按周期 --periodic、stop 以后不再跑
+"$BUILD/wowtype-data-sync-test"
+
 # 设置契约：插件的键名、默认值、范围、可选值和 spec/config.json 对得上（顺带对照设置界面）
 python3 scripts/test-config-contract.py --fcitx5 "$BUILD/wowtype-config-dump"
 
@@ -45,6 +49,15 @@ fi
 mkdir -p "$ROOT/data/fcitx5/addon" "$ROOT/data/fcitx5/inputmethod" "$ROOT/config/fcitx5"
 cp "$BUILD/wowtype-addon.conf" "$ROOT/data/fcitx5/addon/wowtype.conf"
 cp "$BUILD/wowtype.conf" "$ROOT/data/fcitx5/inputmethod/wowtype.conf"
+# 假的 wowtype-sync：插件启动时会调它，参数记进日志；测试据此确认定时同步接上了。
+# 真的命令行在这个用例里不跑（会连 WebDAV）。
+DATASYNC_BIN="$ROOT/wowtype-sync"
+DATASYNC_LOG="$ROOT/datasync.log"
+cat > "$DATASYNC_BIN" <<'DATASYNC'
+#!/bin/sh
+printf '%s\n' "$*" >> "$WOWTYPE_HARNESS_DATASYNC_LOG"
+DATASYNC
+chmod +x "$DATASYNC_BIN"
 # fcitx5 自带的测试输入法，用来模拟「打到一半切换输入法」
 cat > "$ROOT/data/fcitx5/addon/testim.conf" <<'ADDON'
 [Addon]
@@ -132,18 +145,25 @@ PORTS
 fi
 
 SYSTEM_ADDONS=$(pkg-config --variable=libdir Fcitx5Core 2>/dev/null || echo /usr/lib/x86_64-linux-gnu)/fcitx5
-env -i PATH="$PATH" HOME="$ROOT" \
-  XDG_DATA_HOME="$ROOT/data" XDG_CONFIG_HOME="$ROOT/config" XDG_RUNTIME_DIR="$ROOT" \
-  XDG_DATA_DIRS="/usr/share" \
-  FCITX_ADDON_DIRS="$BUILD:$SYSTEM_ADDONS" \
-  WOWTYPE_LEXICON="$LEXICON" WOWTYPE_ENGLISH="$ENGLISH" WOWTYPE_LM="${WOWTYPE_LM:-}" WOWTYPE_LOG="${WOWTYPE_LOG:-0}" \
-  WOWTYPE_USER_DICT="$ROOT/user.tsv" \
-  WOWTYPE_HARNESS_TRANSLATE_URL="$TRANSLATE_URL" WOWTYPE_TRANSLATE_KEY_FILE="$ROOT/translate.key" \
-  WOWTYPE_VOICE_WAV="$VOICE_WAV" WOWTYPE_VOICE_MODEL_DIR="$VOICE_MODEL_DIR" \
-  DBUS_SESSION_BUS_ADDRESS="${WOWTYPE_HARNESS_DBUS:-}" \
-  WOWTYPE_HARNESS_REAL_CLIPBOARD="${WOWTYPE_HARNESS_REAL_CLIPBOARD:-}" \
-  WOWTYPE_SYNC_STATE_FILE="$ROOT/sync.json" WOWTYPE_SYNC_LAN_PORT="$SYNC_PORT" \
-  WOWTYPE_SYNC_PEERS="${SYNC_PEER_PORT:+127.0.0.1:$SYNC_PEER_PORT}" WOWTYPE_SYNC_BEACON_MS=200 \
-  WOWTYPE_HARNESS_SYNC_PEER_OUT="$SYNC_PEER_OUT" WOWTYPE_HARNESS_SYNC_SEND="$SYNC_SEND" \
-  WOWTYPE_NO_UPDATE_CHECK=1 WOWTYPE_HARNESS_SHOW="${WOWTYPE_HARNESS_SHOW:-}" WOWTYPE_VOICE_EXPECT="${WOWTYPE_VOICE_EXPECT:-}" \
+HARNESS_ENV=(
+  env -i PATH="$PATH" HOME="$ROOT"
+  XDG_DATA_HOME="$ROOT/data" XDG_CONFIG_HOME="$ROOT/config" XDG_RUNTIME_DIR="$ROOT"
+  XDG_DATA_DIRS="/usr/share"
+  FCITX_ADDON_DIRS="$BUILD:$SYSTEM_ADDONS"
+  WOWTYPE_LEXICON="$LEXICON" WOWTYPE_ENGLISH="$ENGLISH" WOWTYPE_LM="${WOWTYPE_LM:-}" WOWTYPE_LOG="${WOWTYPE_LOG:-0}"
+  WOWTYPE_USER_DICT="$ROOT/user.tsv"
+  WOWTYPE_HARNESS_TRANSLATE_URL="$TRANSLATE_URL" WOWTYPE_TRANSLATE_KEY_FILE="$ROOT/translate.key"
+  WOWTYPE_VOICE_WAV="$VOICE_WAV" WOWTYPE_VOICE_MODEL_DIR="$VOICE_MODEL_DIR"
+  DBUS_SESSION_BUS_ADDRESS="${WOWTYPE_HARNESS_DBUS:-}"
+  WOWTYPE_HARNESS_REAL_CLIPBOARD="${WOWTYPE_HARNESS_REAL_CLIPBOARD:-}"
+  WOWTYPE_SYNC_STATE_FILE="$ROOT/sync.json" WOWTYPE_SYNC_LAN_PORT="$SYNC_PORT"
+  WOWTYPE_SYNC_PEERS="${SYNC_PEER_PORT:+127.0.0.1:$SYNC_PEER_PORT}" WOWTYPE_SYNC_BEACON_MS=200
+  WOWTYPE_HARNESS_SYNC_PEER_OUT="$SYNC_PEER_OUT" WOWTYPE_HARNESS_SYNC_SEND="$SYNC_SEND"
+  WOWTYPE_NO_UPDATE_CHECK=1 WOWTYPE_HARNESS_SHOW="${WOWTYPE_HARNESS_SHOW:-}" WOWTYPE_VOICE_EXPECT="${WOWTYPE_VOICE_EXPECT:-}"
+  WOWTYPE_HARNESS_DATASYNC_LOG="$DATASYNC_LOG"
+)
+# 没装 wowtype-sync（指一个不存在的文件）：插件照常载入、定时同步不启动、不崩
+"${HARNESS_ENV[@]}" WOWTYPE_SYNC_BIN="$ROOT/no-such-wowtype-sync" WOWTYPE_HARNESS_DATASYNC_SMOKE=1 \
   "$BUILD/wowtype-key-harness"
+# 正常用例：假的 wowtype-sync 记下启动时的参数；输入习惯/用户词库被外部改过时，存盘前要合并
+"${HARNESS_ENV[@]}" WOWTYPE_SYNC_BIN="$DATASYNC_BIN" "$BUILD/wowtype-key-harness"
