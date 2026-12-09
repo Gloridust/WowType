@@ -473,12 +473,16 @@ fn dictionary_source_at(path: &Path, license_path: Option<&Path>) -> DictionaryS
     }
 }
 
+fn readable_dictionary(path: &Path) -> bool {
+    path.is_file() && fs::File::open(path).is_ok()
+}
+
 #[tauri::command]
 async fn dictionary_sources() -> Result<Vec<DictionarySource>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut result = Vec::new();
         let extension = data_dir().ok().map(|path| path.join("dicts/wanxiang"));
-        let primary = dictionary_candidates().into_iter().find(|path| path.is_file());
+        let primary = dictionary_candidates().into_iter().find(|path| readable_dictionary(path));
         if let Some(primary) = primary.as_deref() {
             let license = if primary == Path::new("/usr/share/wowtype/lexicon.tsv") {
                 Some(PathBuf::from("/usr/share/doc/wowtype/copyright"))
@@ -495,7 +499,7 @@ async fn dictionary_sources() -> Result<Vec<DictionarySource>, String> {
         }
         if let Some(directory) = extension {
             let path = directory.join("lexicon.tsv");
-            if path.is_file() && primary.as_deref() != Some(path.as_path()) {
+            if readable_dictionary(&path) && primary.as_deref() != Some(path.as_path()) {
                 let source = dictionary_source_at(&path, Some(&directory.join("LICENSE")));
                 if source.kind == "wanxiang" {
                     result.push(source);

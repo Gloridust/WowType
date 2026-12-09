@@ -1073,7 +1073,7 @@ function wordsPage() {
     <div class="word-list" id="word-list">${wordListMarkup()}</div>
     </section>
     <section class="card dictionary-sources" data-setting="DictionarySources" tabindex="-1">
-      <h2>${t("dictionary.sources")}</h2>${dictionarySourceMarkup()}
+      <h2>${t("dictionary.sources")}</h2><div id="dictionary-source-content">${dictionarySourceMarkup()}</div>
     </section>`;
 }
 
@@ -1091,6 +1091,27 @@ function dictionarySourceMarkup() {
       ${licenseText ? `<details><summary>${t("dictionary.localLicense")}</summary><pre>${escape(licenseText)}</pre></details>` : ""}
     </div>`;
   }).join("");
+}
+
+function bindDictionarySourceActions() {
+  root.querySelectorAll<HTMLButtonElement>("[data-copy-source], [data-open-source]").forEach(button =>
+    button.addEventListener("click", async () => {
+      const row = button.closest<HTMLElement>(".dictionary-link")!;
+      const feedback = row.querySelector<HTMLElement>("[data-source-status]")!;
+      const input = row.querySelector<HTMLInputElement>("input")!;
+      try {
+        if (button.dataset.openSource) {
+          await invoke("open_dictionary_homepage", { kind: button.dataset.openSource });
+          feedback.textContent = "";
+        } else {
+          await navigator.clipboard.writeText(input.value);
+          feedback.textContent = t("dictionary.copied");
+        }
+      } catch {
+        if (!button.dataset.openSource) { input.focus(); input.select(); }
+        feedback.textContent = t(button.dataset.openSource ? "dictionary.openFailed" : "dictionary.copyFailed");
+      }
+    }));
 }
 
 function statsPage() {
@@ -1487,24 +1508,7 @@ function bind() {
       }
     });
   });
-  root.querySelectorAll<HTMLButtonElement>("[data-copy-source], [data-open-source]").forEach(button =>
-    button.addEventListener("click", async () => {
-      const row = button.closest<HTMLElement>(".dictionary-link")!;
-      const feedback = row.querySelector<HTMLElement>("[data-source-status]")!;
-      const input = row.querySelector<HTMLInputElement>("input")!;
-      try {
-        if (button.dataset.openSource) {
-          await invoke("open_dictionary_homepage", { kind: button.dataset.openSource });
-          feedback.textContent = "";
-        } else {
-          await navigator.clipboard.writeText(input.value);
-          feedback.textContent = t("dictionary.copied");
-        }
-      } catch {
-        if (!button.dataset.openSource) { input.focus(); input.select(); }
-        feedback.textContent = t(button.dataset.openSource ? "dictionary.openFailed" : "dictionary.copyFailed");
-      }
-    }));
+  bindDictionarySourceActions();
   root.querySelector<HTMLButtonElement>("#clear-stats")?.addEventListener("click", async () => {
     if (!await confirmAction(t("confirm.clearStats"))) return;
     try {
@@ -1671,7 +1675,11 @@ async function start() {
     });
     void invoke<DictionarySource[]>("dictionary_sources").catch(() => []).then(sources => {
       dictionarySources = sources;
-      if (currentPage === "words") render();
+      const content = root.querySelector<HTMLElement>("#dictionary-source-content");
+      if (content) {
+        content.innerHTML = dictionarySourceMarkup();
+        bindDictionarySourceActions();
+      }
     });
   } catch {
     root.innerHTML = `<main class="startup-error"><h1>${t("status.loadFailedTitle")}</h1><p>${t("status.loadFailed")}</p></main>`;
