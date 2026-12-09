@@ -10,7 +10,6 @@ import zhMY from "./locales/zh-MY.json";
 import languageNames from "./locales/language-names.json";
 
 type Messages = Record<string, string>;
-export const SYSTEM_DEFAULT_LABEL = "System default";
 const LANGUAGE_LABEL_HANS = "语言 / Language";
 const LANGUAGE_LABEL_HANT = "語言 / Language";
 const resources: Record<string, Messages> = {

@@ -55,7 +55,14 @@
 .setting-row{min-height:52px;padding:8px 2px;gap:12px}
 .row-title{font-size:14px}.row-help{font-size:12px;overflow-wrap:anywhere}
 .select-trigger,.stepper input[type=number],.word-form input,.word-form button,.word-search input{min-height:38px}
-.select-trigger{white-space:normal;height:auto;overflow:visible;overflow-wrap:anywhere}
+/* Keep the value shrinkable within the button, with a stable height and an unshrunk arrow. */
+.setting-row .control-wrap{max-inline-size: min(55%, 340px)}
+.select-control{min-inline-size:0;max-inline-size:100%}
+.select-trigger{min-width:min(132px,100%);max-width:100%}
+.select-value{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.number-row .stepper{max-inline-size:100%;flex-wrap:wrap}
+.number-unit{white-space:nowrap}
+.number-row .stepper input[type=number]{width:68px}
 .control-wrap,.shortcut-controls{min-width:0}
 .shortcut-controls{flex-wrap:wrap;gap:4px}
 .checkbox-options{grid-template-columns:minmax(0,1fr);max-width:520px}
@@ -109,8 +116,7 @@
   .shell[data-nav-open="true"] .sidebar{display:block}
   .content{padding:20px 16px 32px}
   .setting-row{flex-wrap:wrap;gap:6px 10px}
-  .setting-row .control-wrap,.segmented-control{max-width:100%}
-  .select-trigger{min-width:124px;max-width:100%}
+  .setting-row .control-wrap,.segmented-control{max-width:100%;max-inline-size:100%}
   .page-heading{gap:6px}
 }
 @media(max-width:420px){

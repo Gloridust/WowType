@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { canonicalTag, languageEntryLabel, languageOptionNames, messagesFor, SYSTEM_DEFAULT_LABEL, systemLocale } from "./locale";
+import { canonicalTag, languageEntryLabel, languageOptionNames, messagesFor, systemLocale } from "./locale";
 import configSpec from "../../spec/config.json";
 import "./styles.css";
 
@@ -201,7 +201,7 @@ root.addEventListener("click", (event) => {
     }
     select.value = option.dataset.value!;
     wrapper.querySelectorAll<HTMLButtonElement>(".select-option").forEach((item) => item.setAttribute("aria-selected", String(item === option)));
-    triggerButton.childNodes[0]!.textContent = option.textContent ?? "";
+    updateSelectLabel(triggerButton, option.textContent ?? "");
     wrapper.classList.remove("open");
     triggerButton.setAttribute("aria-expanded", "false");
     select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -381,7 +381,7 @@ function syncSettingControl(key: string) {
     select.value = value;
     const trigger = wrapper?.querySelector<HTMLButtonElement>(".select-trigger");
     if (trigger && selectedOption) {
-      trigger.childNodes[0]!.textContent = selectedOption.textContent ?? "";
+      updateSelectLabel(trigger, selectedOption.textContent ?? "");
       wrapper!.querySelectorAll<HTMLButtonElement>(".select-option").forEach((item) => item.setAttribute("aria-selected", String(item === selectedOption)));
     }
   }
@@ -389,7 +389,7 @@ function syncSettingControl(key: string) {
   if (stepper) {
     const number = Number(value);
     const input = stepper.querySelector<HTMLInputElement>("input[type=number]");
-    if (input) input.value = String(number);
+    if (input) input.value = String(number / numberPresentation(key).scale);
     const { min, max } = numberBounds(key);
     stepper.querySelector<HTMLButtonElement>('[data-step^="-"]')!.disabled = number <= min;
     stepper.querySelector<HTMLButtonElement>('[data-step]:not([data-step^="-"])')!.disabled = number >= max;
@@ -582,12 +582,19 @@ function syncNetworkSettingHint(key: string) {
 const options = (values: Array<[string, string]>, selected: string) => values.map(([value, label]) =>
   `<option value="${escape(value)}" ${value === selected ? "selected" : ""}>${escape(t(label))}</option>`).join("");
 
+function updateSelectLabel(trigger: HTMLButtonElement, label: string) {
+  trigger.querySelector<HTMLElement>(".select-value")!.textContent = label;
+  trigger.title = label;
+}
+
 function dropdown(id: string, key: string, label: string, values: Array<[string, string]>, selected: string, compact = false, displayValue?: string, customShortcut = false) {
   const selectedLabel = values.find(([value]) => value === selected)?.[1] ?? selected;
   const accessibleLabel = t(label);
+  const valueLabel = escape(t(displayValue ?? selectedLabel));
+  const valueId = `${id || key}-selected-value`;
   return `<span class="select-control ${compact ? "compact-select" : ""}">
     <select ${id ? `id="${id}"` : ""} ${key ? `data-key="${key}"` : ""} tabindex="-1" aria-hidden="true">${options(values, selected)}</select>
-    <button type="button" class="select-trigger" aria-label="${escape(accessibleLabel)}" aria-haspopup="listbox" aria-expanded="false">${escape(t(displayValue ?? selectedLabel))}${icon("expand_more")}</button>
+    <button type="button" class="select-trigger" aria-label="${escape(accessibleLabel)}" aria-describedby="${valueId}" aria-haspopup="listbox" aria-expanded="false" title="${valueLabel}"><span id="${valueId}" class="select-value">${valueLabel}</span>${icon("expand_more")}</button>
     <span class="select-menu" role="listbox" aria-label="${escape(accessibleLabel)}" hidden>${values.map(([value, optionLabel]) => `<button type="button" class="select-option" role="option" data-value="${escape(value)}" aria-selected="${value === selected}">${escape(t(optionLabel))}</button>`).join("")}${customShortcut ? `<button type="button" class="select-option select-custom-shortcut" role="option" data-custom-shortcut aria-selected="false">${platformActionLabel("shortcut.custom")}</button>` : ""}</span>
   </span>`;
 }
@@ -728,9 +735,23 @@ function numberBounds(key: string): { min: number; max: number } {
   return { min: definition.min, max: definition.max };
 }
 
-function numberRow(key: string, label: string, help: string, value: number, unit = "", increment = 1) {
+function numberPresentation(key: string) {
+  return key === "VoiceSilenceTimeout"
+    ? { scale: 1000, increment: 100, unit: "unit.seconds" }
+    : { scale: 1, increment: 1, unit: "" };
+}
+
+function numberRow(key: string, label: string, help: string, value: number) {
   const { min, max } = numberBounds(key);
-  return `<div class="setting-row number-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap stepper"><button type="button" data-step="-${increment}" data-target="${key}" aria-label="${t("action.decrease")}" ${value <= min ? "disabled" : ""}>${icon("remove")}</button><input type="number" id="setting-${key}" data-number="${key}" aria-label="${t(label)}" min="${min}" max="${max}" step="1" value="${value}"><button type="button" data-step="${increment}" data-target="${key}" aria-label="${t("action.increase")}" ${value >= max ? "disabled" : ""}>${icon("add")}</button>${unit ? `<span class="row-help">${t(unit)}</span>` : ""}</span></div>`;
+  const { scale, increment, unit } = numberPresentation(key);
+  const unitId = `unit-${key}`;
+  return `<div class="setting-row number-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span>
+    <span class="control-wrap stepper">
+      <button type="button" data-step="-${increment}" data-target="${key}" aria-label="${t("action.decrease")}" ${value <= min ? "disabled" : ""}>${icon("remove")}</button>
+      <input type="number" id="setting-${key}" data-number="${key}" aria-label="${t(label)}" ${unit ? `aria-describedby="${unitId}"` : ""} min="${min / scale}" max="${max / scale}" step="${scale === 1 ? "1" : "any"}" value="${value / scale}">
+      <button type="button" data-step="${increment}" data-target="${key}" aria-label="${t("action.increase")}" ${value >= max ? "disabled" : ""}>${icon("add")}</button>
+      ${unit ? `<span class="number-unit row-help" id="${unitId}">${t(unit)}</span>` : ""}
+    </span></div>`;
 }
 
 
@@ -836,12 +857,11 @@ function inputPage() {
 function generalPage() {
   const languageLabel = languageEntryLabel(locale);
   const names = languageOptionNames();
-  const languages: Array<[string, string]> = [[DEFAULT_LANGUAGE, SYSTEM_DEFAULT_LABEL], ...localeChoices.map(tag => [tag, names[tag] ?? tag] as [string, string])];
+  const languages: Array<[string, string]> = [[DEFAULT_LANGUAGE, "option.systemLanguage"], ...localeChoices.map(tag => [tag, names[tag] ?? tag] as [string, string])];
   return `<section class="card" aria-label="${t("field.language")}">
     <div class="setting-row" data-setting="locale" tabindex="-1">
       <span class="row-copy"><span class="row-title">${languageLabel}</span></span>
-      <span class="control-wrap">${dropdown("locale", "", languageLabel, languages, manualLanguage, false,
-        manualLanguage === DEFAULT_LANGUAGE ? `${SYSTEM_DEFAULT_LABEL} · ${names[locale] ?? names["en-US"]}` : undefined)}</span>
+      <span class="control-wrap">${dropdown("locale", "", languageLabel, languages, manualLanguage)}</span>
     </div>
     ${switchRow("Toolbar", "switch.toolbar", settings.toolbar, "help.toolbar")}
   </section>
@@ -899,7 +919,7 @@ function voicePage() {
   return `<section class="card"><h2>${t("page.voice.title")}</h2>
     ${switchRow("Voice", "switch.voice", settings.voice, "help.voice")}
     ${switchRow("VoiceCopy", "switch.voiceCopy", settings.voiceCopy, "help.voiceCopy")}
-    ${numberRow("VoiceSilenceTimeout", "field.voiceSilenceTimeout", "help.voiceTimeoutRange", settings.voiceSilenceTimeout, "unit.milliseconds", 500)}
+    ${numberRow("VoiceSilenceTimeout", "field.voiceSilenceTimeout", "help.voiceTimeoutRange", settings.voiceSilenceTimeout)}
   </section>`;
 }
 
@@ -1178,6 +1198,13 @@ function confirmAction(message: string): Promise<boolean> {
   });
 }
 
+function numberInStorageUnits(input: HTMLInputElement, scale: number) {
+  if (!Number.isFinite(input.valueAsNumber) || scale === 1) return input.valueAsNumber;
+  // Shift the decimal exponent before parsing, then round in integer storage units.
+  const [coefficient, exponent = "0"] = input.value.toLowerCase().split("e");
+  return Number(`${coefficient}e${Number(exponent) + Math.log10(scale)}`);
+}
+
 function commitNumber(key: string, raw: number) {
   if (!Number.isFinite(raw)) { syncSettingControl(key); return; }
   const { min, max } = numberBounds(key);
@@ -1246,7 +1273,6 @@ function bind() {
     const property = selectProperties[key];
     if (key === "SettingsTheme") settings.settingsTheme = element.value;
     else if (key === "SettingsAccent") settings.settingsAccent = element.value;
-    else if (key === "VoiceSilenceTimeout") settings.voiceSilenceTimeout = Number(element.value);
     else if (property) (settings as unknown as Record<string, unknown>)[property] = element.value;
     document.documentElement.dataset.theme = settings.settingsTheme.toLowerCase();
     document.documentElement.dataset.accent = settings.settingsAccent.toLowerCase();
@@ -1281,8 +1307,17 @@ function bind() {
     commitNumber(key, Number(currentConfigValue(key)) + Number(button.dataset.step));
   }));
   root.querySelectorAll<HTMLInputElement>("input[data-number]").forEach(input => {
-    input.addEventListener("change", () => commitNumber(input.dataset.number!, input.valueAsNumber));
-    input.addEventListener("keydown", event => { if (event.key === "Enter") input.blur(); });
+    const key = input.dataset.number!;
+    const { scale, increment } = numberPresentation(key);
+    input.addEventListener("change", () => commitNumber(key, numberInStorageUnits(input, scale)));
+    input.addEventListener("keydown", event => {
+      if (event.key === "Enter") input.blur();
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+      event.preventDefault();
+      const raw = numberInStorageUnits(input, scale);
+      const base = Number.isFinite(raw) ? Math.round(raw) : Number(currentConfigValue(key));
+      commitNumber(key, base + (event.key === "ArrowUp" ? increment : -increment));
+    });
   });
   root.querySelector<HTMLSelectElement>("#locale")?.addEventListener("change", event => {
     setLanguage((event.currentTarget as HTMLSelectElement).value);
