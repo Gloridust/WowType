@@ -5,6 +5,7 @@
 
 pub mod apply;
 pub mod custom;
+pub mod dict;
 pub mod lock;
 pub mod merge;
 pub mod schedule;
@@ -12,3 +13,6 @@ pub mod settings;
 pub mod snapshot;
 pub mod state;
 pub mod storage;
+
+#[cfg(test)]
+mod test_support;

@@ -180,7 +180,7 @@ pub fn merge_user_words(
 
 impl HistorySnapshot {
     /// 按 [`learn::history_text_with`] 的格式写成 TSV 行，交给 [`learn::load_history_lines`] 合并。
-    fn to_tsv_lines(&self) -> Vec<String> {
+    pub(crate) fn to_tsv_lines(&self) -> Vec<String> {
         let mut lines = Vec::with_capacity(
             self.words.len()
                 + self.pairs.len()
@@ -217,7 +217,7 @@ impl HistorySnapshot {
 }
 
 /// 由合并后的 map 构造快照；各类按稳定顺序排列，同样的输入合并多少次结果都一样。
-fn from_maps(
+pub(crate) fn from_maps(
     words: HashMap<String, HistoryEntry>,
     pairs: UserPairs,
     new_words: HashMap<String, NewWord>,
