@@ -7,6 +7,12 @@ use std::{
 
 static CHECK_IN_PROGRESS: Mutex<()> = Mutex::new(());
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_update_bridge_entry(script: &str) -> bool {
+    script.starts_with("#!")
+        && script.lines().any(|line| line == r#"    if sys.argv[1:2] == ["--settings-update-info"]:"#)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UpdateCheck {
@@ -57,7 +63,12 @@ fn native_updater() -> Result<PathBuf, String> {
         std::fs::read(path)
             .is_ok_and(|bytes| bytes.windows(marker.len()).any(|part| part == marker))
     };
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    let supports_update_bridge = |path: &PathBuf| {
+        // An old wowtype-config opens GTK for unknown flags. Check the entry point without running it.
+        std::fs::read_to_string(path).is_ok_and(|script| linux_update_bridge_entry(&script))
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let supports_update_bridge = |_: &PathBuf| true;
 
     candidates
@@ -79,8 +90,8 @@ fn quiet_command(path: &std::path::Path) -> Command {
     command
 }
 
-fn read_update_info(action: &str) -> Result<String, String> {
-    let result = quiet_command(&native_updater()?)
+fn read_update_info(path: &std::path::Path, action: &str) -> Result<String, String> {
+    let result = quiet_command(path)
         .args(["--settings-update-info", action])
         .output()
         .map_err(|_| "updater-unavailable")?;
@@ -93,7 +104,7 @@ fn read_update_info(action: &str) -> Result<String, String> {
 #[tauri::command]
 pub(crate) async fn installed_version() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let version = read_update_info("version")?;
+        let version = read_update_info(&native_updater()?, "version")?;
         let version = version.trim();
         Ok(version.to_owned())
     })
@@ -108,7 +119,7 @@ pub(crate) async fn check_for_update(beta: bool) -> Result<UpdateCheck, String> 
             .try_lock()
             .map_err(|_| "update-in-progress")?;
         wowtype_platform_policy::ensure_network_allowed().map_err(|_| "update-offline")?;
-        let response = read_update_info(if beta { "beta" } else { "stable" })?;
+        let response = read_update_info(&native_updater()?, if beta { "beta" } else { "stable" })?;
         let mut fields = response.splitn(6, '\n');
         let installed = fields.next().unwrap_or_default().trim().to_owned();
         let latest = fields
@@ -139,14 +150,12 @@ pub(crate) async fn check_for_update(beta: bool) -> Result<UpdateCheck, String> 
     .map_err(|_| "update-check-failed")?
 }
 
-#[tauri::command]
-pub(crate) fn open_update_installer() -> Result<(), String> {
+fn open_native_update_installer() -> Result<(), String> {
     wowtype_platform_policy::ensure_network_allowed().map_err(|_| "update-offline")?;
     let updater = native_updater()?;
     #[cfg(target_os = "linux")]
     let mut command = {
-        // Older settings executables may lack the policy check on their native update page.
-        read_update_info("version")?;
+        read_update_info(&updater, "version")?;
         let mut command = quiet_command(&updater);
         command.args(["--page", "update"]);
         command
@@ -172,4 +181,28 @@ pub(crate) fn open_update_installer() -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|_| "updater-unavailable".into())
+}
+
+#[tauri::command]
+pub(crate) async fn open_update_installer() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(open_native_update_installer)
+        .await
+        .map_err(|_| "updater-unavailable")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_version_query_requires_a_supported_entry_point() {
+        let current = include_str!("../../../settings/wowtype-config");
+        assert!(linux_update_bridge_entry(current));
+        assert!(linux_update_bridge_entry(&current.replacen("/usr/bin/python3", "/nix/store/python/bin/python3", 1)));
+        assert!(!linux_update_bridge_entry(
+            "#!/usr/bin/python3\n# --settings-update-info is not supported\napp.run()\n"
+        ));
+        let legacy = current.replace("--settings-update-info", "--not-a-supported-argument");
+        assert!(!linux_update_bridge_entry(&legacy));
+    }
 }
