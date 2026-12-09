@@ -74,7 +74,6 @@ let wordOperationVersion = 0;
 let saveMessage = "";
 let retryWordEdit: (() => Promise<void>) | undefined;
 const saveFailures = new Map<string, { value: string; reason: string }>();
-let retryFocusTarget: string | null = null;
 let closeGuardBusy = false;
 let allowWindowClose = false;
 const writeQueues = new Map<string, Promise<boolean>>();
@@ -400,6 +399,14 @@ function syncSettingControl(key: string) {
   }
 }
 
+function focusRetrySetting(key: string) {
+  const row = root.querySelector<HTMLElement>(`[data-setting="${CSS.escape(key)}"]`);
+  row?.focus({ preventScroll: true });
+  if (!row || document.activeElement !== row) {
+    root.querySelector<HTMLElement>("#save-status")?.focus({ preventScroll: true });
+  }
+}
+
 function renderStatus() {
   refreshResetControls();
   const wordEditingUnavailable = pending.has("CustomWords") || Boolean(retryWordEdit);
@@ -407,10 +414,8 @@ function renderStatus() {
     .forEach(button => { button.disabled = wordEditingUnavailable; });
   const node = root.querySelector<HTMLElement>("#save-status");
   if (!node) return;
-  const activeElement = document.activeElement;
-  const restoreRetryFocus = activeElement === node.querySelector(".status-retry")
-    || (retryFocusTarget !== null && activeElement === node);
-  if (!restoreRetryFocus) retryFocusTarget = null;
+  const previousRetry = node.querySelector<HTMLButtonElement>(".status-retry");
+  const focusedKey = previousRetry === document.activeElement ? previousRetry?.dataset.retryKey : undefined;
   node.replaceChildren();
   node.dataset.state = saveFailures.size ? "error" : pending.size ? "saving" : saveMessage ? "saved" : "idle";
   node.textContent = saveFailures.size ? t("status.saveFailed") : pending.size ? t("status.saving") : saveMessage;
@@ -422,41 +427,31 @@ function renderStatus() {
     retry.type = "button";
     retry.textContent = t("action.retry");
     retry.disabled = !retryableFailure;
-    retry.addEventListener("click", () => {
-      const first = retryableFailure;
-      if (!first) return;
-      const [key, { value }] = first;
-      if (key === "CustomWords") {
-        if (retryWordEdit && !pending.has(key)) void queueWordOperation(retryWordEdit);
-        return;
-      }
-      retryFocusTarget = key;
-      applySettingValue(key, value);
-      if (!networkAllowed && isNetworkSetting(key)) {
-        syncNetworkSettingHint(key);
-        applyNetworkPolicyLocks();
-      }
-      void save(key, value);
-    });
+    if (retryableFailure) {
+      const [key, { value }] = retryableFailure;
+      retry.dataset.retryKey = key;
+      retry.addEventListener("click", () => {
+        const hadFocus = document.activeElement === retry;
+        if (key === "CustomWords") {
+          if (retryWordEdit && !pending.has(key)) void queueWordOperation(retryWordEdit);
+        } else {
+          applySettingValue(key, value);
+          if (!networkAllowed && isNetworkSetting(key)) {
+            syncNetworkSettingHint(key);
+            applyNetworkPolicyLocks();
+          }
+          void save(key, value);
+        }
+        if (hadFocus) focusRetrySetting(key);
+      });
+    }
     node.append(" ", retry);
-    if (restoreRetryFocus) {
-      if (retryableFailure) retry.focus({ preventScroll: true });
-      else {
-        node.tabIndex = -1;
-        node.focus({ preventScroll: true });
-      }
+    if (focusedKey && focusedKey === retry.dataset.retryKey) {
+      retry.focus({ preventScroll: true });
+      return;
     }
-  } else if (restoreRetryFocus) {
-    const row = retryFocusTarget
-      ? root.querySelector<HTMLElement>(`[data-setting="${CSS.escape(retryFocusTarget)}"]`)
-      : null;
-    if (row) row.focus({ preventScroll: true });
-    else {
-      node.tabIndex = -1;
-      node.focus({ preventScroll: true });
-    }
-    retryFocusTarget = null;
   }
+  if (focusedKey) focusRetrySetting(focusedKey);
 }
 
 const networkSettingKeys = ["Translate", "TranslateTarget", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"];
@@ -1074,7 +1069,7 @@ function render() {
       <div class="global-search">${icon("search")}<input id="settings-search" type="search" value="${escape(searchQuery)}" placeholder="${t("search.placeholder")}" aria-label="${t("search.label")}" aria-controls="search-results" aria-expanded="${Boolean(searchQuery.trim())}">
         <kbd>${isMac ? "⌘ F" : "Ctrl F"}</kbd><div id="search-results" class="search-results" aria-label="${t("search.label")}" ${searchQuery.trim() ? "" : "hidden"}>${searchResultMarkup()}</div>
       </div>
-      <span id="save-status" role="status" aria-live="polite"></span>
+      <span id="save-status" role="status" aria-live="polite" tabindex="-1"></span>
     </div>
     <div class="shell" data-nav-open="${navigationOpen}">
       <nav class="sidebar" id="settings-navigation" aria-label="${t("nav.settings")}">${nav}</nav>
