@@ -14,13 +14,34 @@ fn linux_update_bridge_entry(script: &str) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn linux_update_bridge_at(path: &std::path::Path) -> bool {
+fn linux_update_bridge_marker(marker: &std::path::Path) -> bool {
+    use std::io::Read;
+
+    const VERSION: &[u8] = b"wowtype-config:1\n";
+    if !marker.symlink_metadata().is_ok_and(|metadata| {
+        metadata.is_file() && metadata.len() == VERSION.len() as u64
+    }) {
+        return false;
+    }
+    let mut contents = Vec::with_capacity(VERSION.len() + 1);
+    std::fs::File::open(marker).is_ok_and(|file| {
+        file.take((VERSION.len() + 1) as u64).read_to_end(&mut contents).is_ok()
+            && contents == VERSION
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_update_bridge_at(path: &std::path::Path, nix_store: &std::path::Path) -> bool {
     let Ok(entry) = path.canonicalize() else { return false; };
-    // Nixpkgs produces an executable wrapper. The capability file lives next to that
-    // wrapper in the package, including when the user launches through a profile symlink.
-    std::fs::read_to_string(entry.with_file_name(".wowtype-config-update-bridge"))
-        .is_ok_and(|marker| marker == "wowtype-config:1\n")
-        || std::fs::read_to_string(entry).is_ok_and(|script| linux_update_bridge_entry(&script))
+    // Nix profiles link to the real, packaged launcher under the store.
+    if entry.starts_with(nix_store)
+        && entry.file_name().is_some_and(|name| name == "wowtype-config")
+        && entry.parent().and_then(std::path::Path::file_name).is_some_and(|name| name == "bin")
+        && linux_update_bridge_marker(&entry.with_file_name(".wowtype-config-update-bridge"))
+    {
+        return true;
+    }
+    std::fs::read_to_string(entry).is_ok_and(|script| linux_update_bridge_entry(&script))
 }
 
 #[derive(Serialize)]
@@ -77,7 +98,7 @@ fn native_updater() -> Result<PathBuf, String> {
     #[cfg(target_os = "linux")]
     let supports_update_bridge = |path: &PathBuf| {
         // An old wowtype-config opens GTK for unknown flags. Check the entry point without running it.
-        linux_update_bridge_at(path)
+        linux_update_bridge_at(path, std::path::Path::new("/nix/store"))
     };
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let supports_update_bridge = |_: &PathBuf| true;
@@ -220,21 +241,31 @@ mod tests {
     #[test]
     fn linux_update_bridge_accepts_the_versioned_nix_wrapper() {
         let directory = tempfile::tempdir().unwrap();
-        let launcher = directory.path().join("wowtype-config");
-        let marker = directory.path().join(".wowtype-config-update-bridge");
-        // Model the binary wrapper's capability boundary without reading or running its payload.
+        let root = directory.path().canonicalize().unwrap();
+        let bin = root.join("abc-wowtype").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let launcher = bin.join("wowtype-config");
+        let marker = bin.join(".wowtype-config-update-bridge");
         std::fs::write(&launcher, b"\x7fELF\0").unwrap();
-        assert!(!linux_update_bridge_at(&launcher));
+        assert!(!linux_update_bridge_at(&launcher, &root));
         std::fs::write(&marker, "wowtype-config:2\n").unwrap();
-        assert!(!linux_update_bridge_at(&launcher));
+        assert!(!linux_update_bridge_at(&launcher, &root));
+        std::fs::write(&marker, "wowtype-config:1\nextra data").unwrap();
+        assert!(!linux_update_bridge_at(&launcher, &root));
         std::fs::write(&marker, "wowtype-config:1\n").unwrap();
-        assert!(linux_update_bridge_at(&launcher));
+        assert!(linux_update_bridge_at(&launcher, &root));
+        assert!(!linux_update_bridge_at(&launcher, &root.join("unrelated")));
         #[cfg(unix)]
         {
             let profile = tempfile::tempdir().unwrap();
             let link = profile.path().join("wowtype-config");
             std::os::unix::fs::symlink(&launcher, &link).unwrap();
-            assert!(linux_update_bridge_at(&link));
+            assert!(linux_update_bridge_at(&link, &root));
+
+            let copied_marker = profile.path().join("marker");
+            std::fs::rename(&marker, &copied_marker).unwrap();
+            std::os::unix::fs::symlink(&copied_marker, &marker).unwrap();
+            assert!(!linux_update_bridge_at(&launcher, &root));
         }
     }
 }
