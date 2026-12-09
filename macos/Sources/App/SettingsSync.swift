@@ -335,7 +335,7 @@ final class WebDavSettings: ObservableObject {
         let args = WebDavSync.command(action: "webdav-set", statePath: statePath, dataDir: dataDir,
                                       configPath: configPath, url: cleanURL, user: cleanUser,
                                       insecure: insecureTLS, extra: extra)
-        runSync(args, note: "正在保存并连接 WebDAV…", cleanup: cleanup) { [weak self] ok, text in
+        runSync(args, note: "正在保存并连接 WebDAV…", cleanup: cleanup, timeout: 180) { [weak self] ok, text in
             guard let self else { return false }
             if ok {
                 self.password = ""
@@ -358,7 +358,7 @@ final class WebDavSettings: ObservableObject {
         }
         let args = WebDavSync.command(action: "webdav-test",
                                       statePath: statePath, dataDir: dataDir, configPath: configPath)
-        runSync(args, note: "正在测试连接…") { [weak self] ok, text in
+        runSync(args, note: "正在测试连接…", timeout: 180) { [weak self] ok, text in
             guard let self else { return false }
             if ok {
                 self.showToast("连接正常，认证也对")
@@ -371,26 +371,69 @@ final class WebDavSettings: ObservableObject {
         }
     }
 
-    // MARK: 开关（直接改 webdav.json，不调命令行）
+    // MARK: 开关（走 webdav-set，命令行会先拿本机锁）
 
     func setAutoSync(_ on: Bool) {
-        do {
-            try WebDavSync.updateState(["auto_sync": on], path: statePath)
-            autoSync = on
-            refreshStatus()
-        } catch {
+        guard !busy else {
             autoSync = !on
-            showToast("保存自动同步开关失败：\(error.localizedDescription)")
+            return
+        }
+        guard helperAvailable else {
+            // 没有同步工具就不可能有同步进程在跑，直接写状态文件是安全的（和以前一样）。
+            do {
+                try WebDavSync.updateState(["auto_sync": on], path: statePath)
+                autoSync = on
+                refreshStatus()
+            } catch {
+                autoSync = !on
+                showToast("保存自动同步开关失败：\(error.localizedDescription)")
+            }
+            return
+        }
+        autoSync = on
+        let args = WebDavSync.command(action: "webdav-set", statePath: statePath, dataDir: dataDir,
+                                      configPath: configPath,
+                                      extra: ["--auto-sync", on ? "true" : "false"])
+        runSync(args, note: on ? "正在打开自动同步…" : "正在关闭自动同步…", timeout: 180) {
+            [weak self] ok, text in
+            guard let self else { return false }
+            if !ok {
+                self.autoSync = !on
+                self.showToast("保存自动同步开关失败：\(text)")
+                return false
+            }
+            return true
         }
     }
 
     func setInsecureTLS(_ on: Bool) {
-        do {
-            try WebDavSync.updateState(["insecure_tls": on], path: statePath)
-            insecureTLS = on
-        } catch {
+        guard !busy else {
             insecureTLS = !on
-            showToast("保存“接受自签名证书”失败：\(error.localizedDescription)")
+            return
+        }
+        guard helperAvailable else {
+            do {
+                try WebDavSync.updateState(["insecure_tls": on], path: statePath)
+                insecureTLS = on
+            } catch {
+                insecureTLS = !on
+                showToast("保存“接受自签名证书”失败：\(error.localizedDescription)")
+            }
+            return
+        }
+        insecureTLS = on
+        let args = WebDavSync.command(action: "webdav-set", statePath: statePath, dataDir: dataDir,
+                                      configPath: configPath,
+                                      extra: ["--insecure-tls", on ? "true" : "false"])
+        runSync(args, note: on ? "正在打开接受自签名证书…" : "正在关闭接受自签名证书…", timeout: 180) {
+            [weak self] ok, text in
+            guard let self else { return false }
+            if !ok {
+                self.insecureTLS = !on
+                self.showToast("保存“接受自签名证书”失败：\(text)")
+                return false
+            }
+            return true
         }
     }
 
@@ -451,7 +494,7 @@ final class WebDavSettings: ObservableObject {
         }
         let args = WebDavSync.command(action: "webdav-key", statePath: statePath, dataDir: dataDir,
                                       configPath: configPath, extra: ["--generate"])
-        runSync(args, note: "正在生成新密钥…") { [weak self] ok, text in
+        runSync(args, note: "正在生成新密钥…", timeout: 180) { [weak self] ok, text in
             guard let self else { return false }
             if ok {
                 self.keyShown = ""
@@ -495,7 +538,7 @@ final class WebDavSettings: ObservableObject {
         }
         let args = WebDavSync.command(action: "webdav-key", statePath: statePath, dataDir: dataDir,
                                       configPath: configPath, extra: ["--import-file", keyFile])
-        runSync(args, note: "正在导入同步密钥…", cleanup: [dir]) { [weak self] ok, text in
+        runSync(args, note: "正在导入同步密钥…", cleanup: [dir], timeout: 180) { [weak self] ok, text in
             guard let self else { return false }
             if ok {
                 self.keyInput = ""
@@ -595,7 +638,11 @@ final class WebDavSettings: ObservableObject {
     // MARK: 跑命令行
 
     /// 跑一条 wowtype-sync；跑完在主线程调 done(成没成, 说明)。done 返回 false 表示“别刷新状态”。
+    ///
+    /// 同步给足够长的预算（每次 WebDAV 请求最坏 60 秒 × 重试，一次要下多份快照）；超时被杀
+    /// 以后本地文件可能已经装了一半，必须重新读窗口里的数据。
     private func runSync(_ args: [String], note: String, cleanup: [String] = [],
+                         timeout: TimeInterval = 1800,
                          done: @escaping (Bool, String) -> Bool) {
         guard !busy else {
             removeTemp(cleanup)
@@ -608,10 +655,15 @@ final class WebDavSettings: ObservableObject {
         }
         busy = true
         status = note
-        startProcess(args, timeout: 180) { [weak self] code, output in
+        startProcess(args, timeout: timeout) { [weak self] code, output in
             guard let self else { return }
             self.busy = false
             self.removeTemp(cleanup)
+            if code == -2 {
+                // 超时被杀：CLI 可能已经安装了一部分（词库/配置），把窗口对齐到磁盘。
+                self.refresh()
+                self.onLocalDataChanged?()
+            }
             let (ok, text) = WebDavSync.result(output)
             let keep = done(ok, text)
             if self.refreshAfterBusy {

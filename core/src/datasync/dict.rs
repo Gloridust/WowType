@@ -254,7 +254,7 @@ impl<'a> Keepalive<'a> {
 /// spec §9.1 的主体流程。`workspace` 由调用方持有，失败时也要收尾。
 fn run_sync(
     paths: &Paths,
-    state: &SyncState,
+    state: &mut SyncState,
     storage: &dyn Storage,
     key: &[u8; 20],
     now_ms: u64,
@@ -343,6 +343,16 @@ fn run_sync(
 
     install_all(workspace, paths)?;
 
+    // 安装成功就立刻把合并后的自定义词记为基线，哪怕后面的上传失败（AfterInstall）。
+    // 否则下次同步会把刚合并进来的云端词当成「本机新改动」，用新的时间戳压过其他设备
+    // 之后的删除/修改，把删掉的词复活。状态写不下去时明确报出来。
+    state.custom_baseline = custom_words.clone();
+    state::save(paths, state).map_err(|err| {
+        RunError::after(format!(
+            "本地已更新，但同步状态保存失败：{err}（自定义词基线没能写进 webdav.json，请重试）"
+        ))
+    })?;
+
     // 先安装本地、再上传：上传失败时本地合并仍然有效。
     let snapshot = Snapshot::dict(
         &state.device_id,
@@ -416,6 +426,64 @@ pub(crate) fn verify_keycheck(storage: &dyn Storage, key: &[u8; 20]) -> Result<b
         return Err("同步密钥不对：云端 keycheck 校验失败".to_string());
     }
     Ok(true)
+}
+
+/// 校验同步密钥；keycheck 不在时先用云端已有的快照推断密钥对不对。
+///
+/// 这是配置上传（以及整理里的配置上传）用的版本。只在 keycheck 缺失时多花一次探测：
+/// 云端的配置/词库快照里只要有一份能用当前密钥解开，就说明密钥可用并补写 keycheck；
+/// 有快照却一份都解不开，就按「同步密钥不对」中止，绝不覆盖本机快照或写一份错误的
+/// keycheck 把真正的密钥锁在外面。返回补写 keycheck 失败的提示。
+pub(crate) fn verify_or_probe_keycheck(
+    storage: &dyn Storage,
+    key: &[u8; 20],
+) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
+    if has_keycheck(storage)? {
+        let bytes = storage
+            .get(KEYCHECK)
+            .map_err(|err| format!("读取云端 keycheck：{err}"))?;
+        if !envelope::check_keycheck(key, &bytes) {
+            return Err("同步密钥不对：云端 keycheck 校验失败".to_string());
+        }
+        return Ok(warnings);
+    }
+
+    // keycheck 丢失：任意一类已有快照能解开就证明密钥对。目录可能还没建，跳过即可。
+    let mut seen_file = false;
+    let mut decoded_any = false;
+    'dirs: for dir in [
+        META_DIR,
+        DICT_DIR,
+        DICT_DEVICES,
+        "wowtype-sync/v1/config",
+        "wowtype-sync/v1/config/devices",
+    ] {
+        let Ok(entries) = storage.list(dir) else {
+            continue;
+        };
+        for entry in entries {
+            if entry.is_dir || !entry.path.ends_with(".wts") {
+                continue;
+            }
+            seen_file = true;
+            let bytes = storage
+                .get(&entry.path)
+                .map_err(|err| format!("下载 {}：{err}", entry.path))?;
+            if Snapshot::decode(&bytes, key).is_ok() {
+                decoded_any = true;
+                break 'dirs;
+            }
+        }
+    }
+
+    if seen_file && !decoded_any {
+        return Err("同步密钥不对：云端快照都解不开".to_string());
+    }
+    if let Err(err) = storage.put_new(KEYCHECK, &envelope::seal_keycheck(key)) {
+        warnings.push(format!("补写 keycheck 失败：{err}"));
+    }
+    Ok(warnings)
 }
 
 /// 读所有设备快照和 `master.wts`。
@@ -1116,6 +1184,75 @@ mod tests {
             snapshot.user_words.iter().any(|word| word.word == "你好"),
             "恢复后要重新上传完整快照"
         );
+    }
+
+    #[test]
+    fn upload_failure_still_advances_custom_baseline() {
+        let mut f = fixture("after-install-baseline");
+        let mut storage = MemoryStorage::new();
+        let cloud_device = "feedfacefeedface";
+        let cloud_word = CustomWord {
+            code: "yun duan".into(),
+            word: "云端词".into(),
+            freq: None,
+            order: 0.0,
+            updated_ms: NOW - 1000,
+            deleted_ms: None,
+            device_id: cloud_device.into(),
+        };
+        let cloud = Snapshot::dict(
+            cloud_device,
+            NOW - 1000,
+            vec![],
+            HistorySnapshot::default(),
+            vec![cloud_word.clone()],
+        );
+        storage.put_raw(
+            &format!("wowtype-sync/v1/dict/devices/{cloud_device}.wts"),
+            &cloud.encode(&KEY).unwrap(),
+        );
+
+        // 本地安装成功、上传失败：刚合并进来的云端词必须记进基线。
+        storage.fail_put = true;
+        let err = crate::datasync::dict::sync(&f.paths, &mut f.state, &storage, &force(), NOW)
+            .unwrap_err();
+        assert!(err.contains("本地已更新"), "{err}");
+        let text = std::fs::read_to_string(f.paths.data_dir.join("custom.tsv")).unwrap();
+        assert!(text.contains("云端词"), "{text}");
+        let base = f
+            .state
+            .custom_baseline
+            .iter()
+            .find(|entry| entry.word == "云端词")
+            .expect("安装成功后应立刻写基线");
+        assert_eq!(
+            (base.updated_ms, base.device_id.as_str()),
+            (NOW - 1000, cloud_device)
+        );
+
+        // 另一台设备在上传失败期间删掉了这个词；下一次同步不能被「本机新改动」复活。
+        let tombstone = CustomWord {
+            updated_ms: NOW + 1,
+            deleted_ms: Some(NOW + 1),
+            device_id: "cafebabecafebabe".into(),
+            ..cloud_word
+        };
+        let deletion = Snapshot::dict(
+            "cafebabecafebabe",
+            NOW + 1,
+            vec![],
+            HistorySnapshot::default(),
+            vec![tombstone],
+        );
+        storage.put_raw(
+            "wowtype-sync/v1/dict/devices/cafebabecafebabe.wts",
+            &deletion.encode(&KEY).unwrap(),
+        );
+        storage.fail_put = false;
+        dict_sync_at(&mut f, &storage, NOW + 2);
+
+        let text = std::fs::read_to_string(f.paths.data_dir.join("custom.tsv")).unwrap();
+        assert!(!text.contains("云端词"), "删除墓碑应生效，不能复活：{text}");
     }
 
     #[test]

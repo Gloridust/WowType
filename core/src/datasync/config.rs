@@ -87,10 +87,23 @@ fn prepare_upload(
     key: &[u8; 20],
     now_ms: u64,
 ) -> Result<PreparedUpload, String> {
+    // 先读本地配置：文件不在而基线里又有键时，绝不能上传「每个键都是删除」的空快照，
+    // 那会把其他设备上的设置全部清掉。基线为空（新设备第一次上传）才允许空快照。
+    let text = match read_conf_text(paths)? {
+        Some(text) => text,
+        None if state.config_baseline.is_empty() => String::new(),
+        None => {
+            return Err(format!(
+                "找不到 {}：为避免把云端设置全部删掉，已中止上传。先打开一次输入法/设置生成配置，或确认配置文件路径",
+                paths.conf_file.display()
+            ))
+        }
+    };
     create_dirs(storage)?;
     // 先验同步密钥：不对时一个云端文件都不写，避免覆盖本机可读的快照。
-    let keycheck_present = dict::verify_keycheck(storage, key)?;
-    let text = read_conf_text(paths)?;
+    // keycheck 不在时，用云端的配置/词库快照试一下，防止丢过 keycheck 的设备用错密钥
+    // 覆盖自己的快照、再写一份把别人锁在外面的 keycheck。
+    let warnings = dict::verify_or_probe_keycheck(storage, key)?;
     let current = local_values(&text);
     let (entries, baseline) =
         upload_entries(&state.device_id, &state.config_baseline, &current, now_ms);
@@ -104,14 +117,6 @@ fn prepare_upload(
         .put(&path, &bytes)
         .map_err(|err| format!("上传配置快照 {path}：{err}"))?;
 
-    let mut warnings = Vec::new();
-    if !keycheck_present {
-        // 云端还没有 keycheck：能成功写出快照就说明密钥可用，补一份供其他操作先验。
-        match storage.put_new(dict::KEYCHECK, &envelope::seal_keycheck(key)) {
-            Ok(_) => {}
-            Err(err) => warnings.push(format!("补写 keycheck 失败：{err}")),
-        }
-    }
     Ok(PreparedUpload {
         bytes,
         baseline,
@@ -270,10 +275,12 @@ fn run_download(
         }));
     }
 
-    let text = read_conf_text(paths)?;
+    let text = read_conf_text(paths)?.unwrap_or_default();
     let current = local_values(&text);
-    let (merged, conflicts) =
-        settings::merge_settings(&state.config_baseline, &current, &cloud.entries);
+    // 云端一条非法/超范围的设置不能拖垮整次下载：校验、夹到范围内，坏的跳过并警告。
+    let (entries, bad_settings) = settings::sanitize_cloud(&cloud.entries);
+    cloud.warnings.extend(bad_settings);
+    let (merged, conflicts) = settings::merge_settings(&state.config_baseline, &current, &entries);
 
     if !force && !conflicts.is_empty() {
         let mut warnings = cloud.warnings;
@@ -311,7 +318,7 @@ fn run_download(
 
     // 基线记云端胜者的值和时间，不能记成本次下载的时间。
     for (key, value) in &merged {
-        if let Some(winner) = cloud_winner(&cloud.entries, key) {
+        if let Some(winner) = cloud_winner(&entries, key) {
             state.config_baseline.insert(
                 key.clone(),
                 BaselineEntry {
@@ -542,11 +549,11 @@ fn push_config(
     entries.extend(snapshot.settings);
 }
 
-/// 读本地 `wowtype.conf`；不存在按空文件处理。
-fn read_conf_text(paths: &Paths) -> Result<String, String> {
+/// 读本地 `wowtype.conf`；不存在时返回 `None`（上传和下载对缺失的处理不同）。
+fn read_conf_text(paths: &Paths) -> Result<Option<String>, String> {
     match std::fs::read_to_string(&paths.conf_file) {
-        Ok(text) => Ok(text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(format!("读取 {}：{err}", paths.conf_file.display())),
     }
 }
@@ -1229,5 +1236,153 @@ mod tests {
         );
         assert_eq!(conf(&f), "# keep\nPageSize=5\n");
         assert!(f.state.config_baseline.is_empty());
+    }
+
+    #[test]
+    fn upload_refuses_missing_conf_when_baseline_is_not_empty() {
+        let mut f = fixture("missing-conf");
+        let storage = MemoryStorage::new();
+        f.state.config_baseline.insert(
+            "PageSize".into(),
+            BaselineEntry {
+                value: Some("5".into()),
+                updated_ms: NOW,
+                device_id: f.state.device_id.clone(),
+            },
+        );
+        std::fs::remove_file(&f.paths.conf_file).unwrap();
+
+        let err =
+            crate::datasync::config::upload(&f.paths, &mut f.state, &storage, NOW).unwrap_err();
+        assert!(err.contains("wowtype.conf"), "{err}");
+        assert!(err.contains("中止"), "{err}");
+        // 拒绝时一个云端文件都不写，基线也不能动。
+        assert!(storage
+            .get_raw(&format!("{CONFIG_DEVICES}/{}.wts", f.state.device_id))
+            .is_none());
+        assert!(storage.get_raw(crate::datasync::dict::KEYCHECK).is_none());
+        assert_eq!(
+            f.state.config_baseline["PageSize"].value.as_deref(),
+            Some("5")
+        );
+    }
+
+    #[test]
+    fn upload_allows_empty_snapshot_with_empty_baseline() {
+        let mut f = fixture("missing-conf-fresh");
+        let storage = MemoryStorage::new();
+        std::fs::remove_file(&f.paths.conf_file).unwrap();
+
+        upload(&mut f, &storage, NOW);
+        let snap = own_snapshot(&storage, &f.state.device_id);
+        assert!(snap.settings.is_empty(), "{:?}", snap.settings);
+        assert!(f.state.config_baseline.is_empty());
+    }
+
+    #[test]
+    fn upload_probes_snapshots_when_keycheck_is_missing() {
+        // 云端没有 keycheck，但有一份另一个密钥写的配置快照：上传必须中止，
+        // 不能覆盖本机快照，也不能写一份把真正密钥锁在外面的 keycheck。
+        let mut f = fixture("probe-wrong-key");
+        let storage = MemoryStorage::new();
+        std::fs::write(&f.paths.conf_file, "PageSize=5\n").unwrap();
+        let foreign = Snapshot::config("feedfacefeedface", NOW, vec![]);
+        storage.put_raw(
+            &format!("{CONFIG_DEVICES}/feedfacefeedface.wts"),
+            &foreign.encode(&[0x99; 20]).unwrap(),
+        );
+
+        let err =
+            crate::datasync::config::upload(&f.paths, &mut f.state, &storage, NOW).unwrap_err();
+        assert!(err.contains("密钥"), "{err}");
+        assert!(storage
+            .get_raw(&format!("{CONFIG_DEVICES}/{}.wts", f.state.device_id))
+            .is_none());
+        assert!(storage.get_raw(crate::datasync::dict::KEYCHECK).is_none());
+        assert!(f.state.config_baseline.is_empty());
+
+        // 同一把密钥写的快照能解开：补写 keycheck，上传照常进行。
+        let mut g = fixture("probe-good-key");
+        let storage = MemoryStorage::new();
+        std::fs::write(&g.paths.conf_file, "PageSize=5\n").unwrap();
+        let friend = Snapshot::config("feedfacefeedface", NOW, vec![]);
+        storage.put_raw(
+            &format!("{CONFIG_DEVICES}/feedfacefeedface.wts"),
+            &friend.encode(&KEY).unwrap(),
+        );
+        upload(&mut g, &storage, NOW);
+        let keycheck = storage
+            .get_raw(crate::datasync::dict::KEYCHECK)
+            .expect("探测成功后应补写 keycheck");
+        assert!(envelope::check_keycheck(&KEY, &keycheck));
+        assert_eq!(
+            g.state.config_baseline["PageSize"].value.as_deref(),
+            Some("5")
+        );
+    }
+
+    #[test]
+    fn invalid_or_out_of_range_cloud_setting_is_clamped_or_skipped() {
+        let storage = MemoryStorage::new();
+        let device = "feedfacefeedface";
+        let snapshot = Snapshot::config(
+            device,
+            NOW,
+            vec![
+                // 数字超范围：夹到 60000，仍然生效。
+                SettingEntry {
+                    key: "VoiceSilenceTimeout".into(),
+                    value: Some("999999".into()),
+                    updated_ms: NOW,
+                    device_id: device.into(),
+                },
+                // 非法枚举：跳过这一条并警告，不能中止整次下载。
+                SettingEntry {
+                    key: "CandidateLayout".into(),
+                    value: Some("Sideways".into()),
+                    updated_ms: NOW,
+                    device_id: device.into(),
+                },
+                // 超范围后变成默认值：当作删除（写回时回默认）。
+                SettingEntry {
+                    key: "PageSize".into(),
+                    value: Some("12".into()),
+                    updated_ms: NOW,
+                    device_id: device.into(),
+                },
+            ],
+        );
+        storage.put_raw(
+            &format!("{CONFIG_DEVICES}/{device}.wts"),
+            &snapshot.encode(&KEY).unwrap(),
+        );
+
+        let mut b = fixture("bad-cloud-value");
+        std::fs::write(&b.paths.conf_file, "# keep\n").unwrap();
+        let warnings = download(&mut b, &storage, true, NOW);
+        let text = conf(&b);
+        assert!(text.contains("# keep"), "{text}");
+        assert!(text.contains("VoiceSilenceTimeout=60000"), "{text}");
+        assert!(!text.contains("CandidateLayout"), "{text}");
+        assert!(!text.contains("PageSize=12"), "{text}");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("CandidateLayout") && warning.contains("跳过")),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            b.state.config_baseline["VoiceSilenceTimeout"]
+                .value
+                .as_deref(),
+            Some("60000")
+        );
+        assert_eq!(b.state.config_baseline["PageSize"].value, None);
+        assert!(!b.state.config_baseline.contains_key("CandidateLayout"));
+        // 下载写出来的配置自己也要能通过校验（不会因为坏值报错）。
+        assert_eq!(
+            local_values(&text)["VoiceSilenceTimeout"],
+            Some("60000".into())
+        );
     }
 }

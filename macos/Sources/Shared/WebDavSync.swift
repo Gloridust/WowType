@@ -231,8 +231,9 @@ enum WebDavSync {
         return state
     }
 
-    /// 改 webdav.json 里的几个字段（自动同步开关、接受自签名证书）。文件里没有秘密（秘密在 webdav.key/.pass）。
-    /// wowtype-sync 没有单独改这两个开关的子命令；已有文件读不懂时拒绝覆盖，免得把 ETag、基线弄丢。
+    /// 直接改 webdav.json 里的几个字段（保留给工具/旧调用；设置界面的开关现在走
+    /// `webdav-set --auto-sync/--insecure-tls`，命令行会先拿本机同步锁）。
+    /// 文件里没有秘密（秘密在 webdav.key/.pass）；已有文件读不懂时拒绝覆盖，免得把 ETag、基线弄丢。
     static func updateState(_ changes: [String: Any], path: String) throws {
         var state: [String: Any]
         if FileManager.default.fileExists(atPath: path) {

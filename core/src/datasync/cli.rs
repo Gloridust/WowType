@@ -57,6 +57,10 @@ struct Options {
     user: Option<String>,
     pass_file: Option<PathBuf>,
     insecure: bool,
+    /// `webdav-set --auto-sync true|false`：只改开关，不重新测试连接。
+    auto_sync: Option<bool>,
+    /// `webdav-set --insecure-tls true|false`：只改开关。
+    insecure_tls: Option<bool>,
     data_dir: Option<PathBuf>,
     conf: Option<PathBuf>,
     startup: bool,
@@ -117,6 +121,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--user" => options.user = Some(value(arg)?),
             "--pass-file" => options.pass_file = Some(PathBuf::from(value(arg)?)),
             "--insecure" => options.insecure = true,
+            "--auto-sync" => options.auto_sync = Some(parse_switch(&value(arg)?)?),
+            "--insecure-tls" => options.insecure_tls = Some(parse_switch(&value(arg)?)?),
             "--data-dir" => options.data_dir = Some(PathBuf::from(value(arg)?)),
             "--conf" => options.conf = Some(PathBuf::from(value(arg)?)),
             "--startup" => options.startup = true,
@@ -132,6 +138,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
         }
     }
     Ok(options)
+}
+
+/// 开关参数的值：`true`/`false`（也接受 on/off、1/0），大小写不敏感。
+fn parse_switch(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" | "yes" => Ok(true),
+        "false" | "off" | "0" | "no" => Ok(false),
+        _ => Err(format!("开关的值要写 true 或 false，收到 {value:?}")),
+    }
 }
 
 fn usage() -> String {
@@ -225,6 +240,17 @@ fn public_url(url: &str) -> String {
 }
 
 fn run_set(options: &Options) -> Result<String, CliError> {
+    // 只改自动同步/自签名开关：设置界面不再直接写 webdav.json，改走这里拿本机锁，
+    // 避免和正在跑的同步互相覆盖 custom_baseline/ETag/上次同步时间。
+    if options.auto_sync.is_some() || options.insecure_tls.is_some() {
+        if options.url.is_some() || options.user.is_some() || options.pass_file.is_some() {
+            return Err(CliError::Usage(
+                "--auto-sync/--insecure-tls 只改开关，不能和 --url/--user/--pass-file 一起用"
+                    .to_string(),
+            ));
+        }
+        return run_set_switches(options);
+    }
     // 先校验地址：地址不对时即使还缺别的参数也按运行错误（退出码 1）报。
     let url = options
         .url
@@ -252,6 +278,24 @@ fn run_set(options: &Options) -> Result<String, CliError> {
     state.insecure_tls = options.insecure;
     state::save(&paths, &state)?;
     state::save_pass(&paths, &pass)?;
+    Ok("ok".to_string())
+}
+
+/// 只改自动同步 / 接受自签名证书两个开关。
+///
+/// 拿本机锁再读改写：一次同步结束时也会写 `webdav.json`（基线、ETag、下次同步时间），
+/// 两边同时写会把对方的更新丢掉。锁拿不到就报「另一个同步正在进行」，让界面提示重试。
+fn run_set_switches(options: &Options) -> Result<String, CliError> {
+    let paths = options.paths(false, false)?;
+    let _lock = lock::acquire(&paths.lock_file(), LOCK_WAIT)?;
+    let mut state = state::load(&paths)?;
+    if let Some(value) = options.auto_sync {
+        state.auto_sync = value;
+    }
+    if let Some(value) = options.insecure_tls {
+        state.insecure_tls = value;
+    }
+    state::save(&paths, &state)?;
     Ok("ok".to_string())
 }
 
@@ -819,6 +863,70 @@ mod tests {
             call(&["webdav-set", "--url", "ftp://x", "--state", state]).0,
             1
         );
+    }
+
+    /// `webdav-set --auto-sync/--insecure-tls` 只改开关，保留基线/ETag/上次同步时间。
+    #[test]
+    fn switch_setter_preserves_sync_state() {
+        let dir = Temp::new();
+        let paths = test_paths(&dir);
+        let mut state = SyncState::fresh("0123456789abcdef");
+        state.auto_sync = true;
+        state.insecure_tls = false;
+        state.last_success_ms = 123;
+        state.etags.insert(
+            "wowtype-sync/v1/dict/devices/0123456789abcdef.wts".into(),
+            "\"e\"".into(),
+        );
+        state::save(&paths, &state).unwrap();
+
+        let (code, out) = call(&[
+            "webdav-set",
+            "--state",
+            paths.state_file.to_str().unwrap(),
+            "--auto-sync",
+            "false",
+            "--insecure-tls",
+            "true",
+        ]);
+        assert_eq!((code, out.as_str()), (0, "ok\n"));
+        let loaded = state::load(&paths).unwrap();
+        assert!(!loaded.auto_sync);
+        assert!(loaded.insecure_tls);
+        assert_eq!(loaded.last_success_ms, 123);
+        assert_eq!(
+            loaded.etags["wowtype-sync/v1/dict/devices/0123456789abcdef.wts"],
+            "\"e\""
+        );
+    }
+
+    /// 开关写入必须拿本机锁：另一个同步正在跑时不能直接改 webdav.json。
+    #[test]
+    fn switch_setter_waits_for_the_local_lock() {
+        let dir = Temp::new();
+        let paths = test_paths(&dir);
+        state::save(&paths, &SyncState::fresh("0123456789abcdef")).unwrap();
+        let lock = lock::acquire(&paths.lock_file(), Duration::from_millis(50)).unwrap();
+        let (code, out) = call(&[
+            "webdav-set",
+            "--state",
+            paths.state_file.to_str().unwrap(),
+            "--auto-sync",
+            "false",
+        ]);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("同步"), "{out}");
+        assert!(state::load(&paths).unwrap().auto_sync, "拿不到锁时不能写");
+        drop(lock);
+        let (code, out) = call(&[
+            "webdav-set",
+            "--state",
+            paths.state_file.to_str().unwrap(),
+            "--auto-sync",
+            "false",
+        ]);
+        assert_eq!((code, out.as_str()), (0, "ok\n"));
+        assert!(!state::load(&paths).unwrap().auto_sync);
     }
 
     /// 任务书里的 keycheck 测试。

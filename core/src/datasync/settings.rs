@@ -226,29 +226,68 @@ fn unquote_value(value: &str) -> String {
 /// - `enum`：只认 `values` 里的原值（区分大小写）；
 /// - `key` / `text`：去掉两边空白。
 pub fn normalize(def: &SettingDef, raw: Option<&str>) -> Option<String> {
-    let raw = raw?.trim();
+    let canonical = canonical_value(def, raw?)?;
     let default = def.platform_default.as_deref().unwrap_or(&def.default);
-    let canonical = match &def.kind {
-        SettingKind::Bool => {
-            if raw != "True" && raw != "False" {
-                return None;
-            }
-            raw.to_string()
+    (canonical != default).then_some(canonical)
+}
+
+/// 按类型校验并规范化一个值，但**不**把「等于默认值」折成 `None`。
+///
+/// 云端快照里的值要先用它校验：非法值跳过，超范围的数字夹到边上。和 [`normalize`]
+/// 的区别是这里能区分「非法」和「合法但等于默认」。
+pub fn canonical_value(def: &SettingDef, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    match &def.kind {
+        SettingKind::Bool => matches!(raw, "True" | "False").then(|| raw.to_string()),
+        SettingKind::Int { min, max } => {
+            Some(raw.parse::<i64>().ok()?.clamp(*min, *max).to_string())
         }
-        SettingKind::Int { min, max } => raw.parse::<i64>().ok()?.clamp(*min, *max).to_string(),
-        SettingKind::Enum(values) => {
-            if !values.iter().any(|value| value == raw) {
-                return None;
-            }
-            raw.to_string()
-        }
-        SettingKind::Key | SettingKind::Text => raw.to_string(),
-    };
-    if canonical == default {
-        None
-    } else {
-        Some(canonical)
+        SettingKind::Enum(values) => values
+            .iter()
+            .any(|value| value == raw)
+            .then(|| raw.to_string()),
+        SettingKind::Key | SettingKind::Text => Some(raw.to_string()),
     }
+}
+
+/// 校验云端快照里的设置项：非法的条目跳过并返回警告，数字超范围时夹到边上，
+/// 合法但等于默认值的值折成 `None`（删除/恢复默认）。
+///
+/// 一台设备写过一条坏设置（例如 `PageSize=abc`）不能把整次配置下载拖垮；跳过它，
+/// 同一键里较早的合法值仍然可以胜出。
+pub(crate) fn sanitize_cloud(entries: &[SettingEntry]) -> (Vec<SettingEntry>, Vec<String>) {
+    let mut clean = Vec::with_capacity(entries.len());
+    let mut warnings = Vec::new();
+    for entry in entries {
+        let Some(def) = defs().iter().find(|def| def.key == entry.key) else {
+            // 未知键交给 merge_settings 忽略，不产生警告（可能是新版本写的）。
+            continue;
+        };
+        if !def.sync || !applies_to_platform(def) {
+            // 不同步/本端没有的键也不参与合并。
+            continue;
+        }
+        let value = match entry.value.as_deref() {
+            None => None,
+            Some(raw) => match canonical_value(def, raw) {
+                Some(canonical) => {
+                    let default = def.platform_default.as_deref().unwrap_or(&def.default);
+                    (canonical != default).then_some(canonical)
+                }
+                None => {
+                    warnings.push(format!("跳过云端设置 {}：值 {:?} 不合法", entry.key, raw));
+                    continue;
+                }
+            },
+        };
+        clean.push(SettingEntry {
+            key: entry.key.clone(),
+            value,
+            updated_ms: entry.updated_ms,
+            device_id: entry.device_id.clone(),
+        });
+    }
+    (clean, warnings)
 }
 
 /// 只改顶层键：`Some(v)` 替换/插入，`None` 删除；注释、分组、未知键和行序原样保留。
