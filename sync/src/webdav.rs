@@ -44,6 +44,9 @@ pub enum Error {
     Unsupported,
     /// 条件请求不满足（例如 `If-None-Match`）。
     Precondition,
+    /// 服务器要求重定向。这里不自动跟随：`307`/`308` 可以由上层换到 `location`
+    /// 重发同一个请求，`301`/`302` 必须要求用户改用最终地址（不能悄悄改方法）。
+    Redirect { code: u16, location: String },
     /// 服务器返回的不是 WebDAV 的 multistatus 响应。
     Xml,
     /// 读写配置、临时文件或网络 I/O 出错。
@@ -61,6 +64,9 @@ impl fmt::Display for Error {
             Error::NotFound => write!(f, "WebDAV 地址不对，或者文件不存在"),
             Error::Unsupported => write!(f, "WebDAV 服务器不支持这个操作"),
             Error::Precondition => write!(f, "WebDAV 条件请求不满足"),
+            Error::Redirect { code, location } => {
+                write!(f, "WebDAV 服务器要求重定向 HTTP {code}，新地址：{location}")
+            }
             Error::Xml => write!(f, "WebDAV 返回的不是有效的 PROPFIND 响应"),
             Error::Io(message) => write!(f, "WebDAV 输入输出错误：{message}"),
             Error::Config(message) => write!(f, "WebDAV 设置错误：{message}"),
@@ -540,26 +546,26 @@ impl WebDav {
     /// 「测试连接」：`PROPFIND` 根地址，状态码 2xx 且响应是有效的 multistatus 才算成功。
     pub fn test(&self) -> Result<(), Error> {
         let url = join(&self.base, "")?;
-        let (code, body) = self.propfind(&url, "0")?;
-        expect_success(code)?;
-        let xml = std::str::from_utf8(&body).map_err(|_| Error::Xml)?;
+        let response = self.propfind(&url, "0")?;
+        response.expect_success()?;
+        let xml = std::str::from_utf8(&response.body).map_err(|_| Error::Xml)?;
         parse_propfind(xml, &self.base).map(|_| ())
     }
 
     /// 列出目录的直接子项（`PROPFIND` Depth: 1）。
     pub fn list(&self, path: &str) -> Result<Vec<Entry>, Error> {
         let url = join(&self.base, path)?;
-        let (code, body) = self.propfind(&url, "1")?;
-        expect_success(code)?;
-        let xml = std::str::from_utf8(&body).map_err(|_| Error::Xml)?;
+        let response = self.propfind(&url, "1")?;
+        response.expect_success()?;
+        let xml = std::str::from_utf8(&response.body).map_err(|_| Error::Xml)?;
         parse_propfind(xml, &self.base)
     }
 
     pub fn get(&self, path: &str) -> Result<Vec<u8>, Error> {
         let url = join(&self.base, path)?;
-        let (code, body) = self.request("GET", &url, None, &[], None)?;
-        expect_success(code)?;
-        Ok(body)
+        let response = self.request("GET", &url, None, &[], None)?;
+        response.expect_success()?;
+        Ok(response.body)
     }
 
     /// `etag` 没变时返回 `None`（304）。`etag` 是 `None` 就无条件 GET。
@@ -570,19 +576,19 @@ impl WebDav {
             check_no_control(etag, "ETag")?;
             headers.push(("If-None-Match", etag));
         }
-        let (code, body) = self.request("GET", &url, None, &headers, None)?;
-        match code {
+        let response = self.request("GET", &url, None, &headers, None)?;
+        match response.code {
             304 => Ok(None),
-            200..=299 => Ok(Some(body)),
-            _ => Err(status_error(code)),
+            200..=299 => Ok(Some(response.body)),
+            _ => Err(response.error()),
         }
     }
 
     pub fn put(&self, path: &str, bytes: &[u8]) -> Result<(), Error> {
         let url = join(&self.base, path)?;
         let headers = [("Content-Type", "application/octet-stream")];
-        let (code, _) = self.request("PUT", &url, None, &headers, Some(bytes))?;
-        expect_success(code)
+        let response = self.request("PUT", &url, None, &headers, Some(bytes))?;
+        response.expect_success()
     }
 
     /// 只在文件不存在时创建。服务器返回 412 时返回 `false`。
@@ -592,31 +598,31 @@ impl WebDav {
             ("If-None-Match", "*"),
             ("Content-Type", "application/octet-stream"),
         ];
-        let (code, _) = self.request("PUT", &url, None, &headers, Some(bytes))?;
-        match code {
+        let response = self.request("PUT", &url, None, &headers, Some(bytes))?;
+        match response.code {
             412 => Ok(false),
             200..=299 => Ok(true),
-            _ => Err(status_error(code)),
+            _ => Err(response.error()),
         }
     }
 
     /// 建目录；405/409 当作已经存在。
     pub fn mkcol(&self, path: &str) -> Result<(), Error> {
         let url = join(&self.base, path)?;
-        let (code, _) = self.request("MKCOL", &url, None, &[], None)?;
-        match code {
+        let response = self.request("MKCOL", &url, None, &[], None)?;
+        match response.code {
             405 | 409 | 200..=299 => Ok(()),
-            _ => Err(status_error(code)),
+            _ => Err(response.error()),
         }
     }
 
     /// 删除文件或目录；404 当作成功（幂等）。
     pub fn delete(&self, path: &str) -> Result<(), Error> {
         let url = join(&self.base, path)?;
-        let (code, _) = self.request("DELETE", &url, None, &[], None)?;
-        match code {
+        let response = self.request("DELETE", &url, None, &[], None)?;
+        match response.code {
             404 | 200..=299 => Ok(()),
-            _ => Err(status_error(code)),
+            _ => Err(response.error()),
         }
     }
 
@@ -626,15 +632,15 @@ impl WebDav {
         let from_url = join(&self.base, from)?;
         let to_url = join(&self.base, to)?;
         let headers = [("Destination", to_url.as_str())];
-        let (code, _) = self.request("MOVE", &from_url, None, &headers, None)?;
-        match code {
+        let response = self.request("MOVE", &from_url, None, &headers, None)?;
+        match response.code {
             405 | 501 => Ok(false),
             200..=299 => Ok(true),
-            _ => Err(status_error(code)),
+            _ => Err(response.error()),
         }
     }
 
-    fn propfind(&self, url: &str, depth: &str) -> Result<(u16, Vec<u8>), Error> {
+    fn propfind(&self, url: &str, depth: &str) -> Result<Response, Error> {
         const BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:">
   <d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/><d:getcontentlength/></d:prop>
@@ -649,7 +655,7 @@ impl WebDav {
         )
     }
 
-    /// 发一个请求，返回（状态码, 正文）。网络错误和 5xx 最多重试两次。
+    /// 发一个请求，返回状态码、正文和重定向目标。网络错误和 5xx 最多重试两次。
     fn request(
         &self,
         method: &str,
@@ -657,7 +663,7 @@ impl WebDav {
         depth: Option<&str>,
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
-    ) -> Result<(u16, Vec<u8>), Error> {
+    ) -> Result<Response, Error> {
         // 正文写临时文件：curl 的配置已经占了标准输入，配置字符串里也不放二进制。
         let body_file = match body {
             Some(bytes) => Some(TempFile::write(bytes)?),
@@ -666,11 +672,11 @@ impl WebDav {
         let mut last_error = Error::Io("WebDAV 请求失败".into());
         for attempt in 0..=MAX_RETRIES {
             match self.curl_once(method, url, depth, headers, body_file.as_ref()) {
-                Ok((code, _)) if code >= 500 && attempt < MAX_RETRIES => {
-                    last_error = status_error(code);
+                Ok(response) if response.code >= 500 && attempt < MAX_RETRIES => {
+                    last_error = status_error(response.code);
                     sleep_before_retry(attempt);
                 }
-                Ok((code, body)) => return Ok((code, body)),
+                Ok(response) => return Ok(response),
                 Err(error) if matches!(error, Error::Io(_)) && attempt < MAX_RETRIES => {
                     last_error = error;
                     sleep_before_retry(attempt);
@@ -688,7 +694,7 @@ impl WebDav {
         depth: Option<&str>,
         headers: &[(&str, &str)],
         body: Option<&TempFile>,
-    ) -> Result<(u16, Vec<u8>), Error> {
+    ) -> Result<Response, Error> {
         let config = self.config(method, url, depth, headers, body);
         let mut command = Command::new("curl");
         #[cfg(windows)]
@@ -721,17 +727,25 @@ impl WebDav {
         if !status.map(|s| s.success()).unwrap_or(false) {
             return Err(Error::Io(curl_reason(&errors)));
         }
-        // write-out 在正文后面追加了 "\n%{http_code}"。
-        let split = output
-            .iter()
-            .rposition(|&byte| byte == b'\n')
-            .ok_or_else(|| Error::Io("curl 没有返回状态码".into()))?;
-        let code = std::str::from_utf8(&output[split + 1..])
-            .ok()
+        // write-out 在正文后面追加了 "\n%{http_code}\n%{redirect_url}"。
+        // 从末尾倒着切：最后一行是重定向目标，倒数第二行是状态码，前面都是正文。
+        let mut tail = output.rsplitn(3, |byte| *byte == b'\n');
+        let redirect = tail
+            .next()
+            .ok_or_else(|| Error::Io("curl 没有返回重定向目标".into()))?;
+        let redirect = String::from_utf8_lossy(redirect).into_owned();
+        let code = tail
+            .next()
+            .and_then(|line| std::str::from_utf8(line).ok())
             .map(str::trim)
             .and_then(|text| text.parse::<u16>().ok())
             .ok_or_else(|| Error::Io("curl 返回的状态码读不懂".into()))?;
-        Ok((code, output[..split].to_vec()))
+        let body = tail.next().unwrap_or(&[]).to_vec();
+        Ok(Response {
+            code,
+            body,
+            redirect,
+        })
     }
 
     fn config(
@@ -748,7 +762,7 @@ impl WebDav {
         push_option(&mut config, "user", &format!("{}:{}", self.user, self.pass));
         config.push_str(&format!("connect-timeout = {CONNECT_TIMEOUT_SECS}\n"));
         config.push_str(&format!("max-time = {}\n", self.timeout.as_secs().max(1)));
-        config.push_str("write-out = \"\\n%{http_code}\"\n");
+        config.push_str("write-out = \"\\n%{http_code}\\n%{redirect_url}\"\n");
         // 大正文时别让 curl 停下来等 100-continue。
         config.push_str("header = \"Expect:\"\n");
         if let Some(depth) = depth {
@@ -779,11 +793,33 @@ fn sleep_before_retry(attempt: u32) {
     std::thread::sleep(Duration::from_millis(100 * u64::from(attempt + 1)));
 }
 
-fn expect_success(code: u16) -> Result<(), Error> {
-    if (200..=299).contains(&code) {
-        Ok(())
-    } else {
-        Err(status_error(code))
+/// 一次 curl 请求的结果。
+struct Response {
+    code: u16,
+    body: Vec<u8>,
+    /// `%{redirect_url}`：服务器给了 3xx 时，Location 指向的绝对地址；否则为空。
+    redirect: String,
+}
+
+impl Response {
+    fn expect_success(&self) -> Result<(), Error> {
+        if (200..=299).contains(&self.code) {
+            Ok(())
+        } else {
+            Err(self.error())
+        }
+    }
+
+    fn error(&self) -> Error {
+        if (300..=399).contains(&self.code) {
+            // 不自动跟随：上层用 location 决定是重发（307/308）还是要求用户改地址。
+            Error::Redirect {
+                code: self.code,
+                location: self.redirect.clone(),
+            }
+        } else {
+            status_error(self.code)
+        }
     }
 }
 
@@ -1081,12 +1117,17 @@ mod tests {
         Html,
         /// 每个请求都用 301 指到别处。
         Redirect,
+        /// 每个请求都用 307 指到 `/final/`。
+        Redirect307,
+        /// 第一个请求回 500，之后正常（强 ETag）。
+        RetryOnce,
     }
 
     struct TestHttp {
         addr: SocketAddr,
         url: String,
         stop: Arc<AtomicBool>,
+        state: Arc<Mutex<ServerState>>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -1097,25 +1138,32 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_thread = Arc::clone(&stop);
             let state = Arc::new(Mutex::new(ServerState::new()));
+            let state_thread = Arc::clone(&state);
             let thread = std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     if stop_thread.load(Ordering::SeqCst) {
                         break;
                     }
                     let Ok(mut stream) = stream else { continue };
-                    handle(&mut stream, mode, &state);
+                    handle(&mut stream, mode, &state_thread);
                 }
             });
             Self {
                 addr,
                 url: format!("http://{addr}"),
                 stop,
+                state,
                 thread: Some(thread),
             }
         }
 
         fn url(&self) -> String {
             self.url.clone()
+        }
+
+        /// 收到过多少个请求（含第一个 500）。用来确认重试次数。
+        fn requests(&self) -> usize {
+            self.state.lock().unwrap().requests
         }
     }
 
@@ -1133,6 +1181,8 @@ mod tests {
     struct ServerState {
         files: HashMap<String, Vec<u8>>,
         dirs: HashSet<String>,
+        /// 收到的请求总数。
+        requests: usize,
     }
 
     impl ServerState {
@@ -1144,6 +1194,7 @@ mod tests {
             Self {
                 files,
                 dirs: HashSet::new(),
+                requests: 0,
             }
         }
     }
@@ -1220,6 +1271,7 @@ mod tests {
             204 => "No Content",
             207 => "Multi-Status",
             301 => "Moved Permanently",
+            307 => "Temporary Redirect",
             304 => "Not Modified",
             400 => "Bad Request",
             401 => "Unauthorized",
@@ -1247,9 +1299,9 @@ mod tests {
 
     fn etag(mode: TestMode) -> Option<&'static str> {
         match mode {
-            TestMode::BasicAuth | TestMode::StrongEtag => Some("\"v1\""),
+            TestMode::BasicAuth | TestMode::StrongEtag | TestMode::RetryOnce => Some("\"v1\""),
             TestMode::WeakEtag => Some("W/\"v1\""),
-            TestMode::NoEtag | TestMode::Html | TestMode::Redirect => None,
+            TestMode::NoEtag | TestMode::Html | TestMode::Redirect | TestMode::Redirect307 => None,
         }
     }
 
@@ -1295,6 +1347,11 @@ mod tests {
         let Some(request) = read_request(stream) else {
             return;
         };
+        let request_number = {
+            let mut state = state.lock().unwrap();
+            state.requests += 1;
+            state.requests
+        };
         if header(&request, "authorization") != Some("Basic dTpw") {
             respond(
                 stream,
@@ -1305,6 +1362,11 @@ mod tests {
                 )],
                 b"",
             );
+            return;
+        }
+        // 5xx 重试：第一次失败，第二次走正常路径。
+        if mode == TestMode::RetryOnce && request_number == 1 {
+            respond(stream, 500, &[], b"");
             return;
         }
         if mode == TestMode::Html {
@@ -1318,6 +1380,10 @@ mod tests {
         }
         if mode == TestMode::Redirect {
             respond(stream, 301, &[("Location", "/moved/".to_string())], b"");
+            return;
+        }
+        if mode == TestMode::Redirect307 {
+            respond(stream, 307, &[("Location", "/final/".to_string())], b"");
             return;
         }
 
@@ -1458,11 +1524,71 @@ mod tests {
     }
 
     #[test]
-    fn redirect_is_an_error() {
+    fn redirects_carry_the_target() {
+        // 301/302：只报错，绝不悄悄改方法。
         let server = TestHttp::start(TestMode::Redirect);
         let dav = WebDav::new(&server.url(), "u", "p").unwrap();
-        // 不盲目跟随：把 301 原样报出来，让用户改用最终地址。
-        assert_eq!(dav.put("a.wts", b"x").err(), Some(Error::Http(301)));
+        match dav.put("a.wts", b"x") {
+            Err(Error::Redirect { code, location }) => {
+                assert_eq!(code, 301);
+                assert!(location.ends_with("/moved/"), "{location}");
+            }
+            other => panic!("expected Redirect, got {other:?}"),
+        }
+
+        // 307/308：带上 Location，上层可以重发同一个请求。
+        let server = TestHttp::start(TestMode::Redirect307);
+        let dav = WebDav::new(&server.url(), "u", "p").unwrap();
+        match dav.put("a.wts", b"x") {
+            Err(Error::Redirect { code, location }) => {
+                assert_eq!(code, 307);
+                assert!(location.ends_with("/final/"), "{location}");
+            }
+            other => panic!("expected Redirect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn binary_body_and_config_safety() {
+        let server = TestHttp::start(TestMode::StrongEtag);
+        let dav = WebDav::new(&server.url(), "u", "p").unwrap();
+        let payload = b"\x00\xff\n\"\\payload";
+        dav.put("bin.wts", payload).unwrap();
+        assert_eq!(dav.get("bin.wts").unwrap(), payload);
+
+        // 正文只以临时文件名进配置；配置里不能出现正文内容。
+        let file = TempFile::write(payload).unwrap();
+        let config = dav.config("PUT", "http://example.invalid/x", None, &[], Some(&file));
+        assert!(config.contains("data-binary = \"@"), "{config}");
+        assert!(!config.contains("payload"), "{config}");
+        assert!(!config.contains('\u{0}'));
+    }
+
+    #[test]
+    fn retries_5xx_but_not_4xx() {
+        let server = TestHttp::start(TestMode::RetryOnce);
+        let dav = WebDav::new(&server.url(), "u", "p").unwrap();
+        dav.put("retry.wts", b"ok").unwrap(); // 第一次 500，第二次成功
+        assert_eq!(server.requests(), 2, "5xx 应该重试一次");
+        assert_eq!(dav.get("retry.wts").unwrap(), b"ok");
+        assert_eq!(server.requests(), 3);
+
+        // 4xx 只尝试一次。
+        let server = TestHttp::start(TestMode::BasicAuth);
+        let dav = WebDav::new(&server.url(), "u", "bad").unwrap();
+        assert_eq!(dav.test().err(), Some(Error::Unauthorized));
+        assert_eq!(server.requests(), 1, "4xx 不该重试");
+    }
+
+    #[test]
+    fn insecure_option_is_forwarded() {
+        let config = |dav: &WebDav| dav.config("GET", "https://example.invalid/", None, &[], None);
+        let strict = WebDav::with_options("https://example.invalid", "u", "p", false, 30).unwrap();
+        assert!(!config(&strict)
+            .lines()
+            .any(|line| line.trim() == "insecure"));
+        let lax = WebDav::with_options("https://example.invalid", "u", "p", true, 30).unwrap();
+        assert!(config(&lax).lines().any(|line| line.trim() == "insecure"));
     }
 
     #[test]
