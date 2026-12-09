@@ -186,9 +186,17 @@ root.addEventListener("click", (event) => {
   if (option) {
     const wrapper = option.closest<HTMLElement>(".select-control")!;
     const select = wrapper.querySelector<HTMLSelectElement>("select")!;
+    const triggerButton = wrapper.querySelector<HTMLButtonElement>(".select-trigger")!;
+    if (option.hasAttribute("data-custom-shortcut")) {
+      wrapper.classList.remove("open");
+      triggerButton.setAttribute("aria-expanded", "false");
+      triggerButton.focus();
+      recordShortcut(select.dataset.key!, triggerButton);
+      event.preventDefault();
+      return;
+    }
     select.value = option.dataset.value!;
     wrapper.querySelectorAll<HTMLButtonElement>(".select-option").forEach((item) => item.setAttribute("aria-selected", String(item === option)));
-    const triggerButton = wrapper.querySelector<HTMLButtonElement>(".select-trigger")!;
     triggerButton.childNodes[0]!.textContent = option.textContent ?? "";
     wrapper.classList.remove("open");
     triggerButton.setAttribute("aria-expanded", "false");
@@ -298,6 +306,9 @@ root.addEventListener("dblclick", (event) => {
 });
 
 function t(key: string): string { return text[key] ?? key; }
+function platformActionLabel(semantic: string, windows: string): string {
+  return t(settings.platform === "windows" ? windows : semantic);
+}
 function icon(name: string): string { return `<span class="icon" aria-hidden="true">${name}</span>`; }
 function escape(value: string): string { return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!); }
 
@@ -358,8 +369,10 @@ function syncSettingControl(key: string) {
       selectedOption.className = "select-option";
       selectedOption.setAttribute("role", "option");
       selectedOption.dataset.value = value;
-      selectedOption.textContent = value;
-      wrapper.querySelector(".select-menu")?.append(selectedOption);
+      selectedOption.textContent = shortcutDisplay(value);
+      const custom = wrapper.querySelector("[data-custom-shortcut]");
+      if (custom) custom.before(selectedOption);
+      else wrapper.querySelector(".select-menu")?.append(selectedOption);
     }
     select.value = value;
     const trigger = wrapper?.querySelector<HTMLButtonElement>(".select-trigger");
@@ -556,13 +569,13 @@ function syncNetworkSettingHint(key: string) {
 const options = (values: Array<[string, string]>, selected: string) => values.map(([value, label]) =>
   `<option value="${escape(value)}" ${value === selected ? "selected" : ""}>${escape(t(label))}</option>`).join("");
 
-function dropdown(id: string, key: string, label: string, values: Array<[string, string]>, selected: string, compact = false, displayValue?: string) {
+function dropdown(id: string, key: string, label: string, values: Array<[string, string]>, selected: string, compact = false, displayValue?: string, customShortcut = false) {
   const selectedLabel = values.find(([value]) => value === selected)?.[1] ?? selected;
   const accessibleLabel = t(label);
   return `<span class="select-control ${compact ? "compact-select" : ""}">
     <select ${id ? `id="${id}"` : ""} ${key ? `data-key="${key}"` : ""} tabindex="-1" aria-hidden="true">${options(values, selected)}</select>
     <button type="button" class="select-trigger" aria-label="${escape(accessibleLabel)}" aria-haspopup="listbox" aria-expanded="false">${escape(t(displayValue ?? selectedLabel))}${icon("expand_more")}</button>
-    <span class="select-menu" role="listbox" aria-label="${escape(accessibleLabel)}" hidden>${values.map(([value, optionLabel]) => `<button type="button" class="select-option" role="option" data-value="${escape(value)}" aria-selected="${value === selected}">${escape(t(optionLabel))}</button>`).join("")}</span>
+    <span class="select-menu" role="listbox" aria-label="${escape(accessibleLabel)}" hidden>${values.map(([value, optionLabel]) => `<button type="button" class="select-option" role="option" data-value="${escape(value)}" aria-selected="${value === selected}">${escape(t(optionLabel))}</button>`).join("")}${customShortcut ? `<button type="button" class="select-option select-custom-shortcut" role="option" data-custom-shortcut aria-selected="false">${platformActionLabel("shortcut.custom", "shortcut.customWindows")}</button>` : ""}</span>
   </span>`;
 }
 
@@ -579,17 +592,102 @@ function segmentedRow(key: string, label: string, help: string, values: Array<[s
 }
 
 function shortcutRow(key: string, label: string, help: string, values: Array<[string, string]>, selected: string) {
-  return `<div class="setting-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span><span class="row-help">${t(help)}</span></span><span class="control-wrap shortcut-controls">${dropdown("", key, label, values, selected)}<button type="button" class="text-button" data-record-shortcut="${key}" aria-label="${escape(t("shortcut.record") + " · " + t(label))}">${t("shortcut.record")}</button></span></div>`;
+  return `<div class="setting-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span><span class="row-help">${t(help)}</span></span><span class="control-wrap">${dropdown("", key, label, values, selected, false, selected ? shortcutDisplay(selected) : undefined, true)}</span></div>`;
 }
 
 function shortcutFromKey(event: KeyboardEvent): string | undefined {
-  if (event.metaKey || !(event.ctrlKey || event.altKey || event.shiftKey)) return undefined;
+  if (event.metaKey || event.getModifierState("AltGraph") || !(event.ctrlKey || event.altKey || event.shiftKey)) return undefined;
   const names = ["space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand", "apostrophe", "parenleft", "parenright", "asterisk", "plus", "comma", "minus", "period", "slash"];
   const symbols: Record<string, string> = { ":": "colon", ";": "semicolon", "<": "less", "=": "equal", ">": "greater", "?": "question", "@": "at", "[": "bracketleft", "\\": "backslash", "]": "bracketright", "^": "asciicircum", "_": "underscore", "`": "grave", "{": "braceleft", "|": "bar", "}": "braceright", "~": "asciitilde" };
   if (event.key.length !== 1 || event.key.charCodeAt(0) < 32 || event.key.charCodeAt(0) > 126) return undefined;
   const code = event.key.charCodeAt(0);
   const key = code <= 47 ? names[code - 32] : symbols[event.key] ?? event.key;
   return [event.ctrlKey ? "Control" : "", event.altKey ? "Alt" : "", event.shiftKey ? "Shift" : "", key].filter(Boolean).join("+");
+}
+
+function shortcutDisplay(value: string) {
+  const labels: Record<string, string> = { Control: "Ctrl", Shift: "Shift", Alt: "Alt", space: "Space" };
+  return value.split("+").map(part => labels[part] ?? (part.length === 1 ? part.toUpperCase() : part)).join(" + ");
+}
+
+function shortcutConflict(key: string, value: string) {
+  const labels: Record<string, string> = {
+    ToggleKey: "field.toggleKey", TranslateModeKey: "field.translateModeKey",
+    EmojiKey: "field.emojiKey", VoiceKey: "field.voiceKey",
+  };
+  const normalize = (shortcut: string) => {
+    const parts = shortcut.toLowerCase().split("+");
+    const button = parts.pop();
+    return [...parts.map(part => part === "ctrl" ? "control" : part).sort(), button].join("+");
+  };
+  for (const [other, label] of Object.entries(labels)) {
+    if (other !== key && normalize(currentConfigValue(other) ?? "") === normalize(value)) return t(label);
+  }
+}
+
+function recordShortcut(key: string, trigger: HTMLButtonElement) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "confirm-dialog shortcut-dialog";
+  dialog.setAttribute("aria-labelledby", "record-shortcut-title");
+  dialog.innerHTML = `<form method="dialog">
+    <h2 id="record-shortcut-title">${t("shortcut.custom")}</h2>
+    <p class="row-help">${escape(trigger.getAttribute("aria-label") ?? "")}</p>
+    <button type="button" class="shortcut-capture" aria-describedby="record-shortcut-feedback">${t("shortcut.press")}</button>
+    <p id="record-shortcut-feedback" class="row-help" role="status" aria-live="polite">${t("shortcut.hint")}</p>
+    <div class="confirm-actions">
+      <button class="shortcut-retry" type="button">${t("shortcut.rerecord")}</button>
+      <button type="submit" value="cancel">${t("action.cancel")}</button>
+      <button type="submit" value="confirm" class="confirm-primary" disabled>${t("action.confirm")}</button>
+    </div>
+  </form>`;
+  document.body.append(dialog);
+  const capture = dialog.querySelector<HTMLButtonElement>(".shortcut-capture")!;
+  const confirm = dialog.querySelector<HTMLButtonElement>('[value="confirm"]')!;
+  const feedback = dialog.querySelector<HTMLElement>("#record-shortcut-feedback")!;
+  let value: string | undefined;
+  function pendingValue(next?: string, message = t("shortcut.hint"), error = false) {
+    value = next;
+    capture.textContent = next ? shortcutDisplay(next) : t("shortcut.press");
+    feedback.textContent = message;
+    feedback.dataset.error = String(error);
+    confirm.disabled = !next || error;
+  }
+  function showConflict(next: string, conflict: string) {
+    pendingValue(next, t("shortcut.conflict").replace("{setting}", conflict), true);
+  }
+  dialog.querySelector(".shortcut-retry")!.addEventListener("click", () => {
+    pendingValue();
+    capture.focus();
+  });
+  capture.addEventListener("keydown", event => {
+    if (event.key === "Tab" || event.key === "Escape" || event.repeat || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (["Control", "Alt", "Shift", "Meta"].includes(event.key)) return;
+    if (event.location === KeyboardEvent.DOM_KEY_LOCATION_NUMPAD || event.code.startsWith("Numpad")) {
+      pendingValue(undefined, t("shortcut.noNumpad"), true);
+      return;
+    }
+    const next = shortcutFromKey(event);
+    if (!next) { pendingValue(undefined, t("shortcut.invalid"), true); return; }
+    const conflict = shortcutConflict(key, next);
+    if (conflict) showConflict(next, conflict);
+    else pendingValue(next, t("shortcut.captured"));
+  });
+  dialog.querySelector("form")!.addEventListener("submit", event => {
+    if ((event as SubmitEvent).submitter !== confirm) return;
+    if (!value) { event.preventDefault(); return; }
+    const conflict = shortcutConflict(key, value);
+    if (conflict) { event.preventDefault(); showConflict(value, conflict); return; }
+    const previous = currentConfigValue(key);
+    if (previous !== value) {
+      applySettingValue(key, value);
+      void save(key, value, previous);
+    }
+  });
+  dialog.addEventListener("close", () => { dialog.remove(); trigger.focus({ preventScroll: true }); }, { once: true });
+  dialog.showModal();
+  capture.focus();
 }
 
 function switchRow(key: string, label: string, checked: boolean, help = "") {
@@ -817,7 +915,7 @@ function wordsPage() {
     <form class="word-form"><label><span>${t("field.word")}</span><input id="new-word" type="text" maxlength="512" autocomplete="off" value="${escape(newWordDraft)}"></label>
     <label><span>${t("field.wordCode")}</span><input id="new-code" type="text" maxlength="128" autocomplete="off" value="${escape(newCodeDraft)}"></label>
     <button id="add-word" type="submit">${icon("add")}<span>${t("action.add")}</span></button></form></section>
-  <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span id="word-count">${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${t("action.import")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.export")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
+  <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span id="word-count">${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${platformActionLabel("action.importWords", "action.importWindows")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.export")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
     <p id="word-import-status" class="word-import-status" role="status" aria-live="polite">${escape(wordImportMessage)}</p>
     <button type="button" id="undo-word-delete" class="status-retry" ${removedWords.length ? "" : "hidden"}>${t("action.undoDelete")}</button>
     ${settings.platform !== "windows" ? `<label class="word-search" ${customWords.length > 8 ? "" : "hidden"}>${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>` : ""}
@@ -1109,39 +1207,6 @@ function bind() {
     if (key === "InputScheme") render();
     void save(key, element.value, previous);
   }));
-  root.querySelectorAll<HTMLButtonElement>("[data-record-shortcut]").forEach((button) => {
-    const key = button.dataset.recordShortcut!;
-    const label = button.getAttribute("aria-label") ?? "";
-    const stop = () => {
-      delete button.dataset.recording;
-      button.textContent = t("shortcut.record");
-      button.setAttribute("aria-label", label);
-    };
-    button.addEventListener("click", () => {
-      button.dataset.recording = "true";
-      button.textContent = t("shortcut.press");
-      button.setAttribute("aria-label", t("shortcut.press"));
-    });
-    button.addEventListener("blur", stop);
-    button.addEventListener("keydown", (event) => {
-      if (!button.dataset.recording) return;
-      if (event.key === "Tab" || (event.key === "Unidentified" && event.code === "Tab")) { stop(); return; }
-      event.preventDefault();
-      event.stopPropagation();
-      if (event.key === "Escape") { stop(); return; }
-      if (event.location === KeyboardEvent.DOM_KEY_LOCATION_NUMPAD || event.code.startsWith("Numpad")) {
-        button.textContent = t("shortcut.noNumpad");
-        button.setAttribute("aria-label", t("shortcut.noNumpad"));
-        return;
-      }
-      const value = shortcutFromKey(event);
-      if (!value || event.repeat) return;
-      const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? "";
-      applySettingValue(key, value);
-      stop();
-      void save(key, value, previous);
-    });
-  });
   root.querySelectorAll<HTMLInputElement>('input[type="checkbox"][data-key]').forEach((element) => element.addEventListener("change", () => {
     const key = element.dataset.key!;
     const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? "False";
