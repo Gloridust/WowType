@@ -255,6 +255,7 @@
   "action.import": "Import",
   "action.exportWords": "Export dictionary",
   "status.importEmpty": "No entries to import. Check that each line contains a code and a word separated by a tab.",
+  "status.importWriteFailed": "Could not write to your personal dictionary. Check disk space and write access, then retry. Your selected file is kept.",
   "status.importFailed": "Could not import the dictionary. Choose a UTF-8 text file with tab-separated codes and words.",
   "status.importFrequencyTooLong": "The frequency on line {line} is too long. Shorten it and try again.",
   "status.importTooLarge": "The file is too large to import. Choose a file smaller than 80 MiB.",

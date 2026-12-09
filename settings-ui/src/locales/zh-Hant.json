@@ -255,6 +255,7 @@
   "action.import": "匯入",
   "action.exportWords": "匯出詞庫",
   "status.importEmpty": "沒有可匯入的詞條。請確認檔案每行包含以定位字元分隔的編碼和詞語。",
+  "status.importWriteFailed": "無法寫入個人詞庫。請檢查儲存空間和寫入權限後重試。待匯入的檔案已保留。",
   "status.importFailed": "無法匯入詞庫。請選取 UTF-8 文字檔，並確認編碼和詞語以定位字元分隔。",
   "status.importFrequencyTooLong": "第 {line} 行的詞頻過長。請縮短詞頻後重新匯入。",
   "status.importTooLarge": "匯入檔案過大，請選擇小於 80 MiB 的檔案。",

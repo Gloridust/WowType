@@ -27,8 +27,8 @@ type CustomWord = { code: string; word: string; frequency?: string | null; extra
 type CustomWordEdit =
   | { kind: "add"; word: string; code: string }
   | { kind: "delete"; word: string }
-  | { kind: "restore"; word: string; words: CustomWord[] };
-type CustomWordEditResult = { rows: CustomWord[]; removed: CustomWord[] };
+  | { kind: "restore"; word: string; lines: string[] };
+type CustomWordEditResult = { rows: CustomWord[]; removed: string[] };
 type DictionarySource = {
   kind: "rimeIce" | "wanxiang" | "demo" | "unknown"; version?: string; homepage?: string;
   author?: string; license?: string; licenseText?: string;
@@ -74,7 +74,7 @@ let searchQuery = "";
 let wordQuery = "";
 let newWordDraft = "";
 let newCodeDraft = "";
-let removedWords: CustomWord[] = [];
+let removedWord: { word: string; lines: string[] } | undefined;
 let wordWriteQueue: Promise<void> = Promise.resolve();
 let wordImportsInFlight = 0;
 let wordOperationVersion = 0;
@@ -1068,7 +1068,7 @@ function wordsPage() {
     <p id="word-edit-status" class="word-import-status" role="status">${wordEditMessage ? escape(t(wordEditMessage)) : ""}</p></section>
   <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span id="word-count">${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${platformActionLabel("action.importWords")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.exportWords")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
     <p id="word-import-status" class="word-import-status" role="status" aria-live="polite">${escape(wordImportMessage)}</p>
-    <button type="button" id="undo-word-delete" class="status-retry" ${removedWords.length ? "" : "hidden"}>${t("action.undoDelete")}</button>
+    <button type="button" id="undo-word-delete" class="status-retry" ${removedWord ? "" : "hidden"}>${t("action.undoDelete")}</button>
     ${settings.platform !== "windows" ? `<label class="word-search" ${customWords.length > 8 ? "" : "hidden"}>${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>` : ""}
     <div class="word-list" id="word-list">${wordListMarkup()}</div>
     </section>
@@ -1476,9 +1476,7 @@ function bind() {
     void editWords({ kind: "delete", word });
   });
   root.querySelector<HTMLButtonElement>("#undo-word-delete")?.addEventListener("click", () => {
-    if (removedWords.length) {
-      void editWords({ kind: "restore", word: removedWords[0].word, words: removedWords });
-    }
+    if (removedWord) void editWords({ kind: "restore", ...removedWord });
   });
   root.querySelector<HTMLInputElement>("#new-word")?.addEventListener("input", event => {
     newWordDraft = (event.currentTarget as HTMLInputElement).value;
@@ -1523,45 +1521,11 @@ function bind() {
   root.querySelector<HTMLButtonElement>("#import-words")?.addEventListener("click", () => {
     root.querySelector<HTMLInputElement>("#word-file")?.click();
   });
-  root.querySelector<HTMLInputElement>("#word-file")?.addEventListener("change", async (event) => {
+  root.querySelector<HTMLInputElement>("#word-file")?.addEventListener("change", event => {
     const input = event.currentTarget as HTMLInputElement;
-    const version = ++wordImportVersion;
     const file = input.files?.[0];
-    if (!file) return;
-    wordImportsInFlight += 1;
-    wordImportStatus("", version);
-    await queueWordOperation(async () => {
-      try {
-        if (retryWordEdit) {
-          wordImportStatus(t("status.saveFailed"), version);
-          return;
-        }
-        if (file.size > MAX_CUSTOM_WORD_IMPORT_BYTES && !await isCustomWordBackup(file)) {
-          wordImportStatus(t("status.importTooLarge"), version);
-          return;
-        }
-        const contents = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
-        customWords = await invoke<CustomWord[]>("import_custom_words", {
-          contents: contents.replace(/^\uFEFF/, ""),
-        });
-        saveMessage = t("status.saved");
-        refreshWordList();
-      } catch (error) {
-        const message = String(error || "");
-        if (message.startsWith("frequency-too-long:")) {
-          wordImportStatus(t("status.importFrequencyTooLong").replace("{line}", message.slice("frequency-too-long:".length)), version);
-        } else if (message.includes("word-limit") || message.includes("too large")) {
-          wordImportStatus(t("status.importWordLimit"), version);
-        } else if (message.includes("empty-import")) {
-          wordImportStatus(t("status.importEmpty"), version);
-        } else {
-          wordImportStatus(t("status.importFailed"), version);
-        }
-      } finally {
-        if (version === wordImportVersion) input.value = "";
-        wordImportsInFlight -= 1;
-      }
-    });
+    input.value = "";
+    if (file) void importWords(file);
   });
   root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => {
     const contents = [CUSTOM_WORD_BACKUP_HEADER, ...customWords.map(({code, word, frequency, extra_columns}) => {
@@ -1577,6 +1541,49 @@ function bind() {
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
+}
+
+function importWords(file: File) {
+  if (pending.has("CustomWords") || retryWordEdit) return;
+  const version = ++wordImportVersion;
+  const run = async () => {
+    wordImportsInFlight += 1;
+    retryWordEdit = undefined;
+    saveFailures.delete("CustomWords");
+    wordImportStatus("", version);
+    try {
+      if (file.size > MAX_CUSTOM_WORD_IMPORT_BYTES && !await isCustomWordBackup(file)) {
+        wordImportStatus(t("status.importTooLarge"), version);
+        return;
+      }
+      const contents = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+      customWords = await invoke<CustomWord[]>("import_custom_words", {
+        contents: contents.replace(/^\uFEFF/, ""),
+      });
+      saveMessage = t("status.saved");
+      refreshWordList();
+    } catch (error) {
+      const message = String(error || "");
+      if (message === "custom-word-import-io") {
+        // Keep the File, so large imports do not retain another decoded copy.
+        retryWordEdit = run;
+        saveFailures.set("CustomWords", { value: "", reason: message });
+        saveMessage = "";
+        wordImportStatus(t("status.importWriteFailed"), version);
+      } else if (message.startsWith("frequency-too-long:")) {
+        wordImportStatus(t("status.importFrequencyTooLong").replace("{line}", message.slice("frequency-too-long:".length)), version);
+      } else if (message.includes("word-limit") || message.includes("too large")) {
+        wordImportStatus(t("status.importWordLimit"), version);
+      } else if (message.includes("empty-import")) {
+        wordImportStatus(t("status.importEmpty"), version);
+      } else {
+        wordImportStatus(t("status.importFailed"), version);
+      }
+    } finally {
+      wordImportsInFlight -= 1;
+    }
+  };
+  return queueWordOperation(run);
 }
 
 async function isCustomWordBackup(file: Blob): Promise<boolean> {
@@ -1602,7 +1609,7 @@ function refreshWordList() {
   const search = root.querySelector<HTMLElement>(".word-search");
   if (search) search.hidden = customWords.length <= 8;
   const undo = root.querySelector<HTMLButtonElement>("#undo-word-delete");
-  if (undo) undo.hidden = !removedWords.length;
+  if (undo) undo.hidden = !removedWord;
   const wordEditingUnavailable = pending.has("CustomWords") || Boolean(retryWordEdit);
   list.querySelectorAll<HTMLButtonElement>("[data-remove-word]").forEach(button => { button.disabled = wordEditingUnavailable; });
 }
@@ -1625,8 +1632,8 @@ function editWords(edit: CustomWordEdit, onSaved?: () => void) {
     try {
       const result = await invoke<CustomWordEditResult>("edit_custom_words", { edit });
       customWords = customWords.filter(entry => entry.word !== edit.word).concat(result.rows);
-      if (edit.kind === "delete" && result.removed.length && settings.platform !== "windows") removedWords = result.removed;
-      else if (removedWords[0]?.word === edit.word) removedWords = [];
+      if (edit.kind === "delete" && result.removed.length && settings.platform !== "windows") removedWord = { word: edit.word, lines: result.removed };
+      else if (removedWord?.word === edit.word) removedWord = undefined;
       retryWordEdit = undefined;
       saveFailures.delete("CustomWords");
       saveMessage = t("status.saved");

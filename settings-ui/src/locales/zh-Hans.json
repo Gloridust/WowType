@@ -255,6 +255,7 @@
   "action.import": "导入",
   "action.exportWords": "导出词库",
   "status.importEmpty": "没有可导入的词条。请检查文件是否每行包含以制表符分隔的编码和词语。",
+  "status.importWriteFailed": "无法写入个人词库。请检查存储空间和写入权限，然后重试。待导入文件已保留。",
   "status.importFailed": "无法导入词库。请选择 UTF-8 文本文件，并检查编码和词语是否以制表符分隔。",
   "status.importFrequencyTooLong": "第 {line} 行的词频过长。请缩短词频后重新导入。",
   "status.importTooLarge": "导入文件过大，请选择小于 80 MiB 的文件。",

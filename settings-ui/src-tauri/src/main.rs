@@ -594,14 +594,15 @@ fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<
 #[tauri::command]
 async fn import_custom_words(contents: String) -> Result<Vec<CustomWord>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = CUSTOM_WORDS_WRITE_LOCK.lock().map_err(|_| "Custom word writer is unavailable")?;
-        let path = custom_words_path()?;
-        let words = merge_custom_word_import(read_custom_words(&path)?, &contents)?;
-        save_custom_words_at(&path, &words)?;
+        let guard = CUSTOM_WORDS_WRITE_LOCK.lock().map_err(|_| "custom-word-import-io")?;
+        let path = custom_words_path().map_err(|_| "custom-word-import-io")?;
+        let existing = read_custom_words(&path).map_err(|_| "custom-word-import-io")?;
+        let words = merge_custom_word_import(existing, &contents)?;
+        save_custom_words_at(&path, &words).map_err(|_| "custom-word-import-io")?;
         drop(guard);
         reload_input_method_config();
         Ok(words)
-    }).await.map_err(|error| error.to_string())?
+    }).await.map_err(|_| "custom-word-import-io")?
 }
 
 #[derive(Deserialize)]
@@ -609,13 +610,13 @@ async fn import_custom_words(contents: String) -> Result<Vec<CustomWord>, String
 enum CustomWordEdit {
     Add { word: String, code: String },
     Delete { word: String },
-    Restore { word: String, words: Vec<CustomWord> },
+    Restore { word: String, lines: Vec<String> },
 }
 
 #[derive(Default, Serialize)]
 struct CustomWordEditResult {
     rows: Vec<CustomWord>,
-    removed: Vec<CustomWord>,
+    removed: Vec<String>,
 }
 
 #[tauri::command]
@@ -640,22 +641,39 @@ async fn edit_custom_words(edit: CustomWordEdit) -> Result<CustomWordEditResult,
     }).await.map_err(|error| error.to_string())?
 }
 
+fn custom_word_content(line: &str) -> &str {
+    line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(line)
+}
+
 fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordEditResult, String> {
     let delete = matches!(edit, CustomWordEdit::Delete { .. });
     let restore = matches!(edit, CustomWordEdit::Restore { .. });
-    let (word, added) = match edit {
+    let (word, new_entry, removed_lines) = match edit {
         CustomWordEdit::Add { word, code } => {
             let word = word.trim().to_owned();
             let entry = CustomWord { code, word: word.clone(), frequency: None, extra_columns: None };
-            (word, vec![entry])
+            (word, vec![entry], vec![])
         }
-        CustomWordEdit::Delete { word } => (word, vec![]),
-        CustomWordEdit::Restore { word, words } => (word, words),
+        CustomWordEdit::Delete { word } => (word, vec![], vec![]),
+        CustomWordEdit::Restore { word, lines } => (word, vec![], lines),
     };
-    if word.is_empty() || word.contains(['\t', '\r', '\n']) || added.iter().any(|row| row.word != word) {
+    // Undo uses the original TSV, including legacy codes and optional columns.
+    // A restore request may only append rows for the deleted word.
+    if word.is_empty() || word.contains(['\t', '\r', '\n'])
+        || (restore && removed_lines.is_empty())
+        || removed_lines.iter().any(|line| {
+            let content = custom_word_content(line);
+            content.contains('\n') || custom_word_fields(content).map(|(_, entry, _)| entry) != Some(word.as_str())
+        })
+    {
         return Err("Invalid custom word edit".into());
     }
-    let serialized = validate_custom_words(&added)?;
+    let serialized = validate_custom_words(&new_entry)?;
+    let rows = if restore {
+        removed_lines.iter().map(String::as_str).collect::<Vec<_>>()
+    } else {
+        serialized.lines().skip(1).collect()
+    };
     let parent = path.parent().ok_or("Custom word path has no parent")?;
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
@@ -676,7 +694,7 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
                     if first && line.ends_with("\r\n") {
                         newline = "\r\n";
                     }
-                    let raw = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
+                    let raw = custom_word_content(&line);
                     let content = if first { raw.strip_prefix('\u{feff}').unwrap_or(raw) } else { raw };
                     let fields = custom_word_fields(content);
                     let is_target = fields.as_ref().is_some_and(|(_, existing, _)| *existing == word);
@@ -690,7 +708,8 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
                             needs_separator = false;
                         }
                         if delete {
-                            result.removed.extend(parse_custom_word_line(content));
+                            let original = if first { line.strip_prefix('\u{feff}').unwrap_or(&line) } else { &line };
+                            result.removed.push(original.to_owned());
                         }
                     } else {
                         retained += usize::from(fields.is_some());
@@ -717,16 +736,19 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
         if (restore && matched) || (delete && !matched) {
             return Ok(result);
         }
-        if !added.is_empty() {
-            if retained + added.len() > MAX_CUSTOM_WORDS {
+        if !rows.is_empty() {
+            if retained + rows.len() > MAX_CUSTOM_WORDS {
                 return Err("The custom word list is too large".into());
             }
             if needs_separator {
                 output.write_all(newline.as_bytes()).map_err(|error| error.to_string())?;
             }
-            for row in serialized.lines().skip(1) {
-                write!(output, "{row}{newline}").map_err(|error| error.to_string())?;
-                result.rows.extend(parse_custom_word_line(row));
+            for (index, row) in rows.iter().enumerate() {
+                output.write_all(row.as_bytes()).map_err(|error| error.to_string())?;
+                if !row.ends_with('\n') && (!restore || index + 1 < rows.len()) {
+                    output.write_all(newline.as_bytes()).map_err(|error| error.to_string())?;
+                }
+                result.rows.extend(parse_custom_word_line(custom_word_content(row)));
             }
         }
         output.flush().map_err(|error| error.to_string())?;
@@ -1002,7 +1024,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("custom.tsv");
         let unchanged = "# 用户备注\r\nlegacy42\t旧编码\t9\t额外列\r\n";
-        let original = format!("\u{feff}{unchanged}ni\t你\t40\tA\t\r\nni hao\t你\t30\tB\r\n# no trailing newline");
+        let legacy_rows = " NI42 \t 你 \t40\tA\t\r\nNi  HaO\t你\t30\tB\r\n";
+        let original = format!("\u{feff}{unchanged}{legacy_rows}# no trailing newline");
         fs::write(&path, &original).unwrap();
         let added = edit_custom_words_at(&path, CustomWordEdit::Add {
             word: " 好 ".into(), code: " HAO ".into(),
@@ -1012,16 +1035,18 @@ mod tests {
 
         let deleted = edit_custom_words_at(&path, CustomWordEdit::Delete { word: "你".into() }).unwrap();
         assert_eq!(deleted.removed.len(), 2);
-        assert_eq!(deleted.removed[0].extra_columns.as_deref(), Some("A\t"));
+        assert_eq!(deleted.removed.concat(), legacy_rows);
         assert_eq!(fs::read_to_string(&path).unwrap(), format!("\u{feff}{unchanged}# no trailing newline\r\nhao\t好\r\n"));
 
         let restored = edit_custom_words_at(&path, CustomWordEdit::Restore {
-            word: "你".into(), words: deleted.removed.clone(),
+            word: "你".into(), lines: deleted.removed.clone(),
         }).unwrap();
-        assert_eq!(restored.rows, deleted.removed);
+        assert_eq!(restored.rows, parse_custom_words(legacy_rows));
+        assert_eq!(fs::read_to_string(&path).unwrap(),
+                   format!("\u{feff}{unchanged}# no trailing newline\r\nhao\t好\r\n{legacy_rows}"));
         let original = fs::read(&path).unwrap();
         let ignored = edit_custom_words_at(&path, CustomWordEdit::Restore {
-            word: "你".into(), words: deleted.removed,
+            word: "你".into(), lines: deleted.removed,
         }).unwrap();
         assert_eq!(ignored.rows, restored.rows);
         assert_eq!(fs::read(&path).unwrap(), original);
