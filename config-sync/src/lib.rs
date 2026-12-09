@@ -572,6 +572,12 @@ const INITIALIZATION_PREFIX: &str = ".wowtype-init-";
 const INITIALIZATION_MARKER: &str = ".wowtype-owned";
 const STAGED_REPOSITORY: &str = "repository";
 
+fn is_initialization_stage(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(INITIALIZATION_PREFIX))
+        .is_some_and(|suffix| suffix.len() == 16 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
 /// 暂存元数据放在一个不构成仓库的 .git 目录内。Git 跳过该目录，
 /// 同一暂存路径下的普通文件仍可按正常规则暂存。
 fn staged_repository_path(staging: &Path) -> PathBuf {
@@ -656,13 +662,7 @@ fn repository_directory_scan(root: &Path) -> std::io::Result<DirectoryScan> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            return Ok(DirectoryScan::Rejected);
-        };
-        let Some(suffix) = name.strip_prefix(INITIALIZATION_PREFIX) else {
-            return Ok(DirectoryScan::Rejected);
-        };
-        if suffix.len() != 16 || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        if !is_initialization_stage(&name) {
             return Ok(DirectoryScan::Rejected);
         }
         match entry.file_type() {
@@ -905,6 +905,50 @@ fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()
     };
     if fs::read(&exclude)? != original {
         return Ok(());
+    }
+    // 旧版中断可能遗留完整的、尚无提交的嵌套 Git 仓库。先移走它的元数据，
+    // 再取消通配排除，否则 Git 会把整个目录当作子仓库而无法暂存其中的用户文件。
+    if let Some(root) = repository.workdir() {
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !is_initialization_stage(&name) || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let marker = entry.path().join(INITIALIZATION_MARKER);
+            match fs::symlink_metadata(&marker) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => continue,
+                Err(error) if is_missing(&error) => continue,
+                Err(error) => return Err(error),
+            }
+            let source = entry.path().join(".git");
+            match fs::symlink_metadata(&source) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => continue,
+                Err(error) if is_missing(&error) => continue,
+                Err(error) => return Err(error),
+            }
+            let Ok(staged) = Repository::open(&source) else { continue; };
+            if !staged.is_empty().map_err(std::io::Error::other)? {
+                continue;
+            }
+            drop(staged);
+            let retained = repository.path().join("wowtype-retained-initialization");
+            match fs::create_dir(&retained) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(&retained)?.is_dir() => {}
+                Err(error) => return Err(error),
+            }
+            publish_repository(&source, &retained.join(&name))?;
+            #[cfg(unix)]
+            {
+                File::open(entry.path())?.sync_all()?;
+                File::open(&retained)?.sync_all()?;
+                File::open(repository.path())?.sync_all()?;
+            }
+        }
     }
     let mut pending = tempfile::NamedTempFile::new_in(&info)?;
     pending.write_all(&migrated)?;
@@ -2697,6 +2741,10 @@ mod concurrent_open_tests {
         let mut previous = format!("{old_rule}\n").into_bytes();
         previous.extend_from_slice(user_rules);
         fs::write(&exclude, &previous).unwrap();
+        let legacy_stage = root.join(".wowtype-init-abcdef0123456789");
+        fs::create_dir_all(legacy_stage.join(INITIALIZATION_MARKER)).unwrap();
+        Repository::init(&legacy_stage).unwrap();
+        fs::write(legacy_stage.join("user-data.txt"), "older staging data").unwrap();
         let lock = RepositoryFileLock::acquire(info.join("exclude.lock")).unwrap();
         assert_eq!(BackupRepository::open(&root).unwrap().device_id(), device_id);
         assert_eq!(fs::read(&exclude).unwrap(), previous);
@@ -2711,14 +2759,16 @@ mod concurrent_open_tests {
         assert!(status.success());
         let repository = Repository::open(&root).unwrap();
         let index = repository.index().unwrap();
-        assert_eq!(index.len(), 2);
+        assert_eq!(index.len(), 3);
         for path in [
             ".wowtype-init-0123456789abcdef/user-data.txt",
             ".wowtype-init-fedcba9876543210/user-data.txt",
+            ".wowtype-init-abcdef0123456789/user-data.txt",
         ] {
             assert!(index.get_path(Path::new(path), 0).is_some());
         }
         assert!(metadata.join("HEAD").is_file());
+        assert!(root.join(".git/wowtype-retained-initialization/.wowtype-init-abcdef0123456789/HEAD").is_file());
     }
 
     #[test]
