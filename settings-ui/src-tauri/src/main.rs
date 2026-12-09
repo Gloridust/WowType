@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     fs,
-    io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -450,31 +450,84 @@ fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
 fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
     mut existing: R, words: &[CustomWord], validated: &str, output: &mut W,
 ) -> io::Result<()> {
+    struct OriginalWord {
+        line: String,
+        comments: Option<(u64, u64)>,
+    }
+
+    fn write_comments<R: BufRead + Seek, W: Write>(
+        existing: &mut R, output: &mut W, begin: u64, end: u64,
+    ) -> io::Result<()> {
+        existing.seek(SeekFrom::Start(begin))?;
+        let mut block = (&mut *existing).take(end - begin);
+        let mut line = String::new();
+        while block.read_line(&mut line)? != 0 {
+            let content = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
+            writeln!(output, "{content}")?;
+            line.clear();
+        }
+        Ok(())
+    }
+
     let mut wanted = BTreeMap::<&CustomWord, usize>::new();
     for word in words { *wanted.entry(word).or_default() += 1; }
-    let mut original = BTreeMap::<CustomWord, VecDeque<String>>::new();
+    let mut original = BTreeMap::<CustomWord, VecDeque<OriginalWord>>::new();
+    let mut retained_positions = BTreeSet::new();
+    let mut moved_comments = BTreeMap::<u64, u64>::new();
+    let mut comment_block: Option<(u64, u64)> = None;
     let mut line = String::new();
     let mut first = true;
-    while existing.read_line(&mut line)? != 0 {
+    let mut has_bom = false;
+    let mut position = 0u64;
+    loop {
+        let start = position;
+        let bytes_read = existing.read_line(&mut line)?;
+        if bytes_read == 0 { break; }
+        position += bytes_read as u64;
+        let end = position;
         let content = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
-        let content = if first { content.strip_prefix('\u{feff}').unwrap_or(content) } else { content };
-        if let Some(word) = parse_custom_word_line(content) {
+        let bom = first && content.starts_with('\u{feff}');
+        has_bom |= bom;
+        let content = if bom { content.strip_prefix('\u{feff}').unwrap() } else { content };
+        if content.starts_with('#') {
+            let block = comment_block.get_or_insert((start, end));
+            block.1 = end;
+        } else if let Some(word) = parse_custom_word_line(content) {
             if let Some(remaining) = wanted.get_mut(&word) {
                 if *remaining > 0 {
-                    original.entry(word).or_default().push_back(content.to_owned());
+                    let comments = comment_block.map(|(begin, end)| {
+                        moved_comments.insert(begin, end);
+                        // The BOM is written once at the start of the file.
+                        (begin + if begin == 0 && has_bom { 3 } else { 0 }, end)
+                    });
+                    original.entry(word).or_default().push_back(OriginalWord {
+                        line: content.to_owned(), comments,
+                    });
+                    retained_positions.insert(start);
                     *remaining -= 1;
                 }
             }
+            comment_block = None;
+        } else {
+            comment_block = None;
         }
         first = false;
         line.clear();
     }
     existing.seek(SeekFrom::Start(0))?;
     let mut ordered = words.iter().zip(validated.lines().skip(1)).map(|(word, validated_line)| {
-        original.get_mut(word).and_then(VecDeque::pop_front).unwrap_or_else(|| validated_line.to_owned())
+        original.get_mut(word).and_then(VecDeque::pop_front).unwrap_or_else(|| OriginalWord {
+            line: validated_line.to_owned(), comments: None,
+        })
     });
     let mut first = true;
-    while existing.read_line(&mut line)? != 0 {
+    let mut position = 0u64;
+    loop {
+        let start = position;
+        let bytes_read = existing.read_line(&mut line)?;
+        if bytes_read == 0 { break; }
+        position += bytes_read as u64;
+        let next_position = position;
         let content = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
         let content = if first {
             if let Some(content) = content.strip_prefix('\u{feff}') {
@@ -482,15 +535,31 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
                 content
             } else { content }
         } else { content };
-        if custom_word_fields(content).is_some() {
-            if let Some(next) = ordered.next() { writeln!(output, "{next}")?; }
+        if let Some(&end) = moved_comments.get(&start) {
+            existing.seek(SeekFrom::Start(end))?;
+            position = end;
+        } else if custom_word_fields(content).is_some() {
+            if retained_positions.contains(&start) {
+                if let Some(next) = ordered.next() {
+                    if let Some((begin, end)) = next.comments {
+                        write_comments(&mut existing, output, begin, end)?;
+                        existing.seek(SeekFrom::Start(next_position))?;
+                    }
+                    writeln!(output, "{}", next.line)?;
+                }
+            }
         } else {
             writeln!(output, "{content}")?;
         }
         first = false;
         line.clear();
     }
-    for line in ordered { writeln!(output, "{line}")?; }
+    for next in ordered {
+        if let Some((begin, end)) = next.comments {
+            write_comments(&mut existing, output, begin, end)?;
+        }
+        writeln!(output, "{}", next.line)?;
+    }
     Ok(())
 }
 
@@ -606,12 +675,12 @@ mod tests {
         let remaining = vec![words[2].clone(), words[1].clone()];
         let validated = validate_custom_words(&remaining).unwrap();
         assert_eq!(preserve_custom_word_lines(Some(raw), &remaining, &validated),
-            "# header\nhao\t好\nni\t你\n# middle\n");
+            "# header\n# middle\nhao\t好\nni\t你\n");
         let raw = "aa\t甲\n# note\nbb\t乙\n";
         let merged = merge_custom_word_import(parse_custom_words(raw), "aa\t甲\n").unwrap();
         let validated = validate_custom_words(&merged).unwrap();
         assert_eq!(preserve_custom_word_lines(Some(raw), &merged, &validated),
-            "bb\t乙\n# note\naa\t甲\n");
+            "# note\nbb\t乙\naa\t甲\n");
     }
 
     #[test]
@@ -623,6 +692,21 @@ mod tests {
         assert_eq!(preserve_custom_word_lines(Some(raw), &words, &validated),
             "# personal comment\n  NI hao \t你好\t40\tnote\t\ninvalid line\n\n");
         assert_eq!(preserve_custom_word_lines(None, &words, &validated), validated);
+    }
+
+    #[test]
+    fn custom_word_save_keeps_comments_with_retained_entries() {
+        let raw = "\u{feff}# 甲的备注\naa\t甲\n# 乙的备注\nbb\t乙\n# 丙的备注\ncc\t丙\n";
+        let mut words = parse_custom_words(raw);
+        words.remove(0);
+        let validated = validate_custom_words(&words).unwrap();
+        assert_eq!(preserve_custom_word_lines(Some(raw), &words, &validated),
+            "\u{feff}# 甲的备注\n# 乙的备注\nbb\t乙\n# 丙的备注\ncc\t丙\n");
+
+        words.reverse();
+        let validated = validate_custom_words(&words).unwrap();
+        assert_eq!(preserve_custom_word_lines(Some(raw), &words, &validated),
+            "\u{feff}# 甲的备注\n# 丙的备注\ncc\t丙\n# 乙的备注\nbb\t乙\n");
     }
 
     #[test]
