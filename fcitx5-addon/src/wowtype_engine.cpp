@@ -77,6 +77,9 @@ constexpr std::size_t kGridRows = 6;
 constexpr unsigned int kMaxCandidates = 1000;
 /// 每上屏这么多次保存一次用户词库（另外失去焦点和退出时也保存）。
 constexpr int kSaveEvery = 20;
+/// 排了后台存盘以后，隔这么久看一眼写完没有（只在这期间醒；写完了回到一分钟一次的空转）。
+constexpr uint64_t kSaveStampPollUsec = 50 * 1000;
+constexpr uint64_t kSaveStampIdleUsec = 60 * 1000 * 1000;
 // 退出时等后台载入、后台存盘最多这么久（秒），再久就不等了（#244）
 constexpr int kShutdownWaitSeconds = 3;
 /// 打字推荐的 emoji 插在第几个候选（从 0 数）：不挤掉前两个词。
@@ -1778,6 +1781,8 @@ bool WowtypeEngine::canToggleMode() const {
 WowtypeEngine::~WowtypeEngine() {
     // 先停定时同步：线程是分离的，只拿共享的停止标志，不碰已经开始析构的 this
     wowtype::datasync::stop(dataSync_);
+    // 存盘时间的轮询也停掉：下面会自己等后台写完再释放核心，不需要它了
+    saveStampTimer_.reset();
     gridEventWatchers_.clear();
     if (gridIc_.get()) {
         hideGridOverlay();
@@ -1847,8 +1852,8 @@ void WowtypeEngine::takeLoaded() {
     core_ = loaded.core;
     userDictUnread_ = loaded.userDictUnread;
     historyUnread_ = loaded.historyUnread;
-    userDictStamp_ = loaded.userDictStamp;
-    historyStamp_ = loaded.historyStamp;
+    userDictStamp_.recordLoaded(loaded.userDictStamp);
+    historyStamp_.recordLoaded(loaded.historyStamp);
     nnlmStamp_ = loaded.nnlmStamp;
 }
 
@@ -1893,6 +1898,9 @@ void WowtypeEngine::maybeSaveUserDict(bool force, bool wait) {
     if (wowtype_engine_save_wait(core_, 0) < 0) {
         WLOG_W() << "WowType: 用户词库或输入习惯保存失败："
                      << (wowtype_last_error() ? wowtype_last_error() : "unknown");
+        // 这次没写成：别把当前文件时间当成自己写的（可能是外面刚改过，下次要合并）
+        userDictStamp_.cancelSelfSave();
+        historyStamp_.cancelSelfSave();
         unsavedCommits_ = std::max(unsavedCommits_, kSaveEvery);
     }
     const std::string path = userDictPath();
@@ -1905,7 +1913,9 @@ void WowtypeEngine::maybeSaveUserDict(bool force, bool wait) {
         if (historyUnread_ && (history.empty() || setAsideUnreadFile(history, "输入习惯"))) {
             historyUnread_ = false;
         }
-        // 别的进程（wowtype-sync 刚同步好）改过这两个文件：先读回来合并，别一存就把同步的词盖掉
+        // 别的进程（wowtype-sync 刚同步好）改过这两个文件：先读回来合并，别一存就把同步的词盖掉。
+        // 这是 v1 的尽力而为：外面的同步恰好落在“读回来”和“后台写完”之间时，还是会被这次存盘盖掉；
+        // 要彻底解决得让同步进程和存盘线程共用一把按文件的锁（超出这次不改 C ABI 的范围）。
         mergeChangedUserFiles(path, history);
         const bool dictQueued =
             !userDictUnread_ && wowtype_engine_save_user_dict_async(core_, path.c_str()) == 0;
@@ -1914,13 +1924,16 @@ void WowtypeEngine::maybeSaveUserDict(bool force, bool wait) {
         if (dictQueued && historyQueued) {
             unsavedCommits_ = 0;
         }
-        // 记下刚存的文件时间：自己刚写的不要当成外面的改动（存盘在后台线程上，写完了时间又变了的话，
-        // 下次存之前会再合并一次，合并是幂等的）
+        // 修改时间等后台真的写完再记（scheduleSaveStampUpdate）：排队时记读到的是旧文件，
+        // 下次存会误以为有外部改动、白合并一次。
         if (dictQueued) {
-            userDictStamp_ = fileStamp(path);
+            userDictStamp_.queueSelfSave();
         }
         if (historyQueued) {
-            historyStamp_ = fileStamp(history);
+            historyStamp_.queueSelfSave();
+        }
+        if (dictQueued || historyQueued) {
+            scheduleSaveStampUpdate();
         }
     }
     if (wait && wowtype_engine_save_wait(core_, -1) < 0) {
@@ -1934,40 +1947,125 @@ void WowtypeEngine::mergeChangedUserFiles(const std::string &userDict,
     if (!core_) {
         return;
     }
+    // 上一次自己排的存盘可能已经写完，只是事件循环的轮询还没跑到：先把修改时间更新掉。
+    // 只有 save_wait 确认“都写完了”才更新；还在写或者写失败时不更新（不然会把外部的改动当成自己的）。
+    if (userDictStamp_.pending() || historyStamp_.pending()) {
+        const int status = wowtype_engine_save_wait(core_, 0);
+        if (status == 0) {
+            if (userDictStamp_.pending() && !userDict.empty()) {
+                userDictStamp_.finishSelfSave(fileStamp(userDict));
+            }
+            if (historyStamp_.pending() && !history.empty()) {
+                historyStamp_.finishSelfSave(fileStamp(history));
+            }
+        } else if (status < 0) {
+            WLOG_W() << "WowType: 后台存盘失败："
+                     << (wowtype_last_error() ? wowtype_last_error() : "unknown");
+            userDictStamp_.cancelSelfSave();
+            historyStamp_.cancelSelfSave();
+        }
+    }
     // 载入时没读出来的文件不动：留给上面的改名留底，别把坏文件再读一遍
     if (!userDict.empty() && !userDictUnread_) {
         const auto stamp = fileStamp(userDict);
-        if (stamp != userDictStamp_) {
+        if (userDictStamp_.changed(stamp)) {
             if (stamp.first == 0 && stamp.second == 0) {
                 // 文件被外面删了/还没出现：记下，下次出现时再合并
-                userDictStamp_ = stamp;
+                userDictStamp_.recordLoaded(stamp);
             } else {
                 const int loaded = wowtype_engine_load_user_dict(core_, userDict.c_str());
                 if (loaded >= 0) {
-                    userDictStamp_ = stamp;
+                    userDictStamp_.recordLoaded(stamp);
                     if (loaded > 0) {
-                        WLOG_I() << "WowType: 保存前合并外部改过的用户词库 " << loaded << " 条";
+                        // 核心的载入返回的是读到的行数（坏行跳过；内存里已有的同一词会合并成一条）
+                        WLOG_I() << "WowType: 保存前合并外部改过的用户词库：读回 " << loaded << " 行";
                     }
+                } else {
+                    WLOG_W() << "WowType: 保存前合并外部改过的用户词库失败 " << userDict << "："
+                             << (wowtype_last_error() ? wowtype_last_error() : "unknown");
                 }
             }
         }
     }
     if (!history.empty() && !historyUnread_) {
         const auto stamp = fileStamp(history);
-        if (stamp != historyStamp_) {
+        if (historyStamp_.changed(stamp)) {
             if (stamp.first == 0 && stamp.second == 0) {
-                historyStamp_ = stamp;
+                historyStamp_.recordLoaded(stamp);
             } else {
                 const int loaded = wowtype_engine_load_history(core_, history.c_str());
                 if (loaded >= 0) {
-                    historyStamp_ = stamp;
+                    historyStamp_.recordLoaded(stamp);
                     if (loaded > 0) {
-                        WLOG_I() << "WowType: 保存前合并外部改过的输入习惯 " << loaded << " 条";
+                        WLOG_I() << "WowType: 保存前合并外部改过的输入习惯：读回 " << loaded << " 行";
                     }
+                } else {
+                    WLOG_W() << "WowType: 保存前合并外部改过的输入习惯失败 " << history << "："
+                             << (wowtype_last_error() ? wowtype_last_error() : "unknown");
                 }
             }
         }
     }
+}
+
+void WowtypeEngine::scheduleSaveStampUpdate() {
+    if (!instance_) {
+        return;
+    }
+    if (saveStampTimer_) {
+        saveStampTimer_->setNextInterval(kSaveStampPollUsec);
+        saveStampTimer_->setOneShot();
+        return;
+    }
+    saveStampTimer_ = instance_->eventLoop().addTimeEvent(
+        CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + kSaveStampPollUsec, kTimerAccuracyUsec,
+        [this](fcitx::EventSourceTime *source, uint64_t) {
+            pollSaveStamps(source);
+            return true;
+        });
+}
+
+void WowtypeEngine::pollSaveStamps(fcitx::EventSourceTime *source) {
+    if (!userDictStamp_.pending() && !historyStamp_.pending()) {
+        // 没事时一分钟醒一次（有新的存盘会把它提前叫起来）
+        source->setNextInterval(kSaveStampIdleUsec);
+        source->setOneShot();
+        return;
+    }
+    if (!core_) {
+        userDictStamp_.cancelSelfSave();
+        historyStamp_.cancelSelfSave();
+        source->setNextInterval(kSaveStampIdleUsec);
+        source->setOneShot();
+        return;
+    }
+    // 0：交出去的都写完了；1：还在写；-1：有写失败的（原因只报一次，这里报）
+    const int status = wowtype_engine_save_wait(core_, 0);
+    if (status == 1) {
+        source->setNextInterval(kSaveStampPollUsec);
+        source->setOneShot();
+        return;
+    }
+    if (status < 0) {
+        // 没写成：修改时间不更新，下次存之前会再试（也可能是外面改过，正好再合并）
+        WLOG_W() << "WowType: 后台存盘失败：" << (wowtype_last_error() ? wowtype_last_error() : "unknown");
+        userDictStamp_.cancelSelfSave();
+        historyStamp_.cancelSelfSave();
+        source->setNextInterval(kSaveStampIdleUsec);
+        source->setOneShot();
+        return;
+    }
+    // 后台写完了，现在的文件才是我们自己刚写的（外面恰好也在这时写完的话，这次先按自己写下的算，
+    // 这是 v1 接受的窄窗口；外部的改动最晚在下一次同步/存盘时再合并）
+    const std::string dict = userDictPath();
+    if (userDictStamp_.pending()) {
+        userDictStamp_.finishSelfSave(fileStamp(dict));
+    }
+    if (historyStamp_.pending()) {
+        historyStamp_.finishSelfSave(fileStamp(historyPathFor(dict)));
+    }
+    source->setNextInterval(kSaveStampIdleUsec);
+    source->setOneShot();
 }
 
 void WowtypeEngine::startDataSync() {
@@ -1980,8 +2078,12 @@ void WowtypeEngine::startDataSync() {
         envBin && *envBin ? envBin : "", addonDirectory(), "/usr/bin/wowtype-sync");
     if (bin.empty()) {
         // 只记一次：没装命令行时不要每 30 分钟再试
-        WLOG_I() << "WowType: 找不到 wowtype-sync（WOWTYPE_SYNC_BIN、插件目录、/usr/bin 都没有），"
-                    "词库自动同步不启用";
+        if (envBin && *envBin) {
+            WLOG_W() << "WowType: WOWTYPE_SYNC_BIN=" << envBin
+                     << " 不是可执行文件，词库自动同步不启用（设了就只用它，不再找插件目录和 /usr/bin）";
+        } else {
+            WLOG_I() << "WowType: 找不到 wowtype-sync（插件目录和 /usr/bin 都没有），词库自动同步不启用";
+        }
         return;
     }
     const std::string dict = userDictPath();

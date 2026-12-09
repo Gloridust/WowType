@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -85,6 +86,45 @@ struct State {
     std::atomic<bool> stop{false};
     std::mutex mutex;
     std::condition_variable cv;
+};
+
+/// 一个用户数据文件的修改时间。用来区分“外面的进程改了文件”和“刚才自己存盘写了文件”：
+/// 后台存盘是异步的，排队时文件还没变；只有 save_wait 说写完了，当前时间才是自己写下的。
+class SaveStamp {
+public:
+    using Stamp = std::pair<std::uintmax_t, long long>;
+
+    /// 载入完成（或者合并外部改动以后）：记下文件时间。
+    void recordLoaded(Stamp current) {
+        stamp_ = current;
+        pending_ = false;
+    }
+
+    /// 排了一次后台存盘：写没写完还不知道。
+    void queueSelfSave() { pending_ = true; }
+
+    /// 后台存盘已经确认写完：现在的文件就是我们刚写下的。
+    /// 没排过存盘时什么也不做（返回 false）。
+    bool finishSelfSave(Stamp current) {
+        if (!pending_) {
+            return false;
+        }
+        stamp_ = current;
+        pending_ = false;
+        return true;
+    }
+
+    /// 后台存盘写失败了：别把当前（可能没写成的）文件时间当成自己的，下次存再试。
+    void cancelSelfSave() { pending_ = false; }
+
+    bool pending() const { return pending_; }
+
+    /// 磁盘上的时间和上次载入/写完的不一样：是外面的进程改了。
+    bool changed(Stamp current) const { return current != stamp_; }
+
+private:
+    Stamp stamp_{};
+    bool pending_ = false;
 };
 
 /// 起子进程（在定时线程上调用）。参数是程序名和完整的 argv[1..]。

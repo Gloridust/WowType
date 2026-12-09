@@ -303,6 +303,10 @@ Lexicon=
 | `WOWTYPE_CLIPBOARD_SYNC=1` | 打开[跨设备复制粘贴](SYNC.md) |
 | `WOWTYPE_SYNC_STATE_FILE`、`WOWTYPE_SYNC_RELAY_KEY_FILE` | 配对文件和中转服务访问口令文件的位置，默认 `~/.config/wowtype/sync.json`、`~/.config/wowtype/sync-relay.key` |
 | `WOWTYPE_SYNC_LAN_PORT`、`WOWTYPE_SYNC_PEERS`、`WOWTYPE_SYNC_BEACON_MS`、`WOWTYPE_SYNC_PAIR_HOST` | 测试、排查用：换局域网端口（默认 39217）；除了广播还往这些 `地址:端口` 发（逗号分开）；广播间隔（毫秒）；设置界面输入配对码时不靠广播找、直接连这个 `地址:端口` |
+| `WOWTYPE_DATASYNC=0` | 不启动 fcitx5 插件的词库 WebDAV 自动同步（默认启动：引擎起来时在后台跑一次 `wowtype-sync webdav-dict-sync --startup`，以后每 30 分钟跑一次 `--periodic`，真正同不同步由命令行看 `webdav.json` 的 `next_due_ms`） |
+| `WOWTYPE_SYNC_BIN` | `wowtype-sync` 的路径。设了就只用它（指了不存在的文件就不再往下找，测试可以据此模拟没装命令行）；不设时先找插件同目录的 `wowtype-sync`，再找 `/usr/bin/wowtype-sync` |
+
+词库自动同步的状态文件默认是 `~/.config/wowtype/webdav.json`，`--data-dir` 是 `user.tsv`/`history.tsv` 所在目录（默认 `~/.local/share/wowtype`），`--conf` 是 `~/.config/fcitx5/conf/wowtype.conf`。v1 在保存前会先读回被外部改过的 `user.tsv`/`history.tsv` 再合并，但这只是把覆盖窗口缩窄：如果同步进程恰好在“读回来”和“插件后台写完”之间落盘，两边没有共用的按文件锁，仍可能被这次存盘盖掉（见设计 §12.3）。
 
 临时试一下：`WOWTYPE_FUZZY=1 fcitx5 -r -d`。长期用写进 `~/.config/environment.d/wowtype.conf`，注销重新登录后生效。
 

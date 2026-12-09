@@ -2963,6 +2963,71 @@ void runCases(Instance &instance) {
               "外部改过的 history.tsv 存盘前合并回来（同步下来的词没丢）：" + historyNow);
         check(dictNow.find(syncedWord) != std::string::npos,
               "外部改过的 user.tsv 存盘前合并回来（同步下来的词没丢）：" + dictNow);
+
+        // Important 1 的回归：自己刚存完盘不算“外部改动”，下次存之前不要白合并一次。
+        // WLOG 写进 $WOWTYPE_LOG（addon-test.sh 设的临时文件），按存盘前的文件长度只看新增的日志。
+        const char *logPath = std::getenv("WOWTYPE_LOG");
+        // WOWTYPE_LOG=0（不写日志）时跳过日志断言，别的行为断言照跑
+        const bool haveLog = logPath && *logPath && std::string(logPath) != "0";
+        const auto logSize = [logPath]() -> std::streamoff {
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(logPath ? logPath : "", ec);
+            return ec ? 0 : static_cast<std::streamoff>(size);
+        };
+        const auto logSince = [logPath](std::streamoff offset) {
+            std::ifstream in(logPath ? logPath : "", std::ios::binary);
+            in.seekg(offset);
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        // 等后台存盘线程彻底空闲（rename 之后还有一次目录 fsync），不然“上一次存盘还在收尾”会被
+        // 下面这一步当成自己刚写完，掩盖这个用例真正想看的“不白合并”。
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::streamoff mark = logSize();
+        fresh(ic.get());
+        type(ic.get(), "zhongguo<sp>");
+        const auto selfBeforeSave = stampOf(userDict);
+        ic->focusOut();
+        ic->focusIn();
+        for (int i = 0; i < 300 && stampOf(userDict) == selfBeforeSave; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const std::string selfSaveLog = logSince(mark);
+        if (haveLog) {
+            check(selfSaveLog.find("保存前合并外部改过") == std::string::npos,
+                  "自己刚存完盘不算外部改动，下次存不白合并：" + selfSaveLog);
+        }
+        // 等这次自己存盘也彻底收尾，再模拟外部写入（外部正好落在自己存盘收尾期间是设计接受的窄窗口，
+        // 这里不拿它当用例）
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+        // 反过来：外面又改了一次（新词 仝步 / tongbu），下次存之前必须合并回来，候选里能打出来。
+        const std::string syncedWord2 = "仝步";
+        {
+            std::ofstream out(userDict, std::ios::app | std::ios::binary);
+            out << "tong bu\t" << syncedWord2 << "\t9000000\n";
+        }
+        fresh(ic.get());
+        type(ic.get(), "tongbu");
+        const auto beforeMerge = page(ic.get());
+        check(std::find(beforeMerge.begin(), beforeMerge.end(), syncedWord2) == beforeMerge.end(),
+              "外部加的 " + syncedWord2 + " 还没合并时候选里没有：" + join(beforeMerge));
+        type(ic.get(), "<sp>");
+        const auto externalBeforeSave = stampOf(userDict);
+        ic->focusOut();
+        ic->focusIn();
+        for (int i = 0; i < 300 && stampOf(userDict) == externalBeforeSave; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const std::string externalLog = logSince(mark);
+        if (haveLog) {
+            check(externalLog.find("保存前合并外部改过的用户词库") != std::string::npos,
+                  "外面改过的 user.tsv 存盘前会合并：" + externalLog);
+        }
+        fresh(ic.get());
+        type(ic.get(), "tongbu");
+        const auto afterMerge = page(ic.get());
+        check(std::find(afterMerge.begin(), afterMerge.end(), syncedWord2) != afterMerge.end(),
+              "合并以后 " + syncedWord2 + " 出现在候选里：" + join(afterMerge));
         fresh(ic.get());
     }
 
