@@ -91,6 +91,60 @@ enum SaveMerge {
     }
 }
 
+/// 自动同步的启停闸门。`stop()` 和「起子进程」用同一把锁：已经排进队列的 spawn 在 stop 以后
+/// 不会再启动 wowtype-sync（不能留下退出后还在写 user.tsv 的孤儿进程）。每开始一次是一代，
+/// 旧一代的 token 在 stop 或下一次 start 以后都算死了。
+final class DataSyncGate {
+    private let lock = NSLock()
+    private var generation = 0
+    private var running = false
+
+    /// 开始（已经开着就沿用当前这一代）。返回这一代的 token。
+    func start() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        if !running {
+            running = true
+            generation += 1
+        }
+        return generation
+    }
+
+    /// 现在这一代的 token；停着是 nil。
+    func token() -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return running ? generation : nil
+    }
+
+    func isAlive(_ token: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running && generation == token
+    }
+
+    /// 和 stop 互斥地执行 body；只有这一代还活着才执行。返回执行了没有。
+    @discardableResult
+    func whileAlive(_ token: Int, _ body: () -> Void) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard running && generation == token else { return false }
+        body()
+        return true
+    }
+
+    /// 停止，并在锁里执行 body（用来原子地取走正在跑的子进程）。返回时更早的 whileAlive 都已经返回，
+    /// 之后的 whileAlive 都不会再执行。
+    @discardableResult
+    func stop<T>(_ body: () -> T) -> T {
+        lock.lock()
+        running = false
+        generation += 1
+        defer { lock.unlock() }
+        return body()
+    }
+}
+
 /// wowtype-sync（WebDAV 数据同步的命令行）的参数、状态文件和状态文字。
 enum WebDavSync {
     /// 安装包里 helper 的位置。不能用 path(forAuxiliaryExecutable:)：它只找 Contents/MacOS。

@@ -24,8 +24,9 @@ import Darwin
 
 /// 引擎：词库、语言模型、学习数据。一个进程一份，所有输入框共用。
 public final class Engine {
-    /// 后台存盘的状态（ABI 1.11 的 wowtype_engine_save_wait 返回值）。
-    public enum SaveStatus { case done, pending, failed }
+    /// 后台存盘的状态（ABI 1.11 的 wowtype_engine_save_wait 返回值）。失败时带着原因：
+    /// 核心的错误只报一次，谁先看到谁记日志，别让它悄悄丢掉。
+    public enum SaveStatus { case done, pending, failed(String) }
 
     public let handle: OpaquePointer
 
@@ -97,13 +98,14 @@ public final class Engine {
     }
 
     /// 和 waitSaved 一样看一眼后台存盘，但分得清「写完了」「还在写」「写失败」：
-    /// 保存前合并只在写完了的时候才敢把当前文件时间记成自己写下的。
+    /// 保存前合并只在写完了的时候才敢把当前文件时间记成自己写下的。失败时把原因带回来。
     public func saveStatus(timeout: Double? = nil) -> SaveStatus {
         let ms = timeout.map { Int32(max(0, min($0 * 1000, Double(Int32.max)))) } ?? -1
         switch wowtype_engine_save_wait(handle, ms) {
         case 0: return .done
         case let status where status > 0: return .pending
-        default: return .failed
+        default:
+            return .failed(wowtype_last_error().map { String(cString: $0) } ?? "unknown")
         }
     }
 

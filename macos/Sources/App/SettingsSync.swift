@@ -3,6 +3,7 @@
 // 界面在 SettingsView.swift 的 SyncGroup。说明见 docs/SYNC.md。
 
 import AppKit
+import Darwin
 import SwiftUI
 
 final class SyncSettings: ObservableObject {
@@ -306,16 +307,21 @@ final class WebDavSettings: ObservableObject {
             showToast("密码不能含换行")
             return
         }
+        guard password.isEmpty || password.contains(where: { !$0.isWhitespace }) else {
+            showToast("先填 WebDAV 密码")
+            return
+        }
         var extra: [String] = []
         var cleanup: [String] = []
         if !password.isEmpty {
-            // 密码只在 0600 临时文件里，不进 argv；命令跑完就删。
+            // 密码只在 0600 临时文件里，不进 argv；命令跑完就删。原样写（不 trim），
+            // 免得密码里合法的首尾空格被 TranslateKeyFile.write 去掉。
             guard let dir = makeTempDir(prefix: "wowtype-webdav-") else {
                 showToast("临时密码文件写不了")
                 return
             }
             let passFile = dir + "/webdav.pass"
-            guard TranslateKeyFile.write(password, to: passFile) else {
+            guard writePassword(password, to: passFile) else {
                 removeTemp([dir])
                 showToast("临时密码文件写不了")
                 return
@@ -356,11 +362,12 @@ final class WebDavSettings: ObservableObject {
             guard let self else { return false }
             if ok {
                 self.showToast("连接正常，认证也对")
-            } else {
-                self.showToast("连接失败：\(text)")
-                self.status = "连接失败：\(text)"
+                return true
             }
-            return true
+            // 失败时别让 refreshStatus 立刻把这一行覆盖掉（和 Linux 一样）。
+            self.showToast("连接失败：\(text)")
+            self.status = "连接失败：\(text)"
+            return false
         }
     }
 
@@ -686,6 +693,19 @@ final class WebDavSettings: ObservableObject {
     }
 
     // MARK: 临时秘密文件（0600）
+
+    /// 密码原样写进临时文件（只在末尾补一个换行）。不用 TranslateKeyFile.write：它会 trim，
+    /// 密码里合法的首尾空白会被悄悄去掉。文件建出来就是 0600。
+    private func writePassword(_ password: String, to path: String) -> Bool {
+        unlink(path)
+        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_EXCL, 0o600)
+        guard fd >= 0 else { return false }
+        fchmod(fd, 0o600)
+        let bytes = Array((password + "\n").utf8)
+        let written = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        close(fd)
+        return written == bytes.count
+    }
 
     private func makeTempDir(prefix: String) -> String? {
         let dir = FileManager.default.temporaryDirectory

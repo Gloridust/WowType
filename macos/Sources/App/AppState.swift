@@ -63,7 +63,12 @@ final class AppState: NSObject {
     /// 词库 WebDAV 自动同步（启动一次 --startup，以后每 30 分钟 --periodic）。只有输入法进程起它。
     private var dataSyncStarted = false
     private var dataSyncTimer: Timer?
+    /// 正在跑的子进程和已经排进队列、还没跑的 spawn：都受 DataSyncGate 那把锁保护，
+    /// stop 以后排队的 spawn 不会再启动，正在跑的进程会被 terminate。
     private var dataSyncProcess: Process?
+    private let dataSyncGate = DataSyncGate()
+    private let dataSyncPendingLock = NSLock()
+    private var dataSyncPending: [UUID: DispatchWorkItem] = [:]
     private let dataSyncQueue = DispatchQueue(
         label: "io.github.gloridust.inputmethod.WowType.DataSync", qos: .utility)
 
@@ -840,7 +845,8 @@ final class AppState: NSObject {
                 if historySaveStamp.pending { historySaveStamp.finishSelfSave(FileStamp(historyPath)) }
             case .pending:
                 break  // 还在写：文件现在的时间不能当成自己写下的
-            case .failed:
+            case .failed(let error):
+                NSLog("WowType: 保存用户词库或输入习惯失败：%@", error)
                 dictSaveStamp.cancelSelfSave()
                 historySaveStamp.cancelSelfSave()
                 commitsSinceSave = max(commitsSinceSave, saveEvery)
@@ -879,7 +885,8 @@ final class AppState: NSObject {
             if historySaveStamp.pending { historySaveStamp.finishSelfSave(FileStamp(historyPath)) }
         case .pending:
             scheduleSaveStampUpdate()
-        case .failed:
+        case .failed(let error):
+            NSLog("WowType: 保存用户词库或输入习惯失败：%@", error)
             dictSaveStamp.cancelSelfSave()
             historySaveStamp.cancelSelfSave()
             commitsSinceSave = max(commitsSinceSave, saveEvery)
@@ -894,12 +901,15 @@ final class AppState: NSObject {
     func startDataSync() {
         guard !dataSyncStarted else { return }
         dataSyncStarted = true
+        let token = dataSyncGate.start()
         let helper = WebDavSync.defaultHelperPath()
         guard FileManager.default.isExecutableFile(atPath: helper) else {
+            dataSyncStarted = false
+            dataSyncGate.stop {}
             NSLog("WowType: 找不到同步工具 %@，词库自动同步不启用", helper)
             return
         }
-        spawnDataSync(startup: true)
+        spawnDataSync(startup: true, token: token)
         let timer = Timer(timeInterval: 1800, repeats: true) { [weak self] _ in
             self?.spawnDataSync(startup: false)
         }
@@ -908,21 +918,63 @@ final class AppState: NSObject {
         dataSyncTimer = timer
     }
 
-    /// 退出时调：定时器停掉，正在跑的子进程也停掉（不等它）。
+    /// 退出时调：定时器停掉，排进队列还没跑的 spawn 取消，正在跑的子进程也停掉（不等它）。
+    /// 和 spawn 起子进程用同一把锁（DataSyncGate）：返回以后不会再新起 wowtype-sync。
     func stopDataSync() {
         dataSyncStarted = false
         dataSyncTimer?.invalidate()
         dataSyncTimer = nil
-        dataSyncProcess?.terminate()
-        dataSyncProcess = nil
+        dataSyncPendingLock.lock()
+        let pending = dataSyncPending.values
+        dataSyncPending.removeAll()
+        dataSyncPendingLock.unlock()
+        for item in pending { item.cancel() }
+        // 原子地把正在跑的子进程取出来（可能在 whileAlive 里刚 run 完）；锁外面再 terminate。
+        let running = dataSyncGate.stop { [weak self] () -> Process? in
+            guard let self else { return nil }
+            let process = self.dataSyncProcess
+            self.dataSyncProcess = nil
+            return process
+        }
+        running?.terminate()
     }
 
-    private func spawnDataSync(startup: Bool) {
+    /// 排一次子进程。token 是这一代的编号：进队列以后再被 stop 的话，block 里的 whileAlive
+    /// 会直接返回，不会再 process.run()。
+    private func spawnDataSync(startup: Bool, token: Int? = nil) {
+        let token = token ?? dataSyncGate.token()
+        guard let token else { return }
         let args = WebDavSync.dataSyncCommand(startup: startup,
                                               statePath: webDavStatePath,
                                               dataDir: supportDir.path,
                                               configPath: configPath)
-        dataSyncQueue.async { [weak self] in
+        let id = UUID()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.dataSyncPendingLock.lock()
+            self.dataSyncPending.removeValue(forKey: id)
+            self.dataSyncPendingLock.unlock()
+            self.launchDataSync(args: args, startup: startup, token: token)
+        }
+        dataSyncPendingLock.lock()
+        dataSyncPending[id] = item
+        dataSyncPendingLock.unlock()
+        // 加进队列前后都可能刚好 stop：再确认一次，死了就取消。
+        guard dataSyncGate.isAlive(token) else {
+            dataSyncPendingLock.lock()
+            dataSyncPending.removeValue(forKey: id)
+            dataSyncPendingLock.unlock()
+            item.cancel()
+            return
+        }
+        dataSyncQueue.async(execute: item)
+    }
+
+    /// 真正起子进程和等它结束。run 本身在 DataSyncGate 的锁里：stop 要么在它前面（不会启动），
+    /// 要么在它后面（能看到并 terminate 这个进程）。
+    private func launchDataSync(args: [String], startup: Bool, token: Int) {
+        var started: Process?
+        dataSyncGate.whileAlive(token) { [weak self] in
             guard let self else { return }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: args[0])
@@ -936,15 +988,17 @@ final class AppState: NSObject {
                 NSLog("WowType: 启动同步工具失败：%@", error.localizedDescription)
                 return
             }
-            DispatchQueue.main.async { self.dataSyncProcess = process }
-            process.waitUntilExit()
-            DispatchQueue.main.async {
-                if self.dataSyncProcess === process { self.dataSyncProcess = nil }
-            }
-            if process.terminationStatus != 0 {
-                NSLog("WowType: 同步工具退出码 %d（%@）", process.terminationStatus,
-                      startup ? "启动" : "定时")
-            }
+            self.dataSyncProcess = process
+            started = process
+        }
+        guard let process = started else { return }
+        process.waitUntilExit()
+        dataSyncGate.whileAlive(token) { [weak self] in
+            if self?.dataSyncProcess === process { self?.dataSyncProcess = nil }
+        }
+        if process.terminationStatus != 0 {
+            NSLog("WowType: 同步工具退出码 %d（%@）", process.terminationStatus,
+                  startup ? "启动" : "定时")
         }
     }
 }

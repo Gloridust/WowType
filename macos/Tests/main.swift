@@ -3241,9 +3241,61 @@ func checkSyncKeyDecode() {
 }
 #endif
 
+/// 自动同步的启停闸门：已经排进队列的 spawn 在 stop 以后不能再启动子进程。
+func checkDataSyncGate() {
+    let gate = DataSyncGate()
+    let token = gate.start()
+    var stored = 0
+    check(gate.isAlive(token), "启动以后这一代还活着")
+    gate.stop { stored = 42 }
+    check(stored == 42, "stop 的临界区能取走东西")
+    var launchedAfterStop = false
+    let ran = gate.whileAlive(token) { launchedAfterStop = true }
+    check(!ran && !launchedAfterStop, "stop 以后排队中的 spawn 不再启动")
+    let next = gate.start()
+    check(next != token && gate.isAlive(next), "重新启动是新的一代")
+    var launchedAgain = false
+    check(gate.whileAlive(next) { launchedAgain = true } && launchedAgain,
+          "新的一代能启动")
+}
+
+/// 后台存盘失败时 saveStatus 要把原因带回来（核心的错误只会报一次，别悄悄丢掉）。
+func checkSaveFailureMessage() {
+    let dir = "/tmp/wowtype-macos-savefail-\(getpid())"
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    let path = dir + "/as-directory"
+    try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+    guard engine.saveUserDictAsync(path) else {
+        print("ok   后台存盘失败时带回错误说明（没交给核心，跳过）")
+        return
+    }
+    var failure: String?
+    var finished = false
+    for _ in 0..<400 {
+        switch engine.saveStatus(timeout: 0.05) {
+        case .failed(let message):
+            failure = message
+            finished = true
+        case .done:
+            finished = true
+        case .pending:
+            break
+        }
+        if finished { break }
+    }
+    if let failure {
+        check(!failure.isEmpty, "后台存盘失败时带回错误说明", failure)
+    } else {
+        check(false, "后台存盘失败时带回错误说明", "往目录上存也没报错")
+    }
+}
+
 checkWebDavHelperAndCommand()
 checkMergeIfChanged()
 checkSyncKeyDecode()
+checkDataSyncGate()
+checkSaveFailureMessage()
 
 if failures > 0 {
     print("macOS HARNESS FAILED (\(failures))")
