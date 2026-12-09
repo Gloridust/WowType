@@ -37,7 +37,7 @@ const DICT_MASTER: &str = "wowtype-sync/v1/dict/master.wts";
 /// keycheck 所在目录。
 const META_DIR: &str = "wowtype-sync/v1/meta";
 /// 用来先验同步密钥的已知明文。
-const KEYCHECK: &str = "wowtype-sync/v1/meta/keycheck.wts";
+pub(crate) const KEYCHECK: &str = "wowtype-sync/v1/meta/keycheck.wts";
 
 /// 按顺序建好同步用到的云端目录（父目录必须先存在）。
 const MKCOL_DIRS: &[&str] = &[
@@ -267,7 +267,7 @@ fn run_sync(
     let mut keepalive = Keepalive::new(lock);
 
     create_dirs(storage)?;
-    let keycheck_missing = !has_keycheck(storage)?;
+    let keycheck_missing = !has_keycheck(storage).map_err(RunError::before)?;
     if !keycheck_missing {
         let bytes = storage
             .get(KEYCHECK)
@@ -380,7 +380,7 @@ fn run_sync(
     })
 }
 
-fn valid_device_id(device_id: &str) -> bool {
+pub(crate) fn valid_device_id(device_id: &str) -> bool {
     device_id.len() == 16 && device_id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -393,13 +393,29 @@ fn create_dirs(storage: &dyn Storage) -> Result<(), RunError> {
     Ok(())
 }
 
-fn has_keycheck(storage: &dyn Storage) -> Result<bool, RunError> {
+pub(crate) fn has_keycheck(storage: &dyn Storage) -> Result<bool, String> {
     let entries = storage
         .list(META_DIR)
-        .map_err(|err| RunError::before(format!("列出云端 meta 目录：{err}")))?;
+        .map_err(|err| format!("列出云端 meta 目录：{err}"))?;
     Ok(entries
         .iter()
         .any(|entry| !entry.is_dir && entry.path.trim_matches('/') == KEYCHECK))
+}
+
+/// 读/校验云端 keycheck；返回 `true` 表示存在且密钥匹配，`false` 表示云端还没有。
+///
+/// 存在但对不上时返回「同步密钥不对」，调用方必须中止并且不写任何云端文件。
+pub(crate) fn verify_keycheck(storage: &dyn Storage, key: &[u8; 20]) -> Result<bool, String> {
+    if !has_keycheck(storage)? {
+        return Ok(false);
+    }
+    let bytes = storage
+        .get(KEYCHECK)
+        .map_err(|err| format!("读取云端 keycheck：{err}"))?;
+    if !envelope::check_keycheck(key, &bytes) {
+        return Err("同步密钥不对：云端 keycheck 校验失败".to_string());
+    }
+    Ok(true)
 }
 
 /// 读所有设备快照和 `master.wts`。

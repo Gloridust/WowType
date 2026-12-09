@@ -8,10 +8,11 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use wowtype_sync::envelope;
+
 use crate::datasync::apply::{install, Workspace};
-use crate::datasync::dict::Summary;
+use crate::datasync::dict::{self, Summary};
 use crate::datasync::lock::{self, FileLock};
-use crate::datasync::schedule;
 use crate::datasync::settings::{self, defs, BaselineEntry, SettingDef};
 use crate::datasync::snapshot::{Kind, SettingEntry, Snapshot};
 use crate::datasync::state::{self, Paths, SyncState};
@@ -27,6 +28,7 @@ const CONFIG_MASTER: &str = "wowtype-sync/v1/config/master.wts";
 const MKCOL_DIRS: &[&str] = &[
     "wowtype-sync",
     "wowtype-sync/v1",
+    "wowtype-sync/v1/meta",
     "wowtype-sync/v1/config",
     "wowtype-sync/v1/config/devices",
 ];
@@ -56,29 +58,25 @@ pub(crate) fn upload_locked(
     now_ms: u64,
     _lock: &FileLock,
 ) -> Result<Summary, String> {
-    let key = state::load_key(paths).ok_or_else(|| "没有同步密钥（webdav.key）".to_string())?;
-    match prepare_upload(paths, state, storage, &key, now_ms) {
-        Ok(prepared) => {
-            state.config_baseline = prepared.baseline;
-            apply_success(state, now_ms);
-            let saved = state::save(paths, state);
-            saved?;
-            Ok(Summary {
-                uploaded_bytes: prepared.bytes.len(),
-                ..Summary::default()
-            })
-        }
-        Err(error) => {
-            record_failure(state, paths, now_ms);
-            Err(error)
-        }
+    if !dict::valid_device_id(&state.device_id) {
+        return Err("同步状态缺少有效的设备号".to_string());
     }
+    let key = state::load_key(paths).ok_or_else(|| "没有同步密钥（webdav.key）".to_string())?;
+    let prepared = prepare_upload(paths, state, storage, &key, now_ms)?;
+    state.config_baseline = prepared.baseline;
+    state::save(paths, state)?;
+    Ok(Summary {
+        uploaded_bytes: prepared.bytes.len(),
+        warnings: prepared.warnings,
+        ..Summary::default()
+    })
 }
 
-/// 上传快照和新的基线；`put` 成功后才由调用方写回 state。
+/// 上传快照、新的基线和补写 keycheck 时的提示；`put` 成功后才由调用方写回 state。
 struct PreparedUpload {
     bytes: Vec<u8>,
     baseline: BTreeMap<String, BaselineEntry>,
+    warnings: Vec<String>,
 }
 
 /// spec §9.2 的上传主体：读本地 → 和基线比较 → 生成完整快照 → 上传。
@@ -90,6 +88,8 @@ fn prepare_upload(
     now_ms: u64,
 ) -> Result<PreparedUpload, String> {
     create_dirs(storage)?;
+    // 先验同步密钥：不对时一个云端文件都不写，避免覆盖本机可读的快照。
+    let keycheck_present = dict::verify_keycheck(storage, key)?;
     let text = read_conf_text(paths)?;
     let current = local_values(&text);
     let (entries, baseline) =
@@ -103,7 +103,20 @@ fn prepare_upload(
     storage
         .put(&path, &bytes)
         .map_err(|err| format!("上传配置快照 {path}：{err}"))?;
-    Ok(PreparedUpload { bytes, baseline })
+
+    let mut warnings = Vec::new();
+    if !keycheck_present {
+        // 云端还没有 keycheck：能成功写出快照就说明密钥可用，补一份供其他操作先验。
+        match storage.put_new(dict::KEYCHECK, &envelope::seal_keycheck(key)) {
+            Ok(_) => {}
+            Err(err) => warnings.push(format!("补写 keycheck 失败：{err}")),
+        }
+    }
+    Ok(PreparedUpload {
+        bytes,
+        baseline,
+        warnings,
+    })
 }
 
 /// 本机同步键相对基线有没有变化，返回快照条目和新基线。
@@ -177,13 +190,15 @@ pub fn download(
     force: bool,
     now_ms: u64,
 ) -> Result<Summary, String> {
+    if !dict::valid_device_id(&state.device_id) {
+        return Err("同步状态缺少有效的设备号".to_string());
+    }
     let _lock = lock::acquire(&paths.lock_file(), LOCK_WAIT)?;
     let key = state::load_key(paths).ok_or_else(|| "没有同步密钥（webdav.key）".to_string())?;
     let workspace = Workspace::new(&paths.data_dir, "config")?;
 
     match run_download(paths, state, storage, &key, force, now_ms, &workspace) {
         Ok(Outcome::Applied(summary)) => {
-            apply_success(state, now_ms);
             let saved = state::save(paths, state);
             workspace.finish(true);
             saved?;
@@ -195,7 +210,6 @@ pub fn download(
             Ok(summary)
         }
         Err(error) => {
-            record_failure(state, paths, now_ms);
             workspace.finish(false);
             Err(error)
         }
@@ -218,6 +232,8 @@ struct ConfigCloud {
     devices: usize,
     /// 云端至少有一个配置文件（哪怕解不开）。
     seen_file: bool,
+    /// 至少有一份文件能解开（用来判断密钥是不是错了）。
+    decoded_any: bool,
 }
 
 /// spec §9.3 的主体流程。
@@ -232,7 +248,21 @@ fn run_download(
 ) -> Result<Outcome, String> {
     // 新云端还没有 config 目录：建出来，让下面的 list 不因 404 失败。
     create_dirs(storage)?;
-    let cloud = load_cloud(storage, key, now_ms)?;
+    // 先验同步密钥：keycheck 存在但对不上时立刻中止，什么都不读、不写。
+    let keycheck_present = dict::verify_keycheck(storage, key)?;
+    let mut cloud = load_cloud(storage, key, now_ms)?;
+    if !keycheck_present {
+        // 没有 keycheck 的老云端：有文件却一份都解不开，多半是密钥不对。
+        if cloud.seen_file && !cloud.decoded_any {
+            return Err("同步密钥不对：云端配置快照都解不开".to_string());
+        }
+        // 能解开就证明密钥可用，补写 keycheck 供下次先验。
+        if cloud.decoded_any {
+            if let Err(err) = storage.put_new(dict::KEYCHECK, &envelope::seal_keycheck(key)) {
+                cloud.warnings.push(format!("补写 keycheck 失败：{err}"));
+            }
+        }
+    }
     if !cloud.seen_file {
         return Ok(Outcome::Unchanged(Summary {
             warnings: vec!["云端还没有配置".to_string()],
@@ -267,8 +297,11 @@ fn run_download(
     }
 
     // 只改同步键：注释、分组、本机键和未知键由 write_conf 原样保留。
-    let new_text = settings::write_conf(&text, &merged);
-    write_and_validate(workspace, &new_text, &merged)?;
+    // 合并结果是 `null` 但遗留键会让「删除」后重新推断出非默认值时，改写成显式默认值，
+    // 否则每次下载都会和 `null` 基线冲突。
+    let write_changes = materialize_defaults(&text, &merged);
+    let new_text = settings::write_conf(&text, &write_changes);
+    write_and_validate(workspace, &new_text, &write_changes, &merged)?;
     install(
         workspace,
         &paths.conf_file,
@@ -324,6 +357,7 @@ fn run_download(
 fn write_and_validate(
     workspace: &Workspace,
     text: &str,
+    write_changes: &BTreeMap<String, Option<String>>,
     merged: &BTreeMap<String, Option<String>>,
 ) -> Result<(), String> {
     let path = workspace.merged("wowtype.conf");
@@ -331,13 +365,17 @@ fn write_and_validate(
         .map_err(|err| format!("写入 {}：{err}", path.display()))?;
     let written =
         std::fs::read_to_string(&path).map_err(|err| format!("读回 {}：{err}", path.display()))?;
-    validate_merged(&written, merged)
+    validate_merged(&written, write_changes, merged)
 }
 
-/// 读回 `wowtype.conf`，确认每个同步键都写对了、删除的键确实没了。
-fn validate_merged(text: &str, merged: &BTreeMap<String, Option<String>>) -> Result<(), String> {
+/// 读回 `wowtype.conf`：写入的原始值要对，带 `whenMissing` 推断的生效值也要等于合并结果。
+fn validate_merged(
+    text: &str,
+    write_changes: &BTreeMap<String, Option<String>>,
+    merged: &BTreeMap<String, Option<String>>,
+) -> Result<(), String> {
     let parsed = settings::read_conf(text);
-    for (key, expected) in merged {
+    for (key, expected) in write_changes {
         match expected {
             Some(value) => {
                 if parsed.get(key) != Some(value) {
@@ -354,7 +392,46 @@ fn validate_merged(text: &str, merged: &BTreeMap<String, Option<String>>) -> Res
             }
         }
     }
+
+    let effective = local_values(text);
+    for (key, expected) in merged {
+        if effective.get(key) != Some(expected) {
+            return Err(format!(
+                "合并后的 {key} 生效值校验失败：期望 {expected:?}，读到 {:?}",
+                effective.get(key)
+            ));
+        }
+    }
     Ok(())
+}
+
+/// 合并结果是 `null` 时，如果删掉这一行会重新触发 `whenMissing` 推断，
+/// 就写回显式默认值，让生效值真的是默认。
+fn materialize_defaults(
+    text: &str,
+    merged: &BTreeMap<String, Option<String>>,
+) -> BTreeMap<String, Option<String>> {
+    let raw = settings::read_conf(text);
+    let mut changes = merged.clone();
+    for (key, value) in merged {
+        if value.is_some() {
+            continue;
+        }
+        let Some(def) = defs().iter().find(|def| def.key == *key) else {
+            continue;
+        };
+        if legacy_when_missing(def, &raw).is_some() {
+            changes.insert(key.clone(), Some(effective_default(def)));
+        }
+    }
+    changes
+}
+
+/// 设置项写进文件的默认值（`platformDefault` 优先）。
+fn effective_default(def: &SettingDef) -> String {
+    def.platform_default
+        .clone()
+        .unwrap_or_else(|| def.default.clone())
 }
 
 /// 云端每个键按 LWW 选出的胜者（时间相同按 `device_id` 字典序）。
@@ -375,6 +452,7 @@ fn load_cloud(storage: &dyn Storage, key: &[u8; 20], now_ms: u64) -> Result<Conf
     let mut warnings = Vec::new();
     let mut devices = 0usize;
     let mut seen_file = false;
+    let mut decoded_any = false;
 
     // master.wts 也是一份输入；不存在就算了。
     let root = storage
@@ -389,7 +467,10 @@ fn load_cloud(storage: &dyn Storage, key: &[u8; 20], now_ms: u64) -> Result<Conf
             .get(&entry.path)
             .map_err(|err| format!("下载 {}：{err}", entry.path))?;
         match Snapshot::decode(&bytes, key) {
-            Ok(snapshot) => push_config(&mut entries, &mut warnings, snapshot, &entry.path, now_ms),
+            Ok(snapshot) => {
+                decoded_any = true;
+                push_config(&mut entries, &mut warnings, snapshot, &entry.path, now_ms);
+            }
             Err(err) => warnings.push(format!("跳过云端配置快照 {}：{err}", entry.path)),
         }
     }
@@ -407,6 +488,7 @@ fn load_cloud(storage: &dyn Storage, key: &[u8; 20], now_ms: u64) -> Result<Conf
             .map_err(|err| format!("下载 {}：{err}", entry.path))?;
         match Snapshot::decode(&bytes, key) {
             Ok(snapshot) => {
+                decoded_any = true;
                 devices += 1;
                 push_config(&mut entries, &mut warnings, snapshot, &entry.path, now_ms);
             }
@@ -419,6 +501,7 @@ fn load_cloud(storage: &dyn Storage, key: &[u8; 20], now_ms: u64) -> Result<Conf
         warnings,
         devices,
         seen_file,
+        decoded_any,
     })
 }
 
@@ -461,7 +544,10 @@ fn read_conf_text(paths: &Paths) -> Result<String, String> {
 fn local_values(text: &str) -> BTreeMap<String, Option<String>> {
     let raw = settings::read_conf(text);
     let mut values = BTreeMap::new();
-    for def in defs().iter().filter(|def| def.sync) {
+    for def in defs()
+        .iter()
+        .filter(|def| def.sync && settings::applies_to_platform(def))
+    {
         let value = match legacy_when_missing(def, &raw) {
             Some(value) if !raw.contains_key(&def.key) => value,
             _ => settings::normalize(def, raw.get(&def.key).map(String::as_str)),
@@ -493,23 +579,6 @@ fn create_dirs(storage: &dyn Storage) -> Result<(), String> {
             .map_err(|err| format!("创建云端目录 {dir}：{err}"))?;
     }
     Ok(())
-}
-
-/// 成功：更新同步时间并清零失败计数。
-fn apply_success(state: &mut SyncState, now_ms: u64) {
-    state.last_attempt_ms = now_ms;
-    state.last_success_ms = now_ms;
-    state.failures = 0;
-    state.next_due_ms = schedule::next_due(now_ms, 0, 0);
-}
-
-/// 失败：记一次尝试、累加失败次数，按退避规则排下一次。
-fn record_failure(state: &mut SyncState, paths: &Paths, now_ms: u64) {
-    state.last_attempt_ms = now_ms;
-    state.failures = state.failures.saturating_add(1);
-    state.next_due_ms = schedule::next_due(now_ms, state.failures, 0);
-    // 状态都写不下去时只能放弃；原始错误更重要。
-    let _ = state::save(paths, state);
 }
 
 #[cfg(test)]
@@ -873,6 +942,219 @@ mod tests {
         );
         assert_eq!(b.state.config_baseline["PageSize"].updated_ms, NOW);
         assert_eq!(b.state.config_baseline["Fuzzy"].updated_ms, future);
+        // 老云端没有 keycheck：解开快照后补写一份。
+        let keycheck = storage
+            .get_raw(crate::datasync::dict::KEYCHECK)
+            .expect("下载后应补写 keycheck");
+        assert!(envelope::check_keycheck(&KEY, &keycheck));
+    }
+
+    #[test]
+    fn wrong_key_upload_does_not_write_and_download_errors() {
+        let mut f = fixture("wrong-key");
+        let storage = MemoryStorage::new();
+        let before = "# mine\nPageSize=5\n";
+        std::fs::write(&f.paths.conf_file, before).unwrap();
+        // 云端已经有另一把密钥写的 keycheck。
+        storage.put_raw(
+            crate::datasync::dict::KEYCHECK,
+            &envelope::seal_keycheck(&[0x99; 20]),
+        );
+
+        let err =
+            crate::datasync::config::upload(&f.paths, &mut f.state, &storage, NOW).unwrap_err();
+        assert!(err.contains("密钥"), "{err}");
+        assert!(
+            storage
+                .get_raw(&format!("{CONFIG_DEVICES}/{}.wts", f.state.device_id))
+                .is_none(),
+            "密钥不对时不能写本机快照"
+        );
+        assert!(f.state.config_baseline.is_empty());
+
+        let err = crate::datasync::config::download(&f.paths, &mut f.state, &storage, true, NOW)
+            .unwrap_err();
+        assert!(err.contains("密钥"), "{err}");
+        assert_eq!(conf(&f), before);
+        assert!(f.state.config_baseline.is_empty());
+    }
+
+    #[test]
+    fn wrong_key_download_rejects_undecodable_snapshots_without_keycheck() {
+        let mut f = fixture("wrong-key-fallback");
+        let storage = MemoryStorage::new();
+        let before = "# keep\nPageSize=5\n";
+        std::fs::write(&f.paths.conf_file, before).unwrap();
+        // 没有 keycheck 的老云端：有快照但用的是另一把密钥。
+        let snap = Snapshot::config("feedfacefeedface", NOW, vec![]);
+        storage.put_raw(
+            &format!("{CONFIG_DEVICES}/feedfacefeedface.wts"),
+            &snap.encode(&[0x99; 20]).unwrap(),
+        );
+
+        let err = crate::datasync::config::download(&f.paths, &mut f.state, &storage, true, NOW)
+            .unwrap_err();
+        assert!(err.contains("密钥"), "{err}");
+        assert_eq!(conf(&f), before);
+        assert!(f.state.config_baseline.is_empty());
+    }
+
+    #[test]
+    fn config_ops_leave_dict_schedule_untouched_and_persist_state() {
+        let mut a = fixture("schedule");
+        let storage = MemoryStorage::new();
+        std::fs::write(&a.paths.conf_file, "PageSize=5\n").unwrap();
+        a.state.last_attempt_ms = 111;
+        a.state.last_success_ms = 222;
+        a.state.failures = 3;
+        a.state.next_due_ms = 333;
+
+        upload(&mut a, &storage, NOW);
+        assert_eq!(a.state.last_attempt_ms, 111);
+        assert_eq!(a.state.last_success_ms, 222);
+        assert_eq!(a.state.failures, 3);
+        assert_eq!(a.state.next_due_ms, 333);
+        // 上传补写了 keycheck，并持久化基线。
+        let keycheck = storage.get_raw(crate::datasync::dict::KEYCHECK).unwrap();
+        assert!(envelope::check_keycheck(&KEY, &keycheck));
+        let loaded = crate::datasync::state::load(&a.paths).unwrap();
+        assert_eq!(loaded.config_baseline, a.state.config_baseline);
+        assert_eq!(loaded.last_attempt_ms, 111);
+        assert_eq!(loaded.last_success_ms, 222);
+        assert_eq!(loaded.failures, 3);
+        assert_eq!(loaded.next_due_ms, 333);
+
+        download(&mut a, &storage, true, NOW + 1);
+        assert_eq!(a.state.last_attempt_ms, 111);
+        assert_eq!(a.state.last_success_ms, 222);
+        assert_eq!(a.state.failures, 3);
+        assert_eq!(a.state.next_due_ms, 333);
+        let reloaded = crate::datasync::state::load(&a.paths).unwrap();
+        assert_eq!(reloaded.config_baseline, a.state.config_baseline);
+        assert_eq!(reloaded.next_due_ms, 333);
+    }
+
+    #[test]
+    fn legacy_null_reset_materializes_explicit_default() {
+        // InputScheme：云端 null 时，遗留 Shuangpin=True 会让删除后重新推断成双拼，
+        // 所以要写回显式默认 Quanpin。
+        let storage = MemoryStorage::new();
+        let mut a = fixture("legacy-reset-a");
+        std::fs::write(&a.paths.conf_file, "InputScheme=Shuangpin\n").unwrap();
+        upload(&mut a, &storage, NOW);
+        std::fs::write(&a.paths.conf_file, "").unwrap();
+        upload(&mut a, &storage, NOW + 1);
+        assert_eq!(a.state.config_baseline["InputScheme"].value, None);
+
+        let mut b = fixture("legacy-reset-b");
+        std::fs::write(&b.paths.conf_file, "Shuangpin=True\n").unwrap();
+        download(&mut b, &storage, true, NOW);
+        let text = conf(&b);
+        assert!(text.contains("InputScheme=Quanpin"), "{text}");
+        assert!(text.contains("Shuangpin=True"), "遗留行保留：{text}");
+        assert_eq!(b.state.config_baseline["InputScheme"].value, None);
+        assert_eq!(local_values(&text)["InputScheme"], None);
+        // 第二次下载不能再报冲突。
+        let warnings = download(&mut b, &storage, false, NOW + 2);
+        assert!(
+            !warnings.iter().any(|warning| warning.contains("冲突")),
+            "{warnings:?}"
+        );
+        assert_eq!(conf(&b), text);
+
+        // TranslateLocal：同理要写回显式默认 True。
+        let storage = MemoryStorage::new();
+        let mut c = fixture("legacy-reset-c");
+        std::fs::write(
+            &c.paths.conf_file,
+            "TranslateBaseUrl=https://api.example.com/v1\n",
+        )
+        .unwrap();
+        upload(&mut c, &storage, NOW);
+        std::fs::write(&c.paths.conf_file, "").unwrap();
+        upload(&mut c, &storage, NOW + 1);
+        assert_eq!(c.state.config_baseline["TranslateLocal"].value, None);
+
+        let mut d = fixture("legacy-reset-d");
+        std::fs::write(
+            &d.paths.conf_file,
+            "TranslateBaseUrl=https://api.example.com/v1\n",
+        )
+        .unwrap();
+        download(&mut d, &storage, true, NOW);
+        let text = conf(&d);
+        assert!(text.contains("TranslateLocal=True"), "{text}");
+        assert_eq!(d.state.config_baseline["TranslateLocal"].value, None);
+        assert_eq!(local_values(&text)["TranslateLocal"], None);
+        let warnings = download(&mut d, &storage, false, NOW + 2);
+        assert!(
+            !warnings.iter().any(|warning| warning.contains("冲突")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn local_values_match_platform_sync_policy() {
+        let values = local_values("");
+        for def in defs() {
+            if !def.sync {
+                assert!(!values.contains_key(&def.key), "{} 不该同步", def.key);
+            } else {
+                assert_eq!(
+                    values.contains_key(&def.key),
+                    settings::applies_to_platform(def),
+                    "{} 的平台过滤",
+                    def.key
+                );
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn unsupported_platform_key_is_neither_uploaded_nor_tombstoned() {
+        let mut f = fixture("platform-key");
+        let storage = MemoryStorage::new();
+        // CandidateFontSize 只有 macOS / Windows 有。
+        std::fs::write(&f.paths.conf_file, "CandidateFontSize=20\nPageSize=5\n").unwrap();
+        upload(&mut f, &storage, NOW);
+        assert!(!f.state.config_baseline.contains_key("CandidateFontSize"));
+        assert!(f.state.config_baseline.contains_key("PageSize"));
+        let snap = own_snapshot(&storage, &f.state.device_id);
+        assert!(!snap
+            .settings
+            .iter()
+            .any(|entry| entry.key == "CandidateFontSize"));
+
+        // 删掉本机键后再上传，也不能变成墓碑。
+        std::fs::write(&f.paths.conf_file, "PageSize=5\n").unwrap();
+        upload(&mut f, &storage, NOW + 1);
+        let snap = own_snapshot(&storage, &f.state.device_id);
+        assert!(!snap
+            .settings
+            .iter()
+            .any(|entry| entry.key == "CandidateFontSize"));
+        assert_eq!(conf(&f), "PageSize=5\n");
+    }
+
+    #[test]
+    fn invalid_device_id_errors_without_remote_writes() {
+        let mut f = fixture("bad-id");
+        let storage = MemoryStorage::new();
+        f.state.device_id = "zzzzzzzzzzzzzzzz".to_string();
+        std::fs::write(&f.paths.conf_file, "PageSize=5\n").unwrap();
+
+        let err =
+            crate::datasync::config::upload(&f.paths, &mut f.state, &storage, NOW).unwrap_err();
+        assert!(err.contains("设备号"), "{err}");
+        assert!(storage.list(CONFIG_DIR).unwrap().is_empty());
+        assert!(storage.list(CONFIG_DEVICES).unwrap().is_empty());
+
+        let err = crate::datasync::config::download(&f.paths, &mut f.state, &storage, true, NOW)
+            .unwrap_err();
+        assert!(err.contains("设备号"), "{err}");
+        assert_eq!(conf(&f), "PageSize=5\n");
+        assert!(f.state.config_baseline.is_empty());
     }
 
     #[test]

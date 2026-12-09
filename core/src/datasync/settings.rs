@@ -156,7 +156,7 @@ fn platform_end() -> Option<&'static str> {
 }
 
 /// 这一端有没有这个设置项（设计 §11：没有的键忽略，不因为云端有就写进去）。
-fn applies_to_platform(def: &SettingDef) -> bool {
+pub(crate) fn applies_to_platform(def: &SettingDef) -> bool {
     #[cfg(target_os = "macos")]
     {
         def.platforms.iter().any(|end| end == "macos")
