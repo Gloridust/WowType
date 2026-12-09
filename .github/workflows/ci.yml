@@ -58,6 +58,10 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+      - name: 词库、输入习惯和设置同步（WebDAV 数据同步）
+        run: |
+          cargo test -p wowtype-core datasync
+          cargo test -p wowtype-sync
       - name: 跨设备复制粘贴的中转服务（Cloudflare Worker 的代码，在 node 里跑）
         run: node --test relay/cloudflare/test/relay.test.mjs
       - name: C ABI 冒烟测试
@@ -113,6 +117,10 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked -p wowtype-core --target-dir target/windows
+      - name: 编 wowtype-sync（WebDAV 数据同步辅助程序）
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p wowtype-core --bin wowtype-sync --target-dir target/windows
       - name: 编输入法 DLL、按键测试、设置导出
         run: |
           cmake -S windows -B build/windows -A x64 -DWOWTYPE_CORE_LIB="$(pwd -W)/target/windows/release/wowtype_core.lib"
@@ -142,6 +150,8 @@ jobs:
         run: |
           build/windows/Release/wowtype-windows-harness.exe
           build/windows/Release/wowtype-windows-harness.exe dist/data/lexicon.tsv
+      - name: WebDAV 数据同步（代理启动条件、命令行参数、webdav.json）
+        run: build/windows/Release/wowtype-windows-data-sync-test.exe
       - name: 下载续传（设置窗口下模型、新版用的；配一个会掐断连接的服务器）
         shell: pwsh
         run: |
@@ -179,7 +189,8 @@ jobs:
       - name: 打 zip
         run: |
           if [ "${GITHUB_REF_TYPE}" = tag ]; then export WOWTYPE_VERSION=${GITHUB_REF_NAME#v}; fi
-          windows/package.sh dist/data build/windows/Release/wowtype.dll dist/windows
+          WOWTYPE_SYNC_EXE="$(pwd -W)/target/windows/release/wowtype-sync.exe" \
+            windows/package.sh dist/data build/windows/Release/wowtype.dll dist/windows
       - name: 用安装脚本装一遍、建一个文本服务对象、再卸载
         shell: pwsh
         run: |
@@ -244,6 +255,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $link)) { throw '开始菜单里没有「WowType 设置」' }
           if (-not (Test-Path $uninstallKey)) { throw '「设置 → 应用」里没有卸载项' }
           if (-not (Test-Path (Join-Path $app 'data\lexicon.tsv'))) { throw '没装词库' }
+          if (-not (Test-Path (Join-Path $app 'wowtype-sync.exe'))) { throw '安装程序没装 wowtype-sync.exe' }
           (Get-ItemProperty $uninstallKey).DisplayName
           # 端到端打字：开一个输入框，切到 WowType，用 SendInput 按真的键，看输入框里的字和候选框
           $typing = (Resolve-Path build/windows/Release/wowtype-windows-typing-test.exe).Path
@@ -280,7 +292,7 @@ jobs:
           @{ version = 1; cleared = 0; days = $days } | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 (Join-Path $statsDir 'stats.json')
           Add-Type -AssemblyName System.Drawing
           Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr h, out RECT r); public struct RECT { public int Left, Top, Right, Bottom; }'
-          foreach ($page in '常规', '候选', '翻译', '自定义词', '统计') {
+          foreach ($page in '常规', '候选', '翻译', '自定义词', '统计', '同步') {
             $s = Start-Process (Join-Path $app 'wowtype-settings.exe') -ArgumentList '--page', $page -PassThru
             for ($i = 0; $i -lt 40 -and $s.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 250; $s.Refresh() }
             Start-Sleep 1
@@ -323,10 +335,12 @@ jobs:
         run: |
           rustup target add aarch64-pc-windows-msvc
           cargo build --release --locked -p wowtype-core --target aarch64-pc-windows-msvc --target-dir target/windows
+          cargo build --release --locked -p wowtype-core --bin wowtype-sync --target aarch64-pc-windows-msvc --target-dir target/windows
           cmake -S windows -B build/windows-arm64 -A ARM64 -DWOWTYPE_WINDOWS_TESTS=OFF \
             -DWOWTYPE_CORE_LIB="$(pwd -W)/target/windows/aarch64-pc-windows-msvc/release/wowtype_core.lib"
           cmake --build build/windows-arm64 --config Release
-          WOWTYPE_WINDOWS_ARCH=arm64 windows/package.sh dist/data build/windows-arm64/Release/wowtype.dll dist/windows
+          WOWTYPE_SYNC_EXE="$(pwd -W)/target/windows/aarch64-pc-windows-msvc/release/wowtype-sync.exe" \
+            WOWTYPE_WINDOWS_ARCH=arm64 windows/package.sh dist/data build/windows-arm64/Release/wowtype.dll dist/windows
       - name: ARM64：编安装程序（只编不装）
         shell: pwsh
         run: |
@@ -387,8 +401,12 @@ jobs:
         run: |
           app=dist/macos/WowType.app
           bin=$app/Contents/MacOS/WowType
+          helper=$app/Contents/Helpers/wowtype-sync
           plutil -lint "$app/Contents/Info.plist"
           lipo "$bin" -verify_arch arm64 x86_64
+          # WebDAV 数据同步的辅助程序：两个架构都要有，而且可执行
+          test -x "$helper" || { echo "安装包里没有可执行的 Contents/Helpers/wowtype-sync"; exit 1; }
+          lipo "$helper" -verify_arch arm64 x86_64
           otool -L "$bin"
           # 只能链接系统自带的库
           # 通用二进制每个架构有一行「…(architecture arm64):」标题，跳过
@@ -409,6 +427,7 @@ jobs:
         run: |
           pkg=$(ls dist/macos/WowType-*-macos.pkg)
           pkgutil --payload-files "$pkg" | grep -qx './WowType.app/Contents/MacOS/WowType'
+          pkgutil --payload-files "$pkg" | grep -qx './WowType.app/Contents/Helpers/wowtype-sync'
           if pkgutil --payload-files "$pkg" | grep -Ei 'wtlocal|nlrgpt2|gguf|HY-MT|wetype'; then
             echo "pkg 里有不能分发的模型"; exit 1
           fi
@@ -419,6 +438,7 @@ jobs:
           codesign --verify --strict "$app"
           if xattr -r "$app" | grep -q com.apple.quarantine; then echo "装出来的文件带隔离标记"; exit 1; fi
           [[ -O "$app/Contents/MacOS/WowType" ]] || { echo "装出来的文件不归当前用户"; exit 1; }
+          [[ -x "$app/Contents/Helpers/wowtype-sync" ]] || { echo "装出来的同步辅助程序不可执行"; exit 1; }
           "$app/Contents/MacOS/WowType" --version
           xattr -d com.apple.quarantine "$pkg"
       - uses: actions/upload-artifact@v4
