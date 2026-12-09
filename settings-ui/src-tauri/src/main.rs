@@ -634,7 +634,7 @@ fn parse_custom_word_import(raw: &str) -> Result<Vec<CustomWord>, String> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let exported_backup = raw.lines().next() == Some(CUSTOM_WORD_BACKUP_HEADER);
     let mut incoming = Vec::<CustomWord>::new();
-    let mut positions = BTreeMap::<String, usize>::new();
+    let mut positions = BTreeMap::<&str, usize>::new();
     for (index, line) in raw.lines().enumerate() {
         if line.is_empty() || line.starts_with('#') { continue; }
         let mut fields = line.splitn(4, '\t');
@@ -653,10 +653,10 @@ fn parse_custom_word_import(raw: &str) -> Result<Vec<CustomWord>, String> {
         let entry = CustomWord { code: code.to_owned(), word: word.to_owned(), frequency, extra_columns };
         if exported_backup {
             incoming.push(entry);
-        } else if let Some(&position) = positions.get(&entry.word) {
+        } else if let Some(&position) = positions.get(word) {
             incoming[position] = entry;
         } else {
-            positions.insert(entry.word.clone(), incoming.len());
+            positions.insert(word, incoming.len());
             incoming.push(entry);
         }
     }
@@ -721,18 +721,18 @@ fn export_custom_words_at(path: &Path, directory: &Path) -> io::Result<String> {
 
 fn merge_prepared_custom_word_import(
     mut existing: Vec<CustomWord>, incoming: Vec<CustomWord>,
-) -> Result<(Vec<CustomWord>, String), String> {
+) -> Vec<CustomWord> {
     let imported_words = incoming.iter().map(|entry| entry.word.as_str()).collect::<BTreeSet<_>>();
     existing.retain(|entry| !imported_words.contains(entry.word.as_str()));
     existing.extend(incoming);
-    // Preserve legacy rows already on disk or in a backup.
-    let serialized = serialize_custom_words(&existing, existing.len())?;
-    Ok((existing, serialized))
+    existing
 }
 
 #[cfg(test)]
 fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<(Vec<CustomWord>, String), String> {
-    merge_prepared_custom_word_import(existing, parse_custom_word_import(raw)?)
+    let words = merge_prepared_custom_word_import(existing, parse_custom_word_import(raw)?);
+    let serialized = serialize_custom_words(&words, words.len())?;
+    Ok((words, serialized))
 }
 
 #[tauri::command]
@@ -947,28 +947,34 @@ fn validated_custom_word_code(item: &CustomWord) -> Result<String, String> {
     Ok(code)
 }
 
+const CUSTOM_WORD_FILE_HEADER: &str = "# WowType custom words: code<TAB>word. Use \\\\n to add a line break in a word.\n";
+
+fn custom_word_row(item: &CustomWord, code: &str, word: &str) -> String {
+    let mut row = String::new();
+    row.push_str(code);
+    row.push('\t');
+    row.push_str(word);
+    if let Some(frequency) = &item.frequency {
+        row.push('\t');
+        row.push_str(frequency);
+    } else if item.extra_columns.is_some() {
+        row.push('\t');
+    }
+    if let Some(columns) = &item.extra_columns {
+        row.push('\t');
+        row.push_str(columns);
+    }
+    row
+}
+
 fn serialize_custom_words(words: &[CustomWord], validate_from: usize) -> Result<String, String> {
-    let mut output = String::from("# WowType custom words: code<TAB>word. Use \\\\n to add a line break in a word.\n");
+    let mut output = String::from(CUSTOM_WORD_FILE_HEADER);
     for (index, item) in words.iter().enumerate() {
         if index >= validate_from {
             let code = validated_custom_word_code(item)?;
-            output.push_str(&code);
-            output.push('\t');
-            output.push_str(item.word.trim());
+            output.push_str(&custom_word_row(item, &code, item.word.trim()));
         } else {
-            output.push_str(&item.code);
-            output.push('\t');
-            output.push_str(&item.word);
-        }
-        if let Some(frequency) = &item.frequency {
-            output.push('\t');
-            output.push_str(frequency);
-        } else if item.extra_columns.is_some() {
-            output.push('\t');
-        }
-        if let Some(columns) = &item.extra_columns {
-            output.push('\t');
-            output.push_str(columns);
+            output.push_str(&custom_word_row(item, &item.code, &item.word));
         }
         output.push('\n');
     }
@@ -976,7 +982,7 @@ fn serialize_custom_words(words: &[CustomWord], validate_from: usize) -> Result<
 }
 
 fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
-    mut existing: R, words: &[CustomWord], validated: &str, output: &mut W,
+    mut existing: R, words: &[CustomWord], render_row: impl Fn(usize, &CustomWord) -> String, output: &mut W,
 ) -> io::Result<()> {
     struct OriginalWord {
         line: String,
@@ -997,9 +1003,8 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
         Ok(())
     }
 
-    let mut wanted = BTreeMap::<&CustomWord, usize>::new();
-    for word in words { *wanted.entry(word).or_default() += 1; }
-    let mut original = BTreeMap::<CustomWord, VecDeque<OriginalWord>>::new();
+    let mut wanted = BTreeMap::<&CustomWord, (usize, VecDeque<OriginalWord>)>::new();
+    for word in words { wanted.entry(word).or_default().0 += 1; }
     let mut retained_positions = BTreeSet::new();
     let mut orphaned_comment_positions = BTreeSet::new();
     let mut moved_comments = BTreeMap::<u64, u64>::new();
@@ -1022,14 +1027,14 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
             let block = comment_block.get_or_insert((start, end));
             block.1 = end;
         } else if let Some(word) = parse_custom_word_line(content) {
-            if let Some(remaining) = wanted.get_mut(&word) {
+            if let Some((remaining, originals)) = wanted.get_mut(&word) {
                 if *remaining > 0 {
                     let comments = comment_block.map(|(begin, end)| {
                         moved_comments.insert(begin, end);
                         // The BOM is written once at the start of the file.
                         (begin + if begin == 0 && has_bom { 3 } else { 0 }, end)
                     });
-                    original.entry(word).or_default().push_back(OriginalWord {
+                    originals.push_back(OriginalWord {
                         line: content.to_owned(), comments,
                     });
                     retained_positions.insert(start);
@@ -1047,9 +1052,9 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
         line.clear();
     }
     existing.seek(SeekFrom::Start(0))?;
-    let mut ordered = words.iter().zip(validated.lines().skip(1)).map(|(word, validated_line)| {
-        original.get_mut(word).and_then(VecDeque::pop_front).unwrap_or_else(|| OriginalWord {
-            line: validated_line.to_owned(), comments: None,
+    let mut ordered = words.iter().enumerate().map(|(index, word)| {
+        wanted.get_mut(word).and_then(|(_, originals)| originals.pop_front()).unwrap_or_else(|| OriginalWord {
+            line: render_row(index, word), comments: None,
         })
     }).peekable();
     let mut in_place_comments = None;
@@ -1112,7 +1117,9 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
 fn preserve_custom_word_lines(existing: Option<&str>, words: &[CustomWord], validated: &str) -> String {
     let Some(existing) = existing else { return validated.to_owned(); };
     let mut output = Vec::new();
-    write_custom_word_lines(io::Cursor::new(existing.as_bytes()), words, validated, &mut output).unwrap();
+    let rows: Vec<_> = validated.lines().skip(1).collect();
+    write_custom_word_lines(io::Cursor::new(existing.as_bytes()), words,
+        |index, _| rows[index].into(), &mut output).unwrap();
     String::from_utf8(output).unwrap()
 }
 
@@ -1137,19 +1144,31 @@ fn import_custom_words_at(path: &Path, raw: &str) -> Result<CustomWordsSnapshot,
     } else {
         (Vec::new(), None)
     };
-    let (words, serialized) = merge_prepared_custom_word_import(existing_words, incoming)?;
+    let words = merge_prepared_custom_word_import(existing_words, incoming);
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|_| "custom-word-import-write")?;
-    if let Some(snapshot) = snapshot.as_mut() {
-        let mut output = BufWriter::new(&mut staged);
-        write_custom_word_lines(BufReader::new(snapshot), &words, &serialized, &mut output)
-            .map_err(|_| "custom-word-import-write")?;
-        output.flush().map_err(|_| "custom-word-import-write")?;
-    } else {
-        staged.write_all(serialized.as_bytes()).map_err(|_| "custom-word-import-write")?;
+    let mut digest = Sha256::new();
+    {
+        let mut output = RevisionWriter { output: BufWriter::new(&mut staged), digest: &mut digest };
+        let mut write_rows = || -> io::Result<()> {
+            if let Some(snapshot) = snapshot.as_mut() {
+                write_custom_word_lines(BufReader::new(snapshot), &words, |_, word| {
+                    let mut row = custom_word_row(word, &word.code, &word.word);
+                    // The existing-file path writes LF for fallback rows.
+                    if row.ends_with('\r') { row.pop(); }
+                    row
+                }, &mut output)?;
+            } else {
+                output.write_all(CUSTOM_WORD_FILE_HEADER.as_bytes())?;
+                for word in &words {
+                    writeln!(output, "{}", custom_word_row(word, &word.code, &word.word))?;
+                }
+            }
+            output.flush()
+        };
+        write_rows().map_err(|_| "custom-word-import-write")?;
     }
     staged.as_file().sync_all().map_err(|_| "custom-word-import-write")?;
-    staged.rewind().map_err(|_| "custom-word-import-write")?;
-    let revision = custom_words_revision(staged.as_file()).map_err(|_| "custom-word-import-write")?;
+    let revision = format!("{:x}", digest.finalize());
     if !custom_word_snapshot_matches(path, snapshot.as_mut()).map_err(|_| "custom-word-import-read")? {
         return Err("custom-word-import-conflict".into());
     }
@@ -1447,11 +1466,10 @@ mod tests {
         }
         let mut words = parse_custom_words(&raw);
         words.push(CustomWord { code: "bb".into(), word: "新增".into(), frequency: None, extra_columns: None });
-        let validated = validate_custom_words(&words).unwrap();
         let seeks = Rc::new(Cell::new(0));
         let reader = CountingReader { inner: io::Cursor::new(raw.as_bytes()), seeks: seeks.clone() };
         let mut output = Vec::new();
-        write_custom_word_lines(reader, &words, &validated, &mut output).unwrap();
+        write_custom_word_lines(reader, &words, |_, word| custom_word_row(word, &word.code, &word.word), &mut output).unwrap();
         assert_eq!(String::from_utf8(output).unwrap(), format!("{raw}bb\t新增\n"));
         assert_eq!(seeks.get(), 1);
     }
