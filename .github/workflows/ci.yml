@@ -547,7 +547,17 @@ jobs:
     steps:
       - name: 系统依赖
         run: |
-          apt-get update
+          set --
+          case '${{ matrix.distro }}' in
+            ubuntu*)
+              # 容器的软件包索引可能早于镜像站同步。只对索引禁用缓存，软件包下载仍可复用缓存。
+              printf '%s\n' \
+                'Acquire::Retries "2";' \
+                'APT::Update::Error-Mode "any";' > /etc/apt/apt.conf.d/90-wowtype-ci-index
+              set -- -o Acquire::http::No-Cache=true -o Acquire::https::No-Cache=true
+              ;;
+          esac
+          apt-get update "$@"
           apt-get install -y --no-install-recommends \
             build-essential pkg-config cmake extra-cmake-modules \
             libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev libasound2-dev \
@@ -588,6 +598,8 @@ jobs:
       - name: 打包
         run: WOWTYPE_DISTRO=${{ matrix.distro }} scripts/package-deb.sh engine "$VERSION" dist/pkg
       - name: 用一键安装脚本装上试一下
+        env:
+          WOWTYPE_APT_STRICT_UPDATE: ${{ startsWith(matrix.distro, 'ubuntu') && '1' || '0' }}
         run: |
           mkdir -p /tmp/inst && cp dist/pkg/wowtype_*.deb /tmp/inst/
           (cd /tmp/inst && sha256sum -- *.deb > SHA256SUMS)
