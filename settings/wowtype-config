@@ -3693,17 +3693,36 @@ def write_private_file(path, text):
     os.chmod(path, 0o600)
 
 
+def webdav_public_url(url):
+    """去掉地址里的 userinfo（user:pass@host）：CLI 会拒绝这种地址，界面也不该显示或传它。"""
+    text = str(url or "")
+    scheme, sep, rest = text.partition("://")
+    if not sep:
+        return text
+    end = len(rest)
+    for char in "/?#":
+        at = rest.find(char)
+        if at >= 0:
+            end = min(end, at)
+    authority, tail = rest[:end], rest[end:]
+    at = authority.rfind("@")
+    if at < 0:
+        return text
+    return f"{scheme}://{authority[at + 1:]}{tail}"
+
+
 def webdav_command(action, values, extra=()):
     """wowtype-sync 的 WebDAV 子命令：状态文件、数据目录、配置文件都照设置传。
 
     密码、同步密钥永远不放命令行：密码用 --pass-file 指向 0600 临时文件，
-    导入密钥用 --import-file。这里只拼 URL、用户名这些不是秘密的参数。
+    导入密钥用 --import-file。这里只拼 URL、用户名这些不是秘密的参数；地址里的
+    userinfo 也先去掉，绝不把密码带进 argv。
     """
     values = values or {}
     args = [sync_tool(), action, "--state", WEBDAV_STATE_FILE,
             "--data-dir", DATA_DIR, "--conf", CONFIG_FILE]
     if action == "webdav-set":
-        url = str(values.get("WebDavUrl") or "").strip()
+        url = webdav_public_url(str(values.get("WebDavUrl") or "").strip())
         user = str(values.get("WebDavUser") or "").strip()
         if url:
             args += ["--url", url]
@@ -3768,11 +3787,12 @@ def update_webdav_state(changes, path=None):
     return state
 
 
-def webdav_has_pass():
-    """webdav.pass 存在且不是空的（和 core 的 load_pass 一样）。"""
+def webdav_has_pass(path=None):
+    """webdav.pass 第一行去掉空白后不是空的（和 core 的 load_pass 一样）。"""
     try:
-        return os.path.getsize(WEBDAV_PASS_FILE) > 0
-    except OSError:
+        with open(os.fspath(path or WEBDAV_PASS_FILE), encoding="utf-8") as f:
+            return bool(f.readline().strip())
+    except (OSError, UnicodeDecodeError):
         return False
 
 
@@ -3874,6 +3894,116 @@ def webdav_self_test():
             raise AssertionError("状态文件坏了不能悄悄覆盖")
         except ValueError:
             pass
+    # userinfo 不进命令行、也不显示
+    assert webdav_public_url("https://user:secret@dav.example/dav/") == \
+        "https://dav.example/dav/"
+    assert webdav_public_url("https://dav.example/dav/") == "https://dav.example/dav/"
+    real_sync_tool = sync_tool
+    sync_tool = lambda: "wowtype-sync"  # noqa: E731
+    try:
+        userinfo_args = webdav_command("webdav-set", {
+            "WebDavUrl": "https://user:secret@dav.example/dav/", "WebDavUser": "me"})
+    finally:
+        sync_tool = real_sync_tool
+    joined = " ".join(userinfo_args)
+    assert "secret" not in joined and "user:" not in joined, userinfo_args
+
+    # webdav.pass 只有空白算没有（和 core 的 load_pass 一样）
+    with tempfile.TemporaryDirectory() as tmp:
+        pass_file = os.path.join(tmp, "webdav.pass")
+        with open(pass_file, "w", encoding="utf-8") as f:
+            f.write("  \n")
+        assert not webdav_has_pass(pass_file)
+        with open(pass_file, "w", encoding="utf-8") as f:
+            f.write(" p \n")
+        assert webdav_has_pass(pass_file)
+
+    # 没有 wowtype-sync 时，按回车/导入都不能留下临时秘密文件
+    real_sync_tool = sync_tool
+    sync_tool = lambda: None  # noqa: E731
+    real_mkdtemp = tempfile.mkdtemp
+
+    def no_temp(*_args, **_kwargs):
+        raise AssertionError("没有 wowtype-sync 时不该创建临时秘密文件")
+
+    class FakeWindow:
+        def __init__(self):
+            self.toasts = []
+
+        def toast(self, text):
+            self.toasts.append(text)
+
+    fake = FakeWindow()
+    tempfile.mkdtemp = no_temp
+    try:
+        SettingsWindow.on_webdav_save(fake, None)
+        SettingsWindow.import_webdav_key(fake)
+    finally:
+        tempfile.mkdtemp = real_mkdtemp
+        sync_tool = real_sync_tool
+    assert len(fake.toasts) == 2 and all("wowtype-sync" in text for text in fake.toasts), fake.toasts
+
+    # 有工具、地址带 userinfo：拒绝，不建临时文件、不跑命令
+    class Row:
+        def __init__(self, text):
+            self.text = text
+
+        def get_text(self):
+            return self.text
+
+    class UrlWindow(FakeWindow):
+        webdav_url_row = Row("https://user:secret@dav.example/dav/")
+        webdav_user_row = Row("me")
+        webdav_pass_row = Row("p")
+
+    url_fake = UrlWindow()
+    sync_tool = lambda: "wowtype-sync"  # noqa: E731
+    tempfile.mkdtemp = no_temp
+    try:
+        SettingsWindow.on_webdav_save(url_fake, None)
+    finally:
+        tempfile.mkdtemp = real_mkdtemp
+        sync_tool = real_sync_tool
+    assert url_fake.toasts and "用户名或密码" in url_fake.toasts[0], url_fake.toasts
+
+    # 正在跑命令时，第二次调用直接忽略（不再起进程）
+    class BusyWindow:
+        webdav_busy = True
+
+        def toast(self, text):
+            raise AssertionError(f"busy 时不该提示：{text}")
+
+    real_run = subprocess.run
+    called = []
+
+    def no_run(*_args, **_kwargs):
+        raise AssertionError("busy 时不该起进程")
+
+    subprocess.run = no_run
+    try:
+        SettingsWindow.webdav_run(BusyWindow(), ["wowtype-sync", "webdav-status"], None)
+        SettingsWindow.webdav_read_key(BusyWindow(), lambda *args: called.append(args))
+    finally:
+        subprocess.run = real_run
+    assert not called, called
+
+    # 下载配置后哔哩哔哩模型下拉框：列表里没有的模型补进去，别的引擎选第一个
+    ids, index = bili_model_choice({"TranslateBaseUrl": BILIBILI_URL,
+                                    "TranslateModel": "Index-Translate-new"}, [])
+    assert ids == ["Index-Translate-new"] and index == 0, (ids, index)
+    ids, index = bili_model_choice({"TranslateBaseUrl": "https://api.example/v1",
+                                    "TranslateModel": "m"}, ["A", "B"])
+    assert ids == ["A", "B"] and index == 0, (ids, index)
+    widgets = config_download_widgets({"TranslateLocal": "False", "TranslateBaseUrl": BILIBILI_URL,
+                                       "TranslateModel": "Index-Translate-new",
+                                       "AutoSpace": "True"}, [])
+    assert (widgets["engine"], widgets["bili_ids"], widgets["bili_index"],
+            widgets["auto_space"]) == (1, ["Index-Translate-new"], 0, True), widgets
+    widgets = config_download_widgets({"TranslateLocal": "True",
+                                       "TranslateBaseUrl": "https://api.example/v1",
+                                       "TranslateModel": "m", "AutoSpace": "False"}, ["A"])
+    assert (widgets["engine"], widgets["bili_ids"], widgets["bili_index"],
+            widgets["auto_space"]) == (0, ["A"], 0, False), widgets
     print("webdav self-test ok")
 
 
@@ -5318,6 +5448,19 @@ def is_index_translate(base, model):
     return is_bilibili_url(base) or model.strip().lower().startswith(BILIBILI_MODEL_PREFIX.lower())
 
 
+def bili_model_choice(values, ids):
+    """哔哩哔哩模型下拉框的（模型列表，选第几个）。
+
+    地址不是哔哩哔哩时选第一个；是的话用配置里的模型，列表里没有就补进去，不悄悄换掉。
+    """
+    ids = list(ids)
+    current = (str(values.get("TranslateModel") or "").strip()
+               if is_bilibili_url(values.get("TranslateBaseUrl", "")) else "")
+    if current and current not in ids:
+        ids.append(current)
+    return ids, ids.index(current) if current else 0
+
+
 def is_mainly_chinese(text):
     """和核心的 translate::is_mainly_chinese 一样：有假名就是日文；否则汉字不少于其他字母数的三分之一。"""
     han = other = 0
@@ -5358,6 +5501,18 @@ def provider_index(base):
         if url and _api_base(url) == base:
             return i
     return len(TRANSLATE_PROVIDERS) - 1
+
+
+def config_download_widgets(values, bili_ids):
+    """下载配置后，翻译和自动空格控件要对齐成的状态。"""
+    ids, bili_index = bili_model_choice(values, bili_ids)
+    return {
+        "engine": translate_engine(values),
+        "provider": provider_index(values.get("TranslateBaseUrl", "")),
+        "bili_ids": ids,
+        "bili_index": bili_index,
+        "auto_space": values.get("AutoSpace", "False") == "True",
+    }
 
 
 def mask_url(url):
@@ -6994,16 +7149,16 @@ class SettingsWindow(Adw.ApplicationWindow):
                                    "按 Tab 进联想行，再用空格、回车或数字上屏，Esc 退出，也可以用鼠标点。"
                                    "五笔、互译和密码框里不出。")
         extras.add(association)
-        auto_space = Adw.ExpanderRow(
+        self.auto_space_row = Adw.ExpanderRow(
             title="中英文之间自动加空格", subtitle="第5章 → 第 5 章", show_enable_switch=True)
-        self.add_info(auto_space, "你好Linux → 你好 Linux。只在程序告诉输入法光标前是什么字时加，"
-                                  "有些程序（比如终端）里不起作用；密码、网址、邮箱输入框不加。")
-        auto_space.set_enable_expansion(self.values["AutoSpace"] == "True")
-        auto_space.connect("notify::enable-expansion", lambda r, _p: self.set_value(
+        self.add_info(self.auto_space_row, "你好Linux → 你好 Linux。只在程序告诉输入法光标前是什么字时加，"
+                                           "有些程序（比如终端）里不起作用；密码、网址、邮箱输入框不加。")
+        self.auto_space_row.set_enable_expansion(self.values["AutoSpace"] == "True")
+        self.auto_space_row.connect("notify::enable-expansion", lambda r, _p: self.set_value(
             "AutoSpace", "True" if r.get_enable_expansion() else "False"))
-        auto_space.add_row(self.make_switch("AutoSpaceLetters", "汉字和英文字母之间", None))
-        auto_space.add_row(self.make_switch("AutoSpaceDigits", "汉字和数字之间", None))
-        extras.add(auto_space)
+        self.auto_space_row.add_row(self.make_switch("AutoSpaceLetters", "汉字和英文字母之间", None))
+        self.auto_space_row.add_row(self.make_switch("AutoSpaceDigits", "汉字和数字之间", None))
+        extras.add(self.auto_space_row)
         page.add(extras)
         page.add(self.build_sync())
         self.show_scheme(self.values["InputScheme"])
@@ -7271,7 +7426,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             "推荐用应用密码。地址是 http:// 时密码会明文经过网络；同步的内容本身仍然是加密的。"))
         self.webdav_url_row = EntryRow(title="WebDAV 地址（https://…）", show_apply_button=False)
         self.webdav_url_row.set_input_purpose(Gtk.InputPurpose.URL)
-        self.webdav_url_row.set_text(str(state.get("url") or ""))
+        self.webdav_url_row.set_text(webdav_public_url(str(state.get("url") or "")))
         self.webdav_url_row.connect("changed", lambda *_a: self.update_webdav_http_warning())
         self.webdav_url_row.connect("entry-activated", lambda *_a: self.on_webdav_save(None))
         server.add(self.webdav_url_row)
@@ -7412,7 +7567,9 @@ class SettingsWindow(Adw.ApplicationWindow):
                      "webdav_key_copy_button", "webdav_key_generate_button",
                      "webdav_key_import_button"):
             getattr(self, name).set_sensitive(enabled)
-        self.webdav_key_entry.set_sensitive(enabled)
+        for name in ("webdav_url_row", "webdav_user_row", "webdav_pass_row",
+                     "webdav_key_entry"):
+            getattr(self, name).set_sensitive(enabled)
         # 这两个开关直接改 webdav.json，不调命令行
         self.webdav_auto_row.set_sensitive(not self.webdav_busy)
         self.webdav_insecure_row.set_sensitive(not self.webdav_busy)
@@ -7494,15 +7651,8 @@ class SettingsWindow(Adw.ApplicationWindow):
         """后台跑一条 wowtype-sync webdav-*；跑完在主线程调 done(成没成, 说明)。
 
         done 返回 False 表示“别刷新状态”（比如保存失败，状态文件里没有这条错误）。
+        已经在跑命令时直接忽略，避免两个同步同时改 webdav.json。
         """
-        if not args or not args[0]:
-            self.toast("这个安装包里没有同步工具（wowtype-sync），更新 WowType 以后再试")
-            return
-        self.webdav_busy = True
-        self.refresh_webdav_controls()
-        if note:
-            self.webdav_status_row.set_subtitle(GLib.markup_escape_text(note))
-
         def remove_temp():
             for path in cleanup:
                 try:
@@ -7512,6 +7662,18 @@ class SettingsWindow(Adw.ApplicationWindow):
                         os.remove(path)
                 except OSError:
                     pass
+
+        if self.webdav_busy:
+            remove_temp()
+            return
+        if not args or not args[0]:
+            remove_temp()
+            self.toast("这个安装包里没有同步工具（wowtype-sync），更新 WowType 以后再试")
+            return
+        self.webdav_busy = True
+        self.refresh_webdav_controls()
+        if note:
+            self.webdav_status_row.set_subtitle(GLib.markup_escape_text(note))
 
         def work():
             ok, text = False, "同步工具没有回话"
@@ -7540,6 +7702,8 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def webdav_read_key(self, done):
         """后台读一次同步密钥交给 done(error, key)。密钥不写日志。"""
+        if self.webdav_busy:
+            return
         if not sync_tool():
             done("这个安装包里没有同步工具（wowtype-sync）", "")
             return
@@ -7576,10 +7740,18 @@ class SettingsWindow(Adw.ApplicationWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def on_webdav_save(self, _button):
+        if getattr(self, "webdav_busy", False):
+            return
+        if not sync_tool():
+            self.toast("这个安装包里没有同步工具（wowtype-sync），更新 WowType 以后再试")
+            return
         url = self.webdav_url_row.get_text().strip()
         user = self.webdav_user_row.get_text().strip()
         if not url.lower().startswith(("http://", "https://")):
             self.toast("WebDAV 地址要以 http:// 或 https:// 开头")
+            return
+        if webdav_public_url(url) != url:
+            self.toast("地址里不要写用户名或密码，分开填在下面")
             return
         if not user:
             self.toast("先填 WebDAV 用户名")
@@ -7696,6 +7868,11 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.import_webdav_key()
 
     def import_webdav_key(self):
+        if getattr(self, "webdav_busy", False):
+            return
+        if not sync_tool():
+            self.toast("这个安装包里没有同步工具（wowtype-sync），更新 WowType 以后再试")
+            return
         key = self.webdav_key_entry.get_text().strip()
         if not key:
             self.toast("先粘贴同步密钥")
@@ -7883,12 +8060,30 @@ class SettingsWindow(Adw.ApplicationWindow):
             if not is_bilibili_url(self.values["TranslateBaseUrl"]):
                 self.url_row.set_text(self.values["TranslateBaseUrl"])
                 self.tmodel_row.set_text(self.values["TranslateModel"])
+            widgets = config_download_widgets(self.values, self.bili_ids)
+            self.provider_syncing = True
+            try:
+                self.provider_row.set_selected(widgets["provider"])
+            finally:
+                self.provider_syncing = False
+            old_bili = len(self.bili_ids)
+            self.bili_ids = widgets["bili_ids"]
+            if len(self.bili_ids) > old_bili:
+                model = self.bili_model_row.get_model()
+                for name in self.bili_ids[old_bili:]:
+                    model.append(name)
+            self.bili_model_syncing = True
+            try:
+                self.bili_model_row.set_selected(widgets["bili_index"])
+            finally:
+                self.bili_model_syncing = False
             # 引擎下拉框不触发“换引擎”的写入（值已经是从文件读的）
             self.translate_engine_syncing = True
             try:
-                self.engine_row.set_selected(translate_engine(self.values))
+                self.engine_row.set_selected(widgets["engine"])
             finally:
                 self.translate_engine_syncing = False
+            self.auto_space_row.set_enable_expansion(widgets["auto_space"])
             self.refresh_window_look()
             if hasattr(self, "devmode_row"):
                 self.set_developer_switch(self.values.get("DeveloperMode", "False") == "True")
@@ -8691,6 +8886,8 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.refresh_local_translate()
 
     def on_bili_model_changed(self, row, _param):
+        if getattr(self, "bili_model_syncing", False):
+            return
         if self.translate_engine_selected() == 1:
             self.set_value("TranslateModel", self.bili_ids[row.get_selected()])
 
