@@ -248,8 +248,51 @@ jobs:
           $version = $pkg -replace '.*WowType-(.+)-windows-x64$', '$1'
           & $iscc /Q "/DAppVersion=$version" /DArch=x64 "/DSourceDir=$pkg" "/DOutputDir=$((Resolve-Path dist/windows).Path)" windows/installer/wowtype.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC 失败：$LASTEXITCODE" }
+          $setup = (Get-ChildItem dist/windows/*-x64-setup.exe).FullName
+          foreach ($case in 'rename', 'copy') {
+            $target = Join-Path $env:RUNNER_TEMP "wowtype-inno-rollback-$case"
+            $log = Join-Path $env:RUNNER_TEMP "wowtype-inno-rollback-$case.log"
+            $data = Join-Path $target 'data'
+            New-Item -ItemType Directory -Force -Path $data | Out-Null
+            $oldDll = Join-Path $target 'wowtype.dll'
+            $oldSettings = Join-Path $target 'wowtype-settings.exe'
+            $oldLexicon = Join-Path $data 'lexicon.tsv'
+            Set-Content -LiteralPath $oldDll -Value 'previous DLL'
+            Set-Content -LiteralPath $oldSettings -Value 'previous settings'
+            Set-Content -LiteralPath $oldLexicon -Value 'previous lexicon'
+            $busySettings = $null
+            if ($case -eq 'rename') {
+              # 旧设置程序无法改名时，必须恢复已移走的旧 DLL。
+              $busySettings = [IO.File]::Open($oldSettings, 'Open', 'Read', 'Read')
+            } else {
+              # 复制后续数据文件时失败，已替换的程序与词库都应恢复。
+              New-Item -ItemType Directory -Path (Join-Path $data 'wubi86.tsv') | Out-Null
+            }
+            try {
+              $process = Start-Process -FilePath $setup -ArgumentList @(
+                '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+                "/DIR=`"$target`"", "/LOG=`"$log`""
+              ) -WindowStyle Hidden -PassThru
+              if (-not $process.WaitForExit(60000)) {
+                Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
+                throw "安装器回滚验证超时：$case（$log）"
+              }
+              if ($process.ExitCode -eq 0) { throw "未触发预期安装失败：$case" }
+              if ((Get-Content -LiteralPath $oldDll) -ne 'previous DLL' -or
+                  (Get-Content -LiteralPath $oldSettings) -ne 'previous settings' -or
+                  (Get-Content -LiteralPath $oldLexicon) -ne 'previous lexicon') { throw "旧版程序或词库未原样恢复：$case" }
+              if (Get-ChildItem -LiteralPath $target -Filter '*.backup-*' -Recurse) { throw '恢复后仍残留临时备份' }
+              $output = Get-Content -LiteralPath $log -Raw
+              if ($output -notmatch '已恢复旧版文件' -or
+                  ($case -eq 'copy' -and $output -notmatch '已恢复旧版文件：.*lexicon\.tsv')) {
+                throw "安装程序未进入预期的回滚路径：$case"
+              }
+            } finally {
+              if ($busySettings) { $busySettings.Dispose() }
+            }
+          }
           if ($env:SIGN_PFX_PATH) {
-            & $env:SIGNTOOL sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $env:SIGN_PFX_PATH /p $env:SIGN_PASSWORD (Get-ChildItem dist/windows/*-x64-setup.exe).FullName
+            & $env:SIGNTOOL sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $env:SIGN_PFX_PATH /p $env:SIGN_PASSWORD $setup
             if ($LASTEXITCODE -ne 0) { throw "签名失败：$LASTEXITCODE" }
           }
           Get-ChildItem dist/windows/*-setup.exe

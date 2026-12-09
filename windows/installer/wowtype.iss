@@ -58,6 +58,7 @@ SolidCompression=yes
 ; 输入法装在每个应用的进程里：不要去关这些应用（换 DLL 的办法见下面的 [Code]）
 CloseApplications=no
 RestartApplications=no
+SetupMutex=WowTypeSetup,Global\WowTypeSetup
 ShowLanguageDialog=no
 
 [Languages]
@@ -121,8 +122,8 @@ Type: files; Name: "{app}\wowtype-settings.exe.old-*"
 ; regserver：装好后调 DllRegisterServer（COM 类、简体中文的输入法配置、能力类别），卸载时先注销
 Source: "{#SourceDir}\wowtype.dll"; DestDir: "{app}"; Flags: ignoreversion regserver uninsrestartdelete
 Source: "{#SourceDir}\wowtype-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs
+Source: "{#SourceDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: SavePreviousPayloadFile
+Source: "{#SourceDir}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs; BeforeInstall: SavePreviousPayloadFile
 
 [Icons]
 Name: "{autoprograms}\WowType 设置"; Filename: "{app}\wowtype-settings.exe"
@@ -141,22 +142,108 @@ Type: files; Name: "{app}\wowtype.dll.old-*"
 Type: files; Name: "{app}\wowtype-settings.exe.old-*"
 
 [Code]
+type
+  PreviousFile = record
+    Path: String;
+    Backup: String;
+    IsBinary: Boolean;
+  end;
+
 var
   InputRegistrationFailed: Boolean;
+  NewFilesInstalled: Boolean;
+  PreviousFiles: array of PreviousFile;
 
-// 正在用着输入法的应用锁着旧的 wowtype.dll：不能覆盖，但能改名。改了名，新的照样装上，
-// 这些应用重开以后用新的（和 install.ps1 一样）。
-// 开着的设置窗口（设置窗口里点「下载并安装」时它自己先退出，手动运行安装程序时可能还开着）也一样换下来。
-procedure MoveAside(const Name: String);
-var
-  Path, Old: String;
+function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  Path := ExpandConstant('{app}\') + Name;
+  Result := '';
+  if FileExists(ExpandConstant('{app}\data')) then
+    Result := '安装位置的数据目录被同名文件占用。请移开该文件后重试。'
+  else if DirExists(ExpandConstant('{app}\wowtype.dll')) or
+          DirExists(ExpandConstant('{app}\wowtype-settings.exe')) or
+          DirExists(ExpandConstant('{app}\data\lexicon.tsv')) or
+          DirExists(ExpandConstant('{app}\data\english.txt')) then
+    Result := '安装位置的程序文件或词库文件被同名目录占用。请移开该目录后重试。';
+end;
+
+function UnusedPath(const Prefix: String): String;
+var
+  Base: String;
+  Suffix: Integer;
+begin
+  Base := Prefix + GetDateTimeString('yyyymmddhhnnss', #0, #0);
+  Result := Base;
+  Suffix := 0;
+  while FileExists(Result) or DirExists(Result) do
+  begin
+    Suffix := Suffix + 1;
+    Result := Base + '-' + IntToStr(Suffix);
+  end;
+end;
+
+// 已加载的 DLL 和设置程序通常仍可改名。安装成功前使用独立备份名称，以免被旧文件清理删除。
+procedure SavePreviousFile(const Path: String; IsBinary: Boolean);
+var
+  Candidate: String;
+  Index: Integer;
+begin
   if FileExists(Path) then
   begin
-    Old := Path + '.old-' + GetDateTimeString('yyyymmddhhnnss', #0, #0);
-    if not RenameFile(Path, Old) then
-      Log('换不下旧的 ' + Path);
+    Candidate := UnusedPath(Path + '.backup-');
+    if not RenameFile(Path, Candidate) then
+      RaiseException('无法替换旧版的 ' + ExtractFileName(Path) + '。请关闭仍在使用 WowType 的应用后重试。');
+    Index := GetArrayLength(PreviousFiles);
+    SetArrayLength(PreviousFiles, Index + 1);
+    PreviousFiles[Index].Path := Path;
+    PreviousFiles[Index].Backup := Candidate;
+    PreviousFiles[Index].IsBinary := IsBinary;
+  end;
+end;
+
+procedure SavePreviousPayloadFile;
+begin
+  SavePreviousFile(ExpandConstant(CurrentFileName), False);
+end;
+
+procedure RestorePreviousFile(const FileEntry: PreviousFile);
+var
+  Message: String;
+begin
+  if RenameFile(FileEntry.Backup, FileEntry.Path) then
+    Log('已恢复旧版文件：' + FileEntry.Path)
+  else
+  begin
+    Message := '无法恢复旧版的 ' + ExtractFileName(FileEntry.Path) + '。旧文件保留在：' + #13#10 + FileEntry.Backup;
+    Log(Message);
+    SuppressibleMsgBox(Message, mbError, MB_OK, IDOK);
+  end;
+end;
+
+procedure DeinitializeSetup;
+var
+  Index: Integer;
+begin
+  if not NewFilesInstalled then
+    for Index := GetArrayLength(PreviousFiles) - 1 downto 0 do
+      RestorePreviousFile(PreviousFiles[Index]);
+end;
+
+procedure FinishReplacingFiles;
+var
+  Index: Integer;
+  FileEntry: PreviousFile;
+  Removed: Boolean;
+begin
+  NewFilesInstalled := True;
+  for Index := 0 to GetArrayLength(PreviousFiles) - 1 do
+  begin
+    FileEntry := PreviousFiles[Index];
+    if FileEntry.IsBinary then
+      Removed := RenameFile(FileEntry.Backup, UnusedPath(FileEntry.Path + '.old-'))
+    else
+      Removed := DeleteFile(FileEntry.Backup);
+    if not Removed then
+      Log('已安装新版，旧文件保留在：' + FileEntry.Backup);
   end;
 end;
 
@@ -166,11 +253,12 @@ var
 begin
   if CurStep = ssInstall then
   begin
-    MoveAside('wowtype.dll');
-    MoveAside('wowtype-settings.exe');
+    SavePreviousFile(ExpandConstant('{app}\wowtype.dll'), True);
+    SavePreviousFile(ExpandConstant('{app}\wowtype-settings.exe'), True);
   end;
   if CurStep = ssPostInstall then
   begin
+    FinishReplacingFiles;
     ResultCode := -1;
     try
       InputRegistrationFailed := not ExecAsOriginalUser(
