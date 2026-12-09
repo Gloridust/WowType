@@ -369,52 +369,155 @@ fn read_custom_words(path: &Path) -> Result<Vec<CustomWord>, String> {
     Ok(words)
 }
 
-#[tauri::command]
-async fn guess_custom_word_code(word: String) -> Option<String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let word = word.trim();
-        if word.is_empty() || word.len() > 512 { return None; }
-        let mut candidates = Vec::new();
-        if let Some(path) = env::var_os("WOWTYPE_LEXICON") {
+fn dictionary_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = env::var_os("WOWTYPE_LEXICON") {
+        candidates.push(PathBuf::from(path));
+    }
+    if let Ok(values) = config_path().and_then(|path| read_top_level(&path)) {
+        if let Some(path) = values.get("Lexicon").filter(|path| !path.is_empty()) {
             candidates.push(PathBuf::from(path));
         }
-        if let Ok(values) = config_path().and_then(|path| read_top_level(&path)) {
-            if let Some(path) = values.get("Lexicon").filter(|path| !path.is_empty()) {
-                candidates.push(PathBuf::from(path));
+    }
+    if let Ok(directory) = data_dir() {
+        candidates.push(directory.join("lexicon.tsv"));
+    }
+    #[cfg(target_os = "linux")]
+    candidates.extend([
+        PathBuf::from("/usr/share/wowtype/lexicon.tsv"),
+        PathBuf::from("/usr/share/wowtype/demo_lexicon.tsv"),
+    ]);
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(executable) = env::current_exe() {
+            if let Some(directory) = executable.parent() {
+                candidates.push(directory.join("data/lexicon.tsv"));
             }
         }
-        if let Ok(directory) = data_dir() {
-            candidates.push(directory.join("lexicon.tsv"));
+        if let Some(directory) = env::var_os("ProgramFiles") {
+            candidates.push(PathBuf::from(directory).join("WowType/data/lexicon.tsv"));
         }
-        #[cfg(target_os = "linux")]
-        candidates.extend([
-            PathBuf::from("/usr/share/wowtype/lexicon.tsv"),
-            PathBuf::from("/usr/share/wowtype/demo_lexicon.tsv"),
-        ]);
-        #[cfg(target_os = "windows")]
-        {
-            if let Ok(executable) = env::current_exe() {
-                if let Some(directory) = executable.parent() {
-                    candidates.push(directory.join("data/lexicon.tsv"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(executable) = env::current_exe() {
+            candidates.push(executable.with_file_name("../Resources/lexicon.tsv"));
+        }
+        if let Some(home) = env::var_os("HOME") {
+            candidates.push(PathBuf::from(home).join("Library/Input Methods/WowType.app/Contents/Resources/lexicon.tsv"));
+        }
+        candidates.push(PathBuf::from("/Library/Input Methods/WowType.app/Contents/Resources/lexicon.tsv"));
+    }
+    candidates
+}
+
+fn guess_new_custom_word(word: &str) -> Option<String> {
+    let word = word.trim();
+    if word.is_empty() || word.len() > 512 || word.contains(['\t', '\r', '\n']) {
+        return None;
+    }
+    let lexicon = dictionary_candidates().into_iter().find_map(|path| fs::read(path).ok())?;
+    wowtype_core::lexicon::guess_pinyin(&lexicon, word)
+}
+
+const RIME_ICE_URL: &str = "https://github.com/iDvel/rime-ice";
+const WANXIANG_URL: &str = "https://github.com/amzxyz/rime_wanxiang";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DictionarySource {
+    kind: &'static str,
+    version: Option<String>,
+    homepage: Option<&'static str>,
+    author: Option<&'static str>,
+    license: Option<&'static str>,
+    license_text: Option<String>,
+}
+
+fn read_dictionary_license(path: &Path) -> Option<String> {
+    let mut text = String::new();
+    const LIMIT: u64 = 128 * 1024;
+    if !fs::symlink_metadata(path).ok()?.file_type().is_file() { return None; }
+    fs::File::open(path).ok()?.take(LIMIT + 1).read_to_string(&mut text).ok()?;
+    let header = text.trim_start();
+    (text.len() <= LIMIT as usize && [
+        "GNU GENERAL PUBLIC LICENSE",
+        "Creative Commons",
+        "Attribution 4.0 International",
+        "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/",
+    ].iter().any(|prefix| header.starts_with(prefix))).then_some(text)
+}
+
+fn dictionary_source_at(path: &Path, license_path: Option<&Path>) -> DictionarySource {
+    let marker = wowtype_core::datamark::read_marker(path);
+    let known = marker.as_ref().and_then(|marker| {
+        match (marker.name.as_str(), marker.source.split_whitespace().next()) {
+            ("lexicon.tsv", Some("rime-ice")) => Some(("rimeIce", RIME_ICE_URL, "iDvel / rime-ice contributors", "GPL-3.0")),
+            ("wanxiang/lexicon.tsv", Some("rime_wanxiang")) => Some(("wanxiang", WANXIANG_URL, "amzxyz", "CC BY 4.0")),
+            _ => None,
+        }
+    });
+    let (kind, homepage, author, license) = match known {
+        Some((kind, homepage, author, license)) => (kind, Some(homepage), Some(author), Some(license)),
+        None if path == Path::new("/usr/share/wowtype/demo_lexicon.tsv") => ("demo", None, None, None),
+        None => ("unknown", None, None, None),
+    };
+    DictionarySource {
+        kind, homepage, author, license,
+        version: marker.map(|marker| marker.version),
+        license_text: license.and_then(|_| license_path.and_then(read_dictionary_license)),
+    }
+}
+
+#[tauri::command]
+async fn dictionary_sources() -> Result<Vec<DictionarySource>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut result = Vec::new();
+        let extension = data_dir().ok().map(|path| path.join("dicts/wanxiang"));
+        let primary = dictionary_candidates().into_iter().find(|path| path.is_file());
+        if let Some(primary) = primary.as_deref() {
+            let license = if primary == Path::new("/usr/share/wowtype/lexicon.tsv") {
+                Some(PathBuf::from("/usr/share/doc/wowtype/copyright"))
+            } else if extension.as_ref().is_some_and(|directory| directory.join("lexicon.tsv") == primary) {
+                Some(primary.with_file_name("LICENSE"))
+            } else {
+                primary.parent().filter(|parent| {
+                    let name = parent.file_name().and_then(|name| name.to_str());
+                    (name == Some("Resources") && parent.ends_with("WowType.app/Contents/Resources"))
+                        || (name == Some("data") && parent.ends_with("WowType/data"))
+                }).map(|directory| directory.join("DATA-LICENSE"))
+            };
+            result.push(dictionary_source_at(primary, license.as_deref()));
+        }
+        if let Some(directory) = extension {
+            let path = directory.join("lexicon.tsv");
+            if path.is_file() && primary.as_deref() != Some(path.as_path()) {
+                let source = dictionary_source_at(&path, Some(&directory.join("LICENSE")));
+                if source.kind == "wanxiang" {
+                    result.push(source);
                 }
             }
-            if let Some(directory) = env::var_os("ProgramFiles") {
-                candidates.push(PathBuf::from(directory).join("WowType/data/lexicon.tsv"));
-            }
         }
-        #[cfg(target_os = "macos")]
-        {
-            if let Ok(executable) = env::current_exe() {
-                candidates.push(executable.with_file_name("../Resources/lexicon.tsv"));
-            }
-            if let Some(home) = env::var_os("HOME") {
-                candidates.push(PathBuf::from(home).join("Library/Input Methods/WowType.app/Contents/Resources/lexicon.tsv"));
-            }
-            candidates.push(PathBuf::from("/Library/Input Methods/WowType.app/Contents/Resources/lexicon.tsv"));
-        }
-        let lexicon = candidates.into_iter().find_map(|path| fs::read(path).ok())?;
-        wowtype_core::lexicon::guess_pinyin(&lexicon, word)
-    }).await.ok().flatten()
+        result
+    }).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn open_dictionary_homepage(kind: &str) -> Result<(), String> {
+    wowtype_platform_policy::ensure_network_allowed().map_err(|error| error.to_string())?;
+    let url = match kind {
+        "rimeIce" => RIME_ICE_URL,
+        "wanxiang" => WANXIANG_URL,
+        _ => return Err("Unknown dictionary source".into()),
+    };
+    #[cfg(target_os = "windows")]
+    let mut browser = std::process::Command::new("explorer.exe");
+    #[cfg(target_os = "macos")]
+    let mut browser = std::process::Command::new("/usr/bin/open");
+    #[cfg(target_os = "linux")]
+    let mut browser = std::process::Command::new("xdg-open");
+    browser.arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null()).spawn().map(|_| ()).map_err(|error| error.to_string())
 }
 
 fn custom_word_fields(line: &str) -> Option<(&str, &str, std::str::Split<'_, char>)> {
@@ -510,6 +613,17 @@ struct CustomWordEditResult {
 #[tauri::command]
 async fn edit_custom_words(edit: CustomWordEdit) -> Result<CustomWordEditResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let edit = match edit {
+            CustomWordEdit::Add { word, code } => {
+                let code = if code.trim().is_empty() {
+                    guess_new_custom_word(&word).ok_or("custom-word-code-required")?
+                } else {
+                    wowtype_core::lexicon::normalize_code(&code).ok_or("custom-word-code-invalid")?
+                };
+                CustomWordEdit::Add { word, code }
+            }
+            edit => edit,
+        };
         let guard = CUSTOM_WORDS_WRITE_LOCK.lock().map_err(|_| "Custom word writer is unavailable")?;
         let result = edit_custom_words_at(&custom_words_path()?, edit)?;
         drop(guard);
@@ -853,6 +967,27 @@ fn read_top_level(path: &Path) -> Result<BTreeMap<String, String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictionary_sources_expose_metadata_and_licenses_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let lexicon = dir.path().join("lexicon.tsv");
+        let license = dir.path().join("LICENSE");
+        let marker = wowtype_core::datamark::DataMarker::new(
+            "lexicon.tsv", "2026.11.14.6", "rime-ice 0123456789ab",
+        ).unwrap().comment_line();
+        let private_fixture = "test-word-for-metadata";
+        fs::write(&lexicon, format!("{marker}\nce shi\t{private_fixture}\t3\n")).unwrap();
+        fs::write(&license, format!("ce shi\t{private_fixture}\t3\n")).unwrap();
+        let metadata = dictionary_source_at(&lexicon, Some(&license));
+        assert_eq!(metadata.kind, "rimeIce");
+        assert_eq!(metadata.version.as_deref(), Some("2026.11.14.6"));
+        assert_eq!(metadata.homepage, Some(RIME_ICE_URL));
+        assert!(metadata.license_text.is_none());
+        assert!(!serde_json::to_string(&metadata).unwrap().contains(private_fixture));
+        fs::write(&license, "GNU GENERAL PUBLIC LICENSE\nVersion 3\n").unwrap();
+        assert!(dictionary_source_at(&lexicon, Some(&license)).license_text.is_some());
+    }
 
     #[test]
     fn word_edits_preserve_existing_rows_and_restore_only_the_deleted_word() {
@@ -1553,7 +1688,8 @@ fn main() {
             default_settings,
             save_setting,
             load_custom_words,
-            guess_custom_word_code,
+            dictionary_sources,
+            open_dictionary_homepage,
             import_custom_words,
             edit_custom_words,
             load_stats,

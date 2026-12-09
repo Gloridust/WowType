@@ -28,6 +28,10 @@ type CustomWordEdit =
   | { kind: "delete"; word: string }
   | { kind: "restore"; word: string; words: CustomWord[] };
 type CustomWordEditResult = { rows: CustomWord[]; removed: CustomWord[] };
+type DictionarySource = {
+  kind: "rimeIce" | "wanxiang" | "demo" | "unknown"; version?: string; homepage?: string;
+  author?: string; license?: string; licenseText?: string;
+};
 type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;activeMs:number}>; totalChars:number; activeMs:number };
 type SettingsPage = "general" | "candidates" | "input" | "appearance" | "shortcuts" | "tools" | "words" | "personalData" | "update";
 
@@ -53,6 +57,8 @@ let advancedInputOpen = false;
 let navigationOpen = false;
 let locatedSetting: string | undefined;
 let customWords: CustomWord[] = [];
+let dictionarySources: DictionarySource[] | undefined;
+let wordEditMessage = "";
 let wordImportMessage = "";
 let wordImportVersion = 0;
 let wordImportFailureVersion = 0;
@@ -61,9 +67,6 @@ let searchQuery = "";
 let wordQuery = "";
 let newWordDraft = "";
 let newCodeDraft = "";
-let wordCodeEdited = false;
-let wordCodeTimer: number | undefined;
-let wordCodeQueue = Promise.resolve();
 let removedWords: CustomWord[] = [];
 let wordWriteQueue: Promise<void> = Promise.resolve();
 let wordImportsInFlight = 0;
@@ -152,6 +155,7 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "TranslateFormal", label: "switch.translateFormal", help: "", page: "tools" },
   { target: "TranslateOneShot", label: "switch.translateOneShot", help: "help.translateOneShot", page: "tools" },
   { target: "CustomWords", label: "group.customWords", help: "help.customWords", page: "words" },
+  { target: "DictionarySources", label: "dictionary.sources", help: "", page: "words" },
   { target: "TypingStats", label: "switch.typingStats", help: "help.typingStats", page: "personalData" },
   { target: "ClearStats", label: "action.clearStats", help: "help.statsPrivacy", page: "personalData" },
   { target: "group.fuzzyPairs", label: "group.fuzzyPairs", help: "", page: "input" },
@@ -757,7 +761,7 @@ function candidatesPage() {
 
 function candidatePreview() {
   // 固定示例只展示每页数量、排列和字号，不进入输入会话。
-  const words = ["你好", "拟好", "你号", "泥好", "倪好", "尼好", "溺好", "逆好", "妮好"];
+  const words = ["示例甲", "示例乙", "示例丙", "示例丁", "示例戊", "示例己", "示例庚", "示例辛", "示例壬"];
   const font = settings.fontSizeEditable ? `style="--candidate-size:${settings.fontSize}px"` : "";
   const sample = words.slice(0, settings.pageSize).map((word, index) =>
     `<li ${index === 0 ? 'class="current"' : ""}><span>${index + 1}</span> ${word}</li>`).join("");
@@ -913,14 +917,35 @@ function wordsPage() {
   return `<section class="card"><h2>${icon("playlist_add")}<span>${t("group.addWord")}</span></h2>
     <p class="card-intro">${t("help.customWords")}</p>
     <form class="word-form"><label><span>${t("field.word")}</span><input id="new-word" type="text" maxlength="512" autocomplete="off" value="${escape(newWordDraft)}"></label>
-    <label><span>${t("field.wordCode")}</span><input id="new-code" type="text" maxlength="128" autocomplete="off" value="${escape(newCodeDraft)}"></label>
-    <button id="add-word" type="submit">${icon("add")}<span>${t("action.add")}</span></button></form></section>
+    <label><span>${t("field.wordCode")}</span><input id="new-code" type="text" maxlength="128" autocomplete="off" aria-describedby="word-code-help" value="${escape(newCodeDraft)}"></label>
+    <button id="add-word" type="submit">${icon("add")}<span>${t("action.add")}</span></button></form>
+    <p id="word-code-help" class="row-help">${t("help.wordCodeOnAdd")}</p>
+    <p id="word-edit-status" class="word-import-status" role="status">${wordEditMessage ? escape(t(wordEditMessage)) : ""}</p></section>
   <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span id="word-count">${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${platformActionLabel("action.importWords", "action.importWindows")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.export")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
     <p id="word-import-status" class="word-import-status" role="status" aria-live="polite">${escape(wordImportMessage)}</p>
     <button type="button" id="undo-word-delete" class="status-retry" ${removedWords.length ? "" : "hidden"}>${t("action.undoDelete")}</button>
     ${settings.platform !== "windows" ? `<label class="word-search" ${customWords.length > 8 ? "" : "hidden"}>${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>` : ""}
     <div class="word-list" id="word-list">${wordListMarkup()}</div>
+    </section>
+    <section class="card dictionary-sources" data-setting="DictionarySources" tabindex="-1">
+      <h2>${t("dictionary.sources")}</h2>${dictionarySourceMarkup()}
     </section>`;
+}
+
+function dictionarySourceMarkup() {
+  if (!dictionarySources) return `<p class="row-help">${t("dictionary.checking")}</p>`;
+  if (!dictionarySources.length) return `<p class="row-help">${t("dictionary.notFound")}</p>`;
+  return dictionarySources.map(({kind, version, homepage, author, license, licenseText}) => {
+    const details = [version ? `${t("dictionary.version")} ${version}` : "", author ?? "", license ?? ""].filter(Boolean);
+    return `<div class="dictionary-source"><h3>${t(`dictionary.${kind}`)}</h3>
+      <p class="row-help">${[t("dictionary.available"), ...details].map(escape).join(" · ")}</p>
+      ${homepage ? `<div class="dictionary-link"><input type="url" aria-label="${t("dictionary.address")}" readonly value="${escape(homepage)}">
+        <div class="word-actions"><button type="button" data-copy-source>${t("dictionary.copy")}</button>
+          ${networkAllowed ? `<button type="button" data-open-source="${kind}">${t("dictionary.open")}</button>` : ""}</div>
+        <span class="row-help" role="status" data-source-status></span></div>` : ""}
+      ${licenseText ? `<details><summary>${t("dictionary.localLicense")}</summary><pre>${escape(licenseText)}</pre></details>` : ""}
+    </div>`;
+  }).join("");
 }
 
 function statsPage() {
@@ -1263,35 +1288,23 @@ function bind() {
   });
   root.querySelector<HTMLInputElement>("#new-word")?.addEventListener("input", event => {
     newWordDraft = (event.currentTarget as HTMLInputElement).value;
-    window.clearTimeout(wordCodeTimer);
-    const word = newWordDraft.trim();
-    if (!wordCodeEdited) {
-      newCodeDraft = "";
-      root.querySelector<HTMLInputElement>("#new-code")!.value = "";
-      wordCodeTimer = window.setTimeout(() => void fillWordCode(word), 150);
-    }
   });
   root.querySelector<HTMLInputElement>("#new-code")?.addEventListener("input", event => {
     newCodeDraft = (event.currentTarget as HTMLInputElement).value;
-    wordCodeEdited = Boolean(newCodeDraft.trim());
-    if (wordCodeEdited) window.clearTimeout(wordCodeTimer);
   });
-  root.querySelector<HTMLFormElement>(".word-form")?.addEventListener("submit", async event => {
+  root.querySelector<HTMLFormElement>(".word-form")?.addEventListener("submit", event => {
     event.preventDefault();
     if (pending.has("CustomWords") || retryWordEdit) return;
-    const word = document.querySelector<HTMLInputElement>("#new-word")!.value.trim();
-    window.clearTimeout(wordCodeTimer);
-    if (!wordCodeEdited && !newCodeDraft.trim()) await fillWordCode(word);
-    if (currentPage !== "words" || newWordDraft.trim() !== word || pending.has("CustomWords") || retryWordEdit) return;
+    const word = newWordDraft.trim();
     const code = newCodeDraft.trim();
-    if (!word || !code || /[\t\r\n]/.test(word) || /[\t\r\n]/.test(code)) {
-      status(t("status.wordRequired"));
+    if (!word || /[\t\r\n]/.test(word) || /[\t\r\n]/.test(code)) {
+      wordEditStatus("status.wordRequired");
       return;
     }
+    wordEditStatus("");
     void editWords({ kind: "add", word, code }, () => {
       if (newWordDraft.trim() !== word || newCodeDraft.trim() !== code) return;
       newWordDraft = ""; newCodeDraft = "";
-      wordCodeEdited = false;
       const wordInput = root.querySelector<HTMLInputElement>("#new-word");
       const codeInput = root.querySelector<HTMLInputElement>("#new-code");
       if (wordInput && codeInput) {
@@ -1301,6 +1314,24 @@ function bind() {
       }
     });
   });
+  root.querySelectorAll<HTMLButtonElement>("[data-copy-source], [data-open-source]").forEach(button =>
+    button.addEventListener("click", async () => {
+      const row = button.closest<HTMLElement>(".dictionary-link")!;
+      const feedback = row.querySelector<HTMLElement>("[data-source-status]")!;
+      const input = row.querySelector<HTMLInputElement>("input")!;
+      try {
+        if (button.dataset.openSource) {
+          await invoke("open_dictionary_homepage", { kind: button.dataset.openSource });
+          feedback.textContent = "";
+        } else {
+          await navigator.clipboard.writeText(input.value);
+          feedback.textContent = t("dictionary.copied");
+        }
+      } catch {
+        if (!button.dataset.openSource) { input.focus(); input.select(); }
+        feedback.textContent = t(button.dataset.openSource ? "dictionary.openFailed" : "dictionary.copyFailed");
+      }
+    }));
   root.querySelector<HTMLButtonElement>("#clear-stats")?.addEventListener("click", async () => {
     if (!await confirmAction(t("confirm.clearStats"))) return;
     try {
@@ -1378,16 +1409,10 @@ async function isCustomWordBackup(file: Blob): Promise<boolean> {
   return firstLine === CUSTOM_WORD_BACKUP_HEADER;
 }
 
-function fillWordCode(word: string) {
-  wordCodeQueue = wordCodeQueue.then(async () => {
-    if (wordCodeEdited || newWordDraft.trim() !== word) return;
-    const guess = word ? await invoke<string | null>("guess_custom_word_code", { word }).catch(() => null) : null;
-    if (wordCodeEdited || newWordDraft.trim() !== word) return;
-    newCodeDraft = guess ?? "";
-    const input = root.querySelector<HTMLInputElement>("#new-code");
-    if (input) input.value = newCodeDraft;
-  });
-  return wordCodeQueue;
+function wordEditStatus(messageKey: string) {
+  wordEditMessage = messageKey;
+  const node = root.querySelector<HTMLElement>("#word-edit-status");
+  if (node) node.textContent = messageKey ? t(messageKey) : "";
 }
 
 function refreshWordList() {
@@ -1431,6 +1456,11 @@ function editWords(edit: CustomWordEdit, onSaved?: () => void) {
       onSaved?.();
       refreshWordList();
     } catch (error) {
+      if (error === "custom-word-code-required" || error === "custom-word-code-invalid") {
+        wordEditStatus(error === "custom-word-code-required" ? "status.wordCodeRequired" : "status.wordCodeInvalid");
+        root.querySelector<HTMLInputElement>("#new-code")?.focus();
+        return;
+      }
       retryWordEdit = run;
       saveFailures.set("CustomWords", { value: "", reason: String(error || "") });
       saveMessage = "";
@@ -1462,6 +1492,10 @@ async function start() {
     if (savedPage && Object.hasOwn(pageContent, savedPage)) currentPage = savedPage;
     installCloseGuard();
     render();
+    void invoke<DictionarySource[]>("dictionary_sources").catch(() => []).then(sources => {
+      dictionarySources = sources;
+      if (currentPage === "words") render();
+    });
   } catch {
     root.innerHTML = `<main class="startup-error"><h1>${t("status.loadFailedTitle")}</h1><p>${t("status.loadFailed")}</p></main>`;
   }
