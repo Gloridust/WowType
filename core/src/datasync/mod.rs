@@ -7,6 +7,7 @@ pub mod apply;
 pub mod custom;
 pub mod lock;
 pub mod merge;
+pub mod schedule;
 pub mod settings;
 pub mod snapshot;
 pub mod state;
