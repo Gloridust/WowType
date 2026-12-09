@@ -7652,8 +7652,12 @@ class SettingsWindow(Adw.ApplicationWindow):
                 self.toast("没有可用的剪贴板，可以点「显示」自己抄下来")
                 return
             try:
-                display.get_clipboard().set(key)
-            except (AttributeError, TypeError):
+                clipboard = display.get_clipboard()
+                if hasattr(clipboard, "set_text"):
+                    clipboard.set_text(key)
+                else:
+                    clipboard.set(key)
+            except Exception:  # noqa: BLE001  剪贴板在不同 GTK 版本上名字不一样，失败就提示手动抄
                 self.toast("剪贴板用不了，可以点「显示」自己抄下来")
                 return
             self.toast("同步密钥已复制")
