@@ -10,11 +10,12 @@ use crate::datasync::snapshot::{
     UserWord,
 };
 use crate::learn::{self, EnglishWord, Forgotten, NewWord, UserPairs};
+use crate::lexicon::user_word_valid;
 use crate::HistoryEntry;
 
-/// 合并输入习惯：所有设备快照加上本机状态，按 `history.tsv` 的规则（LWW、n 取最早、f 取最晚）
-/// 合并到同一组 map，再用 [`learn::apply_forgotten`] 去掉忘掉之前学到的，最后用
-/// [`learn::history_text_with`] 现有的淘汰规则序列化回快照。
+/// 合并输入习惯：所有设备快照加上本机状态，按 `history.tsv` 的规则（w/p/e 取最近用的、
+/// 同时间取热度大的；n 取最早、f 取最晚）合并到同一组 map，再用 [`learn::apply_forgotten`]
+/// 去掉忘掉之前学到的，最后用 [`learn::history_text_with`] 现有的淘汰规则序列化回快照。
 ///
 /// `now_ms` 用于淘汰判断（太冷的热度、过期的新词和忘记记录）。
 pub fn merge_history(
@@ -27,24 +28,68 @@ pub fn merge_history(
     let mut new_words = HashMap::new();
     let mut forgotten = Forgotten::new();
     let mut english = HashMap::new();
-    // `n` 行是「先到的留下」（or_insert），跨快照要留最早的那份：把 n 行按时间升序排在最后。
-    let mut lines = Vec::new();
-    let mut new_word_lines = Vec::new();
+    // w/p/e 行：载入器对同一时间戳是「先到的留下」，所以跨快照先按 (last_used 降序, count 降序)
+    // 排好——同一时间戳就留下 count 大的；e 行同时间还会继续把 learned 取或。
+    // n 行相反，载入器留先到的，也就是最早的那份：按时间升序排在最后。
+    #[derive(Clone, Copy)]
+    enum Row {
+        Word(u64, f64),
+        Pair(u64, f64),
+        English(u64, f64),
+        NewWord(u64),
+        Other,
+    }
+    let mut word_rows = Vec::new();
+    let mut pair_rows = Vec::new();
+    let mut english_rows = Vec::new();
+    let mut new_word_rows = Vec::new();
+    let mut other = Vec::new();
     for snapshot in snapshots.iter().chain(std::iter::once(&local)) {
         for line in snapshot.to_tsv_lines() {
-            let at = line.strip_prefix("n\t").and_then(|rest| {
-                rest.rsplit('\t')
-                    .next()
-                    .and_then(|at| at.parse::<u64>().ok())
-            });
-            match at {
-                Some(at) => new_word_lines.push((at, line)),
-                None => lines.push(line),
+            let row = {
+                let fields: Vec<&str> = line.split('\t').collect();
+                match fields.as_slice() {
+                    ["w", _, count, last] => match (last.parse::<u64>(), count.parse::<f64>()) {
+                        (Ok(last), Ok(count)) => Row::Word(last, count),
+                        _ => Row::Other,
+                    },
+                    ["p", _, _, count, last] => match (last.parse::<u64>(), count.parse::<f64>()) {
+                        (Ok(last), Ok(count)) => Row::Pair(last, count),
+                        _ => Row::Other,
+                    },
+                    ["e", _, count, last, _] => match (last.parse::<u64>(), count.parse::<f64>()) {
+                        (Ok(last), Ok(count)) => Row::English(last, count),
+                        _ => Row::Other,
+                    },
+                    ["n", _, _, at] => match at.parse::<u64>() {
+                        Ok(at) => Row::NewWord(at),
+                        Err(_) => Row::Other,
+                    },
+                    _ => Row::Other,
+                }
+            };
+            match row {
+                Row::Word(last, count) => word_rows.push((last, count, line)),
+                Row::Pair(last, count) => pair_rows.push((last, count, line)),
+                Row::English(last, count) => english_rows.push((last, count, line)),
+                Row::NewWord(at) => new_word_rows.push((at, line)),
+                Row::Other => other.push(line),
             }
         }
     }
-    new_word_lines.sort_by_key(|(at, _)| *at);
-    lines.extend(new_word_lines.into_iter().map(|(_, line)| line));
+    let by_time_and_count = |a: &(u64, f64, String), b: &(u64, f64, String)| {
+        b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1))
+    };
+    word_rows.sort_by(by_time_and_count);
+    pair_rows.sort_by(by_time_and_count);
+    english_rows.sort_by(by_time_and_count);
+    new_word_rows.sort_by_key(|(at, _)| *at);
+    let mut lines: Vec<String> = Vec::new();
+    lines.extend(word_rows.into_iter().map(|(_, _, line)| line));
+    lines.extend(pair_rows.into_iter().map(|(_, _, line)| line));
+    lines.extend(english_rows.into_iter().map(|(_, _, line)| line));
+    lines.extend(other);
+    lines.extend(new_word_rows.into_iter().map(|(_, line)| line));
     learn::load_history_lines(
         lines.iter().map(String::as_str),
         &mut words,
@@ -76,7 +121,8 @@ pub fn merge_history(
 
 /// 合并用户词：所有设备快照加上本机状态。同一个词取较大的 `freq`；同频时取 `history` 里
 /// 最后使用时间较新的（同一个词时间相同），再按拼音字典序稳定决定。合并后的 `forgotten`
-/// 里的忘记时间 ≥ 该词最后使用时间（没有记录算 0）就去掉。
+/// 里的忘记时间 ≥ 该词最后使用时间（没有记录算 0）就去掉。拼音解析不了、带 tab/换行的词
+/// 不写进结果（和 `user.tsv` 的载入规则一致）。
 pub fn merge_user_words(
     snapshots: &[Vec<UserWord>],
     local: Vec<UserWord>,
@@ -96,6 +142,10 @@ pub fn merge_user_words(
         .flat_map(|words| words.iter())
         .chain(local.iter())
     {
+        // 拼音解析不了、或者带 tab/换行的词写进 user.tsv 会把整行读错，直接丢掉。
+        if !user_word_valid(&word.pinyin, &word.word) {
+            continue;
+        }
         match merged.get_mut(&word.word) {
             None => {
                 merged.insert(word.word.clone(), word.clone());
@@ -105,6 +155,8 @@ pub fn merge_user_words(
                     std::cmp::Ordering::Greater => true,
                     std::cmp::Ordering::Less => false,
                     std::cmp::Ordering::Equal => {
+                        // 同一个词的两个拼音变体查的是同一条 history，最后使用时间相同；
+                        // 这里仍按规则比较，实际由拼音字典序决定。
                         let (newer, older) = (used(&word.word), used(&current.word));
                         if newer != older {
                             newer > older
@@ -383,6 +435,35 @@ mod tests {
         assert!(english.learned, "较新的那份的 learned 留下");
     }
 
+    /// 同一时间戳时 w/p/e 取 count 大的，和快照顺序无关；e 的 learned 还要取或。
+    #[test]
+    fn history_merge_breaks_equal_time_ties_by_count() {
+        let a = HistorySnapshot {
+            words: vec![w("词", 3.0, 1000)],
+            pairs: vec![p("发", "给", 2.0, 500)],
+            english: vec![e("Verah", 1.0, 700, false)],
+            ..Default::default()
+        };
+        let b = HistorySnapshot {
+            words: vec![w("词", 5.0, 1000)],
+            pairs: vec![p("发", "给", 4.0, 500)],
+            english: vec![e("Verah", 3.0, 700, true)],
+            ..Default::default()
+        };
+        for merged in [
+            merge_history(&[a.clone(), b.clone()], HistorySnapshot::default(), 4000),
+            merge_history(&[b, a], HistorySnapshot::default(), 4000),
+        ] {
+            let word = merged.words.iter().find(|x| x.word == "词").unwrap();
+            assert_eq!((word.count, word.last_used_ms), (5.0, 1000));
+            let pair = merged.pairs.iter().find(|x| x.prev == "发").unwrap();
+            assert_eq!((pair.count, pair.last_used_ms), (4.0, 500));
+            let english = merged.english.iter().find(|x| x.text == "Verah").unwrap();
+            assert_eq!((english.count, english.last_used_ms), (3.0, 700));
+            assert!(english.learned, "同时间 learned 取或");
+        }
+    }
+
     /// 合并后的忘记记录作用到 w/p/n：忘掉之前学到的词、搭配、候选新词都去掉。
     #[test]
     fn history_merge_applies_forgotten_to_pairs_and_new_words() {
@@ -471,5 +552,25 @@ mod tests {
         let merged = merge_user_words(&[words], vec![], &history, &forgotten);
         assert!(merged.iter().any(|w| w.word == "又用了"));
         assert!(!merged.iter().any(|w| w.word == "旧词"));
+    }
+
+    /// 拼音解析不了、拼音/词里带 tab/换行的用户词丢掉（写进 user.tsv 会把整行读错）。
+    #[test]
+    fn user_words_drop_invalid_entries() {
+        let words = vec![
+            uw("zzzz", "坏拼音", 1.0),
+            uw("ni\thao", "制表符拼音", 1.0),
+            uw("ni hao", "换\n行", 1.0),
+            uw("", "空拼音", 1.0),
+            uw("ni hao", "你好", 1.0),
+        ];
+        let merged = merge_user_words(
+            &[words],
+            vec![],
+            &HistorySnapshot::default(),
+            &Forgotten::new(),
+        );
+        let kept: Vec<_> = merged.iter().map(|w| w.word.as_str()).collect();
+        assert_eq!(kept, ["你好"]);
     }
 }

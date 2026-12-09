@@ -1580,6 +1580,18 @@ fn storable(pinyin: &str, word: &str) -> bool {
     !pinyin.contains(['\t', '\n']) && !word.contains(['\t', '\n'])
 }
 
+/// 一个用户词能不能收进词库：拼音、词都不空，拼音解析得出来，两个字段里没有制表符/换行
+/// （和 [`UserLexicon::check_word`] / [`storable`] 一致）。跨设备合并时用它丢掉坏词，
+/// 免得写进 `user.tsv` 以后把整行读错、连带弄丢别的词。
+#[cfg_attr(not(feature = "sync"), allow(dead_code))]
+pub(crate) fn user_word_valid(pinyin: &str, word: &str) -> bool {
+    let pinyin = pinyin.trim();
+    if word.is_empty() || pinyin.is_empty() || !storable(pinyin, word) {
+        return false;
+    }
+    parse_pinyin_keys(pinyin).is_ok()
+}
+
 /// 用户词库：在基础词库之上叠加用户自己添加的词。
 ///
 /// 用户词以 (拼音, 词, 频次) 保存，另外给它们建一份小的 MemoryLexicon。几千条用户词从头建
