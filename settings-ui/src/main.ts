@@ -29,7 +29,7 @@ type CustomWordEdit =
   | { kind: "restore"; word: string; words: CustomWord[] };
 type CustomWordEditResult = { rows: CustomWord[]; removed: CustomWord[] };
 type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;activeMs:number}>; totalChars:number; activeMs:number };
-type SettingsPage = "general" | "candidates" | "input" | "appearance" | "shortcuts" | "tools" | "emoji" | "words" | "personalData" | "update";
+type SettingsPage = "general" | "candidates" | "input" | "appearance" | "shortcuts" | "tools" | "words" | "personalData" | "update";
 
 const root = document.querySelector<HTMLElement>("#app")!;
 const MAX_CUSTOM_WORD_IMPORT_BYTES = 80 * 1024 * 1024;
@@ -141,7 +141,7 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "Calculator", label: "switch.calculator", help: "help.calculator", page: "input" },
   { target: "Toolbar", label: "switch.toolbar", help: "help.toolbar", page: "general" },
   { target: "ClipboardHistory", label: "switch.clipboardHistory", help: "help.clipboardHistory", page: "personalData" },
-  { target: "EmojiSuggest", label: "switch.emojiSuggest", help: "help.emojiSuggest", page: "emoji" },
+  { target: "EmojiSuggest", label: "switch.emojiSuggest", help: "help.emojiSuggest", page: "input" },
   { target: "EmojiKey", label: "field.emojiKey", help: "help.emojiKey", page: "shortcuts" },
   { target: "Voice", label: "switch.voice", help: "help.voice", page: "tools" },
   { target: "VoiceKey", label: "field.voiceKey", help: "help.voiceKey", page: "shortcuts" },
@@ -614,7 +614,7 @@ function numberRow(key: string, label: string, help: string, value: number, unit
 const pageTitleKeys: Record<SettingsPage, string> = {
   general: "page.general.title", shortcuts: "page.shortcuts.title", personalData: "page.personalData.title",
   candidates: "page.candidates.title", input: "page.input.title", appearance: "page.appearance.title", tools: "page.tools.title",
-  words: "page.dictionary.title", emoji: "page.emoji.title", update: "group.updates",
+  words: "page.dictionary.title", update: "group.updates",
 };
 
 function searchResultMarkup() {
@@ -687,6 +687,9 @@ function inputPage() {
     ${switchRow("Traditional","switch.traditional",settings.traditional)}
     ${segmentedRow("PunctuationStyle","field.punctuationStyle","",[["Fullwidth","option.fullwidth"],["Halfwidth","option.halfwidth"]],settings.punctuationStyle)}
   </section>
+  <section class="card"><h2>${t("page.emoji.title")}</h2>
+    ${switchRow("EmojiSuggest", "switch.emojiSuggest", settings.emojiSuggest, "help.emojiSuggest")}
+  </section>
   <section class="card"><h2>${icon("spellcheck")}<span>${t("group.fuzzy")}</span></h2>
     ${switchRow("Fuzzy","switch.fuzzy",settings.fuzzy)}
     ${settings.fuzzy ? checkboxGroup("group.fuzzyPairs", fuzzyKeys.map(([key]) => [key, `fuzzy.${key}`, settings.fuzzyPairs[key] ?? false])) : ""}
@@ -743,10 +746,6 @@ function updatePage() {
     ${switchRow("BetaUpdates", "switch.betaUpdates", settings.betaUpdates, "help.betaUpdates")}
     ${settings.platform === "linux" ? `<div class="setting-row" data-setting="LegacyUpdate" tabindex="-1"><span class="row-copy"><span class="row-title">${t("update.manage")}</span><span class="row-help">${t("update.legacyHelp")}</span></span><span class="word-actions"><button type="button" id="open-legacy-update">${icon("open_in_new")}${t("update.open")}</button></span></div><p id="update-error" role="alert" hidden></p>` : ""}
   </section>`;
-}
-
-function emojiPage() {
-  return `<section class="card">${switchRow("EmojiSuggest", "switch.emojiSuggest", settings.emojiSuggest, "help.emojiSuggest")}</section>`;
 }
 
 function shortcutsPage() {
@@ -858,7 +857,7 @@ function statsPage() {
 
 const navigationGroups: Array<{ label: string; pages: SettingsPage[] }> = [
   { label: "nav.basic", pages: ["general", "input", "candidates", "appearance", "shortcuts"] },
-  { label: "nav.extensions", pages: ["words", "emoji", "tools"] },
+  { label: "nav.extensions", pages: ["words", "tools"] },
   { label: "nav.maintenance", pages: ["personalData", "update"] },
 ];
 
@@ -870,7 +869,6 @@ const pageContent: Record<SettingsPage, { icon: string; render: () => string }> 
   shortcuts: { icon: "keyboard_command_key", render: shortcutsPage },
   words: { icon: "menu_book", render: wordsPage },
   tools: { icon: "extension", render: () => voicePage() + translatePage() },
-  emoji: { icon: "emoji_emotions", render: emojiPage },
   personalData: { icon: "folder", render: () => clipboardPage() + statsPage() },
   update: { icon: "update", render: updatePage },
 };
@@ -1394,7 +1392,7 @@ async function start() {
     if (statsResult.status === "fulfilled") statsReport = statsResult.value;
     rememberLoadedValues();
     const storedPage = localStorage.getItem("wowtype.settings.page") ?? "";
-    const previousPages: Record<string, SettingsPage> = { voice: "tools", translate: "tools", clipboard: "personalData", stats: "personalData" };
+    const previousPages: Record<string, SettingsPage> = { emoji: "input", voice: "tools", translate: "tools", clipboard: "personalData", stats: "personalData" };
     const savedPage = previousPages[storedPage] ?? storedPage as SettingsPage;
     if (savedPage && Object.hasOwn(pageContent, savedPage)) currentPage = savedPage;
     installCloseGuard();
