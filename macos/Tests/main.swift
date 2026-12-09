@@ -2136,7 +2136,7 @@ if !haveCurl() {
     _ = c.handle(.char(" "))
     _ = c.handle(.char("."))
     check(client.page?.translate?.title == "中→日 互译：", "方向标签照设置的语言", client.page?.translate?.title ?? "")
-    let done = waitTranslation(c, server) { client.page?.translate?.status.hasPrefix("回车上屏") == true }
+    let done = waitTranslation(c, server) { client.page?.translate?.status.hasPrefix("回车插入译文") == true }
     check(done && client.marked == "また明日", "流式译文写进编辑区",
           "\(client.marked) / \(client.page?.translate?.status ?? "")")
     let request = server.requests.first ?? ""
