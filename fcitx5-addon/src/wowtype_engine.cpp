@@ -1,3 +1,9 @@
+// dladdr / Dl_info（找插件同目录的 wowtype-sync）在 glibc 里要 _GNU_SOURCE；
+// libstdc++ 一般会带，但 clang 配 libc++ 时不保险，显式要一下。
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "wowtype_engine.h"
 #include "clipboard_copy.h"
 #include "data_files.h"
