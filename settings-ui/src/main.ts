@@ -84,6 +84,9 @@ let wordOperationVersion = 0;
 let saveMessage = "";
 let retryWordEdit: (() => Promise<void>) | undefined;
 const saveFailures = new Map<string, { value: string; reason: string }>();
+const shortcutResetKey = "ShortcutReset";
+type SettingChange = { key: string; value: string; previous?: string };
+let retryShortcutReset: SettingChange[] | undefined;
 let closeGuardBusy = false;
 let allowWindowClose = false;
 const writeQueues = new Map<string, Promise<boolean>>();
@@ -442,6 +445,10 @@ function retryableWordImportError(reason?: string) {
 
 function renderStatus() {
   refreshResetControls();
+  for (const key of Object.keys(shortcutSettingLabels)) {
+    root.querySelectorAll<HTMLButtonElement>(`[data-setting="${key}"] .select-control button`)
+      .forEach(button => { button.disabled = shortcutSavePending(); });
+  }
   const wordEditingUnavailable = pending.has("CustomWords") || Boolean(retryWordEdit);
   root.querySelectorAll<HTMLButtonElement>("#add-word, #import-words, #undo-word-delete, [data-remove-word]")
     .forEach(button => { button.disabled = wordEditingUnavailable; });
@@ -462,8 +469,11 @@ function renderStatus() {
     ? t(saveFailures.size === 1 && saveFailures.has("CustomWords") ? "status.wordSaveFailed" : "status.saveFailed")
     : pending.size ? t("status.saving") : saveMessage;
   if (saveFailures.size) {
-    const retryableFailure = [...saveFailures.entries()].find(([key]) =>
-      key === "CustomWords" ? Boolean(retryWordEdit) && !pending.has(key) : !pending.has(key) && !writeQueues.has(key));
+    const retryableFailure = [...saveFailures.entries()].find(([key]) => {
+      if (key === "CustomWords") return Boolean(retryWordEdit) && !pending.has(key);
+      if (key === shortcutResetKey || Object.hasOwn(shortcutSettingLabels, key)) return !shortcutSavePending();
+      return !pending.has(key) && !writeQueues.has(key);
+    });
     const retry = document.createElement("button");
     retry.className = "status-retry";
     retry.type = "button";
@@ -476,7 +486,14 @@ function renderStatus() {
         const hadFocus = document.activeElement === retry;
         if (key === "CustomWords") {
           if (retryWordEdit && !pending.has(key)) void queueWordOperation(retryWordEdit);
+        } else if (key === shortcutResetKey) {
+          if (retryShortcutReset) void saveShortcutReset(retryShortcutReset);
         } else {
+          const conflict = shortcutConflict(key, value);
+          if (conflict) {
+            node.firstChild!.textContent = t("shortcut.conflict").replace("{setting}", conflict);
+            return;
+          }
           applySettingValue(key, value);
           if (!networkAllowed && isNetworkSetting(key)) {
             syncNetworkSettingHint(key);
@@ -511,7 +528,9 @@ function resetValue(key: string) {
 
 function refreshResetControls() {
   root.querySelectorAll<HTMLButtonElement>("[data-reset-keys]").forEach(button => {
-    button.disabled = !button.dataset.resetKeys!.split(" ").some(key => resetValue(key) !== undefined);
+    const keys = button.dataset.resetKeys!.split(" ");
+    const changes = keys.filter(key => resetValue(key) !== undefined);
+    button.disabled = !changes.length || (shortcutSavePending() && changes.some(key => Object.hasOwn(shortcutSettingLabels, key)));
   });
 }
 
@@ -534,16 +553,10 @@ function addResetControl(anchor: HTMLElement, label: string, keys: string[], pag
       const value = resetValue(key);
       return value === undefined ? [] : [{key, value, previous: key === "locale" ? manualLanguage : currentConfigValue(key)}];
     });
-    const resetBindings = new Map(changes.map(({key, value}) => [key, value]));
+    const shortcuts = changes.filter(({key}) => Object.hasOwn(shortcutSettingLabels, key));
+    if (shortcuts.length && (shortcutSavePending() || !canResetShortcuts(shortcuts))) return;
     for (const {key, value, previous} of changes) {
-      if (!Object.hasOwn(shortcutSettingLabels, key) || shortcutBinding(value) === shortcutBinding(previous ?? "")) continue;
-      const conflict = shortcutConflict(key, value, resetBindings);
-      if (conflict) {
-        status(t("shortcut.resetConflict").replace("{setting}", t(shortcutSettingLabels[key])).replace("{other}", conflict));
-        return;
-      }
-    }
-    for (const {key, value, previous} of changes) {
+      if (shortcuts.length > 1 && Object.hasOwn(shortcutSettingLabels, key)) continue;
       if (key === "locale") {
         setLanguage(value);
         continue;
@@ -555,7 +568,8 @@ function addResetControl(anchor: HTMLElement, label: string, keys: string[], pag
       }
       void save(key, value, previous);
     }
-    if (button.disabled && anchor.isConnected) {
+    if (shortcuts.length > 1) await saveShortcutReset(shortcuts);
+    if (button.disabled && anchor.isConnected && (document.activeElement === button || document.activeElement === document.body)) {
       anchor.querySelector<HTMLElement>("input, .select-trigger")?.focus({ preventScroll: true });
     }
   });
@@ -708,6 +722,56 @@ function shortcutConflict(key: string, value: string, overrides?: ReadonlyMap<st
   for (const [other, label] of Object.entries(shortcutSettingLabels)) {
     if (other !== key && shortcutBinding(overrides?.get(other) ?? currentConfigValue(other) ?? "") === binding) return t(label);
   }
+}
+
+function shortcutSavePending() {
+  return pending.has(shortcutResetKey) || Object.keys(shortcutSettingLabels).some(key => pending.has(key));
+}
+
+function canResetShortcuts(changes: SettingChange[]) {
+  const bindings = new Map(changes.map(({key, value}) => [key, value]));
+  for (const {key, value} of changes) {
+    if (shortcutBinding(value) === shortcutBinding(currentConfigValue(key) ?? "")) continue;
+    const conflict = shortcutConflict(key, value, bindings);
+    if (conflict) {
+      status(t("shortcut.resetConflict").replace("{setting}", t(shortcutSettingLabels[key])).replace("{other}", conflict));
+      return false;
+    }
+  }
+  return true;
+}
+
+function saveShortcutReset(changes: SettingChange[]) {
+  if (shortcutSavePending() || !canResetShortcuts(changes)) return;
+  pending.add(shortcutResetKey);
+  saveFailures.delete(shortcutResetKey);
+  saveMessage = "";
+  renderStatus();
+  const operation = (async () => {
+    try {
+      await invoke("save_shortcut_settings", {
+        updates: Object.fromEntries(changes.map(({key, value}) => [key, value])),
+      });
+      retryShortcutReset = undefined;
+      for (const {key, value} of changes) {
+        persistedValues.set(key, value);
+        saveFailures.delete(key);
+        applySettingValue(key, value);
+      }
+      if (!saveFailures.size) saveMessage = t("status.saved");
+      return true;
+    } catch (error) {
+      retryShortcutReset = changes;
+      saveFailures.set(shortcutResetKey, { value: "", reason: String(error || "") });
+      return false;
+    } finally {
+      pending.delete(shortcutResetKey);
+      writeQueues.delete(shortcutResetKey);
+      renderStatus();
+    }
+  })();
+  writeQueues.set(shortcutResetKey, operation);
+  return operation;
 }
 
 function recordShortcut(key: string, trigger: HTMLButtonElement) {
@@ -1294,6 +1358,10 @@ function applyNetworkPolicyLocks() {
 }
 
 function save(key: string, value: string, previousValue?: string) {
+  if (Object.hasOwn(shortcutSettingLabels, key) && retryShortcutReset) {
+    retryShortcutReset = undefined;
+    saveFailures.delete(shortcutResetKey);
+  }
   if (!persistedValues.has(key) && previousValue !== undefined) persistedValues.set(key, previousValue);
   const version = (writeVersions.get(key) ?? 0) + 1;
   writeVersions.set(key, version);

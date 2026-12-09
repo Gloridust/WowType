@@ -1543,6 +1543,24 @@ mod tests {
         assert_eq!(loaded.toggle_key, "Control+Shift+space");
         assert_eq!(loaded.translate_mode_key, "Control+Shift+Y");
         assert!(save_setting_with_policy("ToggleKey".into(), "bad\nvalue".into(), policy).is_err());
+        let config = dir.path().join("wowtype.conf");
+        let before_reset = fs::read(&config).unwrap();
+        let invalid_reset = BTreeMap::from([
+            ("ToggleKey".into(), String::new()),
+            ("TranslateModeKey".into(), "bad\nvalue".into()),
+        ]);
+        assert!(save_shortcut_settings(invalid_reset).is_err());
+        assert_eq!(fs::read(&config).unwrap(), before_reset);
+        let reset = BTreeMap::from([
+            ("ToggleKey".into(), String::new()),
+            ("TranslateModeKey".into(), "Control+Shift+space".into()),
+        ]);
+        save_shortcut_settings(reset).unwrap();
+        let loaded = load_settings().unwrap();
+        assert!(loaded.toggle_key.is_empty());
+        assert_eq!(loaded.translate_mode_key, "Control+Shift+space");
+        assert!(loaded.check_update);
+
         save_setting_with_policy("Toolbar".into(), "False".into(), policy).unwrap();
         save_setting_with_policy(
             "ClipboardHistory".into(), "True".into(),
@@ -1724,7 +1742,6 @@ fn save_setting_with_policy(
         &value,
         policy,
     )?;
-    let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
     let mut allowed = BTreeMap::new();
     allowed.insert("CandidateLayout", BTreeSet::from(["Horizontal", "Vertical"]));
     allowed.insert("ArrowKeys", BTreeSet::from(["Candidates", "Caret"]));
@@ -1739,10 +1756,8 @@ fn save_setting_with_policy(
     allowed.insert("PunctuationStyle", BTreeSet::from(["Fullwidth", "Halfwidth"]));
     allowed.insert("TranslateTarget", BTreeSet::from(["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "vi", "th", "id", "ar"]));
     let mut update = BTreeMap::new();
-    if matches!(key.as_str(), "EmojiKey" | "VoiceKey" | "ToggleKey" | "TranslateModeKey") {
-        if value.len() > 64 || !value.chars().all(|c| c.is_ascii_alphanumeric() || "_+.-".contains(c)) {
-            return Err("Invalid shortcut value".into());
-        }
+    if is_shortcut_setting(&key) {
+        validate_shortcut_value(&value)?;
         update.insert(key, value);
     } else if let Some(choices) = allowed.get(key.as_str()) {
         if !choices.contains(value.as_str()) {
@@ -1782,7 +1797,37 @@ fn save_setting_with_policy(
     } else {
         return Err("Setting is not editable here".into());
     }
-    write_updates(&config_path()?, &update)?;
+    persist_settings(&update)
+}
+
+fn is_shortcut_setting(key: &str) -> bool {
+    matches!(key, "EmojiKey" | "VoiceKey" | "ToggleKey" | "TranslateModeKey")
+}
+
+fn validate_shortcut_value(value: &str) -> Result<(), String> {
+    if value.len() > 64 || !value.chars().all(|c| c.is_ascii_alphanumeric() || "_+.-".contains(c)) {
+        return Err("Invalid shortcut value".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn save_shortcut_settings(updates: BTreeMap<String, String>) -> Result<(), String> {
+    for (key, value) in &updates {
+        if !is_shortcut_setting(key) {
+            return Err("Setting is not a shortcut".into());
+        }
+        validate_shortcut_value(value)?;
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    persist_settings(&updates)
+}
+
+fn persist_settings(updates: &BTreeMap<String, String>) -> Result<(), String> {
+    let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
+    write_updates(&config_path()?, updates)?;
     reload_input_method_config();
     Ok(())
 }
@@ -1884,6 +1929,7 @@ fn main() {
             load_settings,
             default_settings,
             save_setting,
+            save_shortcut_settings,
             load_custom_words,
             dictionary_sources,
             open_dictionary_homepage,
