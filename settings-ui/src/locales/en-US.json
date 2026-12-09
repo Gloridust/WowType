@@ -212,6 +212,7 @@
   "action.export": "Export",
   "status.importEmpty": "The file contains no usable words. Use one entry per line in code<TAB>word format.",
   "status.importFailed": "The file could not be imported. Check that it is a UTF-8 text file with code<TAB>word entries.",
+  "status.importExtraColumnLimit": "Line {line}: the file exceeds the limit of 1,000,000 extra columns.",
   "status.importFrequencyTooLong": "Line {line}: the frequency field must be 128 UTF-8 bytes or fewer.",
   "status.importTooLarge": "The file is too large to import. Choose a file smaller than 80 MiB.",
   "status.importWordLimit": "The imported word list would exceed the 100,000 entry limit. Remove some entries and try again.",

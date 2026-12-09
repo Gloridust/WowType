@@ -1127,6 +1127,8 @@ function bind() {
         const message = String(error || "");
         if (message.startsWith("frequency-too-long:")) {
           wordImportStatus(t("status.importFrequencyTooLong").replace("{line}", message.slice("frequency-too-long:".length)), version);
+        } else if (message.startsWith("extra-column-limit:")) {
+          wordImportStatus(t("status.importExtraColumnLimit").replace("{line}", message.slice("extra-column-limit:".length)), version);
         } else if (message.includes("word-limit") || message.includes("too large")) {
           wordImportStatus(t("status.importWordLimit"), version);
         } else if (message.includes("empty-import")) {

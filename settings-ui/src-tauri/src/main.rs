@@ -362,6 +362,8 @@ fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
 }
 
 fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<CustomWord>, String> {
+    const MAX_IMPORT_EXTRA_COLUMNS: usize = 1_000_000;
+    let mut extra_column_count = 0usize;
     let mut incoming = Vec::<CustomWord>::new();
     let mut positions = BTreeMap::<String, usize>::new();
     for (index, line) in raw.strip_prefix('\u{feff}').unwrap_or(raw).lines().enumerate() {
@@ -374,6 +376,11 @@ fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<
         let frequency = fields.next().map(str::to_owned);
         if frequency.as_ref().is_some_and(|value| value.len() > 128) {
             return Err(format!("frequency-too-long:{}", index + 1));
+        }
+        let column_count = fields.clone().count();
+        extra_column_count = extra_column_count.saturating_add(column_count);
+        if extra_column_count > MAX_IMPORT_EXTRA_COLUMNS {
+            return Err(format!("extra-column-limit:{}", index + 1));
         }
         let entry = CustomWord { code: code.to_owned(), word: word.to_owned(), frequency, extra_columns: fields.map(str::to_owned).collect() };
         if let Some(&position) = positions.get(&entry.word) {
@@ -672,6 +679,8 @@ mod tests {
     fn custom_word_import_merge_rejects_frequency_and_empty_input() {
         let too_long_frequency = format!("ni\t你好\t{}", "x".repeat(129));
         assert_eq!(merge_custom_word_import(Vec::new(), &too_long_frequency).unwrap_err(), "frequency-too-long:1");
+        let excessive_columns = format!("a\t词\t1{}", "\t".repeat(1_000_001));
+        assert_eq!(merge_custom_word_import(Vec::new(), &excessive_columns).unwrap_err(), "extra-column-limit:1");
         assert_eq!(merge_custom_word_import(Vec::new(), "# empty\ninvalid\n").unwrap_err(), "empty-import");
     }
 
