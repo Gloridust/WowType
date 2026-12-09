@@ -57,12 +57,25 @@ pub trait Storage {
     fn mv(&self, from: &str, to: &str) -> Result<bool, String>;
 }
 
+/// 去掉 PROPFIND 结果里代表被请求目录自身的那一项。
+///
+/// WebDAV 的 Depth 1 响应会包含 collection 本身；trait 约定 `list` 只返回直接子项，
+/// 所以这里按规范化后的路径精确比较并过滤。根目录自身没有相对路径，本来就不会出现。
+fn drop_self(entries: Vec<Entry>, dir: &str) -> Vec<Entry> {
+    let dir = dir.trim_matches('/');
+    entries
+        .into_iter()
+        .filter(|entry| entry.path.trim_matches('/') != dir)
+        .collect()
+}
+
 impl Storage for wowtype_sync::webdav::WebDav {
     fn list(&self, dir: &str) -> Result<Vec<Entry>, String> {
         // 显式写全路径，避免落到同名固有方法上造成歧义。
-        wowtype_sync::webdav::WebDav::list(self, dir)
+        let entries = wowtype_sync::webdav::WebDav::list(self, dir)
             .map(|entries| entries.into_iter().map(Entry::from).collect())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        Ok(drop_self(entries, dir))
     }
 
     fn get(&self, path: &str) -> Result<Vec<u8>, String> {
@@ -435,5 +448,48 @@ mod tests {
     fn moving_missing_file_is_an_error() {
         let s = MemoryStorage::new();
         assert!(s.mv("a/nope.wts", "a/y.wts").is_err());
+    }
+
+    fn entry(path: &str, is_dir: bool) -> Entry {
+        Entry {
+            path: path.to_string(),
+            etag: None,
+            modified: None,
+            size: None,
+            is_dir,
+        }
+    }
+
+    #[test]
+    fn drop_self_keeps_direct_children_and_removes_the_directory_itself() {
+        // PROPFIND Depth 1 会包含被请求目录自身；trait 约定只返回子项。
+        let entries = vec![
+            entry("dict/devices", true),
+            entry("dict/devices/a.wts", false),
+            entry("dict/devices/b.wts", false),
+            // 名字前缀相同但不是本目录，不能被误删。
+            entry("dict/devices2", true),
+        ];
+        let kept: Vec<String> = drop_self(entries, "dict/devices")
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(
+            kept,
+            ["dict/devices/a.wts", "dict/devices/b.wts", "dict/devices2"]
+        );
+
+        // 目录路径带首尾 `/` 也能匹配。
+        let kept = drop_self(
+            vec![entry("dict/devices", true), entry("dict/devices/a.wts", false)],
+            "/dict/devices/",
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, "dict/devices/a.wts");
+
+        // 根目录自身（空路径）被丢掉，根下的直接子项保留。
+        let kept = drop_self(vec![entry("", true), entry("a", false)], "");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, "a");
     }
 }
