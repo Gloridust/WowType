@@ -250,6 +250,8 @@
   "field.searchWords": "搜索词条",
   "action.add": "添加词条",
   "action.deleteSelectedWord": "删除选中词条",
+  "status.selectedWord": "已选「{word}」 · {code}",
+  "status.selectedWordGroup": "已选「{word}」 · {code}。删除将移除此词语的全部 {count} 条记录。",
   "action.delete": "删除",
   "status.noCustomWords": "暂无自定义词条。可添加词条或导入词库。",
   "status.noSearchMatches": "没有找到匹配的词条。",

@@ -250,6 +250,8 @@
   "field.searchWords": "搜尋詞條",
   "action.add": "新增詞條",
   "action.deleteSelectedWord": "刪除選取的詞條",
+  "status.selectedWord": "已選取「{word}」 · {code}",
+  "status.selectedWordGroup": "已選取「{word}」 · {code}。刪除會移除此詞語的全部 {count} 筆記錄。",
   "action.delete": "刪除",
   "status.noCustomWords": "目前沒有自訂詞條。可新增詞條或匯入詞庫。",
   "status.noSearchMatches": "找不到符合條件的詞條。",

@@ -250,6 +250,8 @@
   "field.searchWords": "Search your words",
   "action.add": "Add word",
   "action.deleteSelectedWord": "Delete selected entry",
+  "status.selectedWord": "Selected: “{word}” · {code}",
+  "status.selectedWordGroup": "Selected: “{word}” · {code}. Deleting removes all {count} entries for this word.",
   "action.delete": "Delete",
   "status.noCustomWords": "No custom entries yet. Add an entry or import a dictionary.",
   "status.noSearchMatches": "No words match your search.",

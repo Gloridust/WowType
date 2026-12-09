@@ -76,7 +76,7 @@ let updateInstallerError = "";
 let statsReport: StatsReport = { enabled: false, days: [], totalChars: 0, activeMs: 0 };
 let searchQuery = "";
 let wordQuery = "";
-let windowsWordSelection = -1;
+let windowsWordSelection: { index: number; occurrences: number } | undefined;
 let windowsWordScroll = 0;
 const windowsWordRowHeight = 46;
 let newWordDraft = "";
@@ -487,8 +487,7 @@ function renderStatus() {
     cancelImport.hidden = pending.has("CustomWords") ||
       !retryableWordImportError(saveFailures.get("CustomWords")?.reason);
   }
-  const deleteWord = root.querySelector<HTMLButtonElement>("#delete-selected-word");
-  if (deleteWord) deleteWord.disabled = wordEditingUnavailable || windowsWordSelection < 0;
+  updateWindowsWordAction();
   const exportButton = root.querySelector<HTMLButtonElement>("#export-words");
   if (exportButton) exportButton.disabled = Boolean(wordExportJob) || pending.has("CustomWords");
   const node = root.querySelector<HTMLElement>("#save-status");
@@ -1208,6 +1207,28 @@ function wordListMarkup() {
   ).join("") || `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`;
 }
 
+function updateWindowsWordAction() {
+  const button = root.querySelector<HTMLButtonElement>("#delete-selected-word");
+  const description = root.querySelector<HTMLElement>("#windows-word-selection");
+  if (!button || !description) return;
+  const selection = windowsWordSelection;
+  const entry = selection && customWords[selection.index];
+  button.disabled = pending.has("CustomWords") || Boolean(retryWordEdit) || !entry;
+  description.hidden = !entry;
+  if (!selection || !entry) {
+    description.textContent = "";
+    return;
+  }
+  const fields: Record<string, string> = {
+    word: entry.word.replaceAll("\\n", "↵"),
+    code: entry.code,
+    count: selection.occurrences.toLocaleString(locale),
+  };
+  const key = selection.occurrences > 1 ? "status.selectedWordGroup" : "status.selectedWord";
+  const message = t(key).replace(/\{(word|code|count)\}/g, (_, field: string) => fields[field]!);
+  if (description.textContent !== message) description.textContent = message;
+}
+
 function paintWindowsWordList(list: HTMLElement) {
   // Retain the Windows list's full range without creating a DOM node for each word.
   const content = list.firstElementChild as HTMLElement;
@@ -1216,25 +1237,25 @@ function paintWindowsWordList(list: HTMLElement) {
   list.hidden = !customWords.length;
   const first = Math.max(0, Math.floor(list.scrollTop / windowsWordRowHeight) - 2);
   const end = Math.min(customWords.length, Math.ceil((list.scrollTop + list.clientHeight) / windowsWordRowHeight) + 2);
+  const selectedIndex = windowsWordSelection?.index ?? -1;
   const rows = customWords.slice(first, end).map(({code, word}, offset) => {
     const index = first + offset;
     const shown = word.replaceAll("\\n", "↵");
     return `<div id="custom-word-${index}" class="word-item windows-word-row" role="option" data-word-index="${index}"
-      aria-posinset="${index + 1}" aria-setsize="${customWords.length}" aria-selected="${index === windowsWordSelection}">
+      aria-posinset="${index + 1}" aria-setsize="${customWords.length}" aria-selected="${index === selectedIndex}">
       <span class="row-title" title="${escape(shown)}">${escape(shown)}</span>
       <span class="row-help" title="${escape(code)}">${escape(code)}</span></div>`;
   });
   content.style.paddingTop = `${first * windowsWordRowHeight}px`;
   content.innerHTML = rows.join("");
-  if (windowsWordSelection >= first && windowsWordSelection < end) {
-    list.setAttribute("aria-activedescendant", `custom-word-${windowsWordSelection}`);
+  if (selectedIndex >= first && selectedIndex < end) {
+    list.setAttribute("aria-activedescendant", `custom-word-${selectedIndex}`);
   } else {
     list.removeAttribute("aria-activedescendant");
   }
   const empty = root.querySelector<HTMLElement>("#windows-word-empty");
   if (empty) empty.hidden = Boolean(customWords.length);
-  const deleteWord = root.querySelector<HTMLButtonElement>("#delete-selected-word");
-  if (deleteWord) deleteWord.disabled = pending.has("CustomWords") || Boolean(retryWordEdit) || windowsWordSelection < 0;
+  updateWindowsWordAction();
 }
 
 function bindWindowsWordList(list: HTMLElement) {
@@ -1251,8 +1272,15 @@ function bindWindowsWordList(list: HTMLElement) {
     });
   }, { passive: true });
   function select(index: number) {
-    windowsWordSelection = Math.max(0, Math.min(index, customWords.length - 1));
-    const top = windowsWordSelection * windowsWordRowHeight;
+    const selectedIndex = Math.max(0, Math.min(index, customWords.length - 1));
+    const entry = customWords[selectedIndex];
+    if (!entry) return;
+    let occurrences = 0;
+    for (const row of customWords) {
+      if (row.word === entry.word) occurrences += 1;
+    }
+    windowsWordSelection = { index: selectedIndex, occurrences };
+    const top = selectedIndex * windowsWordRowHeight;
     if (top < list.scrollTop) list.scrollTop = top;
     else if (top + windowsWordRowHeight > list.scrollTop + list.clientHeight) {
       list.scrollTop = top + windowsWordRowHeight - list.clientHeight;
@@ -1269,9 +1297,10 @@ function bindWindowsWordList(list: HTMLElement) {
   list.addEventListener("keydown", event => {
     if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
     const page = Math.max(1, Math.floor(list.clientHeight / windowsWordRowHeight));
-    const index = Math.max(0, windowsWordSelection);
+    const selectedIndex = windowsWordSelection?.index ?? -1;
+    const index = Math.max(0, selectedIndex);
     const destinations: Record<string, number> = {
-      ArrowDown: windowsWordSelection + 1, ArrowUp: index - 1,
+      ArrowDown: selectedIndex + 1, ArrowUp: index - 1,
       Home: 0, End: customWords.length - 1,
       PageDown: index + page, PageUp: index - page,
     };
@@ -1280,8 +1309,8 @@ function bindWindowsWordList(list: HTMLElement) {
     select(destinations[event.key]!);
   });
   root.querySelector<HTMLButtonElement>("#delete-selected-word")?.addEventListener("click", () => {
-    const entry = customWords[windowsWordSelection];
-    if (!entry) return;
+    const entry = windowsWordSelection && customWords[windowsWordSelection.index];
+    if (!entry || pending.has("CustomWords") || retryWordEdit) return;
     list.focus({ preventScroll: true });
     void editWords({ kind: "delete", word: entry.word });
   });
@@ -1305,8 +1334,9 @@ function wordsPage() {
       <div class="word-list windows-word-list" id="word-list" role="listbox" aria-labelledby="word-count"
         tabindex="0" ${customWords.length ? "" : "hidden"}><div></div></div>
       <p id="windows-word-empty" class="empty-state" ${customWords.length ? "hidden" : ""}>${t("status.noCustomWords")}</p>
-      <div class="word-actions windows-word-actions"><button type="button" id="delete-selected-word" disabled>
-        ${icon("delete")}<span>${t("action.deleteSelectedWord")}</span></button></div>`
+      <div class="word-actions windows-word-actions"><span id="windows-word-selection" class="row-help" hidden></span>
+        <button type="button" id="delete-selected-word" aria-describedby="windows-word-selection" disabled>
+          ${icon("delete")}<span>${t("action.deleteSelectedWord")}</span></button></div>`
       : `<div class="word-list" id="word-list">${wordListMarkup()}</div>`}
     </section>
     <section class="card dictionary-sources" data-setting="DictionarySources" tabindex="-1">
@@ -1845,10 +1875,10 @@ function importWords(file: File) {
         return;
       }
       const contents = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
-      customWords = await invoke<CustomWord[]>("import_custom_words", {
+      const rows = await invoke<CustomWord[]>("import_custom_words", {
         contents: contents.replace(/^\uFEFF/, ""),
       });
-      customWordsRevision = null;
+      replaceCustomWords({ rows, revision: null });
       saveMessage = t("status.saved");
       refreshWordList();
     } catch (error) {
@@ -1899,7 +1929,6 @@ function refreshWordList() {
   const count = root.querySelector<HTMLElement>("#word-count");
   if (count) count.textContent = `${t("group.customWords")} (${customWords.length})`;
   if (settings.platform === "windows") {
-    windowsWordSelection = -1;
     paintWindowsWordList(list);
   } else {
     list.innerHTML = wordListMarkup();
@@ -1924,10 +1953,14 @@ function queueWordOperation(run: () => Promise<void>) {
   return operation;
 }
 
-async function reloadCustomWords() {
-  const snapshot = await invoke<CustomWordsSnapshot>("load_custom_words");
+function replaceCustomWords(snapshot: CustomWordsSnapshot) {
   customWords = snapshot.rows;
   customWordsRevision = snapshot.revision;
+  windowsWordSelection = undefined;
+}
+
+async function reloadCustomWords() {
+  replaceCustomWords(await invoke<CustomWordsSnapshot>("load_custom_words"));
 }
 
 function editWords(edit: CustomWordEdit, onSaved?: () => void) {
@@ -1937,8 +1970,10 @@ function editWords(edit: CustomWordEdit, onSaved?: () => void) {
       const result = await invoke<CustomWordEditResult>("edit_custom_words", { edit });
       wordEditStatus("");
       const requiresReload = !result.sourceRevision || result.sourceRevision !== customWordsRevision;
-      customWords = customWords.filter(entry => entry.word !== edit.word).concat(result.rows);
-      customWordsRevision = requiresReload ? null : result.revision;
+      replaceCustomWords({
+        rows: customWords.filter(entry => entry.word !== edit.word).concat(result.rows),
+        revision: requiresReload ? null : result.revision,
+      });
       if (requiresReload) {
         try {
           await reloadCustomWords();
