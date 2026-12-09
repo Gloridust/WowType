@@ -623,6 +623,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use wowtype_platform_policy::NetworkPolicy;
 
     fn fake_server(dir: &Path) -> PathBuf {
         super::test_support::fake_server(dir)
@@ -654,7 +655,7 @@ mod tests {
         let (_dir, config) = setup(0);
         let server = LocalServer::new();
         let error = server
-            .acquire_with_policy(&config, wowtype_platform_policy::NetworkPolicy::OfflineRequired)
+            .acquire_with_policy(&config, NetworkPolicy::OfflineRequired)
             .err().unwrap();
         assert!(error.contains("强制离线"), "{error}");
         assert!(!server.is_running());
@@ -696,17 +697,13 @@ mod tests {
 
     #[test]
     fn starts_on_demand_and_stops_when_idle() {
-        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
-            eprintln!("强制离线，跳过需要启动本地网络服务的生命周期验证");
-            return;
-        }
         if !python_available() {
             return;
         }
         let (_dir, config) = setup(1);
         let server = LocalServer::new();
         assert!(!server.is_running(), "没翻译之前不起进程");
-        let lease = server.acquire(&config).unwrap();
+        let lease = server.acquire_with_policy(&config, NetworkPolicy::Allowed).unwrap();
         assert!(lease.base_url.starts_with("http://127.0.0.1:"));
         assert!(server.is_running());
         let pid = server.pid().unwrap();
@@ -715,7 +712,7 @@ mod tests {
         assert!(server.is_running(), "请求没结束不该停");
         drop(lease);
         // 再复用同一个进程
-        let lease = server.acquire(&config).unwrap();
+        let lease = server.acquire_with_policy(&config, NetworkPolicy::Allowed).unwrap();
         assert_eq!(server.pid(), Some(pid), "还在跑就复用");
         drop(lease);
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -724,27 +721,23 @@ mod tests {
         }
         assert!(!server.is_running(), "闲置 1 秒后应该停掉");
         // 停了以后下一次翻译重新起
-        let _lease = server.acquire(&config).unwrap();
+        let _lease = server.acquire_with_policy(&config, NetworkPolicy::Allowed).unwrap();
         assert!(server.is_running());
         assert_ne!(server.pid(), Some(pid));
     }
 
     #[test]
     fn restarts_after_crash_and_shutdown_kills() {
-        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
-            eprintln!("强制离线，跳过需要启动本地网络服务的生命周期验证");
-            return;
-        }
         if !python_available() {
             return;
         }
         let (_dir, config) = setup(0);
         let server = LocalServer::new();
-        drop(server.acquire(&config).unwrap());
+        drop(server.acquire_with_policy(&config, NetworkPolicy::Allowed).unwrap());
         let pid = server.pid().unwrap();
         Command::new("kill").arg(pid.to_string()).status().unwrap();
         thread::sleep(Duration::from_millis(200));
-        drop(server.acquire(&config).unwrap());
+        drop(server.acquire_with_policy(&config, NetworkPolicy::Allowed).unwrap());
         assert_ne!(server.pid(), Some(pid), "进程没了就重起");
         server.shutdown();
         assert!(!server.is_running());
@@ -752,17 +745,13 @@ mod tests {
 
     #[test]
     fn server_that_exits_reports_after_retries() {
-        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
-            eprintln!("强制离线，跳过需要启动本地网络服务的生命周期验证");
-            return;
-        }
         // 起来就退出（端口被抢、模型文件不对）：换端口试 3 次，还不行才报错，不会卡住
         let (dir, mut config) = setup(0);
         let (script, launches) = counting_script(dir.path(), "exits", "exit 1");
         config.server = script.display().to_string();
         let server = LocalServer::new();
         let started = Instant::now();
-        let err = server.acquire(&config).err().unwrap();
+        let err = server.acquire_with_policy(&config, NetworkPolicy::Allowed).err().unwrap();
         assert!(err.contains("启动后退出了"), "{err}");
         assert!(!server.is_running());
         assert_eq!(launch_count(&launches), 3);
@@ -771,26 +760,18 @@ mod tests {
 
     #[test]
     fn server_that_dies_after_loading_is_not_retried() {
-        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
-            eprintln!("强制离线，跳过需要启动本地网络服务的生命周期验证");
-            return;
-        }
         // 载入了一阵才退出（模型坏了、版本不对）：重试也一样，只起一次
         let (dir, mut config) = setup(0);
         let (script, launches) = counting_script(dir.path(), "dies-late", "sleep 4; exit 1");
         config.server = script.display().to_string();
         let server = LocalServer::new();
-        let err = server.acquire(&config).err().unwrap();
+        let err = server.acquire_with_policy(&config, NetworkPolicy::Allowed).err().unwrap();
         assert!(err.contains("启动后退出了"), "{err}");
         assert_eq!(launch_count(&launches), 1);
     }
 
     #[test]
     fn retries_after_a_quick_exit_and_then_serves() {
-        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
-            eprintln!("强制离线，跳过需要启动本地网络服务的生命周期验证");
-            return;
-        }
         // 第一次起来就退出（像端口被抢），第二次正常：换端口重试后能用
         if !python_available() {
             return;
@@ -807,7 +788,7 @@ mod tests {
         );
         config.server = script.display().to_string();
         let server = LocalServer::new();
-        drop(server.acquire(&config).unwrap());
+        drop(server.acquire_with_policy(&config, NetworkPolicy::Allowed).unwrap());
         assert_eq!(launch_count(&launches), 2);
         assert!(server.is_running());
         server.shutdown();
@@ -901,10 +882,6 @@ mod tests {
 
     #[test]
     fn switches_to_the_new_model_once_it_appears() {
-        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
-            eprintln!("强制离线，跳过需要允许联网策略的验证");
-            return;
-        }
         if !python_available() {
             return;
         }
@@ -920,13 +897,13 @@ mod tests {
             idle_secs: 0,
         };
         let server = LocalServer::new();
-        drop(server.acquire(&config).unwrap());
+        drop(server.acquire_with_policy(&config, NetworkPolicy::Allowed).unwrap());
         let old = server.pid().unwrap();
-        drop(server.acquire(&config).unwrap());
+        drop(server.acquire_with_policy(&config, NetworkPolicy::Allowed).unwrap());
         assert_eq!(server.pid(), Some(old), "模型没变就复用");
         // 设置界面下好了新模型，旧的还没来得及删（Windows 上被 llama-server 开着删不掉）
         std::fs::write(&wanted, b"gguf").unwrap();
-        drop(server.acquire(&config).unwrap());
+        drop(server.acquire_with_policy(&config, NetworkPolicy::Allowed).unwrap());
         assert_ne!(server.pid(), Some(old), "换了模型文件要重起");
         assert!(!legacy.exists(), "换到新模型以后删掉上一代的");
         server.shutdown();
@@ -940,11 +917,11 @@ mod tests {
         missing.model = dir.path().join("missing-model.gguf");
         let missing_server = dir.path().join("missing-server");
         assert!(!missing.model.exists() && !missing_server.exists());
-        assert!(server.acquire_with_policy(&missing, wowtype_platform_policy::NetworkPolicy::Allowed)
+        assert!(server.acquire_with_policy(&missing, NetworkPolicy::Allowed)
             .err().unwrap().contains("还没下载"));
         config.server = missing_server.to_string_lossy().into_owned();
         assert!(server
-            .acquire_with_policy(&config, wowtype_platform_policy::NetworkPolicy::Allowed)
+            .acquire_with_policy(&config, NetworkPolicy::Allowed)
             .err()
             .unwrap()
             .contains("没找到 llama-server"));

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import traceback
+from types import SimpleNamespace
 
 sys.stdout.reconfigure(line_buffering=True)
 errors = []
@@ -125,9 +126,15 @@ if slow_policy:
     app_globals["network_allowed"] = slow_network_policy
 
 
+def activate_without_page(app):
+    options = GLib.VariantDict.new(None)
+    app.do_command_line(SimpleNamespace(get_options_dict=lambda: options))
+
+
 def observe_loading(app):
     if app.policy_window is not None and app.policy_window.get_visible():
         loading_observed.append(True)
+        activate_without_page(app)
         return GLib.SOURCE_REMOVE
     return time.monotonic() < startup_deadline
 
@@ -141,8 +148,14 @@ def run(app):
         app.quit()
         return GLib.SOURCE_REMOVE
     ran.append(True)
-    if slow_policy and not loading_observed:
-        errors.append("等待联网策略时 GTK 主循环未响应")
+    if slow_policy:
+        def startup_page():
+            check(loading_observed, "等待联网策略时 GTK 主循环未响应")
+            check(win.stack.get_visible_child_name() == "translate", "无参数激活覆盖了指定页面")
+            win.show_page("input")
+            activate_without_page(app)
+            check(win.stack.get_visible_child_name() == "input", "无参数激活重复打开了旧页面")
+        step("等待联网策略时保留指定页面", startup_page)
     for page in ("general", "input", "emoji", "voice", "translate", "words", "stats", "update"):
         step(f"打开「{page}」页", lambda p=page: win.show_page(p))
 
@@ -707,10 +720,12 @@ def run(app):
 
 
 app = ns["SettingsApp"]()
+arguments = ["wowtype-config"]
 if slow_policy:
-    app.connect("activate", lambda a: GLib.timeout_add(200, observe_loading, a))
-app.connect("activate", lambda a: GLib.timeout_add(200, run, a))
-app.run(["wowtype-config"])
+    arguments.append("--page=translate")
+    GLib.timeout_add(200, observe_loading, app)
+GLib.timeout_add(200, run, app)
+app.run(arguments)
 if not ran:
     errors.append("设置窗口没打开就退出了")
 print(f"\n{len(errors)} 个报错")

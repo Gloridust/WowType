@@ -8888,7 +8888,8 @@ class SettingsApp(Adw.Application):
 
     def do_command_line(self, command_line):
         options = command_line.get_options_dict().end().unpack()
-        self.page = options.get("page")
+        if "page" in options:
+            self.page = options["page"]
         self.activate()
         return 0
 
@@ -8900,12 +8901,13 @@ class SettingsApp(Adw.Application):
                                            default_width=520, default_height=300)
             window.set_content(Adw.StatusPage(title="正在检查联网策略"))
             self.policy_window = window
-            def check_policy():
+            def 检查联网策略():
                 network_allowed()
                 GLib.idle_add(self.finish_policy_check, window)
-            threading.Thread(target=check_policy, daemon=True).start()
+            threading.Thread(target=检查联网策略, daemon=True).start()
         elif window is not self.policy_window and self.page:
             window.show_page(self.page)
+            self.page = None
         window.present()
 
     def finish_policy_check(self, loading):
@@ -8914,6 +8916,7 @@ class SettingsApp(Adw.Application):
                 self.policy_window = None
             return GLib.SOURCE_REMOVE
         window = SettingsWindow(self, self.page)
+        self.page = None
         self.policy_window = None
         window.present()
         loading.close()
