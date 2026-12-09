@@ -36,6 +36,7 @@
 #include <fcitx/instance.h>
 #include <fcitx/text.h>
 #include <fcitx/userinterface.h>
+#include <fcitx/userinterfacemanager.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
@@ -920,6 +921,10 @@ WowtypeEngine::WowtypeEngine(fcitx::Instance *instance)
     applyConfig();
     setupOverlays();
     setupControl();
+    uiName_ = instance_->userInterfaceManager().currentUI();
+    uiWatcher_ = instance_->watchEvent(
+        fcitx::EventType::UIChanged, fcitx::EventWatcherPhase::Default,
+        [this](fcitx::Event &) { onUiChanged(); });
 }
 
 namespace {
@@ -963,6 +968,60 @@ void WowtypeEngine::setupControl() {
     } catch (const std::exception &e) {
         WLOG_I() << "WowType: 连不上会话总线，外部命令切不了模式：" << e.what();
     }
+}
+
+/// 界面插件换了人（或第一次有／又没有）：记一行，把最近用过的那个输入框重画一遍（#386）。
+/// fcitx5 的 flush 在没有界面插件时把面板更新直接扔掉（`ui_ == nullptr`），界面插件挂上以后也不重发；
+/// classicui 的 `resume()` 是个空函数，同样不重画。结果就是候选框一直不出现，应用里只剩它自己画的
+/// 拼音（`setClientPreedit` 走的是前端，不依赖界面插件），空格、数字照常选词——issue #386 的样子。
+void WowtypeEngine::onUiChanged() {
+    const std::string name = instance_->userInterfaceManager().currentUI();
+    if (name != uiName_) {
+        uiName_ = name;
+        WLOG_I() << "WowType: 画候选框的界面插件换成 " << (name.empty() ? "（没有）" : name);
+    }
+    fcitx::InputContext *ic = instance_->mostRecentInputContext();
+    WowtypeState *state = ic ? ic->propertyFor(&factory_) : nullptr;
+    if (!state) {
+        return;
+    }
+    // 有东西要画才重画：编辑区、工具栏 / 表情面板、联想、语音浮条。空面板不用管。
+    // 名字没变也重画：丢掉的那一次更新没人补，界面插件不会自己回来要
+    const bool pending = state->composing() || state->panel() != WOWTYPE_TOOL_NONE ||
+                         state->associating() || voiceShowing_;
+    if (!pending) {
+        return;
+    }
+    if (name.empty() && !noUiLogged_) {
+        // 一个界面插件都没选上：这一下重画也没人接（flush 会扔掉），但日志里能看出是这一类
+        noUiLogged_ = true;
+        WLOG_W() << "WowType: 一个能画候选框的界面插件都没有（检查 fcitx5 的界面插件是否加载）";
+    }
+    updateInputPanel(ic, state);
+}
+
+/// fcitx5 5.1 的界面插件是按 `InputMethodMode` 挑的：模式停在 `OnScreenKeyboard`（虚拟键盘露出来时设的，
+/// 关掉时只有 `VirtualKeyboardAutoShow=False` 才会改回来）时，classicui 不算数、虚拟键盘又没在屏幕上，
+/// 一个界面插件都轮不到，候选框就没人画了，直到重启 fcitx5（#386 的「重启才好」）。
+/// virtualkeyboard 自己也是这么兜的（真键一按就切回物理键盘），但那个 watcher 只在它当选时挂着
+/// （`suspend()` 会清掉）；虚拟键盘关掉、崩掉以后没人改回来，就一直卡到重启。插件这边跟着做一遍，
+/// 模式不对时按物理键就把候选框要回来。虚拟键盘发来的键（KeyState::Virtual）不算。
+/// 卡在输入框里的拼音不依赖界面插件，所以症状是「只有拼音、没有候选框」。
+void WowtypeEngine::restorePhysicalKeyboard() {
+#ifdef WOWTYPE_HAVE_INPUT_METHOD_MODE
+    if (instance_->inputMethodMode() != fcitx::InputMethodMode::OnScreenKeyboard) {
+        return;
+    }
+    // 虚拟键盘真在屏幕上：那是用户在用它，别抢
+    if (instance_->userInterfaceManager().isVirtualKeyboardVisible()) {
+        return;
+    }
+    instance_->setInputMethodMode(fcitx::InputMethodMode::PhysicalKeyboard);
+    if (!modeRestoredLogged_) {
+        modeRestoredLogged_ = true;
+        WLOG_I() << "WowType: 输入法模式停在虚拟键盘，按物理键切回物理键盘，候选框跟着回来（#386）";
+    }
+#endif
 }
 
 std::string WowtypeEngine::modeName() const {
@@ -1683,6 +1742,7 @@ bool WowtypeEngine::canToggleMode() const {
 }
 
 WowtypeEngine::~WowtypeEngine() {
+    uiWatcher_.reset();
     gridEventWatchers_.clear();
     if (gridIc_.get()) {
         hideGridOverlay();
@@ -2730,6 +2790,13 @@ void WowtypeEngine::keyEvent(const fcitx::InputMethodEntry & /*entry*/,
         return;
     }
     auto *state = ic->propertyFor(&factory_);
+#ifdef WOWTYPE_HAVE_INPUT_METHOD_MODE
+    // 模式停在虚拟键盘时按物理键先切回来（#386）：界面插件要等模式是物理键盘才轮到 classicui，
+    // 切回来以后这一下按完就重画候选框，用户不用重启 fcitx5
+    if (!event.isRelease() && !event.origKey().states().test(fcitx::KeyState::Virtual)) {
+        restorePhysicalKeyboard();
+    }
+#endif
     // fcitx5 的 key() 是规整过的键：Key::normalize() 会去掉 CapsLock（只留 Ctrl/Alt/Shift/Super/Mod3）。
     // 会话靠 CAPS 位区分“大写锁定”和 Shift + 字母（两者规整后都是大写 keysym、没有 Shift），
     // 所以从原始键里把 CapsLock 补回来（#271）
