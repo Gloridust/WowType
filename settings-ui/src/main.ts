@@ -207,29 +207,29 @@ root.addEventListener("click", (event) => {
     const wrapper = option.closest<HTMLElement>(".select-control")!;
     const select = wrapper.querySelector<HTMLSelectElement>("select")!;
     const triggerButton = wrapper.querySelector<HTMLButtonElement>(".select-trigger")!;
-    if (triggerButton.getAttribute("aria-disabled") === "true") {
-      wrapper.classList.remove("open");
-      triggerButton.setAttribute("aria-expanded", "false");
-      triggerButton.focus();
-      event.preventDefault();
-      return;
-    }
-    if (option.hasAttribute("data-custom-shortcut")) {
-      wrapper.classList.remove("open");
-      triggerButton.setAttribute("aria-expanded", "false");
-      triggerButton.focus();
-      recordShortcut(select.dataset.key!, triggerButton);
-      event.preventDefault();
-      return;
-    }
-    select.value = option.dataset.value!;
-    wrapper.querySelectorAll<HTMLButtonElement>(".select-option").forEach((item) => item.setAttribute("aria-selected", String(item === option)));
-    updateSelectLabel(triggerButton, option.textContent ?? "", option.getAttribute("aria-label") ?? undefined);
     wrapper.classList.remove("open");
     triggerButton.setAttribute("aria-expanded", "false");
-    select.dispatchEvent(new Event("change", { bubbles: true }));
     triggerButton.focus();
     event.preventDefault();
+    if (triggerButton.getAttribute("aria-disabled") === "true") return;
+    if (option.hasAttribute("data-custom-shortcut")) {
+      recordShortcut(select.dataset.key!, triggerButton);
+      return;
+    }
+    const nextValue = option.dataset.value!;
+    const key = select.dataset.key;
+    if (select.value === nextValue) return;
+    if (key && Object.hasOwn(shortcutSettingLabels, key) && shortcutBinding(select.value) !== shortcutBinding(nextValue)) {
+      const usedBy = shortcutConflict(key, nextValue);
+      if (usedBy) {
+        status(t("shortcut.conflict").replace("{setting}", usedBy));
+        return;
+      }
+    }
+    select.value = nextValue;
+    wrapper.querySelectorAll<HTMLButtonElement>(".select-option").forEach((item) => item.setAttribute("aria-selected", String(item === option)));
+    updateSelectLabel(triggerButton, option.textContent ?? "", option.getAttribute("aria-label") ?? undefined);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
     return;
   }
   const searchResult = target.closest<HTMLButtonElement>(".search-result");
@@ -494,7 +494,8 @@ function renderStatus() {
       }
       return !pending.has(key) && !writeQueues.has(key);
     });
-    if (blockedShortcut) node.append(" ", blockedShortcut);
+    const shortcutMessage = saveMessage || blockedShortcut;
+    if (shortcutMessage) node.append(" ", shortcutMessage);
     const retry = document.createElement("button");
     retry.className = "status-retry";
     retry.type = "button";
