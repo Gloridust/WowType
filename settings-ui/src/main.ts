@@ -411,8 +411,10 @@ function syncSettingControl(key: string) {
     ?? (key === "SettingsTheme" ? root.querySelector<HTMLSelectElement>("#theme") : key === "SettingsAccent" ? root.querySelector<HTMLSelectElement>("#accent") : null);
   if (select) {
     const wrapper = select.closest<HTMLElement>(".select-control");
-    let selectedOption = wrapper?.querySelector<HTMLButtonElement>(`.select-option[data-value="${CSS.escape(value)}"]`);
-    if (!selectedOption && wrapper && Object.hasOwn(shortcutSettingLabels, key)) {
+    const isShortcut = Object.hasOwn(shortcutSettingLabels, key);
+    const selectedValue = isShortcut ? matchingShortcutPreset([...select.options].map(option => option.value), value) : value;
+    let selectedOption = wrapper?.querySelector<HTMLButtonElement>(`.select-option[data-value="${CSS.escape(selectedValue)}"]`);
+    if (!selectedOption && wrapper && isShortcut) {
       select.add(new Option(value, value));
       selectedOption = document.createElement("button");
       selectedOption.type = "button";
@@ -425,7 +427,7 @@ function syncSettingControl(key: string) {
       if (custom) custom.before(selectedOption);
       else wrapper.querySelector(".select-menu")?.append(selectedOption);
     }
-    select.value = value;
+    select.value = selectedValue;
     const trigger = wrapper?.querySelector<HTMLButtonElement>(".select-trigger");
     if (trigger && selectedOption) {
       updateSelectLabel(trigger, selectedOption.textContent ?? "", selectedOption.getAttribute("aria-label") ?? undefined);
@@ -742,6 +744,12 @@ function shortcutBinding(value: string) {
     : { ctrl: "control", super: "control", option: "alt" };
   const modifiers = [...new Set(parts.map(part => platformAliases[part] ?? part))].sort();
   return [...modifiers, button.length === 1 ? shortcutKeyName(button) : button].join("+");
+}
+
+function matchingShortcutPreset(presets: string[], value: string) {
+  if (presets.includes(value)) return value;
+  const binding = shortcutBinding(value);
+  return presets.find(option => shortcutBinding(option) === binding) ?? value;
 }
 
 function shortcutConflict(key: string, value: string, overrides?: ReadonlyMap<string, string>) {
@@ -1132,23 +1140,21 @@ function shortcutsPage() {
   ];
   if (settings.platform === "linux") {
     emojiKeys.unshift(["Super+period", "option.superPeriod"]);
-  } else {
-    const equivalent = emojiKeys.find(option => option[0] && shortcutBinding(option[0]) === shortcutBinding(settings.emojiKey));
-    if (equivalent) equivalent[0] = settings.emojiKey;
   }
+  const selectedEmojiKey = matchingShortcutPreset(emojiKeys.map(([key]) => key), settings.emojiKey);
   const voiceKeys: Array<[string, string]> = [
     ["Alt_R", "option.altRight"], ["Control_R", "option.controlRight"], ["Menu", "option.menuKey"], ["F8", "F8"], ["F9", "F9"], ["F10", "F10"],
   ];
   if (settings.platform === "macos") voiceKeys.splice(2, 1);
   for (const [options, value] of [[toggleKeys, settings.toggleKey], [translateKeys, settings.translateModeKey],
-    [emojiKeys, settings.emojiKey], [voiceKeys, settings.voiceKey]] as const) {
+    [emojiKeys, selectedEmojiKey], [voiceKeys, settings.voiceKey]] as const) {
     if (!options.some(([option]) => option === value)) options.push([value, `{key:${value}}`]);
   }
   return `<section class="card">
     ${selectRow("ShiftToggle", "field.shiftToggle", "help.shiftToggle", [["Both","option.bothShifts"],["Left","option.leftShift"],["Right","option.rightShift"],["Off","option.off"]], settings.shiftToggle)}
     ${shortcutRow("ToggleKey", "field.toggleKey", "help.toggleKey", toggleKeys, settings.toggleKey)}
     ${shortcutRow("TranslateModeKey", "field.translateModeKey", "help.translateModeKey", translateKeys, settings.translateModeKey)}
-    ${selectRow("EmojiKey", "field.emojiKey", "help.emojiKey", emojiKeys, settings.emojiKey)}
+    ${selectRow("EmojiKey", "field.emojiKey", "help.emojiKey", emojiKeys, selectedEmojiKey)}
     ${selectRow("VoiceKey", "field.voiceKey", "help.voiceKey", voiceKeys, settings.voiceKey)}
   </section>`;
 }
