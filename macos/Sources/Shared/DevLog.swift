@@ -63,20 +63,46 @@ public enum DevLog {
         summaryWithCompleteness(path).result
     }
 
+    private static func readLog(_ path: String, into output: FileHandle? = nil) throws -> (count: Int, bytes: Int) {
+        // 文件可能在枚举后被替换。在已打开的描述符上检查类型，避免等待 FIFO 写端。
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { _ = close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL))
+        }
+
+        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        // 读取打开时已有的字节。持续写入新日志不会延长本次请求。
+        var remaining = info.st_size
+        var count = 0
+        var bytes = 0
+        while remaining > 0 {
+            guard let data = try input.read(upToCount: Int(min(remaining, 64 * 1024))), !data.isEmpty else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+            }
+            try output?.write(contentsOf: data)
+            remaining -= off_t(data.count)
+            bytes += data.count
+            count += data.reduce(0) { $1 == 0x0a ? $0 + 1 : $0 }
+        }
+        return (count, bytes)
+    }
+
     private static func summaryWithCompleteness(_ path: String) -> (result: (count: Int, bytes: Int), complete: Bool) {
         var count = 0
         var bytes = 0
         var complete = true
         guard let sources = try? existingFiles(path) else { return ((0, 0), false) }
         for file in sources {
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: URL(fileURLWithPath: file).resolvingSymlinksInPath().path),
-                  attrs[.type] as? FileAttributeType == .typeRegular,
-                  let data = try? Data(contentsOf: URL(fileURLWithPath: file)) else {
+            guard let result = try? readLog(file) else {
                 complete = false
                 continue
             }
-            bytes += data.count
-            count += data.reduce(0) { $1 == 0x0a ? $0 + 1 : $0 }
+            bytes += result.bytes
+            count += result.count
         }
         return ((count, bytes), complete)
     }
@@ -172,10 +198,10 @@ public enum DevLog {
     /// 把记录（旧的在前）合成一个文件存到 dest，只有自己能读。返回条数。
     @discardableResult
     public static func export(from path: String, to dest: String) throws -> Int {
-        var all = Data()
         let sources = try existingFiles(path)
-        var targetInfo = stat()
-        if stat(dest, &targetInfo) == 0 {
+        func checkDestination() throws {
+            var targetInfo = stat()
+            guard stat(dest, &targetInfo) == 0 else { return }
             for file in sources {
                 var sourceInfo = stat()
                 if stat(file, &sourceInfo) == 0 && sourceInfo.st_dev == targetInfo.st_dev
@@ -184,12 +210,10 @@ public enum DevLog {
                 }
             }
         }
-        for file in sources {
-            all.append(try Data(contentsOf: URL(fileURLWithPath: file)))
-        }
+        try checkDestination()
         let directory = URL(fileURLWithPath: dest).deletingLastPathComponent()
         var template = Array(directory.appendingPathComponent(".wowtype-devlog-XXXXXX").path.utf8CString)
-        try template.withUnsafeMutableBufferPointer { buffer in
+        return try template.withUnsafeMutableBufferPointer { buffer in
             guard let name = buffer.baseAddress else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)) }
             let fd = mkstemp(name)
             guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
@@ -200,15 +224,20 @@ public enum DevLog {
                 if !published { _ = unlink(name) }
             }
             guard fchmod(fd, 0o600) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-            try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: all)
+            let output = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            var count = 0
+            for file in sources {
+                count += try readLog(file, into: output).count
+            }
             open = false
             guard close(fd) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            try checkDestination()
             guard dest.withCString({ rename(name, $0) }) == 0 else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
             published = true
+            return count
         }
-        return all.reduce(0) { $1 == 0x0a ? $0 + 1 : $0 }
     }
 
     public static func sizeText(_ bytes: Int) -> String {

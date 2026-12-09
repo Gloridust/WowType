@@ -3098,6 +3098,27 @@ func checkDevLogReader() async {
 
     let exported = try? await reader.export(from: path, to: exportedPath)
     check(exported == 4, "后台导出包含新旧打字记录")
+
+    unlink(path)
+    if mkfifo(path, 0o600) == 0 {
+        let fifo = await reader.read(path)
+        check(!fifo.complete && fifo.count == 1 && fifo.bytes == 4, "遇到 FIFO 时保留可读的旧日志统计")
+        let fifoExport = try? await reader.export(from: path, to: exportedPath)
+        let retained = try? String(contentsOfFile: exportedPath, encoding: .utf8)
+        check(fifoExport == nil && retained == "old\none\ntwo\nthree\n", "FIFO 导出失败时保留已有文件")
+        unlink(path)
+    } else {
+        check(false, "创建 FIFO 日志回归夹具")
+    }
+
+    let large = String(repeating: "hello\n", count: 24_000)
+    writeFile(path, large)
+    let largeSummary = await reader.read(path)
+    let largeExport = try? await reader.export(from: path, to: exportedPath)
+    let largeContents = try? String(contentsOfFile: exportedPath, encoding: .utf8)
+    check(largeSummary.complete && largeSummary.count == 24_001 && largeSummary.bytes == 144_004
+          && largeExport == 24_001 && largeContents == "old\n" + large, "跨读取块统计和导出保留全部记录")
+
     let didClear = await reader.clear(path)
     check(didClear, "后台清空打字记录")
     let cleared = await reader.read(path)
