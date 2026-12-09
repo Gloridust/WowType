@@ -1,6 +1,7 @@
 // node --test relay/cloudflare/test/
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { limits } from "../src/index.js";
 import { call, makeEnv } from "./harness.mjs";
 
@@ -122,3 +123,40 @@ test("配对留言过期", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + limits.PAIR_TTL_MS + 1000 });
   assert.equal((await call(env, "GET", "/v1/pair/host")).status, 204);
 });
+
+for (const [name, objectName, path, query, expected] of [
+  ["配对", "pair", "/v1/pair/join", "?wait=1", { message: b64("新的") }],
+  ["剪贴板", "c:" + "ab".repeat(16), CHANNEL, "?after=0&wait=1", { seq: 1, items: [b64("新的")] }],
+]) {
+  test(name + "：读取期间到达的消息无需等待超时", async (t) => {
+    const env = makeEnv();
+    env.RELAY.get(objectName);
+    const relay = env.objects.get(objectName);
+    const list = relay.storage.list.bind(relay.storage);
+    let resumeRead;
+    const initialRead = new Promise((started) => {
+      t.mock.method(relay.storage, "list", async (options) => {
+        const items = await list(options);
+        if (!resumeRead) {
+          await new Promise((resume) => {
+            resumeRead = resume;
+            started();
+          });
+        }
+        return items;
+      });
+    });
+
+    const response = call(env, "GET", path + query).then((reply) => reply.json());
+    await initialRead;
+    try {
+      await call(env, "POST", path, { body: b64("新的") });
+    } finally {
+      resumeRead();
+    }
+
+    await setImmediate();
+    assert.equal(relay.waiters.size, 0, "消息已经写入，不应创建新的等待");
+    assert.deepEqual(await response, expected);
+  });
+}
