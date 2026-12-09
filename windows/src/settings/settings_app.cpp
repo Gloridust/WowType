@@ -214,7 +214,7 @@ const std::map<std::string, std::wstring> &labels() {
         {"PageKeysMinusEqual", L"- = 翻页"},
         {"PageKeysBracket", L"[ ] 翻页"},
         {"PageKeysCommaPeriod", L", . 翻页"},
-        {"PageKeysTab", L"Tab、Shift+Tab 翻页"},
+        {"PageKeysTab", L"Tab、" + widen(displayShortcut("Shift+Tab")) + L" 翻页"},
         {"SelectKeys", L"分号、引号选第 2、3 个"},
         {"PickChar", L"以词定字（[ ] 取首字、末字）"},
         {"Association", L"上屏以后的联想"},
@@ -281,6 +281,10 @@ std::wstring valueName(const std::string &key, const std::string &value) {
     }
     if (key == "SettingsAccent") {
         return widen(look::accent(value).name);
+    }
+    if (key == "EmojiKey" || key == "ToggleKey" || key == "TranslateModeKey") {
+        if (value.empty()) return L"不设置快捷键";
+        if (const auto shortcut = Shortcut::parse(value)) return widen(displayShortcut(shortcut->name()));
     }
     static const std::map<std::string, std::wstring> names = {
         {"InputScheme/Quanpin", L"拼音输入"},     {"InputScheme/Shuangpin", L"双拼输入"},

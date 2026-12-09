@@ -46,7 +46,7 @@ public struct VoiceKey: Equatable, Sendable {
 
     /// 设置窗口里能选的（和 spec/config.json 里 VoiceKey 的 presets.macos 一样）
     public static let presets: [(label: String, name: String)] = [
-        ("右 Option", "Alt_R"), ("右 Control", "Control_R"), ("F8", "F8"), ("F9", "F9"), ("F10", "F10"),
+        ("右 \(KeyDisplay.label(.option))", "Alt_R"), ("右 \(KeyDisplay.label(.control))", "Control_R"), ("F8", "F8"), ("F9", "F9"), ("F10", "F10"),
     ]
 }
 

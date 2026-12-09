@@ -2945,7 +2945,7 @@ void runTranslateCase(Instance &instance, std::function<void()> done) {
     s.push_back({"停一下译文就写在输入框里（只有一种，没有候选）", nullptr,
                  [](HarnessInputContext *ic) {
                      return inlineText(ic) == "EN:你好" && page(ic).empty() &&
-                            auxDown(ic).find("回车插入译文") != std::string::npos;
+                            auxDown(ic).find("Enter 插入译文") != std::string::npos;
                  }});
     s.push_back({"回车上屏译文", [](HarnessInputContext *ic) { type(ic, "<cr>"); },
                  [](HarnessInputContext *ic) {

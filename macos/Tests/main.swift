@@ -39,6 +39,15 @@ final class FakeClient: TextClient {
 }
 
 var failures = 0
+// 共享核心按编译目标输出提示，Swift 测试也可连接 Linux 静态库。
+private func coreKeyText(_ mac: String, _ other: String) -> String {
+    #if os(macOS)
+    return mac
+    #else
+    return other
+    #endif
+}
+
 func check(_ ok: Bool, _ name: String, _ detail: @autoclosure () -> String = "") {
     if ok {
         print("ok   \(name)")
@@ -1188,7 +1197,7 @@ withConfig({ _ in }) { c, client in
     check(client.page?.texts == ["剪贴板", "常用语", "符号", "表情"] && client.page?.vertical == true
               && client.page?.cursor == 0 && client.page?.expanded == false,
           "工具栏竖排四项", "\(client.page?.texts ?? [])")
-    check(client.page?.aux == "工具栏：数字键选择，Esc 关闭", "工具栏的提示", client.page?.aux ?? "nil")
+    check(client.page?.aux == coreKeyText("工具栏：数字键选择，按 ⎋ 关闭", "工具栏：数字键选择，按 Esc 关闭"), "工具栏的提示", client.page?.aux ?? "nil")
     check(c.handle(.char("a")) && c.openPanel == .menu && client.committed.isEmpty, "别的键吃掉，不打进应用")
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 1.0)
     check(!c.shiftChanged(down: false, otherModifiers: false, now: 1.1) && !settleShift(c, at: 1.5) && c.mode == .chinese,
@@ -1247,7 +1256,7 @@ do {
     let texts = client.page?.texts ?? []
     check(texts.count == 2 && texts[0] == "dz\u{3000}北京市海淀区" && texts[1].hasPrefix("qm\u{3000}张三"),
           "常用语按文件顺序，编码在前", "\(texts)")
-    check(client.page?.aux == "常用语：选择一条插入，按退格键返回", "常用语的提示", client.page?.aux ?? "nil")
+    check(client.page?.aux == coreKeyText("常用语：选择一条插入，按 ⌫ 返回", "常用语：选择一条插入，按 Backspace 返回"), "常用语的提示", client.page?.aux ?? "nil")
     _ = c.handle(.key(Keysym.down))
     _ = c.handle(.char(" "))
     check(client.committed == "张三\n13800000000" && c.openPanel == nil && client.page == nil, "空格上屏光标处的，收起",
@@ -1311,7 +1320,7 @@ withConfig({ _ in }) { c, client in
     _ = c.handle(.char("3"))
     check(c.openPanel == .emoji(symbols: true) && client.page?.expanded == true && (client.page?.texts.count ?? 0) > 6,
           "3 进符号面板（6 列网格）", "\(client.page?.texts.count ?? 0)")
-    check(client.page?.aux == "符号：输入拼音或英文搜索，按 Esc 关闭", "符号面板的提示", client.page?.aux ?? "nil")
+    check(client.page?.aux == coreKeyText("符号：输入拼音或英文搜索，按 ⎋ 关闭", "符号：输入拼音或英文搜索，按 Esc 关闭"), "符号面板的提示", client.page?.aux ?? "nil")
     let first = client.page?.texts.first ?? "?"
     _ = c.handle(.char(" "))
     check(client.committed == first && recent.items.isEmpty, "空格上屏符号，不记进最近用过", client.committed)
@@ -1328,7 +1337,7 @@ withConfig({ _ in }) { c, client in
     c.recentEmoji = recent
     check(c.handle(.char(".", [.control])) && c.openPanel == .emoji(symbols: false), "Control+. 打开表情面板")
     check(client.page?.expanded == true && client.page?.texts.count == 36 && client.page?.hasNext == true
-              && client.page?.aux == "表情：输入拼音或英文搜索，按 Esc 关闭",
+              && client.page?.aux == coreKeyText("表情：输入拼音或英文搜索，按 ⎋ 关闭", "表情：输入拼音或英文搜索，按 Esc 关闭"),
           "不搜索时列全部 emoji，一屏 6 × 6", "\(client.page?.texts.count ?? 0) \(client.page?.aux ?? "nil")")
     type(c, "pizza")
     check(client.marked == "pizza" && client.page?.texts.first == "🍕" && client.page?.aux == "表情：pizza",
@@ -1807,7 +1816,7 @@ do {
     check(r.client.marked == "Hel" && r.client.markedCursor == 3, "译文边出边写在编辑区", r.client.marked)
     r.t.finish("Hello")
     check(!r.tick(), "译完了就不用再轮询")
-    check(r.client.marked == "Hello" && r.status == "回车插入译文 · Shift + 回车插入原文 · Esc 清空",
+    check(r.client.marked == "Hello" && r.status == coreKeyText("↩ 插入译文 · ⇧↩ 插入原文 · ⎋ 清空", "Enter 插入译文 · Shift + Enter 插入原文 · Esc 清空"),
           "译完提示怎么上屏", "\(r.client.marked) / \(r.status)")
     check(r.c.handle(.key(Keysym.returnKey)), "回车吃掉")
     check(r.client.committed == "Hello" && r.c.translateSource.isEmpty && r.client.marked.isEmpty && r.client.page == nil,
@@ -1885,12 +1894,12 @@ do {
     _ = r.c.handle(.char(" "))
     r.tick(0.6)
     r.t.fail("翻译失败：连不上服务器")
-    check(!r.tick() && r.status == "翻译失败：连不上服务器（回车重试）" && r.client.marked == "你好",
+    check(!r.tick() && r.status == coreKeyText("翻译失败：连不上服务器（按 ↩ 重试）", "翻译失败：连不上服务器（按 Enter 重试）") && r.client.marked == "你好",
           "出错写在底下，编辑区还是原文", "\(r.status) / \(r.client.marked)")
     _ = r.c.handle(.key(Keysym.returnKey))
     check(r.t.started == ["你好", "你好"] && r.status == "正在翻译，完成后自动插入译文", "回车重试", "\(r.t.started) \(r.status)")
     r.t.fail("翻译失败：连不上服务器")
-    check(!r.tick() && r.client.committed.isEmpty && r.status.hasSuffix("（回车重试）"), "又出错就不等了", r.status)
+    check(!r.tick() && r.client.committed.isEmpty && r.status.hasSuffix(coreKeyText("（按 ↩ 重试）", "（按 Enter 重试）")), "又出错就不等了", r.status)
 }
 
 do {
@@ -2136,7 +2145,7 @@ if !haveCurl() {
     _ = c.handle(.char(" "))
     _ = c.handle(.char("."))
     check(client.page?.translate?.title == "中→日 互译：", "方向标签照设置的语言", client.page?.translate?.title ?? "")
-    let done = waitTranslation(c, server) { client.page?.translate?.status.hasPrefix("回车插入译文") == true }
+    let done = waitTranslation(c, server) { client.page?.translate?.status.hasPrefix(coreKeyText("↩ 插入译文", "Enter 插入译文")) == true }
     check(done && client.marked == "また明日", "流式译文写进编辑区",
           "\(client.marked) / \(client.page?.translate?.status ?? "")")
     let request = server.requests.first ?? ""
@@ -2153,7 +2162,7 @@ if !haveCurl() {
     type(c, "hao")
     _ = c.handle(.char(" "))
     _ = c.handle(.char("."))
-    let failed = waitTranslation(c, server) { client.page?.translate?.status.hasSuffix("（回车重试）") == true }
+    let failed = waitTranslation(c, server) { client.page?.translate?.status.hasSuffix(coreKeyText("（按 ↩ 重试）", "（按 Enter 重试）")) == true }
     check(failed && client.page?.translate?.status.contains("bad key") == true, "服务出错写原因",
           client.page?.translate?.status ?? "")
     check(server.requests.count == 2, "连了两次假服务", "\(server.requests.count)")

@@ -204,7 +204,7 @@ FCITX_CONFIGURATION(
     fcitx::Option<bool> pageKeysMinus{this, "PageKeysMinusEqual", "翻页键：- =", true};
     fcitx::Option<bool> pageKeysBracket{this, "PageKeysBracket", "翻页键：[ ]", false};
     fcitx::Option<bool> pageKeysComma{this, "PageKeysCommaPeriod", "翻页键：, .", false};
-    fcitx::Option<bool> pageKeysTab{this, "PageKeysTab", "翻页键：Shift+Tab Tab", false};
+    fcitx::Option<bool> pageKeysTab{this, "PageKeysTab", "翻页键：Shift + Tab、Tab", false};
     fcitx::Option<bool> fuzzy{this, "Fuzzy", "模糊音（下面几组分别开关）", false};
     fcitx::Option<bool> fuzzyZh{this, "FuzzyZh", "模糊音：z = zh", true};
     fcitx::Option<bool> fuzzyCh{this, "FuzzyCh", "模糊音：c = ch", true};
@@ -280,7 +280,7 @@ FCITX_CONFIGURATION(
         this, "ClipboardSyncDeviceName", "跨设备复制粘贴：这台设备的名字（留空用主机名）", ""};
     fcitx::Option<bool> clipboardSyncPaste{
         this, "ClipboardSyncPaste",
-        "跨设备复制粘贴：收到的也放进系统剪贴板（能直接 Ctrl+V）", true};
+        "跨设备复制粘贴：收到的也放进系统剪贴板（能直接 Ctrl + V）", true};
     fcitx::Option<bool> autoSpace{this, "AutoSpace", "汉字和英文、数字之间自动加空格", false};
     fcitx::Option<bool> autoSpaceLetters{this, "AutoSpaceLetters", "汉字和英文字母之间", true};
     fcitx::Option<bool> autoSpaceDigits{this, "AutoSpaceDigits", "汉字和数字之间", true};

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { canonicalTag, languageEntryLabel, languageOptionNames, messagesFor, systemLocale } from "./locale";
 import configSpec from "../../spec/config.json";
+import { formatShortcut } from "./key-display";
 import "./styles.css";
 
 type Settings = {
@@ -200,7 +201,7 @@ root.addEventListener("click", (event) => {
     }
     select.value = option.dataset.value!;
     wrapper.querySelectorAll<HTMLButtonElement>(".select-option").forEach((item) => item.setAttribute("aria-selected", String(item === option)));
-    updateSelectLabel(triggerButton, option.textContent ?? "");
+    updateSelectLabel(triggerButton, option.textContent ?? "", option.getAttribute("aria-label") ?? undefined);
     wrapper.classList.remove("open");
     triggerButton.setAttribute("aria-expanded", "false");
     select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -308,7 +309,9 @@ root.addEventListener("dblclick", (event) => {
   void getCurrentWindow().toggleMaximize();
 });
 
-function t(key: string): string { return text[key] ?? key; }
+function t(key: string, accessible = false): string {
+  return (text[key] ?? key).replace(/\{key:([^}]+)\}/g, (_match, value: string) => shortcutDisplay(value, accessible));
+}
 function platformActionLabel(key: string): string {
   return (settings.platform === "windows" ? text[`${key}.windows`] : undefined) ?? t(key);
 }
@@ -373,6 +376,7 @@ function syncSettingControl(key: string) {
       selectedOption.setAttribute("role", "option");
       selectedOption.dataset.value = value;
       selectedOption.textContent = shortcutDisplay(value);
+      selectedOption.setAttribute("aria-label", shortcutDisplay(value, true));
       const custom = wrapper.querySelector("[data-custom-shortcut]");
       if (custom) custom.before(selectedOption);
       else wrapper.querySelector(".select-menu")?.append(selectedOption);
@@ -380,7 +384,7 @@ function syncSettingControl(key: string) {
     select.value = value;
     const trigger = wrapper?.querySelector<HTMLButtonElement>(".select-trigger");
     if (trigger && selectedOption) {
-      updateSelectLabel(trigger, selectedOption.textContent ?? "");
+      updateSelectLabel(trigger, selectedOption.textContent ?? "", selectedOption.getAttribute("aria-label") ?? undefined);
       wrapper!.querySelectorAll<HTMLButtonElement>(".select-option").forEach((item) => item.setAttribute("aria-selected", String(item === selectedOption)));
     }
   }
@@ -576,20 +580,22 @@ function syncNetworkSettingHint(key: string) {
 const options = (values: Array<[string, string]>, selected: string) => values.map(([value, label]) =>
   `<option value="${escape(value)}" ${value === selected ? "selected" : ""}>${escape(t(label))}</option>`).join("");
 
-function updateSelectLabel(trigger: HTMLButtonElement, label: string) {
+function updateSelectLabel(trigger: HTMLButtonElement, label: string, accessibleLabel = label) {
   trigger.querySelector<HTMLElement>(".select-value")!.textContent = label;
   trigger.title = label;
+  trigger.querySelector<HTMLElement>(".select-accessible-value")!.textContent = accessibleLabel;
 }
 
 function dropdown(id: string, key: string, label: string, values: Array<[string, string]>, selected: string, compact = false, displayValue?: string, customShortcut = false) {
   const selectedLabel = values.find(([value]) => value === selected)?.[1] ?? selected;
-  const accessibleLabel = t(label);
-  const valueLabel = escape(t(displayValue ?? selectedLabel));
+  const rawLabel = displayValue ?? selectedLabel;
+  const valueLabel = escape(t(rawLabel));
+  const spokenValue = escape(t(rawLabel, true));
   const valueId = `${id || key}-selected-value`;
   return `<span class="select-control ${compact ? "compact-select" : ""}">
     <select ${id ? `id="${id}"` : ""} ${key ? `data-key="${key}"` : ""} tabindex="-1" aria-hidden="true">${options(values, selected)}</select>
-    <button type="button" class="select-trigger" aria-label="${escape(accessibleLabel)}" aria-describedby="${valueId}" aria-haspopup="listbox" aria-expanded="false" title="${valueLabel}"><span id="${valueId}" class="select-value">${valueLabel}</span>${icon("expand_more")}</button>
-    <span class="select-menu" role="listbox" aria-label="${escape(accessibleLabel)}" hidden>${values.map(([value, optionLabel]) => `<button type="button" class="select-option" role="option" data-value="${escape(value)}" aria-selected="${value === selected}">${escape(t(optionLabel))}</button>`).join("")}${customShortcut ? `<button type="button" class="select-option select-custom-shortcut" role="option" data-custom-shortcut aria-selected="false">${platformActionLabel("shortcut.custom")}</button>` : ""}</span>
+    <button type="button" class="select-trigger" aria-label="${escape(t(label, true))}" aria-describedby="${valueId}" aria-haspopup="listbox" aria-expanded="false" title="${valueLabel}"><span class="select-value" aria-hidden="true">${valueLabel}</span><span id="${valueId}" class="select-accessible-value visually-hidden">${spokenValue}</span>${icon("expand_more")}</button>
+    <span class="select-menu" role="listbox" aria-label="${escape(t(label, true))}" hidden>${values.map(([value, optionLabel]) => `<button type="button" class="select-option" role="option" data-value="${escape(value)}" aria-label="${escape(t(optionLabel, true))}" aria-selected="${value === selected}">${escape(t(optionLabel))}</button>`).join("")}${customShortcut ? `<button type="button" class="select-option select-custom-shortcut" role="option" data-custom-shortcut aria-selected="false">${platformActionLabel("shortcut.custom")}</button>` : ""}</span>
   </span>`;
 }
 
@@ -606,7 +612,7 @@ function segmentedRow(key: string, label: string, help: string, values: Array<[s
 }
 
 function shortcutRow(key: string, label: string, help: string, values: Array<[string, string]>, selected: string) {
-  return `<div class="setting-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span><span class="row-help">${t(help)}</span></span><span class="control-wrap">${dropdown("", key, label, values, selected, false, selected ? shortcutDisplay(selected) : undefined, true)}</span></div>`;
+  return `<div class="setting-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span><span class="row-help">${t(help)}</span></span><span class="control-wrap">${dropdown("", key, label, values, selected, false, selected ? `{key:${selected}}` : undefined, true)}</span></div>`;
 }
 
 function shortcutKeyName(key: string) {
@@ -623,9 +629,11 @@ function shortcutFromKey(event: KeyboardEvent): string | undefined {
   return [event.ctrlKey ? "Control" : "", event.altKey ? "Alt" : "", event.shiftKey ? "Shift" : "", key].filter(Boolean).join("+");
 }
 
-function shortcutDisplay(value: string) {
-  const labels: Record<string, string> = { Control: "Ctrl", Shift: "Shift", Alt: "Alt", space: "Space" };
-  return value.split("+").map(part => labels[part] ?? (part.length === 1 ? part.toUpperCase() : part)).join(" + ");
+function shortcutDisplay(value: string, accessible = false) {
+  const platform = settings?.platform ?? "";
+  // The Windows and macOS input engines read legacy Super combinations as Control.
+  const binding = platform === "windows" || platform === "macos" ? value.replace(/^Super\+/i, "Control+") : value;
+  return formatShortcut(binding, platform, accessible);
 }
 
 const shortcutSettingLabels: Record<string, string> = {
@@ -674,6 +682,8 @@ function recordShortcut(key: string, trigger: HTMLButtonElement) {
   function pendingValue(next?: string, message = t("shortcut.hint"), error = false) {
     value = next;
     capture.textContent = next ? shortcutDisplay(next) : t("shortcut.press");
+    if (next) capture.setAttribute("aria-label", shortcutDisplay(next, true));
+    else capture.removeAttribute("aria-label");
     feedback.textContent = message;
     feedback.dataset.error = String(error);
     confirm.disabled = !next || error;
@@ -720,7 +730,7 @@ function switchRow(key: string, label: string, checked: boolean, help = "") {
   const networkSetting = ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"].includes(key);
   const paused = networkSetting && !networkAllowed && checked;
   const pausedId = `setting-${key}-paused`;
-  return `<label class="setting-row switch-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}${paused ? `<span id="${pausedId}" class="row-help offline-policy">${t("network.settingPaused")}</span>` : ""}</span><span class="control-wrap"><input id="setting-${key}" class="switch" type="checkbox" data-key="${key}" aria-label="${t(label)}" ${paused ? `aria-describedby="${pausedId}"` : ""} ${checked ? "checked" : ""}><span class="switch-visual" aria-hidden="true"></span></span></label>`;
+  return `<label class="setting-row switch-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}${paused ? `<span id="${pausedId}" class="row-help offline-policy">${t("network.settingPaused")}</span>` : ""}</span><span class="control-wrap"><input id="setting-${key}" class="switch" type="checkbox" data-key="${key}" aria-label="${escape(t(label, true))}" ${paused ? `aria-describedby="${pausedId}"` : ""} ${checked ? "checked" : ""}><span class="switch-visual" aria-hidden="true"></span></span></label>`;
 }
 
 function numberBounds(key: string): { min: number; max: number } {
@@ -886,8 +896,8 @@ function updatePage() {
 }
 
 function shortcutsPage() {
-  const toggleKeys: Array<[string, string]> = [["", "option.noShortcut"], ["Control+Shift+space", "Ctrl + Shift + Space"]];
-  const translateKeys: Array<[string, string]> = [["", "option.noShortcut"], ["Control+Shift+Y", "Ctrl + Shift + Y"]];
+  const toggleKeys: Array<[string, string]> = [["", "option.noShortcut"], ["Control+Shift+space", "{key:Control+Shift+space}"]];
+  const translateKeys: Array<[string, string]> = [["", "option.noShortcut"], ["Control+Shift+Y", "{key:Control+Shift+Y}"]];
   const emojiKeys: Array<[string, string]> = [
     ["Super+period", "option.superPeriod"], ["Control+period", "option.controlPeriod"],
     ["Control+semicolon", "option.controlSemicolon"], ["Control+Shift+E", "option.controlShiftE"], ["", "option.noShortcut"],
@@ -898,7 +908,7 @@ function shortcutsPage() {
   if (settings.platform === "macos") voiceKeys.splice(2, 1);
   for (const [options, value] of [[toggleKeys, settings.toggleKey], [translateKeys, settings.translateModeKey],
     [emojiKeys, settings.emojiKey], [voiceKeys, settings.voiceKey]] as const) {
-    if (!options.some(([option]) => option === value)) options.push([value, value]);
+    if (!options.some(([option]) => option === value)) options.push([value, `{key:${value}}`]);
   }
   return `<section class="card">
     ${selectRow("ShiftToggle", "field.shiftToggle", "help.shiftToggle", [["Both","option.bothShifts"],["Left","option.leftShift"],["Right","option.rightShift"],["Off","option.off"]], settings.shiftToggle)}
@@ -1067,7 +1077,7 @@ function render() {
       <button id="toggle-navigation" class="icon-button" type="button" aria-controls="settings-navigation"
         aria-expanded="${navigationOpen}" aria-label="${t("nav.settings")}" title="${t("nav.settings")}">${icon("menu")}</button>
       <div class="global-search">${icon("search")}<input id="settings-search" type="search" value="${escape(searchQuery)}" placeholder="${t("search.placeholder")}" aria-label="${t("search.label")}" aria-controls="search-results" aria-expanded="${Boolean(searchQuery.trim())}">
-        <kbd>${isMac ? "⌘ F" : "Ctrl F"}</kbd><div id="search-results" class="search-results" aria-label="${t("search.label")}" ${searchQuery.trim() ? "" : "hidden"}>${searchResultMarkup()}</div>
+        <kbd aria-label="${shortcutDisplay(isMac ? "Command+F" : "Control+F", true)}">${shortcutDisplay(isMac ? "Command+F" : "Control+F")}</kbd><div id="search-results" class="search-results" aria-label="${t("search.label")}" ${searchQuery.trim() ? "" : "hidden"}>${searchResultMarkup()}</div>
       </div>
       <span id="save-status" role="status" aria-live="polite" tabindex="-1"></span>
     </div>

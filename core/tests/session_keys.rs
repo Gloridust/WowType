@@ -2388,7 +2388,7 @@ fn v_space_opens_toolbar() {
     let mut session = with(engine());
     let frame = type_keys(&mut session, "v<sp>");
     assert_eq!(frame.panel, Panel::Tool);
-    assert_eq!(frame.aux, "工具栏：数字键选择，Esc 关闭");
+    assert_eq!(frame.aux, if cfg!(target_os = "macos") { "工具栏：数字键选择，按 ⎋ 关闭" } else { "工具栏：数字键选择，按 Esc 关闭" });
     assert_eq!(shown_texts(&mut session), ["剪贴板", "常用语", "符号", "表情"]);
     // 菜单第 3 项「符号」：符号面板（网格），不搜索时列全部符号
     let frame = type_keys(&mut session, "3");
@@ -3594,7 +3594,7 @@ fn association_after_choosing_a_word() {
     let frame = type_keys(&mut session, "nihao<sp>");
     assert_eq!(frame.commit.as_deref(), Some("你好"));
     assert_eq!(frame.panel, Panel::Association);
-    assert_eq!(frame.aux, "联想：Tab 选词");
+    assert_eq!(frame.aux, if cfg!(target_os = "macos") { "联想：⇥ 选词" } else { "联想：Tab 选词" });
     assert_eq!(frame.cand_cursor, None, "没进联想行：不画光标");
     assert!(frame.preedit.is_empty());
     assert!(!session.composing());
@@ -3705,7 +3705,7 @@ fn tab_enters_the_association_row() {
     assert!(frame.handled);
     assert_eq!(frame.panel, Panel::Association);
     assert_eq!(frame.cand_cursor, Some(0));
-    assert_eq!(frame.aux, "联想：空格或数字上屏，Esc 退出");
+    assert_eq!(frame.aux, if cfg!(target_os = "macos") { "联想：按 ␣ 或数字键上屏，按 ⎋ 退出" } else { "联想：按 Space 或数字键上屏，按 Esc 退出" });
     assert_eq!(type_keys(&mut session, "<right>").cand_cursor, Some(1));
     assert_eq!(type_keys(&mut session, "<right>").cand_cursor, Some(1), "到头停住");
     assert_eq!(type_keys(&mut session, "<left>").cand_cursor, Some(0));

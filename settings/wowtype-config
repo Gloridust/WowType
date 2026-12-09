@@ -24,6 +24,17 @@ import urllib.parse
 import urllib.request
 
 
+def key_label(key):
+    """配置键名对应的界面标签。"""
+    names = {"control": "Ctrl", "ctrl": "Ctrl", "space": "Space", "super": "Super",
+             "alt": "Alt", "shift": "Shift", "return": "Enter", "enter": "Enter",
+             "escape": "Esc", "esc": "Esc", "tab": "Tab", "backspace": "Backspace",
+             "delete": "Delete", "period": ".", "semicolon": ";", "comma": ",",
+             "alt_r": "右 Alt", "control_r": "右 Ctrl"}
+    parts = (part.strip() for part in key.split("+"))
+    return " + ".join(names.get(part.lower(), part.upper() if len(part) == 1 else part) for part in parts)
+
+
 def missing_gui_libraries(error):
     """PyGObject / GTK 4 / libadwaita 没装全（--no-install-recommends、手动删了包）：告诉用户缺什么、怎么装，
     不要静默退出（从应用菜单点「WowType 设置」会毫无反应）。有终端就打印；没有终端时用 zenity、kdialog、
@@ -742,7 +753,7 @@ STATS_SPECIAL_NAMES = {
     "ArrowLeft": "左箭头", "ArrowRight": "右箭头", "ArrowUp": "上箭头", "ArrowDown": "下箭头",
     "Home": "Home", "End": "End", "PageUp": "Page Up", "PageDown": "Page Down",
     "Insert": "Insert", "Delete": "Delete", "NumLock": "Num Lock",
-    "NumpadEnter": "小键盘回车", "NumpadAdd": "小键盘 +", "NumpadSubtract": "小键盘 -",
+    "NumpadEnter": "小键盘 Enter", "NumpadAdd": "小键盘 +", "NumpadSubtract": "小键盘 -",
     "NumpadMultiply": "小键盘 *", "NumpadDivide": "小键盘 /", "NumpadDecimal": "小键盘 .",
     "Fn": "Fn", "IntlBackslash": "ISO \\", "IntlRo": "ろ", "IntlYen": "¥",
 }
@@ -1162,20 +1173,20 @@ def voice_silence_options(current):
 
 
 EMOJI_KEYS = [
-    ("Super + .", "Super+period"),
-    ("Ctrl + ;", "Control+semicolon"),
-    ("Ctrl + Shift + E", "Control+Shift+E"),
+    (key_label("Super+period"), "Super+period"),
+    (key_label("Control+semicolon"), "Control+semicolon"),
+    (key_label("Control+Shift+E"), "Control+Shift+E"),
     ("不用快捷键", ""),
 ]
-# 另设的切换中 / 英文、进出互译的快捷键（#143、#87）。只放 fcitx5 默认没占的键（Ctrl+空格是它切换
+# 另设的切换中 / 英文、进出互译的快捷键（#143、#87）。只放 fcitx5 默认没占的键（Ctrl + Space是它切换
 # 启用/禁用输入法的键）；文件里写了别的键也认，下拉框里多一项「其他」
 TOGGLE_KEYS = [
     ("不用（单按 Shift 照常）", ""),
-    ("Ctrl + Shift + 空格", "Control+Shift+space"),
+    (key_label("Control+Shift+space"), "Control+Shift+space"),
 ]
 TRANSLATE_MODE_KEYS = [
     ("不用", ""),
-    ("Ctrl + Shift + Y", "Control+Shift+Y"),
+    (key_label("Control+Shift+Y"), "Control+Shift+Y"),
 ]
 # 两个快捷键行的说明（和 macOS 设置的一样）
 TOGGLE_KEY_INFO = "按它在中文、英文之间切（在「译」里按回到中文）。单按 Shift 照常能用。"
@@ -1183,7 +1194,7 @@ TRANSLATE_MODE_KEY_INFO = ("按它进「译」，在「译」里再按回到原�
                            "要先在「翻译」页打开互译；没打开、密码框里这个键交给应用。")
 # 「翻译」页「双击 Shift 单次互译」的说明（和 macOS 设置的一样，#191）
 ONE_SHOT_INFO = ("打开后单按 Shift 只在中文、英文之间切；很快连按两下 Shift（或按互译的快捷键）进「译」，只翻这一句："
-                 "译文上屏、Esc、Shift+回车或单按 Shift 放弃以后，回到原来的中文或英文。拼音打到一半时连按两下，打的拼音带进「译」接着打。\n\n"
+                 "译文上屏、Esc、Shift + Enter或单按 Shift 放弃以后，回到原来的中文或英文。拼音打到一半时连按两下，打的拼音带进「译」接着打。\n\n"
                  "关着时和以前一样：单按 Shift 在 中 → 英 → 译 之间切，连按两下 Shift 不切换。")
 
 # 合法拼音音节（和 core/src/syllable.rs 的 SYLLABLES 一致，核心的测试会比对；macOS 设置直接用核心的）
@@ -1760,11 +1771,6 @@ def shift_side_names(conflicts):
     return "、".join(SHIFT_NAMES[s] for s in ("Shift_L", "Shift_R") if s in sides)
 
 
-def key_label(key):
-    """fcitx5 的按键名 → 给人看的（Control+space → Ctrl+空格）。"""
-    names = {"Control": "Ctrl", "space": "空格", "Super": "Super", "Alt": "Alt"}
-    return "+".join(names.get(part, part) for part in key.split("+"))
-
 
 def same_key(a, b):
     """两个 fcitx5 键名是不是同一个键（修饰键顺序、大小写不算；Ctrl 和 Control 一样）。"""
@@ -2331,7 +2337,7 @@ def free_left_shift_first_time(running, say=print):
     if ["AltTriggerKeys", "Shift_L"] not in freed:
         update_state(fcitx_shift_freed=freed + [["AltTriggerKeys", "Shift_L"]])
     log("第一次配置 fcitx5：把「临时切换输入法」的左 Shift 让给 WowType")
-    say("左 Shift 让给了 WowType（单按切中英文），切换输入法用 Ctrl+空格；"
+    say("左 Shift 让给了 WowType（单按切中英文），切换输入法用 Ctrl + Space；"
         "想还给 fcitx5，到「WowType 设置」的「输入」页关掉")
     return True
 
@@ -6179,7 +6185,7 @@ class SettingsWindow(Adw.ApplicationWindow):
                                       model=Gtk.StringList.new([label for label, _ in ARROW_KEYS]))
         self.add_info(self.arrow_row,
                       "选「左右键移动光标」时，← → 把光标移进打了一半的拼音，打的字母插在光标处，"
-                      "退格删光标前一个，Home、End、Delete 也管用；↑ ↓ 选词，到了一页的两头接着翻页。"
+                      "Backspace 删除光标前一个字符，Home、End、Delete 也管用；↑ ↓ 选词，到了一页的两头接着翻页。"
                       "翻页用 Page Up / Page Down 或下面的翻页键。「译」里没有光标。")
         current = self.values.get("ArrowKeys", DEFAULTS["ArrowKeys"])
         self.arrow_row.set_selected(self.arrow_names.index(current) if current in self.arrow_names else 0)
@@ -6201,7 +6207,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             ("PageKeysMinusEqual", "- 和 =", None),
             ("PageKeysBracket", "[ 和 ]", "打字途中不再出【】"),
             ("PageKeysCommaPeriod", ", 和 .", "打字途中要先选词再打标点"),
-            ("PageKeysTab", "Shift+Tab 和 Tab", None),
+            ("PageKeysTab", "Shift + Tab 和 Tab", None),
         ):
             page_keys.add_row(self.make_switch(key, title, subtitle))
         cands.add(page_keys)
@@ -6246,7 +6252,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         for title, subtitle in (
             ("简拼", "bjdx → 北京大学，zhch → 支持"),
             ("长句分段选", "先选开头的词，剩下的接着选"),
-            ("忘掉学错的词", "光标移到候选上，按 Ctrl+Delete"),
+            ("忘掉学错的词", "光标移到候选上，按 Ctrl + Delete"),
             ("搜符号", "表情面板里打 gou → ✓、youjiantou → →"),
             ("互译", "单按 Shift 切到「译」，打中文出外文"),
         ):
@@ -6689,7 +6695,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.shift_names.index(current) if current in self.shift_names else 0)
         self.shift_row.connect("notify::selected", self.on_shift_toggle_changed)
         switch.add(self.shift_row)
-        fcitx_note = "\n\nfcitx5 自己的快捷键（比如 Ctrl+空格）先处理，设成它们 WowType 收不到，这一行会提示。"
+        fcitx_note = "\n\nfcitx5 自己的快捷键（比如 Ctrl + Space）先处理，设成它们 WowType 收不到，这一行会提示。"
         self.key_rows = {
             "ToggleKey": self.make_key_row("ToggleKey", "另设一个切换键", TOGGLE_KEYS, TOGGLE_KEY_INFO + fcitx_note),
             "TranslateModeKey": self.make_key_row("TranslateModeKey", "互译的快捷键", TRANSLATE_MODE_KEYS,
@@ -6738,7 +6744,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         auto_pair = self.make_switch("AutoPairPunct", "中文标点自动配对", "打（【《「“‘ 时自动补上右半边")
         self.add_info(auto_pair, "中文标点下打左括号、左引号，上屏成对的，光标放到中间；"
                                  "在里面打完再按右半边，跳过补好的那个，不会多出一个。"
-                                 "里面空着时按退格，两个一起删。按了方向键、回车，或者点到别处以后照常打字。"
+                                 "里面空着时按 Backspace，两个一起删。按了方向键、Enter，或者点到别处以后照常打字。"
                                  "数字后面的括号照常是英文的。")
         pinyin.add(auto_pair)
         page.add(pinyin)
@@ -6765,8 +6771,8 @@ class SettingsWindow(Adw.ApplicationWindow):
         extras.add(self.select_row)
         extras.add(self.make_switch("PickChar", "以词定字", "按 [ 取第一个字，按 ] 取最后一个字"))
         association = self.make_switch("Association", "联想", "上屏以后给出常跟在后面的词，按 Tab 选")
-        self.add_info(association, "联想出来以后接着打字、数字、标点、空格、回车都照常，不会选到联想；"
-                                   "按 Tab 进联想行，再用空格、回车或数字上屏，Esc 退出，也可以用鼠标点。"
+        self.add_info(association, "联想出来以后接着打字、数字、标点、Space、Enter都照常，不会选到联想；"
+                                   "按 Tab 进联想行，再用Space、Enter或数字上屏，Esc 退出，也可以用鼠标点。"
                                    "五笔、互译和密码框里不出。")
         extras.add(association)
         auto_space = Adw.ExpanderRow(
@@ -6789,7 +6795,7 @@ class SettingsWindow(Adw.ApplicationWindow):
     def build_sync(self):
         group = Adw.PreferencesGroup(title="跨设备复制粘贴")
         group.set_header_suffix(self.info_button(
-            "一台电脑上复制的文字，在另一台装了 WowType 的电脑上直接粘贴：按 Ctrl+V，"
+            "一台电脑上复制的文字，在另一台装了 WowType 的电脑上直接粘贴：按 Ctrl + V，"
             "或者打 v 再按空格，在「剪贴板」里选。只传文字（最多 16 KB），不传图片和文件。\n\n"
             "没有账号，也不经过 WowType 的服务器。两台设备用 6 位配对码配一次对，之后的内容都在设备上加密，"
             "只有配过对的设备解得开。\n\n"
@@ -7062,7 +7068,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.emoji_key_row = Adw.ComboRow(title="表情面板快捷键", model=Gtk.StringList.new(labels))
         self.add_info(self.emoji_key_row,
                       "按快捷键打开表情面板，打拼音或英文搜 emoji 和符号（xiao、pizza、youjiantou），"
-                      "方向键挑，空格或回车上屏，Esc 关闭。打了一半的拼音再按快捷键，直接拿它来搜。\n\n"
+                      "方向键挑，Space 或 Enter上屏，Esc 关闭。打了一半的拼音再按快捷键，直接拿它来搜。\n\n"
                       "Super 就是 Windows 键。")
         self.emoji_key_row.set_selected(self.emoji_keys.index(current))
         self.emoji_key_row.connect("notify::selected", lambda row, _p: self.set_value(
@@ -7226,7 +7232,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.refresh_translate_status()
 
     def refresh_key_hints(self):
-        """快捷键也是 fcitx5 的全局快捷键时（Ctrl+空格默认就是）说一声：fcitx5 先拿走，WowType 收不到。
+        """快捷键也是 fcitx5 的全局快捷键时（Ctrl + Space默认就是）说一声：fcitx5 先拿走，WowType 收不到。
         互译键设了、互译却没开时也说一声。"""
         for key, row in self.key_rows.items():
             value = self.values.get(key, "")
@@ -7382,7 +7388,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             group, _layout, items = info
             if any(name == "wowtype" for name, _ in items):
                 self.status_row.set_title("WowType 已在输入法列表里")
-                self.status_row.set_subtitle("用 Ctrl+空格（或你设的快捷键）切换到 WowType")
+                self.status_row.set_subtitle("用 Ctrl + Space（或你设的快捷键）切换到 WowType")
                 self.status_button.set_visible(False)
             else:
                 self.status_row.set_title("WowType 尚未添加到输入法列表")
@@ -7682,7 +7688,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         intro = Adw.PreferencesGroup(title="互译")
         intro.set_header_suffix(self.info_button(
             "单按 Shift 切到「译」，照常打中文，停一下就翻成外文。"
-            "回车用译文，Shift+回车用原文，Esc 取消。打的是外文就翻成中文。"))
+            "Enter 插入译文，Shift + Enter用原文，Esc 取消。打的是外文就翻成中文。"))
         self.translate_row = self.make_switch("Translate", "互译", None)
         self.translate_row.connect("notify::active", self.on_translate_toggled)
         intro.add(self.translate_row)
@@ -8938,7 +8944,7 @@ if __name__ == "__main__":
                                                   "TriggerKeys": ["Control+space"]}
         assert shift_side_names(shift_conflicts(both, "Both")) == "左右 Shift"
         assert shift_side_names(taken) == "左 Shift"
-        assert key_label("Control+space") == "Ctrl+空格"
+        assert key_label("Control+space") == "Ctrl + Space"
         assert key_list({"1": "b", "0": "a", "x": ""}) == ["a", "b"]
         assert normalize_pinyin("Ni Hǎo") == "ni hao"
         assert normalize_pinyin("nihao") == "ni hao"

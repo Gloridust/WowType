@@ -20,6 +20,7 @@
 //! （打字途中的标点、其他可见字符、吃掉的光标键）。鼠标点候选按全局序号调
 //! [`Session::choose`]，表情面板往编辑区加搜索词用 [`Session::append`]，这些过渡用法挪完以后会删掉。
 
+use crate::key_display::{shortcut, KeyLabel};
 use serde_json::{json, Value};
 
 use crate::datetime::LocalTime;
@@ -451,8 +452,6 @@ struct Association {
 }
 
 /// 联想行上方的提示。
-const ASSOCIATION_HINT: &str = "联想：Tab 选词";
-const ASSOCIATION_FOCUSED_HINT: &str = "联想：空格或数字上屏，Esc 退出";
 
 /// 展开面板一行几个候选。
 pub const GRID_COLS: usize = 6;
@@ -1707,13 +1706,14 @@ impl<'e> Session<'e> {
             t.shown = text.to_owned();
         }
         let status = if failed {
-            format!("{}（回车重试）", snap.error)
+            format!("{}（按 {} 重试）", snap.error, KeyLabel::Enter.label())
         } else if t.pending {
             "正在翻译，完成后自动插入译文".to_owned()
         } else if !t.source.is_empty() && !done {
             "翻译中…".to_owned()
         } else if !t.source.is_empty() && self.input.is_empty() {
-            "回车插入译文 · Shift + 回车插入原文 · Esc 清空".to_owned()
+            format!("{} 插入译文 · {} 插入原文 · {} 清空",
+                KeyLabel::Enter.label(), shortcut(&[KeyLabel::Shift, KeyLabel::Enter]), KeyLabel::Escape.label())
         } else {
             String::new()
         };
@@ -2094,18 +2094,18 @@ impl<'e> Session<'e> {
     fn tool_hint(&self, state: &ToolState) -> String {
         let empty = state.items.is_empty();
         match state.tool {
-            Tool::Menu => "工具栏：数字键选择，Esc 关闭".to_owned(),
-            Tool::Clipboard if !empty => "剪贴板：选择一条插入，按退格键返回".to_owned(),
+            Tool::Menu => format!("工具栏：数字键选择，按 {} 关闭", KeyLabel::Escape.label()),
+            Tool::Clipboard if !empty => format!("剪贴板：选择一条插入，按 {} 返回", KeyLabel::Backspace.label()),
             Tool::Clipboard if self.config.clipboard_history => {
                 "剪贴板：暂无记录。复制文字后将在此显示。".to_owned()
             }
             Tool::Clipboard => "剪贴板历史已关闭。可在设置中开启。".to_owned(),
             Tool::Phrases if empty => "常用语：暂无记录。可在词库管理中添加。".to_owned(),
-            Tool::Phrases => "常用语：选择一条插入，按退格键返回".to_owned(),
+            Tool::Phrases => format!("常用语：选择一条插入，按 {} 返回", KeyLabel::Backspace.label()),
             Tool::Emoji { symbols } => {
                 let name = if symbols { "符号" } else { "表情" };
                 if state.query.is_empty() {
-                    format!("{name}：输入拼音或英文搜索，按 Esc 关闭")
+                    format!("{name}：输入拼音或英文搜索，按 {} 关闭", KeyLabel::Escape.label())
                 } else if empty {
                     format!("{name}：没有匹配「{}」的结果", state.query)
                 } else {
@@ -3220,7 +3220,11 @@ impl<'e> Session<'e> {
             frame.panel = Panel::Association;
             frame.cand_count = state.items.len();
             frame.cand_cursor = state.focused.then_some(state.cursor.min(state.items.len().saturating_sub(1)));
-            frame.aux = if state.focused { ASSOCIATION_FOCUSED_HINT } else { ASSOCIATION_HINT }.to_owned();
+            frame.aux = if state.focused {
+                format!("联想：按 {} 或数字键上屏，按 {} 退出", KeyLabel::Space.label(), KeyLabel::Escape.label())
+            } else {
+                format!("联想：{} 选词", KeyLabel::Tab.label())
+            };
             return frame;
         }
         if let Some((view, wake)) = self.translate_view() {

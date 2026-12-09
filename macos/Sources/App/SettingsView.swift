@@ -196,14 +196,14 @@ private let issuesURL = URL(string: "https://github.com/Gloridust/WowType/issues
 private let keyboardSettingsURL = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension")!
 
 /// 两个快捷键行的说明，和 Linux 设置的一样（settings/wowtype-config 的 TOGGLE_KEY_INFO、TRANSLATE_MODE_KEY_INFO）
-private let toggleKeyInfo = "按它在中文、英文之间切（在「译」里按回到中文）。单按 Shift 照常能用。"
+private let toggleKeyInfo = "按它在中文、英文之间切（在「译」里按回到中文）。单按 \(KeyDisplay.label(.shift)) 照常能用。"
 /// 「翻译」页「双击 Shift 单次互译」的说明（和 Linux 设置的一样，#191）
-private let oneShotInfo = "打开后单按 Shift 只在中文、英文之间切；很快连按两下 Shift（或按互译的快捷键）进「译」，只翻这一句："
-    + "译文上屏、Esc、Shift+回车或单按 Shift 放弃以后，回到原来的中文或英文。拼音打到一半时连按两下，打的拼音带进「译」接着打。\n\n"
-    + "关着时和以前一样：单按 Shift 在 中 → 英 → 译 之间切，连按两下 Shift 不切换。"
-private let translateModeKeyInfo = "按它进「译」，在「译」里再按回到原来的模式。设了它，单按 Shift 就只在中文、英文之间切。\n\n"
+private let oneShotInfo = "打开后单按 \(KeyDisplay.label(.shift)) 只在中文、英文之间切；很快连按两下 \(KeyDisplay.label(.shift))（或按互译的快捷键）进「译」，只翻这一句："
+    + "译文上屏、\(KeyDisplay.label(.escape))、\(KeyDisplay.shortcut(.shift, .enter))或单按 \(KeyDisplay.label(.shift)) 放弃以后，回到原来的中文或英文。拼音打到一半时连按两下，打的拼音带进「译」接着打。\n\n"
+    + "关着时和以前一样：单按 \(KeyDisplay.label(.shift)) 在 中 → 英 → 译 之间切，连按两下 \(KeyDisplay.label(.shift)) 不切换。"
+private let translateModeKeyInfo = "按它进「译」，在「译」里再按回到原来的模式。设了它，单按 \(KeyDisplay.label(.shift)) 就只在中文、英文之间切。\n\n"
     + "要先在「翻译」页打开互译；没打开、密码框里这个键交给应用。"
-private let systemKeyNote = "\n\n系统的快捷键（比如 Control+空格）先处理，设成它们 WowType 收不到。"
+private let systemKeyNote = "\n\n系统的快捷键（比如 \(KeyDisplay.shortcut(.control, .space))）先处理，设成它们 WowType 收不到。"
 
 private struct GeneralPage: View {
     @ObservedObject var model: SettingsModel
@@ -215,21 +215,21 @@ private struct GeneralPage: View {
             RowDivider()
             PickerRow(title: "方向键", subtitle: arrowKeysSubtitle,
                       info: "选「左右键移动光标」时，← → 把光标移进打了一半的拼音，打的字母插在光标处，"
-                          + "退格删光标前一个，Home、End、Delete 也管用；↑ ↓ 选词，到了一页的两头接着翻页。"
-                          + "翻页用 Page Up / Page Down 或下面的翻页键。「译」里没有光标。",
+                          + "\(KeyDisplay.label(.backspace))删光标前一个，\(KeyDisplay.label(.home))、\(KeyDisplay.label(.end))、\(KeyDisplay.label(.delete)) 也管用；↑ ↓ 选词，到了一页的两头接着翻页。"
+                          + "翻页用 \(KeyDisplay.label(.pageUp)) / \(KeyDisplay.label(.pageDown)) 或下面的翻页键。「译」里没有光标。",
                       selection: $model.config.arrowKeys,
                       options: [("都用来选词", .candidates), ("左右键移动光标", .caret)])
             RowDivider()
             StepperRow(title: "每页个数", value: $model.config.pageSize, range: 3...9)
             RowDivider()
-            ExpanderRow(title: "翻页键", subtitle: "除了 Page Up / Page Down") {
+            ExpanderRow(title: "翻页键", subtitle: "除了 \(KeyDisplay.label(.pageUp)) / \(KeyDisplay.label(.pageDown))") {
                 SwitchRow(title: "- 和 =", isOn: $model.config.pageKeysMinus)
                 RowDivider()
                 SwitchRow(title: "[ 和 ]", subtitle: "打字途中不再出【】", isOn: $model.config.pageKeysBracket)
                 RowDivider()
                 SwitchRow(title: ", 和 .", subtitle: "打字途中要先选词再打标点", isOn: $model.config.pageKeysComma)
                 RowDivider()
-                SwitchRow(title: "Shift+Tab 和 Tab", isOn: $model.config.pageKeysTab)
+                SwitchRow(title: "\(KeyDisplay.shortcut(.shift, .tab)) 和 \(KeyDisplay.label(.tab))", isOn: $model.config.pageKeysTab)
             }
         }
         PrefGroup("外观") {
@@ -254,11 +254,11 @@ private struct GeneralPage: View {
                 RowDivider()
                 ActionRow(title: "长句分段选", subtitle: "先选开头的词，剩下的接着选")
                 RowDivider()
-                ActionRow(title: "忘掉学错的词", subtitle: "光标移到候选上，按 Control+Delete")
+                ActionRow(title: "忘掉学错的词", subtitle: "光标移到候选上，按 \(KeyDisplay.shortcut(.control, .delete))")
                 RowDivider()
                 ActionRow(title: "搜符号", subtitle: "表情面板里打 gou → ✓、youjiantou → →")
                 RowDivider()
-                ActionRow(title: "互译", subtitle: "单按 Shift 切到「译」，打中文出外文")
+                ActionRow(title: "互译", subtitle: "单按 \(KeyDisplay.label(.shift)) 切到「译」，打中文出外文")
             }
             RowDivider()
             ActionRow(title: "打开数据目录", action: { NSWorkspace.shared.open(model.supportDir) }) {
@@ -461,7 +461,7 @@ private struct InputPage: View {
                       selection: $model.config.halfwidthPunct, options: [("全角 ，。", false), ("半角 , .", true)])
         }
 
-        PrefGroup("中英文切换", info: "单按一下 Shift 切到英文，字母和半角标点直接上屏，再按一下回到中文。"
+        PrefGroup("中英文切换", info: "单按一下 \(KeyDisplay.label(.shift)) 切到英文，字母和半角标点直接上屏，再按一下回到中文。"
                   + "打到一半切英文，已经打的字母原样上屏。") {
             // macOS 自己的切换：不经过输入法，哪个应用里都管用
             ActionRow(title: "中/英 键（大写锁定键）", subtitle: "系统设置里打开后，在 WowType 和 ABC 之间切，所有应用里都管用",
@@ -471,14 +471,14 @@ private struct InputPage: View {
                 Button("打开键盘设置") { NSWorkspace.shared.open(keyboardSettingsURL) }
             }
             RowDivider()
-            PickerRow(title: "单按 Shift",
-                      info: "个别应用（比如一些用 Electron 做的）里单按 Shift 有时不灵，可以用上面的 中/英 键，或者下面另设的快捷键。",
+            PickerRow(title: "单按 \(KeyDisplay.label(.shift))",
+                      info: "个别应用（比如一些用 Electron 做的）里单按 \(KeyDisplay.label(.shift)) 有时不灵，可以用上面的 中/英 键，或者下面另设的快捷键。",
                       selection: $model.config.shiftToggle,
-                      options: [("左右 Shift 都行", .both), ("左 Shift", .left), ("右 Shift", .right), ("不用 Shift 切换", .off)])
+                      options: [("左右 \(KeyDisplay.label(.shift)) 都行", .both), ("左 \(KeyDisplay.label(.shift))", .left), ("右 \(KeyDisplay.label(.shift))", .right), ("不用 \(KeyDisplay.label(.shift)) 切换", .off)])
             RowDivider()
             PickerRow(title: "另设一个切换键", info: toggleKeyInfo + systemKeyNote,
                       selection: shortcutBinding(\.toggleKey),
-                      options: shortcutOptions([("不用（单按 Shift 照常）", "")] + shortcuts(Array(Shortcut.toggleKeyPresets.dropFirst())),
+                      options: shortcutOptions([("不用（单按 \(KeyDisplay.label(.shift)) 照常）", "")] + shortcuts(Array(Shortcut.toggleKeyPresets.dropFirst())),
                                                current: model.config.toggleKey?.name ?? ""))
             RowDivider()
             PickerRow(title: "互译的快捷键",
@@ -490,7 +490,7 @@ private struct InputPage: View {
             RowDivider()
             PickerRow(title: "切到 WowType 时", subtitle: "从别的输入法切过来、开机后第一次用时；换窗口见「默认中/英文」",
                       info: "「和上次切走时一样」：每个应用记着自己切走时是中文还是英文。"
-                          + "关掉了单按 Shift、也没另设切换键时总是中文（切过去就切不回来了）。",
+                          + "关掉了单按 \(KeyDisplay.label(.shift))、也没另设切换键时总是中文（切过去就切不回来了）。",
                       selection: $model.config.initialMode,
                       options: [("中文", .chinese), ("英文", .english), ("和上次切走时一样", .last)])
         }
@@ -518,7 +518,7 @@ private struct InputPage: View {
             SwitchRow(title: "中文标点自动配对", subtitle: "打（【《「“‘ 时自动补上右半边",
                       info: "中文标点下打左括号、左引号，上屏成对的，光标放到中间；"
                           + "在里面打完再按右半边，跳过补好的那个，不会多出一个。"
-                          + "里面空着时按退格，两个一起删。按了方向键、回车，或者点到别处以后照常打字。"
+                          + "里面空着时按\(KeyDisplay.label(.backspace))，两个一起删。按了方向键、\(KeyDisplay.label(.enter))，或者点到别处以后照常打字。"
                           + "数字后面的括号照常是英文的。\n\n"
                           + "要应用告诉输入法光标在哪、旁边是什么字；有些程序（比如终端）里不配对，照常一个一个上屏。",
                       isOn: $model.config.autoPairPunct)
@@ -531,7 +531,7 @@ private struct InputPage: View {
                       isOn: $model.config.calculator)
             RowDivider()
             SwitchRow(title: "工具栏",
-                      subtitle: schemeName.map { "\($0)时不可用" } ?? "打 v 再按空格：剪贴板、常用语、符号、表情",
+                      subtitle: schemeName.map { "\($0)时不可用" } ?? "打 v 再按\(KeyDisplay.label(.space))：剪贴板、常用语、符号、表情",
                       // 双拼、五笔时用不了：显示成关着（不改设置，换回全拼还是原来的）
                       isOn: Binding(get: { schemeName == nil && model.config.toolbar },
                                     set: { model.config.toolbar = $0 }))
@@ -548,9 +548,9 @@ private struct InputPage: View {
             RowDivider()
             SwitchRow(title: "以词定字", subtitle: "按 [ 取第一个字，按 ] 取最后一个字", isOn: $model.config.pickChar)
             RowDivider()
-            SwitchRow(title: "联想", subtitle: "上屏以后给出常跟在后面的词，按 Tab 选",
-                      info: "联想出来以后接着打字、数字、标点、空格、回车都照常，不会选到联想；"
-                          + "按 Tab 进联想行，再用空格、回车或数字上屏，Esc 退出，也可以用鼠标点。五笔、互译和密码框里不出。",
+            SwitchRow(title: "联想", subtitle: "上屏以后给出常跟在后面的词，按 \(KeyDisplay.label(.tab)) 选",
+                      info: "联想出来以后接着打字、数字、标点、\(KeyDisplay.label(.space))、\(KeyDisplay.label(.enter))都照常，不会选到联想；"
+                          + "按 \(KeyDisplay.label(.tab)) 进联想行，再用\(KeyDisplay.label(.space))、\(KeyDisplay.label(.enter))或数字上屏，\(KeyDisplay.label(.escape)) 退出，也可以用鼠标点。五笔、互译和密码框里不出。",
                       isOn: $model.config.association)
             RowDivider()
             ExpanderRow(title: "中英文之间自动加空格", subtitle: "第5章 → 第 5 章",
@@ -703,8 +703,8 @@ private struct SyncGroup: View {
 
     var body: some View {
         PrefGroup("跨设备复制粘贴",
-                  info: "一台电脑上复制的文字，在另一台装了 WowType 的电脑上直接粘贴：按 Command+V，"
-                      + "或者打 v 再按空格，在「剪贴板」里选。只传文字（最多 16 KB），不传图片和文件。\n\n"
+                  info: "一台电脑上复制的文字，在另一台装了 WowType 的电脑上直接粘贴：按 \(KeyDisplay.label(.command))V，"
+                      + "或者打 v 再按\(KeyDisplay.label(.space))，在「剪贴板」里选。只传文字（最多 16 KB），不传图片和文件。\n\n"
                       + "没有账号，也不经过 WowType 的服务器。两台设备用 6 位配对码配一次对，之后的内容都在设备上加密，"
                       + "只有配过对的设备解得开。\n\n"
                       + "同一个局域网里设备之间直接传（防火墙要放行 39217 端口的 UDP 和 TCP）。"
@@ -768,7 +768,7 @@ private struct SyncGroup: View {
                 TextRow(title: "这台设备的名字", placeholder: sync.defaultName,
                         text: trimmed(\.clipboardSyncDeviceName))
                 RowDivider()
-                SwitchRow(title: "收到的放进系统剪贴板", subtitle: "关掉以后只出现在 v + 空格的「剪贴板」里",
+                SwitchRow(title: "收到的放进系统剪贴板", subtitle: "关掉以后只出现在 v + \(KeyDisplay.label(.space))的「剪贴板」里",
                           isOn: $model.config.clipboardSyncPaste)
             }
         }
@@ -834,7 +834,7 @@ private struct EmojiPage: View {
             RowDivider()
             PickerRow(title: "表情面板快捷键",
                       info: "按快捷键打开表情面板，打拼音或英文搜 emoji 和符号（xiao、pizza、youjiantou），"
-                          + "方向键挑，空格或回车上屏，Esc 关闭。打了一半的拼音再按快捷键，直接拿它来搜。\n\n"
+                          + "方向键挑，\(KeyDisplay.label(.space))或\(KeyDisplay.label(.enter))上屏，\(KeyDisplay.label(.escape)) 关闭。打了一半的拼音再按快捷键，直接拿它来搜。\n\n"
                           + "Command 组合键多半被程序的菜单先拿走，所以用 Control。",
                       selection: emojiKey, options: emojiKeyOptions)
         }
@@ -871,7 +871,7 @@ private struct VoicePage: View {
     var body: some View {
         let ready = model.voiceModelReady
         PrefGroup("语音输入", info: "按住语音键说话，松开就上屏；或者点一下语音键开始说，停顿一会儿自动上屏。"
-                  + "说的时候按 Esc 取消。正在打拼音时语音键不起作用。\n\n"
+                  + "说的时候按 \(KeyDisplay.label(.escape)) 取消。正在打拼音时语音键不起作用。\n\n"
                   + "右 Option 按下时就开始听，Option+方向键这类组合会让麦克风亮一下就停；不想这样可以换成别的键。"
                   + "F8–F10 在 Mac 笔记本上默认是媒体键，要在「系统设置 → 键盘」里打开「将 F1、F2 等键用作标准功能键」。") {
             SwitchRow(title: "语音输入", subtitle: ready ? nil : "先在下面下载语音模型",
@@ -983,8 +983,8 @@ private struct TranslatePage: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        PrefGroup("互译", info: "单按 Shift 切到「译」，照常打中文，停一下就翻成外文。"
-                  + "回车用译文，Shift+回车用原文，Esc 取消。打的是外文就翻成中文。") {
+        PrefGroup("互译", info: "单按 \(KeyDisplay.label(.shift)) 切到「译」，照常打中文，停一下就翻成外文。"
+                  + "\(KeyDisplay.label(.enter))用译文，\(KeyDisplay.shortcut(.shift, .enter))用原文，\(KeyDisplay.label(.escape)) 取消。打的是外文就翻成中文。") {
             SwitchRow(title: "互译", subtitle: translateStatus, isOn: $model.config.translate)
             RowDivider()
             SwitchRow(title: "仅翻译一句", subtitle: "提交一句译文后恢复原输入状态。",
@@ -1017,12 +1017,12 @@ private struct TranslatePage: View {
         }
         let oneShot = model.config.translateOneShot
         if let key = model.config.translateModeKey {
-            return "按 \(key.label) 进出「译」" + (oneShot && model.config.shiftToggle != .off ? "，双击 Shift 也行" : "")
+            return "按 \(key.label) 进出「译」" + (oneShot && model.config.shiftToggle != .off ? "，双击 \(KeyDisplay.label(.shift)) 也行" : "")
         }
         if model.config.shiftToggle == .off {
-            return "「输入」页关掉了 Shift 切换，切不到「译」；可以在那里设一个互译的快捷键"
+            return "「输入」页关掉了 \(KeyDisplay.label(.shift)) 切换，切不到「译」；可以在那里设一个互译的快捷键"
         }
-        return oneShot ? "双击 Shift 翻一句，单按只切中英" : "单按 Shift：中 → 英 → 译 → 中"
+        return oneShot ? "双击 \(KeyDisplay.label(.shift)) 翻一句，单按只切中英" : "单按 \(KeyDisplay.label(.shift))：中 → 英 → 译 → 中"
     }
 
     private var serviceGroup: some View {
