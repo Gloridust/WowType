@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { canonicalTag, languageEntryLabel, languageOptionNames, messagesFor, SYSTEM_DEFAULT_LABEL, systemLocale } from "./locale";
+import configSpec from "../../spec/config.json";
 import "./styles.css";
 
 type Settings = {
@@ -28,7 +29,7 @@ type CustomWordEdit =
   | { kind: "restore"; word: string; words: CustomWord[] };
 type CustomWordEditResult = { rows: CustomWord[]; removed: CustomWord[] };
 type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;activeMs:number}>; totalChars:number; activeMs:number };
-type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | "translate" | "words" | "stats" | "update";
+type SettingsPage = "general" | "candidates" | "input" | "appearance" | "shortcuts" | "emoji" | "voice" | "translate" | "words" | "clipboard" | "stats" | "update";
 
 const root = document.querySelector<HTMLElement>("#app")!;
 const MAX_CUSTOM_WORD_IMPORT_BYTES = 80 * 1024 * 1024;
@@ -46,7 +47,10 @@ let settings: Settings;
 let defaults: Settings | undefined;
 let networkAllowed = false;
 let pending = new Set<string>();
-let currentPage: SettingsPage = "candidates";
+let currentPage: SettingsPage = "general";
+const pageOffsets = new Map<SettingsPage, number>();
+let navigationOpen = false;
+let locatedSetting: string | undefined;
 let customWords: CustomWord[] = [];
 let wordImportMessage = "";
 let wordImportVersion = 0;
@@ -93,6 +97,7 @@ const booleanProperties: Record<string, keyof Settings> = {
 };
 
 const searchCatalog: Array<{ target: string; label: string; help: string; page: SettingsPage }> = [
+  { target: "locale", label: "field.language", help: "", page: "general" },
   { target: "SettingsTheme", label: "field.theme", help: "", page: "appearance" },
   { target: "SettingsAccent", label: "field.accent", help: "", page: "appearance" },
   { target: "CheckUpdate", label: "switch.checkUpdate", help: "help.checkUpdate", page: "update" },
@@ -115,11 +120,11 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "ShuangpinAbbrev", label: "switch.shuangpinAbbrev", help: "", page: "input" },
   { target: "WubiAutoCommit", label: "switch.wubiAutoCommit", help: "", page: "input" },
   { target: "WubiHint", label: "switch.wubiHint", help: "", page: "input" },
-  { target: "ShiftToggle", label: "field.shiftToggle", help: "help.shiftToggle", page: "input" },
-  { target: "ToggleKey", label: "field.toggleKey", help: "help.toggleKey", page: "input" },
-  { target: "TranslateModeKey", label: "field.translateModeKey", help: "help.translateModeKey", page: "input" },
-  { target: "InitialMode", label: "field.initialMode", help: "", page: "input" },
-  { target: "WindowMode", label: "field.windowMode", help: "help.windowMode", page: "input" },
+  { target: "ShiftToggle", label: "field.shiftToggle", help: "help.shiftToggle", page: "shortcuts" },
+  { target: "ToggleKey", label: "field.toggleKey", help: "help.toggleKey", page: "shortcuts" },
+  { target: "TranslateModeKey", label: "field.translateModeKey", help: "help.translateModeKey", page: "shortcuts" },
+  { target: "InitialMode", label: "field.initialMode", help: "", page: "general" },
+  { target: "WindowMode", label: "field.windowMode", help: "help.windowMode", page: "general" },
   { target: "Traditional", label: "switch.traditional", help: "", page: "input" },
   { target: "PunctuationStyle", label: "field.punctuationStyle", help: "", page: "input" },
   ...["FuzzyZh", "FuzzyCh", "FuzzySh", "FuzzyNL", "FuzzyFH", "FuzzyRL", "FuzzyAn", "FuzzyEn", "FuzzyIn", "FuzzyIan", "FuzzyUan", "FuzzyUn", "FuzzyAnAi", "FuzzyHuangWang", "FuzzyUnIong", "FuzzyEngOng"].map((key) => ({ target: key, label: `fuzzy.${key}`, help: "", page: "input" as const })),
@@ -133,12 +138,12 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "AutoPairPunct", label: "switch.autoPairPunct", help: "help.autoPairPunct", page: "input" },
   { target: "DateTime", label: "switch.dateTime", help: "help.dateTime", page: "input" },
   { target: "Calculator", label: "switch.calculator", help: "help.calculator", page: "input" },
-  { target: "Toolbar", label: "switch.toolbar", help: "help.toolbar", page: "input" },
-  { target: "ClipboardHistory", label: "switch.clipboardHistory", help: "help.clipboardHistory", page: "input" },
+  { target: "Toolbar", label: "switch.toolbar", help: "help.toolbar", page: "general" },
+  { target: "ClipboardHistory", label: "switch.clipboardHistory", help: "help.clipboardHistory", page: "clipboard" },
   { target: "EmojiSuggest", label: "switch.emojiSuggest", help: "help.emojiSuggest", page: "emoji" },
-  { target: "EmojiKey", label: "field.emojiKey", help: "help.emojiKey", page: "emoji" },
+  { target: "EmojiKey", label: "field.emojiKey", help: "help.emojiKey", page: "shortcuts" },
   { target: "Voice", label: "switch.voice", help: "help.voice", page: "voice" },
-  { target: "VoiceKey", label: "field.voiceKey", help: "help.voiceKey", page: "voice" },
+  { target: "VoiceKey", label: "field.voiceKey", help: "help.voiceKey", page: "shortcuts" },
   { target: "VoiceCopy", label: "switch.voiceCopy", help: "help.voiceCopy", page: "voice" },
   { target: "VoiceSilenceTimeout", label: "field.voiceSilenceTimeout", help: "help.voiceSilenceTimeout", page: "voice" },
   { target: "Translate", label: "switch.translate", help: "", page: "translate" },
@@ -148,6 +153,9 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "CustomWords", label: "group.customWords", help: "help.customWords", page: "words" },
   { target: "TypingStats", label: "switch.typingStats", help: "help.typingStats", page: "stats" },
   { target: "ClearStats", label: "action.clearStats", help: "help.statsPrivacy", page: "stats" },
+  { target: "group.fuzzyPairs", label: "group.fuzzyPairs", help: "", page: "input" },
+  { target: "group.autoSpaceTypes", label: "group.autoSpaceTypes", help: "", page: "input" },
+  { target: "LegacyUpdate", label: "update.manage", help: "update.legacyHelp", page: "update" },
 ];
 
 root.addEventListener("click", (event) => {
@@ -190,10 +198,8 @@ root.addEventListener("click", (event) => {
   }
   const searchResult = target.closest<HTMLButtonElement>(".search-result");
   if (searchResult) {
-    currentPage = searchResult.dataset.searchPage as SettingsPage;
     const setting = searchResult.dataset.searchTarget!;
-    searchQuery = "";
-    render();
+    navigate(searchResult.dataset.searchPage as SettingsPage, setting);
     requestAnimationFrame(() => {
       const row = root.querySelector<HTMLElement>(`[data-setting="${CSS.escape(setting)}"]`);
       if (!row) return;
@@ -337,6 +343,8 @@ function syncSettingControl(key: string) {
   if (value === undefined) return;
   const checkbox = root.querySelector<HTMLInputElement>(`input[type="checkbox"][data-key="${CSS.escape(key)}"]`);
   if (checkbox) checkbox.checked = value === "True";
+  root.querySelectorAll<HTMLInputElement>(`input[data-segment-key="${CSS.escape(key)}"]`)
+    .forEach(option => { option.checked = option.value === value; });
   const select = root.querySelector<HTMLSelectElement>(`select[data-key="${CSS.escape(key)}"]`)
     ?? (key === "SettingsTheme" ? root.querySelector<HTMLSelectElement>("#theme") : key === "SettingsAccent" ? root.querySelector<HTMLSelectElement>("#accent") : null);
   if (select) {
@@ -364,10 +372,13 @@ function syncSettingControl(key: string) {
     const number = Number(value);
     const input = stepper.querySelector<HTMLInputElement>("input[type=number]");
     if (input) input.value = String(number);
-    const min = key === "PageSize" ? 3 : 10;
-    const max = key === "PageSize" ? 9 : 40;
-    stepper.querySelector<HTMLButtonElement>('[data-step="-1"]')!.disabled = number <= min;
-    stepper.querySelector<HTMLButtonElement>('[data-step="1"]')!.disabled = number >= max;
+    const { min, max } = numberBounds(key);
+    stepper.querySelector<HTMLButtonElement>('[data-step^="-"]')!.disabled = number <= min;
+    stepper.querySelector<HTMLButtonElement>('[data-step]:not([data-step^="-"])')!.disabled = number >= max;
+  }
+  if (["CandidateLayout", "PageSize", "CandidateFontSize"].includes(key)) {
+    const preview = root.querySelector<HTMLElement>(".candidate-layout-preview");
+    if (preview) preview.innerHTML = candidatePreview();
   }
 }
 
@@ -383,6 +394,7 @@ function renderStatus() {
     || (retryFocusTarget !== null && activeElement === node);
   if (!restoreRetryFocus) retryFocusTarget = null;
   node.replaceChildren();
+  node.dataset.state = saveFailures.size ? "error" : pending.size ? "saving" : saveMessage ? "saved" : "idle";
   node.textContent = saveFailures.size ? t("status.saveFailed") : pending.size ? t("status.saving") : saveMessage;
   if (saveFailures.size) {
     const retryableFailure = [...saveFailures.entries()].find(([key]) =>
@@ -449,7 +461,7 @@ function refreshResetControls() {
   });
 }
 
-function addResetControl(anchor: HTMLElement, label: string, keys: string[]) {
+function addResetControl(anchor: HTMLElement, label: string, keys: string[], pageReset = false) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "setting-reset";
@@ -457,10 +469,16 @@ function addResetControl(anchor: HTMLElement, label: string, keys: string[]) {
   button.title = `${t("action.restoreDefault")} · ${label}`;
   button.setAttribute("aria-label", button.title);
   button.innerHTML = icon("restart_alt");
-  button.addEventListener("click", () => {
+  if (pageReset) {
+    button.classList.add("page-reset");
+    button.append(document.createTextNode(t("action.resetPage")));
+  }
+  button.addEventListener("click", async () => {
+    const page = currentPage;
+    if (pageReset && (!await confirmAction(t("confirm.resetPage").replace("{page}", label)) || page !== currentPage)) return;
     const changes = keys.flatMap(key => {
       const value = resetValue(key);
-      return value === undefined ? [] : [{key, value, previous: currentConfigValue(key)}];
+      return value === undefined ? [] : [{key, value, previous: key === "locale" ? manualLanguage : currentConfigValue(key)}];
     });
     for (const {key, value, previous} of changes) {
       if (key === "locale") {
@@ -482,9 +500,10 @@ function addResetControl(anchor: HTMLElement, label: string, keys: string[]) {
 }
 
 function mountResetControls() {
-  root.querySelectorAll<HTMLElement>("[data-setting]").forEach(row => {
+  const pageKeys: string[] = [];
+  root.querySelectorAll<HTMLElement>(".content [data-setting]").forEach(row => {
     const key = row.dataset.setting!;
-    if (!defaults || currentConfigValue(key, defaults) === undefined) return;
+    if (key !== "locale" && (!defaults || currentConfigValue(key, defaults) === undefined)) return;
     const label = (row.querySelector(".row-title") ?? (row.matches(".checkbox-option") ? row.querySelector("span") : null))?.textContent;
     if (!label) return;
     const wrapper = document.createElement("div");
@@ -492,6 +511,7 @@ function mountResetControls() {
     row.before(wrapper);
     wrapper.append(row);
     addResetControl(row, label, [key]);
+    pageKeys.push(key);
   });
   root.querySelectorAll<HTMLElement>(".checkbox-group").forEach(group => {
     const legend = group.querySelector<HTMLElement>("legend");
@@ -500,8 +520,8 @@ function mountResetControls() {
       addResetControl(title, title.textContent ?? "", [...group.querySelectorAll<HTMLElement>("[data-key]")].map(item => item.dataset.key!));
     }
   });
-  const language = root.querySelector<HTMLElement>(".language-field .select-control");
-  if (language) addResetControl(language, t("field.language"), ["locale"]);
+  const heading = root.querySelector<HTMLElement>(".page-heading-copy");
+  if (heading && pageKeys.length) addResetControl(heading, t(pageTitleKeys[currentPage]), pageKeys, true);
 }
 
 function setLanguage(value: string) {
@@ -549,6 +569,14 @@ function selectRow(key: string, label: string, help: string, values: Array<[stri
   return `<label class="setting-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap">${dropdown("", key, label, values, selected)}</span></label>`;
 }
 
+function segmentedRow(key: string, label: string, help: string, values: Array<[string, string]>, selected: string) {
+  return `<div class="setting-row" data-setting="${key}" tabindex="-1"><span class="row-copy">
+    <span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span>
+    <div class="segmented-control" role="radiogroup" aria-label="${escape(t(label))}">${values.map(([value, caption]) =>
+      `<label><input type="radio" name="segment-${key}" data-segment-key="${key}" value="${escape(value)}" ${value === selected ? "checked" : ""}><span>${t(caption)}</span></label>`
+    ).join("")}</div></div>`;
+}
+
 function shortcutRow(key: string, label: string, help: string, values: Array<[string, string]>, selected: string) {
   return `<div class="setting-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span><span class="row-help">${t(help)}</span></span><span class="control-wrap shortcut-controls">${dropdown("", key, label, values, selected)}<button type="button" class="text-button" data-record-shortcut="${key}" aria-label="${escape(t("shortcut.record") + " · " + t(label))}">${t("shortcut.record")}</button></span></div>`;
 }
@@ -570,12 +598,20 @@ function switchRow(key: string, label: string, checked: boolean, help = "") {
   return `<label class="setting-row switch-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}${paused ? `<span id="${pausedId}" class="row-help offline-policy">${t("network.settingPaused")}</span>` : ""}</span><span class="control-wrap"><input id="setting-${key}" class="switch" type="checkbox" data-key="${key}" aria-label="${t(label)}" ${paused ? `aria-describedby="${pausedId}"` : ""} ${checked ? "checked" : ""}><span class="switch-visual" aria-hidden="true"></span></span></label>`;
 }
 
-function numberRow(key: string, label: string, help: string, value: number, min: number, max: number, disabled = false) {
-  return `<div class="setting-row number-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap stepper"><button type="button" data-step="-1" data-target="${key}" aria-label="${t("action.decrease")}" ${disabled || value <= min ? "disabled" : ""}>${icon("remove")}</button><input type="number" data-number="${key}" aria-label="${t(label)}" min="${min}" max="${max}" step="1" value="${value}" ${disabled ? "disabled" : ""}><button type="button" data-step="1" data-target="${key}" aria-label="${t("action.increase")}" ${disabled || value >= max ? "disabled" : ""}>${icon("add")}</button></span></div>`;
+function numberBounds(key: string): { min: number; max: number } {
+  const definition = configSpec.settings.find(item => item.key === key);
+  if (definition?.min === undefined || definition.max === undefined) throw new Error(`Missing numeric bounds for ${key}`);
+  return { min: definition.min, max: definition.max };
+}
+
+function numberRow(key: string, label: string, help: string, value: number, unit = "", increment = 1) {
+  const { min, max } = numberBounds(key);
+  return `<div class="setting-row number-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap stepper"><button type="button" data-step="-${increment}" data-target="${key}" aria-label="${t("action.decrease")}" ${value <= min ? "disabled" : ""}>${icon("remove")}</button><input type="number" id="setting-${key}" data-number="${key}" aria-label="${t(label)}" min="${min}" max="${max}" step="1" value="${value}"><button type="button" data-step="${increment}" data-target="${key}" aria-label="${t("action.increase")}" ${value >= max ? "disabled" : ""}>${icon("add")}</button>${unit ? `<span class="row-help">${t(unit)}</span>` : ""}</span></div>`;
 }
 
 
 const pageTitleKeys: Record<SettingsPage, string> = {
+  general: "page.general.title", shortcuts: "page.shortcuts.title", clipboard: "page.clipboard.title",
   candidates: "page.candidates.title", input: "page.input.title", appearance: "page.appearance.title", emoji: "page.emoji.title",
   voice: "page.voice.title", translate: "page.translate.title", words: "page.words.title", stats: "page.stats.title", update: "group.updates",
 };
@@ -584,10 +620,11 @@ function searchResultMarkup() {
   const query = searchQuery.trim().toLocaleLowerCase(locale);
   if (!query) return "";
   const items = searchCatalog.filter(({ target, label, help, page }) => {
+    if (target === "LegacyUpdate" && settings.platform !== "linux") return false;
     if (target === "CandidateFontSize" && !settings.fontSizeEditable) return false;
     if ((target.startsWith("Shuangpin") || target === "ShuangpinScheme") && settings.inputScheme !== "Shuangpin") return false;
     if (target.startsWith("Wubi") && settings.inputScheme !== "Wubi86") return false;
-    if (target.startsWith("Fuzzy") && target !== "Fuzzy" && !settings.fuzzy) return false;
+    if ((target.startsWith("Fuzzy") && target !== "Fuzzy" || target === "group.fuzzyPairs") && !settings.fuzzy) return false;
     const pageTitle = t(pageTitleKeys[page]);
     return [t(label), help ? t(help) : "", pageTitle].join(" ").toLocaleLowerCase(locale).includes(query);
   }).slice(0, 8);
@@ -598,11 +635,12 @@ function searchResultMarkup() {
 
 function candidatesPage() {
   return `<section class="card"><h2>${icon("view_agenda")}<span>${t("group.layout")}</span></h2>
-    ${selectRow("CandidateLayout", "field.layout", "", [["Horizontal","option.horizontal"],["Vertical","option.vertical"]], settings.layout)}
-    ${numberRow("PageSize", "field.pageSize", "", settings.pageSize, 3, 9)}
-    ${settings.fontSizeEditable ? numberRow("CandidateFontSize", "field.fontSize", "help.fontSize", settings.fontSize, 10, 40) : ""}
-    ${selectRow("ArrowKeys", "field.arrowKeys", "help.arrowKeys", [["Candidates","option.candidates"],["Caret","option.caret"]], settings.arrowKeys)}
+    ${segmentedRow("CandidateLayout", "field.layout", "", [["Horizontal","option.horizontal"],["Vertical","option.vertical"]], settings.layout)}
+    ${numberRow("PageSize", "field.pageSize", "", settings.pageSize)}
+    ${settings.fontSizeEditable ? numberRow("CandidateFontSize", "field.fontSize", "help.fontSize", settings.fontSize) : ""}
+    ${segmentedRow("ArrowKeys", "field.arrowKeys", "help.arrowKeys", [["Candidates","option.candidates"],["Caret","option.caret"]], settings.arrowKeys)}
   </section>
+  <section class="candidate-layout-preview" aria-labelledby="candidate-preview-title">${candidatePreview()}</section>
   <section class="card">
     ${checkboxGroup("group.pageKeys", [
       ["PageKeysMinusEqual", "switch.minusEqual", settings.pageKeysMinusEqual],
@@ -618,6 +656,19 @@ function candidatesPage() {
   </section>`;
 }
 
+function candidatePreview() {
+  // 固定示例只展示每页数量、排列和字号，不进入输入会话。
+  const words = ["你好", "拟好", "你号", "泥好", "倪好", "尼好", "溺好", "逆好", "妮好"];
+  const font = settings.fontSizeEditable ? `style="--candidate-size:${settings.fontSize}px"` : "";
+  const sample = words.slice(0, settings.pageSize).map((word, index) =>
+    `<li ${index === 0 ? 'class="current"' : ""}><span>${index + 1}</span> ${word}</li>`).join("");
+  return `<h2 id="candidate-preview-title">${t("preview.layout")}</h2>
+    <div class="candidate-preview-scroll">
+      <ol class="candidate-preview-cells" data-platform="${settings.platform}" data-layout="${settings.layout.toLowerCase()}" ${font}>${sample}</ol>
+    </div>
+    ${settings.platform === "linux" ? `<p class="row-help">${t("preview.fcitxLook")}</p>` : ""}`;
+}
+
 function checkboxGroup(title: string, options: Array<[key: string, label: string, checked: boolean]>) {
   return `<fieldset class="checkbox-group" data-setting="${title}" tabindex="-1"><legend><span>${t(title)}</span></legend><div class="checkbox-options">${options.map(([key, label, checked]) =>
     `<label class="checkbox-option" data-setting="${key}" tabindex="-1"><input id="setting-${key}" type="checkbox" data-key="${key}" ${checked ? "checked" : ""}><span>${escape(t(label))}</span></label>`
@@ -626,23 +677,14 @@ function checkboxGroup(title: string, options: Array<[key: string, label: string
 
 function inputPage() {
   const fuzzyKeys: Array<[string, string]> = [["FuzzyZh","z / zh"],["FuzzyCh","c / ch"],["FuzzySh","s / sh"],["FuzzyNL","n / l"],["FuzzyFH","f / h"],["FuzzyRL","r / l"],["FuzzyAn","an / ang"],["FuzzyEn","en / eng"],["FuzzyIn","in / ing"],["FuzzyIan","ian / iang"],["FuzzyUan","uan / uang"],["FuzzyUn","un / ong"],["FuzzyAnAi","an / ai"],["FuzzyHuangWang","huang / wang"],["FuzzyUnIong","un / iong"],["FuzzyEngOng","eng / ong"]];
-  const toggleKeys: Array<[string, string]> = [["", "option.noShortcut"], ["Control+Shift+space", "Ctrl + Shift + Space"]];
-  const translateKeys: Array<[string, string]> = [["", "option.noShortcut"], ["Control+Shift+Y", "Ctrl + Shift + Y"]];
-  if (!toggleKeys.some(([value]) => value === settings.toggleKey)) toggleKeys.push([settings.toggleKey, settings.toggleKey]);
-  if (!translateKeys.some(([value]) => value === settings.translateModeKey)) translateKeys.push([settings.translateModeKey, settings.translateModeKey]);
   return `<section class="card"><h2>${icon("keyboard")}<span>${t("group.scheme")}</span></h2>
     ${selectRow("InputScheme", "field.inputScheme", "help.inputScheme", [["Quanpin","option.quanpin"],["Shuangpin","option.shuangpin"],["Wubi86","option.wubi"]], settings.inputScheme)}
     ${settings.inputScheme === "Shuangpin" ? `${selectRow("ShuangpinScheme","field.shuangpinScheme","help.shuangpinScheme",[["Ziranma","option.ziranma"],["Xiaohe","option.xiaohe"],["Microsoft","option.microsoft"],["Sogou","option.sogou"],["ABC","option.abc"],["Ziguang","option.ziguang"],["PinyinJiajia","option.pinyinJiajia"]],settings.shuangpinScheme)}${switchRow("ShuangpinShowKeys","switch.shuangpinShowKeys",settings.shuangpinShowKeys)}${switchRow("ShuangpinAbbrev","switch.shuangpinAbbrev",settings.shuangpinAbbrev)}` : ""}
     ${settings.inputScheme === "Wubi86" ? `${switchRow("WubiAutoCommit","switch.wubiAutoCommit",settings.wubiAutoCommit)}${switchRow("WubiHint","switch.wubiHint",settings.wubiHint)}` : ""}
   </section>
   <section class="card"><h2>${icon("tune")}<span>${t("group.inputBehavior")}</span></h2>
-    ${selectRow("ShiftToggle","field.shiftToggle","help.shiftToggle",[["Both","option.bothShifts"],["Left","option.leftShift"],["Right","option.rightShift"],["Off","option.off"]],settings.shiftToggle)}
-    ${shortcutRow("ToggleKey", "field.toggleKey", "help.toggleKey", toggleKeys, settings.toggleKey)}
-    ${shortcutRow("TranslateModeKey", "field.translateModeKey", "help.translateModeKey", translateKeys, settings.translateModeKey)}
-    ${selectRow("InitialMode","field.initialMode","",[["Chinese","option.chinese"],["English","option.english"],["Last","option.lastUsed"]],settings.initialMode)}
-    ${selectRow("WindowMode","field.windowMode","help.windowMode",[["Same","option.sameAsInput"],["Chinese","option.chinese"],["English","option.english"]],settings.windowMode)}
     ${switchRow("Traditional","switch.traditional",settings.traditional)}
-    ${selectRow("PunctuationStyle","field.punctuationStyle","",[["Fullwidth","option.fullwidth"],["Halfwidth","option.halfwidth"]],settings.punctuationStyle)}
+    ${segmentedRow("PunctuationStyle","field.punctuationStyle","",[["Fullwidth","option.fullwidth"],["Halfwidth","option.halfwidth"]],settings.punctuationStyle)}
   </section>
   <section class="card"><h2>${icon("spellcheck")}<span>${t("group.fuzzy")}</span></h2>
     ${switchRow("Fuzzy","switch.fuzzy",settings.fuzzy)}
@@ -660,72 +702,87 @@ function inputPage() {
     ${switchRow("AutoPairPunct","switch.autoPairPunct",settings.autoPairPunct,"help.autoPairPunct")}
     ${switchRow("DateTime","switch.dateTime",settings.dateTime,"help.dateTime")}
     ${switchRow("Calculator","switch.calculator",settings.calculator,"help.calculator")}
-    ${switchRow("Toolbar","switch.toolbar",settings.toolbar,"help.toolbar")}
-    ${switchRow("ClipboardHistory","switch.clipboardHistory",settings.clipboardHistory,"help.clipboardHistory")}
   </section>`;
 }
 
+function generalPage() {
+  const languageLabel = languageEntryLabel(locale);
+  const names = languageOptionNames();
+  const languages: Array<[string, string]> = [[DEFAULT_LANGUAGE, SYSTEM_DEFAULT_LABEL], ...localeChoices.map(tag => [tag, names[tag] ?? tag] as [string, string])];
+  return `<section class="card" aria-label="${t("field.language")}">
+    <div class="setting-row" data-setting="locale" tabindex="-1">
+      <span class="row-copy"><span class="row-title">${languageLabel}</span></span>
+      <span class="control-wrap">${dropdown("locale", "", languageLabel, languages, manualLanguage, false,
+        manualLanguage === DEFAULT_LANGUAGE ? `${SYSTEM_DEFAULT_LABEL} · ${names[locale] ?? names["en-US"]}` : undefined)}</span>
+    </div>
+    ${switchRow("Toolbar", "switch.toolbar", settings.toolbar, "help.toolbar")}
+  </section>
+  <section class="card"><h2>${t("group.inputBehavior")}</h2>
+    ${selectRow("InitialMode", "field.initialMode", "", [["Chinese","option.chinese"],["English","option.english"],["Last","option.lastUsed"]], settings.initialMode)}
+    ${selectRow("WindowMode", "field.windowMode", "help.windowMode", [["Same","option.sameAsInput"],["Chinese","option.chinese"],["English","option.english"]], settings.windowMode)}
+  </section>`;
+}
+
+function clipboardPage() {
+  return `<section class="card">${switchRow("ClipboardHistory", "switch.clipboardHistory", settings.clipboardHistory, "help.clipboardHistory")}</section>`;
+}
+
 function appearancePage() {
-  return `<section class="card"><h2>${icon("palette")}<span>${t("page.appearance.title")}</span></h2>
-    ${selectRow("SettingsTheme", "field.theme", "", [["System","option.system"],["Light","option.light"],["Dark","option.dark"]], settings.settingsTheme)}
+  return `<section class="card">
+    ${segmentedRow("SettingsTheme", "field.theme", "", [["System","option.system"],["Light","option.light"],["Dark","option.dark"]], settings.settingsTheme)}
     ${selectRow("SettingsAccent", "field.accent", "", [["Green","accent.Green"],["Blue","accent.Blue"],["Purple","accent.Purple"],["Orange","accent.Orange"],["Pink","accent.Pink"]], settings.settingsAccent)}
   </section>`;
 }
 
 function updatePage() {
-  return `<section class="card"><h2>${icon("update")}<span>${t("group.updates")}</span></h2>
+  return `<section class="card">
     ${networkAllowed ? "" : `<p class="row-help offline-policy" role="status">${t("network.offlineNotice")}</p>`}
     ${switchRow("CheckUpdate", "switch.checkUpdate", settings.checkUpdate, "help.checkUpdate")}
     ${switchRow("BetaUpdates", "switch.betaUpdates", settings.betaUpdates, "help.betaUpdates")}
-    ${settings.platform === "linux" ? `<div class="setting-row"><span class="row-copy"><span class="row-title">${t("update.manage")}</span><span class="row-help">${t("update.legacyHelp")}</span></span><span class="word-actions"><button type="button" id="open-legacy-update">${icon("open_in_new")}${t("update.open")}</button></span></div><p id="update-error" role="alert" hidden></p>` : ""}
+    ${settings.platform === "linux" ? `<div class="setting-row" data-setting="LegacyUpdate" tabindex="-1"><span class="row-copy"><span class="row-title">${t("update.manage")}</span><span class="row-help">${t("update.legacyHelp")}</span></span><span class="word-actions"><button type="button" id="open-legacy-update">${icon("open_in_new")}${t("update.open")}</button></span></div><p id="update-error" role="alert" hidden></p>` : ""}
   </section>`;
 }
 
 function emojiPage() {
-  const shortcuts: Array<[string, string]> = [
-    ["Super+period", "option.superPeriod"],
-    ["Control+period", "option.controlPeriod"],
-    ["Control+semicolon", "option.controlSemicolon"],
-    ["Control+Shift+E", "option.controlShiftE"],
-    ["", "option.noShortcut"],
-  ];
-  const values = shortcuts.some(([value]) => value === settings.emojiKey)
-    ? shortcuts
-    : [...shortcuts, [settings.emojiKey, settings.emojiKey] as [string, string]];
-  return `<section class="card"><h2>${icon("emoji_emotions")}<span>${t("group.emoji")}</span></h2>
-    ${switchRow("EmojiSuggest", "switch.emojiSuggest", settings.emojiSuggest, "help.emojiSuggest")}
-    ${selectRow("EmojiKey", "field.emojiKey", "help.emojiKey", values, settings.emojiKey)}
-  </section>`;
+  return `<section class="card">${switchRow("EmojiSuggest", "switch.emojiSuggest", settings.emojiSuggest, "help.emojiSuggest")}</section>`;
 }
 
-function voicePage() {
+function shortcutsPage() {
+  const toggleKeys: Array<[string, string]> = [["", "option.noShortcut"], ["Control+Shift+space", "Ctrl + Shift + Space"]];
+  const translateKeys: Array<[string, string]> = [["", "option.noShortcut"], ["Control+Shift+Y", "Ctrl + Shift + Y"]];
+  const emojiKeys: Array<[string, string]> = [
+    ["Super+period", "option.superPeriod"], ["Control+period", "option.controlPeriod"],
+    ["Control+semicolon", "option.controlSemicolon"], ["Control+Shift+E", "option.controlShiftE"], ["", "option.noShortcut"],
+  ];
   const voiceKeys: Array<[string, string]> = [
     ["Alt_R", "option.altRight"], ["Control_R", "option.controlRight"], ["Menu", "option.menuKey"], ["F8", "F8"], ["F9", "F9"], ["F10", "F10"],
   ];
   if (settings.platform === "macos") voiceKeys.splice(2, 1);
-  if (!voiceKeys.some(([key]) => key === settings.voiceKey)) voiceKeys.push([settings.voiceKey, settings.voiceKey]);
-  const timeoutOptions: Array<[string, string]> = [
-    ["1500", "option.timeout1500"], ["3000", "option.timeout3000"], ["5000", "option.timeout5000"],
-    ["10000", "option.timeout10000"], ["30000", "option.timeout30000"], ["0", "option.timeoutNever"],
-  ];
-  if (!timeoutOptions.some(([value]) => Number(value) === settings.voiceSilenceTimeout)) {
-    const amount = new Intl.NumberFormat(locale).format(settings.voiceSilenceTimeout);
-    timeoutOptions.push([String(settings.voiceSilenceTimeout), `${amount} ${t("unit.milliseconds")}`]);
+  for (const [options, value] of [[toggleKeys, settings.toggleKey], [translateKeys, settings.translateModeKey],
+    [emojiKeys, settings.emojiKey], [voiceKeys, settings.voiceKey]] as const) {
+    if (!options.some(([option]) => option === value)) options.push([value, value]);
   }
-  return `<section class="card"><h2>${icon("mic")}<span>${t("group.voice")}</span></h2>
-    ${switchRow("Voice", "switch.voice", settings.voice, "help.voice")}
+  return `<section class="card">
+    ${selectRow("ShiftToggle", "field.shiftToggle", "help.shiftToggle", [["Both","option.bothShifts"],["Left","option.leftShift"],["Right","option.rightShift"],["Off","option.off"]], settings.shiftToggle)}
+    ${shortcutRow("ToggleKey", "field.toggleKey", "help.toggleKey", toggleKeys, settings.toggleKey)}
+    ${shortcutRow("TranslateModeKey", "field.translateModeKey", "help.translateModeKey", translateKeys, settings.translateModeKey)}
+    ${selectRow("EmojiKey", "field.emojiKey", "help.emojiKey", emojiKeys, settings.emojiKey)}
     ${selectRow("VoiceKey", "field.voiceKey", "help.voiceKey", voiceKeys, settings.voiceKey)}
+  </section>`;
+}
+
+function voicePage() {
+  return `<section class="card">
+    ${switchRow("Voice", "switch.voice", settings.voice, "help.voice")}
     ${switchRow("VoiceCopy", "switch.voiceCopy", settings.voiceCopy, "help.voiceCopy")}
-  </section>
-  <section class="card"><h2>${icon("timer")}<span>${t("group.voiceBehavior")}</span></h2>
-    ${selectRow("VoiceSilenceTimeout", "field.voiceSilenceTimeout", "help.voiceSilenceTimeout", timeoutOptions, String(settings.voiceSilenceTimeout))}
+    ${numberRow("VoiceSilenceTimeout", "field.voiceSilenceTimeout", "help.voiceTimeoutRange", settings.voiceSilenceTimeout, "unit.milliseconds", 500)}
   </section>`;
 }
 
 function translatePage() {
   const names = new Intl.DisplayNames([locale], { type: "language" });
   const languages: Array<[string, string]> = ["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "vi", "th", "id", "ar"].map((code) => [code, names.of(code) ?? code]);
-  return `<section class="card"><h2>${icon("translate")}<span>${t("page.translate.title")}</span></h2>
+  return `<section class="card">
     ${networkAllowed ? "" : `<p class="row-help offline-policy" role="status">${t("network.offlineNotice")}</p>`}
     ${switchRow("Translate", "switch.translate", settings.translate)}
     ${selectRow("TranslateTarget", "field.translateTarget", "", languages, settings.translateTarget)}
@@ -797,49 +854,72 @@ function statsPage() {
     <div class="stats-days">${rows || `<p class="empty-state">${t("status.noStats")}</p>`}</div></section>`;
 }
 
+const navigationGroups: Array<{ label: string; pages: SettingsPage[] }> = [
+  { label: "nav.basic", pages: ["general", "input", "candidates", "appearance", "shortcuts"] },
+  { label: "nav.extensions", pages: ["words", "emoji", "voice", "translate", "clipboard"] },
+  { label: "nav.maintenance", pages: ["stats", "update"] },
+];
+
+const pageContent: Record<SettingsPage, { icon: string; render: () => string }> = {
+  general: { icon: "settings", render: generalPage },
+  input: { icon: "keyboard", render: inputPage },
+  candidates: { icon: "view_agenda", render: candidatesPage },
+  appearance: { icon: "palette", render: appearancePage },
+  shortcuts: { icon: "keyboard_command_key", render: shortcutsPage },
+  words: { icon: "menu_book", render: wordsPage },
+  emoji: { icon: "emoji_emotions", render: emojiPage },
+  voice: { icon: "mic", render: voicePage },
+  translate: { icon: "translate", render: translatePage },
+  clipboard: { icon: "content_paste", render: clipboardPage },
+  stats: { icon: "bar_chart", render: statsPage },
+  update: { icon: "update", render: updatePage },
+};
+
+function navigate(page: SettingsPage, setting?: string) {
+  if (!Object.hasOwn(pageContent, page)) return;
+  currentPage = page;
+  locatedSetting = setting;
+  searchQuery = "";
+  navigationOpen = false;
+  localStorage.setItem("wowtype.settings.page", currentPage);
+  render();
+  if (!setting) root.querySelector<HTMLElement>(".page-heading h1")?.focus({ preventScroll: true });
+}
+
 function render() {
-  const oldScrollTop = root.querySelector<HTMLElement>(".content")?.scrollTop ?? 0;
-  const oldActive = document.activeElement instanceof HTMLInputElement ? document.activeElement : null;
+  const outgoing = root.querySelector<HTMLElement>(".content[data-current-page]");
+  if (outgoing) pageOffsets.set(outgoing.dataset.currentPage as SettingsPage, outgoing.scrollTop);
+  const oldActive = outgoing?.dataset.currentPage === currentPage && document.activeElement instanceof HTMLInputElement
+    ? document.activeElement : null;
   const oldActiveId = oldActive?.id;
   const oldSelection = oldActive ? [oldActive.selectionStart, oldActive.selectionEnd] as const : null;
   text = messagesFor(locale);
   const isMac = settings.platform === "macos";
-  const languageLabel = languageEntryLabel(locale);
-  const pageKeys = {
-    candidates: { title: "page.candidates.title", description: "page.candidates.description" },
-    input: { title: "page.input.title", description: "page.input.description" },
-    appearance: { title: "page.appearance.title", description: "page.appearance.description" },
-    emoji: { title: "page.emoji.title", description: "page.emoji.description" },
-    voice: { title: "page.voice.title", description: "page.voice.description" },
-    translate: { title: "page.translate.title", description: "page.translate.description" },
-    words: { title: "page.words.title", description: "page.words.description" },
-    stats: { title: "page.stats.title", description: "page.stats.description" },
-    update: { title: "group.updates", description: "page.update.description" },
-  }[currentPage];
+  const nav = navigationGroups.map(({ label, pages }) => `<div class="nav-group"><div class="sidebar-caption">${t(label)}</div>
+    ${pages.map(page => {
+      const title = t(pageTitleKeys[page]);
+      return `<button type="button" class="nav-item" data-page="${page}" title="${escape(title)}"
+        aria-label="${escape(title)}" ${currentPage === page ? 'aria-current="page"' : ""}>${icon(pageContent[page].icon)}<span>${title}</span></button>`;
+    }).join("")}</div>`).join("");
   document.documentElement.lang = canonicalTag(locale);
   root.innerHTML = `<div class="window">
     <header class="titlebar" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region><img src="/wowtype.png" alt=""><span>${t("app.name")}</span></div>
-      <div class="title-actions" data-tauri-drag-region="false">
-        <div class="compact-field language-field" title="${languageLabel}">${icon("language")}<span class="compact-label">${languageLabel}</span>${dropdown("locale", "", languageLabel, [["system",SYSTEM_DEFAULT_LABEL], ...localeChoices.map((tag) => [tag, languageOptionNames()[tag] ?? tag] as [string, string])], manualLanguage, true, manualLanguage === "system" ? `${SYSTEM_DEFAULT_LABEL} · ${languageOptionNames()[locale] ?? languageOptionNames()["en-US"]}` : undefined)}</div>
-        ${isMac ? "" : `<div class="window-buttons"><button data-window="minimize" aria-label="${t("window.minimize")}" title="${t("window.minimize")}">${icon("remove")}</button><button data-window="maximize" aria-label="${t("window.maximize")}" title="${t("window.maximize")}">${icon("crop_square")}</button><button data-window="close" aria-label="${t("window.close")}" title="${t("window.close")}">${icon("close")}</button></div>`}
-      </div>
+      ${isMac ? "" : `<div class="window-buttons"><button type="button" data-window="minimize" aria-label="${t("window.minimize")}" title="${t("window.minimize")}">${icon("remove")}</button><button type="button" data-window="maximize" aria-label="${t("window.maximize")}" title="${t("window.maximize")}">${icon("crop_square")}</button><button type="button" data-window="close" aria-label="${t("window.close")}" title="${t("window.close")}">${icon("close")}</button></div>`}
     </header>
-    <div class="shell">
-      <aside class="sidebar"><div class="sidebar-caption">${t("nav.settings")}</div>
-        <button class="nav-item ${currentPage === "candidates" ? "active" : ""}" data-page="candidates" title="${t("nav.candidates")}" aria-label="${t("nav.candidates")}" ${currentPage === "candidates" ? 'aria-current="page"' : ""}>${icon("tune")}<span>${t("nav.candidates")}</span></button>
-        <button class="nav-item ${currentPage === "input" ? "active" : ""}" data-page="input" title="${t("nav.input")}" aria-label="${t("nav.input")}" ${currentPage === "input" ? 'aria-current="page"' : ""}>${icon("keyboard")}<span>${t("nav.input")}</span></button>
-        <button class="nav-item ${currentPage === "appearance" ? "active" : ""}" data-page="appearance" title="${t("page.appearance.title")}" aria-label="${t("page.appearance.title")}" ${currentPage === "appearance" ? 'aria-current="page"' : ""}>${icon("palette")}<span>${t("page.appearance.title")}</span></button>
-        <button class="nav-item ${currentPage === "emoji" ? "active" : ""}" data-page="emoji" title="${t("nav.emoji")}" aria-label="${t("nav.emoji")}" ${currentPage === "emoji" ? 'aria-current="page"' : ""}>${icon("emoji_emotions")}<span>${t("nav.emoji")}</span></button>
-        <button class="nav-item ${currentPage === "voice" ? "active" : ""}" data-page="voice" title="${t("nav.voice")}" aria-label="${t("nav.voice")}" ${currentPage === "voice" ? 'aria-current="page"' : ""}>${icon("mic")}<span>${t("nav.voice")}</span></button>
-        <button class="nav-item ${currentPage === "translate" ? "active" : ""}" data-page="translate" title="${t("page.translate.title")}" aria-label="${t("page.translate.title")}" ${currentPage === "translate" ? 'aria-current="page"' : ""}>${icon("translate")}<span>${t("page.translate.title")}</span></button>
-        <button class="nav-item ${currentPage === "words" ? "active" : ""}" data-page="words" title="${t("nav.words")}" aria-label="${t("nav.words")}" ${currentPage === "words" ? 'aria-current="page"' : ""}>${icon("menu_book")}<span>${t("nav.words")}</span></button>
-        <button class="nav-item ${currentPage === "stats" ? "active" : ""}" data-page="stats" title="${t("nav.stats")}" aria-label="${t("nav.stats")}" ${currentPage === "stats" ? 'aria-current="page"' : ""}>${icon("bar_chart")}<span>${t("nav.stats")}</span></button>
-        <button class="nav-item ${currentPage === "update" ? "active" : ""}" data-page="update" title="${t("group.updates")}" aria-label="${t("group.updates")}" ${currentPage === "update" ? 'aria-current="page"' : ""}>${icon("update")}<span>${t("group.updates")}</span></button>
-      </aside>
-      <main class="content"><div class="global-search">${icon("search")}<input id="settings-search" type="search" value="${escape(searchQuery)}" placeholder="${t("search.placeholder")}" aria-label="${t("search.label")}" aria-controls="search-results" aria-expanded="${Boolean(searchQuery.trim())}"><kbd>${isMac ? "⌘ F" : "Ctrl F"}</kbd><div id="search-results" class="search-results" role="listbox" aria-label="${t("search.label")}" ${searchQuery.trim() ? "" : "hidden"}>${searchResultMarkup()}</div></div>
-        <div class="page-heading"><div><h1>${t(pageKeys.title)}</h1><p>${t(pageKeys.description)}</p></div><span id="save-status" role="status" aria-live="polite"></span></div>
-        ${currentPage === "candidates" ? candidatesPage() : currentPage === "input" ? inputPage() : currentPage === "appearance" ? appearancePage() : currentPage === "emoji" ? emojiPage() : currentPage === "voice" ? voicePage() : currentPage === "translate" ? translatePage() : currentPage === "words" ? wordsPage() : currentPage === "stats" ? statsPage() : updatePage()}
+    <div class="settings-toolbar">
+      <button id="toggle-navigation" class="icon-button" type="button" aria-controls="settings-navigation"
+        aria-expanded="${navigationOpen}" aria-label="${t("nav.settings")}" title="${t("nav.settings")}">${icon("menu")}</button>
+      <div class="global-search">${icon("search")}<input id="settings-search" type="search" value="${escape(searchQuery)}" placeholder="${t("search.placeholder")}" aria-label="${t("search.label")}" aria-controls="search-results" aria-expanded="${Boolean(searchQuery.trim())}">
+        <kbd>${isMac ? "⌘ F" : "Ctrl F"}</kbd><div id="search-results" class="search-results" aria-label="${t("search.label")}" ${searchQuery.trim() ? "" : "hidden"}>${searchResultMarkup()}</div>
+      </div>
+      <span id="save-status" role="status" aria-live="polite"></span>
+    </div>
+    <div class="shell" data-nav-open="${navigationOpen}">
+      <nav class="sidebar" id="settings-navigation" aria-label="${t("nav.settings")}">${nav}</nav>
+      <main class="content" data-current-page="${currentPage}">
+        <div class="page-heading"><div class="page-heading-copy"><h1 tabindex="-1">${t(pageTitleKeys[currentPage])}</h1></div></div>
+        ${pageContent[currentPage].render()}
       </main>
     </div>
   </div>`;
@@ -850,12 +930,13 @@ function render() {
   bind();
   applyNetworkPolicyLocks();
   const content = root.querySelector<HTMLElement>(".content");
-  if (content) content.scrollTop = oldScrollTop;
+  if (content) content.scrollTop = pageOffsets.get(currentPage) ?? 0;
+  if (locatedSetting) root.querySelector<HTMLElement>(`[data-setting="${CSS.escape(locatedSetting)}"]`)?.classList.add("setting-located");
   if (oldActiveId) {
     const replacement = root.querySelector<HTMLInputElement>(`#${CSS.escape(oldActiveId)}`);
-    if (replacement?.disabled) replacement.closest<HTMLElement>(".setting-row")?.focus({ preventScroll: true });
+    if (replacement?.disabled) replacement.closest<HTMLElement>("[data-setting]")?.focus({ preventScroll: true });
     else replacement?.focus({ preventScroll: true });
-    if (replacement && oldSelection?.[0] !== null && oldSelection?.[0] !== undefined) replacement.setSelectionRange(oldSelection[0], oldSelection[1] ?? oldSelection[0]);
+    if (replacement && oldSelection?.[0] != null) replacement.setSelectionRange(oldSelection[0], oldSelection[1] ?? oldSelection[0]);
   }
   void refreshMaximizeButton();
   renderStatus();
@@ -950,6 +1031,15 @@ function confirmAction(message: string): Promise<boolean> {
   });
 }
 
+function commitNumber(key: string, raw: number) {
+  if (!Number.isFinite(raw)) { syncSettingControl(key); return; }
+  const { min, max } = numberBounds(key);
+  const previous = currentConfigValue(key);
+  const value = String(Math.min(max, Math.max(min, Math.round(raw))));
+  applySettingValue(key, value);
+  if (value !== previous) void save(key, value, previous);
+}
+
 function bind() {
   const search = root.querySelector<HTMLInputElement>("#settings-search")!;
     search.addEventListener("input", () => {
@@ -973,11 +1063,21 @@ function bind() {
       search.setAttribute("aria-expanded", "false");
     }
   });
-  root.querySelectorAll<HTMLButtonElement>("[data-page]").forEach((button) => button.addEventListener("click", () => {
-    currentPage = button.dataset.page as SettingsPage;
-    localStorage.setItem("wowtype.settings.page", currentPage);
-    render();
+  root.querySelectorAll<HTMLButtonElement>("[data-page]").forEach(button => button.addEventListener("click", () => {
+    navigate(button.dataset.page as SettingsPage);
   }));
+  root.querySelector<HTMLButtonElement>("#toggle-navigation")?.addEventListener("click", event => {
+    const button = event.currentTarget as HTMLButtonElement;
+    navigationOpen = !navigationOpen;
+    button.setAttribute("aria-expanded", String(navigationOpen));
+    root.querySelector<HTMLElement>(".shell")!.dataset.navOpen = String(navigationOpen);
+    if (navigationOpen) root.querySelector<HTMLButtonElement>(".nav-item[aria-current]")?.focus();
+  });
+  root.querySelector<HTMLElement>("#settings-navigation")?.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || !navigationOpen) return;
+    root.querySelector<HTMLButtonElement>("#toggle-navigation")?.click();
+    root.querySelector<HTMLButtonElement>("#toggle-navigation")?.focus();
+  });
   root.querySelector<HTMLButtonElement>("#open-legacy-update")?.addEventListener("click", async () => {
     const error = root.querySelector<HTMLElement>("#update-error")!;
     try {
@@ -1052,36 +1152,22 @@ function bind() {
     }
     void save(key, nextValue, previous);
   }));
-  root.querySelectorAll<HTMLButtonElement>("[data-step]").forEach((element) => element.addEventListener("click", () => {
-    const key = element.dataset.target!;
-    const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? "0";
-    const property = key === "PageSize" ? "pageSize" : "fontSize";
-    const next = Math.max(key === "PageSize" ? 3 : 10, Math.min(key === "PageSize" ? 9 : 40, settings[property] + Number(element.dataset.step)));
-    settings[property] = next;
-    const card = element.closest(".stepper")!;
-    const input = card.querySelector<HTMLInputElement>("input[type=number]");
-    if (input) input.value = String(next);
-    card.querySelector<HTMLButtonElement>('[data-step="-1"]')!.disabled = next <= (key === "PageSize" ? 3 : 10);
-    card.querySelector<HTMLButtonElement>('[data-step="1"]')!.disabled = next >= (key === "PageSize" ? 9 : 40);
-    void save(key, String(next), previous);
+  root.querySelectorAll<HTMLInputElement>("input[data-segment-key]").forEach(option => option.addEventListener("change", () => {
+    if (!option.checked) return;
+    const key = option.dataset.segmentKey!;
+    const previous = currentConfigValue(key);
+    applySettingValue(key, option.value);
+    void save(key, option.value, previous);
   }));
-  root.querySelectorAll<HTMLInputElement>("input[data-number]").forEach((input) => input.addEventListener("change", () => {
-    const key = input.dataset.number!;
-    const min = Number(input.min);
-    const max = Number(input.max);
-    const raw = input.value === "" ? NaN : Number(input.value);
-    if (!Number.isFinite(raw)) { syncSettingControl(key); return; }
-    const next = Math.max(min, Math.min(max, Math.round(raw)));
-    const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? String(min);
-    const property = key === "PageSize" ? "pageSize" : "fontSize";
-    settings[property] = next;
-    input.value = String(next);
-    const stepper = input.closest<HTMLElement>(".stepper")!;
-    stepper.querySelector<HTMLButtonElement>('[data-step="-1"]')!.disabled = next <= min;
-    stepper.querySelector<HTMLButtonElement>('[data-step="1"]')!.disabled = next >= max;
-    void save(key, String(next), previous);
+  root.querySelectorAll<HTMLButtonElement>("[data-step]").forEach(button => button.addEventListener("click", () => {
+    const key = button.dataset.target!;
+    commitNumber(key, Number(currentConfigValue(key)) + Number(button.dataset.step));
   }));
-  root.querySelector<HTMLSelectElement>("#locale")!.addEventListener("change", (event) => {
+  root.querySelectorAll<HTMLInputElement>("input[data-number]").forEach(input => {
+    input.addEventListener("change", () => commitNumber(input.dataset.number!, input.valueAsNumber));
+    input.addEventListener("keydown", event => { if (event.key === "Enter") input.blur(); });
+  });
+  root.querySelector<HTMLSelectElement>("#locale")?.addEventListener("change", event => {
     setLanguage((event.currentTarget as HTMLSelectElement).value);
   });
   root.querySelectorAll<HTMLButtonElement>("[data-window]").forEach((button) => button.addEventListener("click", () => {
@@ -1300,7 +1386,7 @@ async function start() {
     if (statsResult.status === "fulfilled") statsReport = statsResult.value;
     rememberLoadedValues();
     const savedPage = localStorage.getItem("wowtype.settings.page") as SettingsPage | null;
-    if (savedPage && ["candidates", "input", "appearance", "emoji", "voice", "translate", "words", "stats", "update"].includes(savedPage)) currentPage = savedPage;
+    if (savedPage && Object.hasOwn(pageContent, savedPage)) currentPage = savedPage;
     installCloseGuard();
     render();
   } catch {
