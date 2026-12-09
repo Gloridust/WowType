@@ -93,6 +93,7 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "PageSize", label: "field.pageSize", help: "", page: "candidates" },
   { target: "CandidateFontSize", label: "field.fontSize", help: "help.fontSize", page: "candidates" },
   { target: "ArrowKeys", label: "field.arrowKeys", help: "help.arrowKeys", page: "candidates" },
+  { target: "PageKeysMinusEqual", label: "group.pageKeys", help: "", page: "candidates" },
   { target: "PageKeysMinusEqual", label: "switch.minusEqual", help: "", page: "candidates" },
   { target: "PageKeysBracket", label: "switch.brackets", help: "", page: "candidates" },
   { target: "PageKeysCommaPeriod", label: "switch.commaPeriod", help: "", page: "candidates" },
@@ -326,7 +327,7 @@ function applySettingValue(key: string, value: string) {
 function syncSettingControl(key: string) {
   const value = currentConfigValue(key);
   if (value === undefined) return;
-  const checkbox = root.querySelector<HTMLInputElement>(`.switch[data-key="${CSS.escape(key)}"]`);
+  const checkbox = root.querySelector<HTMLInputElement>(`input[type="checkbox"][data-key="${CSS.escape(key)}"]`);
   if (checkbox) checkbox.checked = value === "True";
   const select = root.querySelector<HTMLSelectElement>(`select[data-key="${CSS.escape(key)}"]`)
     ?? (key === "SettingsTheme" ? root.querySelector<HTMLSelectElement>("#theme") : key === "SettingsAccent" ? root.querySelector<HTMLSelectElement>("#accent") : null);
@@ -551,17 +552,25 @@ function candidatesPage() {
     ${settings.fontSizeEditable ? numberRow("CandidateFontSize", "field.fontSize", "help.fontSize", settings.fontSize, 10, 40) : ""}
     ${selectRow("ArrowKeys", "field.arrowKeys", "help.arrowKeys", [["Candidates","option.candidates"],["Caret","option.caret"]], settings.arrowKeys)}
   </section>
-  <section class="card"><h2>${icon("keyboard")}<span>${t("group.pageKeys")}</span></h2>
-    ${switchRow("PageKeysMinusEqual", "switch.minusEqual", settings.pageKeysMinusEqual)}
-    ${switchRow("PageKeysBracket", "switch.brackets", settings.pageKeysBracket)}
-    ${switchRow("PageKeysCommaPeriod", "switch.commaPeriod", settings.pageKeysCommaPeriod)}
-    ${switchRow("PageKeysTab", "switch.tab", settings.pageKeysTab)}
+  <section class="card">
+    ${checkboxGroup("group.pageKeys", [
+      ["PageKeysMinusEqual", "switch.minusEqual", settings.pageKeysMinusEqual],
+      ["PageKeysBracket", "switch.brackets", settings.pageKeysBracket],
+      ["PageKeysCommaPeriod", "switch.commaPeriod", settings.pageKeysCommaPeriod],
+      ["PageKeysTab", "switch.tab", settings.pageKeysTab],
+    ])}
   </section>
   <section class="card"><h2>${icon("ads_click")}<span>${t("group.selection")}</span></h2>
     ${selectRow("SelectKeys", "field.selectKeys", "", [["Off","option.selectOff"],["Semicolon","option.semicolon"],["SemicolonQuote","option.semicolonQuote"]], settings.selectKeys)}
     ${switchRow("PickChar", "switch.pickChar", settings.pickChar)}
     ${switchRow("Association", "switch.association", settings.association)}
   </section>`;
+}
+
+function checkboxGroup(title: string, options: Array<[key: string, label: string, checked: boolean]>) {
+  return `<fieldset class="checkbox-group"><legend>${t(title)}</legend><div class="checkbox-options">${options.map(([key, label, checked]) =>
+    `<label class="checkbox-option" data-setting="${key}" tabindex="-1"><input id="setting-${key}" type="checkbox" data-key="${key}" ${checked ? "checked" : ""}><span>${escape(t(label))}</span></label>`
+  ).join("")}</div></fieldset>`;
 }
 
 function inputPage() {
@@ -586,15 +595,17 @@ function inputPage() {
   </section>
   <section class="card"><h2>${icon("spellcheck")}<span>${t("group.fuzzy")}</span></h2>
     ${switchRow("Fuzzy","switch.fuzzy",settings.fuzzy)}
-    ${settings.fuzzy ? fuzzyKeys.map(([key,label])=>switchRow(key,`fuzzy.${key}`,settings.fuzzyPairs[key] ?? false)).join("") : ""}
+    ${settings.fuzzy ? checkboxGroup("group.fuzzyPairs", fuzzyKeys.map(([key]) => [key, `fuzzy.${key}`, settings.fuzzyPairs[key] ?? false])) : ""}
     ${switchRow("TypoCorrection","switch.typoCorrection",settings.typoCorrection)}
   </section>
   <section class="card"><h2>${icon("more_horiz")}<span>${t("group.advancedInput")}</span></h2>
     ${switchRow("RareExtChars","switch.rareExtChars",settings.rareExtChars)}
     ${switchRow("InlineSpaceSeparator","switch.inlineSpaceSeparator",settings.inlineSpaceSeparator)}
     ${switchRow("AutoSpace","switch.autoSpace",settings.autoSpace,"help.autoSpace")}
-    ${switchRow("AutoSpaceLetters","switch.autoSpaceLetters",settings.autoSpaceLetters)}
-    ${switchRow("AutoSpaceDigits","switch.autoSpaceDigits",settings.autoSpaceDigits)}
+    ${checkboxGroup("group.autoSpaceTypes", [
+      ["AutoSpaceLetters", "switch.autoSpaceLetters", settings.autoSpaceLetters],
+      ["AutoSpaceDigits", "switch.autoSpaceDigits", settings.autoSpaceDigits],
+    ])}
     ${switchRow("AutoPairPunct","switch.autoPairPunct",settings.autoPairPunct,"help.autoPairPunct")}
     ${switchRow("DateTime","switch.dateTime",settings.dateTime,"help.dateTime")}
     ${switchRow("Calculator","switch.calculator",settings.calculator,"help.calculator")}
@@ -983,7 +994,7 @@ function bind() {
       void save(key, value, previous);
     });
   });
-  root.querySelectorAll<HTMLInputElement>(".switch[data-key]").forEach((element) => element.addEventListener("change", () => {
+  root.querySelectorAll<HTMLInputElement>('input[type="checkbox"][data-key]').forEach((element) => element.addEventListener("change", () => {
     const key = element.dataset.key!;
     const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? "False";
     const property = booleanProperties[key];

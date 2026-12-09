@@ -28,3 +28,10 @@
 .stepper input[type=number]{width:56px;height:32px;padding:0 4px;border:1px solid var(--outline);border-radius:8px;background:var(--surface-container);color:var(--text);font:inherit;font-variant-numeric:tabular-nums;text-align:center;appearance:textfield}.stepper input[type=number]::-webkit-inner-spin-button,.stepper input[type=number]::-webkit-outer-spin-button{margin:0;appearance:none}.stepper input[type=number]:focus-visible{outline:3px solid var(--focus);outline-offset:1px}.stepper input[type=number]:disabled{opacity:.5;cursor:not-allowed}
 @media(max-width:760px){.titlebar{padding-left:10px;padding-right:6px;gap:6px}.brand{gap:7px}.title-actions{gap:2px}.language-field{gap:3px;padding:0 4px}.compact-label{font-size:11px}.language-field .compact-select>.select-trigger{max-width:clamp(180px,40vw,250px)}.window-buttons{gap:0;margin-left:2px}.window-buttons button{width:32px}}
 .word-import-status{margin:0 0 10px;color:var(--text);font-size:12px}.word-import-status:empty{min-height:0;margin:0}
+.checkbox-group{min-width:0;margin:0;padding:6px 0;border:0}.checkbox-group legend{padding:0;font-size:14px;font-weight:650;color:var(--text)}
+.checkbox-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:2px 12px;margin-top:6px}
+.checkbox-option{display:flex;align-items:center;gap:10px;min-height:42px;padding:0 8px;border-radius:8px;cursor:pointer;color:var(--text)}
+.checkbox-option:hover{background:var(--surface-container)}.checkbox-option input{appearance:none;display:grid;place-items:center;flex:none;width:18px;height:18px;margin:0;border:2px solid var(--subtle);border-radius:2px;background:var(--surface);cursor:pointer}
+.checkbox-option input:checked{border-color:var(--primary);background:var(--primary)}.checkbox-option input:checked::after{content:"";width:9px;height:5px;border:solid var(--on-primary);border-width:0 0 2px 2px;transform:translateY(-1px) rotate(-45deg)}
+.checkbox-option input:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
+@media(forced-colors:active){.checkbox-option input{appearance:auto}.checkbox-option input:checked::after{content:none}}

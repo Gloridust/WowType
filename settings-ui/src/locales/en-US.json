@@ -49,6 +49,8 @@
   "option.candidates": "Select candidates",
   "option.caret": "Move the pinyin cursor",
   "group.pageKeys": "Paging keys",
+  "group.fuzzyPairs": "Fuzzy sound pairs",
+  "group.autoSpaceTypes": "Automatic spacing pairs",
   "switch.minusEqual": "Use - and = to change pages",
   "switch.brackets": "Use [ and ] to change pages",
   "switch.commaPeriod": "Use , and . to change pages",
