@@ -3,6 +3,7 @@
 // 不含打过的字、自定义词和输入习惯的内容（只有条数），家目录写成 ~。
 
 import AppKit
+import Carbon
 import AVFoundation
 import CWowtype
 import Foundation
