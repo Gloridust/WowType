@@ -39,30 +39,34 @@ impl Drop for AclAllocation {
 
 pub(crate) struct TrustedWriters {
     user: u32,
-    uuids: OnceCell<[Option<[u8; 16]>; 2]>,
+    user_uuid: OnceCell<Option<[u8; 16]>>,
+    root_uuid: OnceCell<Option<[u8; 16]>>,
 }
 
 impl TrustedWriters {
     pub(crate) fn new(user: u32) -> Self {
         Self {
             user,
-            uuids: OnceCell::new(),
+            user_uuid: OnceCell::new(),
+            root_uuid: OnceCell::new(),
         }
     }
 
     fn matches(&self, principal: &[u8; 16]) -> bool {
-        // 只有允许写入的条目才需要查询目录服务。同一次路径检查复用查询结果。
-        let uuids = self.uuids.get_or_init(|| {
-            [Some(self.user), (self.user != 0).then_some(0)].map(|uid| {
-                uid.and_then(|uid| {
-                    let mut uuid = [0; 16];
-                    let status = unsafe { mbr_uid_to_uuid(uid, uuid.as_mut_ptr()) };
-                    (status == 0).then_some(uuid)
-                })
-            })
-        });
-        uuids.iter().flatten().any(|uuid| uuid == principal)
+        // 同一次路径检查复用目录服务结果，当前用户匹配时无需查询 root。
+        let user_uuid = self.user_uuid.get_or_init(|| lookup_user_uuid(self.user));
+        if user_uuid.as_ref() == Some(principal) {
+            return true;
+        }
+        self.user != 0
+            && self.root_uuid.get_or_init(|| lookup_user_uuid(0)).as_ref() == Some(principal)
     }
+}
+
+fn lookup_user_uuid(uid: u32) -> Option<[u8; 16]> {
+    let mut uuid = [0; 16];
+    let status = unsafe { mbr_uid_to_uuid(uid, uuid.as_mut_ptr()) };
+    (status == 0).then_some(uuid)
 }
 
 fn trusts_writer(entry: *mut c_void, writers: &TrustedWriters) -> bool {
