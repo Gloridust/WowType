@@ -617,28 +617,21 @@ fn validate_initialization_path(root: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let current_user = rustix::process::geteuid().as_raw();
-    let components = root.ancestors().collect::<Vec<_>>();
-    let mut private_ancestor = false;
-    for path in components.into_iter().rev() {
+    for path in root.ancestors() {
         let metadata = fs::symlink_metadata(path)?;
         let mode = metadata.mode();
         let trusted_owner = metadata.uid() == current_user || metadata.uid() == 0;
-        let shared_writable = mode & 0o002 != 0 || (mode & 0o020 != 0 && !private_ancestor);
+        // A private ancestor cannot restrict access through another mount of a descendant.
+        let shared_writable = mode & 0o022 != 0;
         let protected_sticky_parent = path != root && mode & 0o1000 != 0;
         if !metadata.is_dir() || !trusted_owner || (shared_writable && !protected_sticky_parent) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
-                    "backup initialization requires a directory protected from other users: {}",
+                    "Choose a backup location protected from writes by other users: {}",
                     path.display()
                 ),
             ));
-        }
-        // The POSIX access ACL mask shares the group mode bits on Linux.
-        // Without search permission on an owned ancestor, neither named ACL
-        // users nor group/other users can reach the group-writable directory.
-        if cfg!(any(target_os = "linux", target_os = "android")) {
-            private_ancestor |= metadata.uid() == current_user && mode & 0o011 == 0;
         }
     }
     Ok(())
@@ -888,6 +881,8 @@ fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()
         Err(error) if is_missing(&error) => return Ok(()),
         Err(error) => return Err(error),
     }
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    validate_initialization_path(&info)?;
     let original_metadata = match fs::symlink_metadata(&exclude) {
         Ok(metadata) if metadata.is_file() => metadata,
         Ok(_) => return Ok(()),
@@ -1331,7 +1326,14 @@ impl BackupRepository {
         git_authenticator: Arc<dyn GitAuthenticator>,
     ) -> Result<Self> {
         let root = path.as_ref().to_path_buf();
-        fs::create_dir_all(&root)?;
+        let mut directories = fs::DirBuilder::new();
+        directories.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            directories.mode(0o700);
+        }
+        directories.create(&root)?;
         let root = fs::canonicalize(root)?;
         // 首次打开及设备标识创建需要串行，但查看历史不能等待联网同步结束。
         let initialization_lock = repository_lock(&root, &REPOSITORY_INITIALIZATION_LOCKS);
@@ -2940,9 +2942,9 @@ mod concurrent_open_tests {
         ));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
-    fn initialization_allows_group_write_inside_a_private_ancestor() {
+    fn initialization_rejects_group_write_inside_a_private_ancestor() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2952,8 +2954,26 @@ mod concurrent_open_tests {
         fs::create_dir_all(&root).unwrap();
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o770)).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(BackupRepository::open(&root).is_ok());
+        assert!(matches!(
+            BackupRepository::open(&root),
+            Err(SyncError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(!root.join(".git").exists());
         assert_eq!(fs::symlink_metadata(&root).unwrap().permissions().mode() & 0o777, 0o770);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initialization_creates_private_backup_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("backups");
+        let root = parent.join("repo");
+        BackupRepository::open(&root).unwrap();
+        for path in [parent, root] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
     }
 
     #[cfg(unix)]
@@ -3250,6 +3270,33 @@ mod concurrent_open_tests {
         assert_eq!(result.unwrap()[0].id, id.to_string());
         BackupRepository::open(&root).unwrap();
         assert_eq!(fs::read_to_string(&exclude).unwrap(), "/private\n");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn legacy_exclude_migration_defers_in_a_shared_backup_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let repo = BackupRepository::open(&root).unwrap();
+        let revision = repo.snapshot(SyncDocument::empty(), "initial").unwrap();
+        let exclude = repo.repo.path().join("info/exclude");
+        let original = format!("/{INITIALIZATION_PREFIX}{}/\n/keep\n", "[a-zA-Z0-9]".repeat(16));
+        fs::write(&exclude, &original).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o770)).unwrap();
+
+        assert!(matches!(
+            migrate_initialization_exclude(&repo.repo),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        let history = BackupRepository::open(&root).unwrap().history(1).unwrap();
+        assert_eq!(history[0].id, revision.to_string());
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), original);
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        BackupRepository::open(&root).unwrap();
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), "/keep\n");
     }
 
     #[test]
