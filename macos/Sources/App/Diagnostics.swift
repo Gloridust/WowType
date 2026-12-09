@@ -45,7 +45,7 @@ enum Diagnostics {
             return app.activationPolicy == .regular ? pid + "（设置窗口）" : pid
         }
         add("别的 WowType 进程：" + (processes.isEmpty ? "没有（输入法没在运行）" : processes.joined(separator: "、")))
-        add("")
+        add("安全输入：" + secureInput())
 
         add("## 设置（wowtype.conf）")
         if let configText {
@@ -140,6 +140,28 @@ enum Diagnostics {
             text = text.replacingOccurrences(of: home, with: "~")
         }
         return text
+    }
+
+    /// 系统的安全输入（Secure Input）状态：开着时系统停用所有第三方输入法，菜单里 WowType 是灰的（#302）。
+    /// 打开它、忘了关的是哪个进程，系统记在 WindowServer 里（IOKit 的 IOConsoleUsers 属性）；
+    /// 「没有输出：开着，但持有者已经退出」系统不会单独标，PID 对不上进程就是它。
+    /// 系统报的持有者可能是错的（lock 屏、密码管理器自己的锁常记在 loginwindow 头上），写清楚别照字面信。
+    /// ioreg 只读系统属性的文本，不带任何输入内容。
+    private static func secureInput() -> String {
+        guard IsSecureEventInputEnabled() else { return "关着（正常）" }
+        guard let out = try? LocalModelInstaller.run("/usr/sbin/ioreg", ["-l", "-w", "0", "-k", "IOConsoleUsers"], timeout: 20),
+              let pid = DiagnosticsText.secureInputPID(out) else {
+            return "开着（系统没记是谁开的；第三方输入法都被停用，菜单里是灰的——锁屏再解锁，不行就注销重新登录）"
+        }
+        var state = "已退出"
+        if let out = try? LocalModelInstaller.run("/bin/ps", ["-p", String(pid), "-o", "comm="], timeout: 10) {
+            let comm = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !comm.isEmpty {
+                state = comm
+            }
+        }
+        return "开着（PID \(pid)：\(state)；第三方输入法都被停用，菜单里是灰的。系统报的这个名字不一定准，"
+            + "常是密码管理器或锁屏留在后台的密码框——完全退出它、锁屏再解锁，或注销重新登录）"
     }
 
     /// 「  路径：12.3 MB，2026-11-17 10:00」；目录算里面所有文件；不在写「没有」
