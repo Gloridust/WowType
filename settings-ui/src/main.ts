@@ -641,9 +641,22 @@ function shortcutFromKey(event: KeyboardEvent): string | undefined {
 
 function shortcutDisplay(value: string, accessible = false) {
   const platform = settings?.platform ?? "";
-  // The Windows and macOS input engines read legacy Super combinations as Control.
-  const binding = platform === "windows" || platform === "macos" ? value.replace(/^Super\+/i, "Control+") : value;
-  return formatShortcut(binding, platform, accessible);
+  // The Windows and macOS input engines read legacy Super modifiers as Control.
+  const parts = value.split("+").map(part => part.trim());
+  const key = parts.pop()!;
+  const modifiers = parts.map(part => {
+    const name = part.toLowerCase();
+    if (name === "ctrl" || (name === "super" && (platform === "windows" || platform === "macos"))) return "control";
+    if (name === "option") return "alt";
+    return name;
+  });
+  const unique = [...new Set(modifiers)];
+  if (platform === "macos") {
+    const order = ["control", "alt", "shift", "command"];
+    const rank = (name: string) => order.includes(name) ? order.indexOf(name) : order.length;
+    unique.sort((a, b) => rank(a) - rank(b));
+  }
+  return formatShortcut([...unique, key].join("+"), platform, accessible);
 }
 
 const shortcutSettingLabels: Record<string, string> = {
@@ -980,9 +993,15 @@ function shortcutsPage() {
   const toggleKeys: Array<[string, string]> = [["", "option.noShortcut"], ["Control+Shift+space", "{key:Control+Shift+space}"]];
   const translateKeys: Array<[string, string]> = [["", "option.noShortcut"], ["Control+Shift+Y", "{key:Control+Shift+Y}"]];
   const emojiKeys: Array<[string, string]> = [
-    ["Super+period", "option.superPeriod"], ["Control+period", "option.controlPeriod"],
-    ["Control+semicolon", "option.controlSemicolon"], ["Control+Shift+E", "option.controlShiftE"], ["", "option.noShortcut"],
+    ["Control+period", "option.controlPeriod"], ["Control+semicolon", "option.controlSemicolon"],
+    ["Control+Shift+E", "option.controlShiftE"], ["", "option.noShortcut"],
   ];
+  if (settings.platform === "linux") {
+    emojiKeys.unshift(["Super+period", "option.superPeriod"]);
+  } else {
+    const equivalent = emojiKeys.find(option => option[0] && shortcutBinding(option[0]) === shortcutBinding(settings.emojiKey));
+    if (equivalent) equivalent[0] = settings.emojiKey;
+  }
   const voiceKeys: Array<[string, string]> = [
     ["Alt_R", "option.altRight"], ["Control_R", "option.controlRight"], ["Menu", "option.menuKey"], ["F8", "F8"], ["F9", "F9"], ["F10", "F10"],
   ];
@@ -1028,7 +1047,7 @@ function displayedWords() {
   for (let index = customWords.length - 1; index >= 0 && shown.length < 500; index--) {
     const entry = customWords[index];
     if (!query || entry.word.toLowerCase().includes(query)
-        || entry.code.replaceAll(" ", "").includes(codeQuery)) shown.push(entry);
+        || entry.code.toLowerCase().replaceAll(" ", "").includes(codeQuery)) shown.push(entry);
   }
   return shown;
 }

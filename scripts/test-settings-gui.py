@@ -275,7 +275,7 @@ def run(app):
         toggle = win.key_rows["ToggleKey"]
         toggle.set_selected(1)
         check(win.values["ToggleKey"] == "Control+Shift+space", "切换键没存上")
-        check("Ctrl+Shift+空格 切换输入法" in toggle.get_subtitle(), f"没提示被 fcitx5 占着：{toggle.get_subtitle()}")
+        check("Ctrl + Shift + Space 切换输入法" in toggle.get_subtitle(), f"没提示被 fcitx5 占着：{toggle.get_subtitle()}")
         toggle.set_selected(0)
         check(toggle.get_subtitle() == "", "不用切换键时还有提示")
         # 互译键：互译没开时提示先去打开；也被 fcitx5 占着时提示占着
@@ -285,7 +285,7 @@ def run(app):
         check(translate.get_subtitle() == "先在「翻译」页打开互译", f"没提示先打开互译：{translate.get_subtitle()}")
         win.fcitx_hotkey = {"TriggerKeys": {"0": "Control+Shift+Y"}}
         win.refresh_translate_status()
-        check("fcitx5 也用 Ctrl+Shift+Y" in translate.get_subtitle(), f"互译键被占着没提示：{translate.get_subtitle()}")
+        check("fcitx5 也用 Ctrl + Shift + Y" in translate.get_subtitle(), f"互译键被占着没提示：{translate.get_subtitle()}")
         win.fcitx_hotkey = {}
         translate.set_selected(0)
         check(translate.get_subtitle() == "", "不用互译键时还有提示")
@@ -466,7 +466,7 @@ def run(app):
         state_file = ns["SYNC_STATE_FILE"]
         check(state_file.startswith(home), f"配对文件不在临时目录里：{state_file}")
         check(ns["sync_devices"]() == (False, []), "一开始应该没配对")
-        check("还没有配对" in win.sync_pair_row.get_subtitle(), win.sync_pair_row.get_subtitle())
+        check("尚无已配对设备" in win.sync_pair_row.get_subtitle(), win.sync_pair_row.get_subtitle())
         check(not win.sync_unpair_button.get_visible(), "没配对时不该有「取消配对」")
 
         # 前面的步骤把开关都拨过一遍：局域网关着、又没有中转服务时配不了对（会提示至少开一个）
