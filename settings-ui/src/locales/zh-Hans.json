@@ -49,6 +49,9 @@
   "option.candidates": "选择候选词",
   "option.caret": "移动拼音光标",
   "group.pageKeys": "翻页按键",
+  "action.undoDelete": "撤销删除",
+  "action.restoreDefault": "恢复默认",
+  "field.language": "语言",
   "group.fuzzyPairs": "模糊音组合",
   "group.autoSpaceTypes": "自动加空格的字符组合",
   "switch.minusEqual": "使用 - 和 = 翻页",
@@ -245,11 +248,8 @@
   "preview.noCandidates": "暂无对应的示例候选词。",
   "preview.caption": "此预览仅展示布局，候选词为示例，并非由 WowType 输入引擎生成。",
   "action.retry": "重试",
-  "action.previous": "上一页",
-  "action.next": "下一页",
   "action.cancel": "取消",
   "action.confirm": "确认",
-  "pagination.page": "第 {current} 页，共 {total} 页",
   "page.appearance.title": "外观",
   "page.appearance.description": "选择设置窗口的外观模式和强调色。"
 }

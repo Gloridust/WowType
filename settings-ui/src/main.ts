@@ -28,15 +28,17 @@ type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | 
 const root = document.querySelector<HTMLElement>("#app")!;
 const MAX_CUSTOM_WORD_IMPORT_BYTES = 80 * 1024 * 1024;
 const CUSTOM_WORD_BACKUP_HEADER = "# WowType custom words: code<TAB>word[<TAB>frequency]";
+const DEFAULT_LANGUAGE = "system";
 const localeChoices: string[] = [
   "en-US", "zh-Hans", "zh-Hant", "zh-CN", "zh-Hant-CN", "zh-TW", "zh-Hans-TW",
   "zh-HK", "zh-Hans-HK", "zh-MO", "zh-Hans-MO", "zh-SG", "zh-Hant-SG", "zh-MY", "zh-Hant-MY",
 ];
-const savedLanguage = localStorage.getItem("wowtype.locale") || "system";
-let manualLanguage = savedLanguage === "zh" ? "zh-Hans" : savedLanguage === "system" || localeChoices.includes(savedLanguage) ? savedLanguage : "system";
-let locale = manualLanguage === "system" ? systemLocale() : manualLanguage;
+const savedLanguage = localStorage.getItem("wowtype.locale") || DEFAULT_LANGUAGE;
+let manualLanguage = savedLanguage === "zh" ? "zh-Hans" : savedLanguage === DEFAULT_LANGUAGE || localeChoices.includes(savedLanguage) ? savedLanguage : DEFAULT_LANGUAGE;
+let locale = manualLanguage === DEFAULT_LANGUAGE ? systemLocale() : manualLanguage;
 let text = messagesFor(locale);
 let settings: Settings;
+let defaults: Settings | undefined;
 let networkAllowed = false;
 let pending = new Set<string>();
 let currentPage: SettingsPage = "candidates";
@@ -50,8 +52,7 @@ let searchQuery = "";
 let wordQuery = "";
 let newWordDraft = "";
 let newCodeDraft = "";
-let wordPage = 0;
-let wordSearchTimer: number | undefined;
+let removedWords: CustomWord[] = [];
 let wordWriteQueue: Promise<void> = Promise.resolve();
 let wordImportsInFlight = 0;
 let wordOperationVersion = 0;
@@ -286,15 +287,15 @@ function t(key: string): string { return text[key] ?? key; }
 function icon(name: string): string { return `<span class="icon" aria-hidden="true">${name}</span>`; }
 function escape(value: string): string { return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!); }
 
-function currentConfigValue(key: string): string | undefined {
-  if (key === "SettingsTheme") return settings.settingsTheme;
-  if (key === "SettingsAccent") return settings.settingsAccent;
-  if (key === "PageSize") return String(settings.pageSize);
-  if (key === "CandidateFontSize") return String(settings.fontSize);
-  if (key.startsWith("Fuzzy") && key !== "Fuzzy") return settings.fuzzyPairs[key] ? "True" : "False";
+function currentConfigValue(key: string, config = settings): string | undefined {
+  if (key === "SettingsTheme") return config.settingsTheme;
+  if (key === "SettingsAccent") return config.settingsAccent;
+  if (key === "PageSize") return String(config.pageSize);
+  if (key === "CandidateFontSize") return String(config.fontSize);
+  if (key.startsWith("Fuzzy") && key !== "Fuzzy") return config.fuzzyPairs[key] ? "True" : "False";
   const property = selectProperties[key] ?? booleanProperties[key];
   if (!property) return undefined;
-  const value = settings[property];
+  const value = config[property];
   return typeof value === "boolean" ? value ? "True" : "False" : String(value);
 }
 
@@ -365,6 +366,7 @@ function syncSettingControl(key: string) {
 }
 
 function renderStatus() {
+  refreshResetControls();
   const node = root.querySelector<HTMLElement>("#save-status");
   if (!node) return;
   const activeElement = document.activeElement;
@@ -428,6 +430,83 @@ function renderStatus() {
 const networkSettingKeys = ["Translate", "TranslateTarget", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"];
 const networkToggleKeys = ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"];
 function isNetworkSetting(key: string) { return networkToggleKeys.includes(key); }
+
+function resetValue(key: string) {
+  if (key === "locale") return manualLanguage === DEFAULT_LANGUAGE ? undefined : DEFAULT_LANGUAGE;
+  if (!defaults) return undefined;
+  const value = currentConfigValue(key, defaults);
+  if (value === undefined || value === currentConfigValue(key)) return undefined;
+  if (!networkAllowed && networkSettingKeys.includes(key) && !(isNetworkSetting(key) && value === "False")) return undefined;
+  return value;
+}
+
+function refreshResetControls() {
+  root.querySelectorAll<HTMLButtonElement>("[data-reset-keys]").forEach(button => {
+    button.disabled = !button.dataset.resetKeys!.split(" ").some(key => resetValue(key) !== undefined);
+  });
+}
+
+function addResetControl(anchor: HTMLElement, label: string, keys: string[]) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "setting-reset";
+  button.dataset.resetKeys = keys.join(" ");
+  button.title = `${t("action.restoreDefault")} · ${label}`;
+  button.setAttribute("aria-label", button.title);
+  button.innerHTML = icon("restart_alt");
+  button.addEventListener("click", () => {
+    const changes = keys.flatMap(key => {
+      const value = resetValue(key);
+      return value === undefined ? [] : [{key, value, previous: currentConfigValue(key)}];
+    });
+    for (const {key, value, previous} of changes) {
+      if (key === "locale") {
+        setLanguage(value);
+        continue;
+      }
+      applySettingValue(key, value);
+      if (isNetworkSetting(key)) {
+        syncNetworkSettingHint(key);
+        applyNetworkPolicyLocks();
+      }
+      void save(key, value, previous);
+    }
+    if (button.disabled && anchor.isConnected) {
+      anchor.querySelector<HTMLElement>("input, .select-trigger")?.focus({ preventScroll: true });
+    }
+  });
+  anchor.after(button);
+}
+
+function mountResetControls() {
+  root.querySelectorAll<HTMLElement>("[data-setting]").forEach(row => {
+    const key = row.dataset.setting!;
+    if (!defaults || currentConfigValue(key, defaults) === undefined) return;
+    const label = (row.querySelector(".row-title") ?? (row.matches(".checkbox-option") ? row.querySelector("span") : null))?.textContent;
+    if (!label) return;
+    const wrapper = document.createElement("div");
+    wrapper.className = row.classList.contains("checkbox-option") ? "reset-row reset-option" : "reset-row";
+    row.before(wrapper);
+    wrapper.append(row);
+    addResetControl(row, label, [key]);
+  });
+  root.querySelectorAll<HTMLElement>(".checkbox-group").forEach(group => {
+    const legend = group.querySelector<HTMLElement>("legend");
+    const title = legend?.firstElementChild;
+    if (title instanceof HTMLElement) {
+      addResetControl(title, title.textContent ?? "", [...group.querySelectorAll<HTMLElement>("[data-key]")].map(item => item.dataset.key!));
+    }
+  });
+  const language = root.querySelector<HTMLElement>(".language-field .select-control");
+  if (language) addResetControl(language, t("field.language"), ["locale"]);
+}
+
+function setLanguage(value: string) {
+  manualLanguage = value;
+  localStorage.setItem("wowtype.locale", value);
+  locale = value === DEFAULT_LANGUAGE ? systemLocale() : value;
+  render();
+}
 
 function syncNetworkSettingHint(key: string) {
   if (!networkToggleKeys.includes(key)) return;
@@ -568,7 +647,7 @@ function candidatesPage() {
 }
 
 function checkboxGroup(title: string, options: Array<[key: string, label: string, checked: boolean]>) {
-  return `<fieldset class="checkbox-group"><legend>${t(title)}</legend><div class="checkbox-options">${options.map(([key, label, checked]) =>
+  return `<fieldset class="checkbox-group"><legend><span>${t(title)}</span></legend><div class="checkbox-options">${options.map(([key, label, checked]) =>
     `<label class="checkbox-option" data-setting="${key}" tabindex="-1"><input id="setting-${key}" type="checkbox" data-key="${key}" ${checked ? "checked" : ""}><span>${escape(t(label))}</span></label>`
   ).join("")}</div></fieldset>`;
 }
@@ -683,41 +762,36 @@ function translatePage() {
   </section>`;
 }
 
-function visibleWordPage() {
-  const query = wordQuery.trim().toLocaleLowerCase(locale);
+function displayedWords() {
+  if (settings.platform === "windows") return customWords;
+  const query = customWords.length > 8 ? wordQuery.trim().toLowerCase() : "";
   const codeQuery = query.replaceAll(" ", "");
-  const matches = ({code, word}: CustomWord) => !query || word.toLocaleLowerCase(locale).includes(query)
-    || code.replaceAll(" ", "").toLocaleLowerCase(locale).includes(codeQuery);
-  const pageSize = 50;
-  const matchingIndexes: number[] = [];
-  for (let index = customWords.length - 1; index >= 0; index--) {
-    if (matches(customWords[index])) matchingIndexes.push(index);
-  }
-  const matchCount = matchingIndexes.length;
-  const pageCount = Math.max(1, Math.ceil(matchCount / pageSize));
-  wordPage = Math.min(wordPage, pageCount - 1);
-  const pageWords: Array<{code: string; word: string; index: number}> = [];
-  for (const index of matchingIndexes.slice(wordPage * pageSize, (wordPage + 1) * pageSize)) {
+  const shown: CustomWord[] = [];
+  for (let index = customWords.length - 1; index >= 0 && shown.length < 500; index--) {
     const entry = customWords[index];
-    pageWords.push({code: entry.code, word: entry.word, index});
+    if (!query || entry.word.toLowerCase().includes(query)
+        || entry.code.replaceAll(" ", "").includes(codeQuery)) shown.push(entry);
   }
-  return {pageWords, pageCount, matchCount};
+  return shown;
+}
+
+function wordListMarkup() {
+  return displayedWords().map(({code, word}) =>
+    `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${escape(word)}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
+  ).join("") || `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`;
 }
 
 function wordsPage() {
-  const {pageWords, pageCount, matchCount} = visibleWordPage();
   return `<section class="card"><h2>${icon("playlist_add")}<span>${t("group.addWord")}</span></h2>
     <p class="card-intro">${t("help.customWords")}</p>
-    <div class="word-form"><label><span>${t("field.word")}</span><input id="new-word" type="text" maxlength="512" autocomplete="off" value="${escape(newWordDraft)}"></label>
+    <form class="word-form"><label><span>${t("field.word")}</span><input id="new-word" type="text" maxlength="512" autocomplete="off" value="${escape(newWordDraft)}"></label>
     <label><span>${t("field.wordCode")}</span><input id="new-code" type="text" maxlength="128" autocomplete="off" value="${escape(newCodeDraft)}"></label>
-    <button id="add-word" type="button">${icon("add")}<span>${t("action.add")}</span></button></div></section>
+    <button id="add-word" type="submit">${icon("add")}<span>${t("action.add")}</span></button></form></section>
   <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span id="word-count">${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${t("action.import")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.export")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
     <p id="word-import-status" class="word-import-status" role="status" aria-live="polite">${escape(wordImportMessage)}</p>
-    <label class="word-search">${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>
-    <div class="word-list" id="word-list">${pageWords.length ? pageWords.map(({code, word, index}) =>
-      `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${index}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
-    ).join("") : `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`}</div>
-    <div class="word-pagination" ${matchCount <= 50 ? "hidden" : ""}><span>${t("pagination.page").replace("{current}", String(wordPage + 1)).replace("{total}", String(pageCount))}</span><button type="button" data-word-page="-1" ${wordPage === 0 ? "disabled" : ""}>${t("action.previous")}</button><button type="button" data-word-page="1" ${wordPage >= pageCount - 1 ? "disabled" : ""}>${t("action.next")}</button></div>
+    <button type="button" id="undo-word-delete" class="status-retry" ${removedWords.length ? "" : "hidden"}>${t("action.undoDelete")}</button>
+    ${settings.platform !== "windows" ? `<label class="word-search" ${customWords.length > 8 ? "" : "hidden"}>${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>` : ""}
+    <div class="word-list" id="word-list">${wordListMarkup()}</div>
     </section>`;
 }
 
@@ -800,6 +874,7 @@ function render() {
   document.documentElement.dataset.theme = settings.settingsTheme.toLowerCase();
   document.documentElement.dataset.accent = settings.settingsAccent.toLowerCase();
   root.classList.toggle("mac-shell", isMac);
+  mountResetControls();
   bind();
   applyNetworkPolicyLocks();
   const content = root.querySelector<HTMLElement>(".content");
@@ -1042,10 +1117,7 @@ function bind() {
     void save(key, String(next), previous);
   }));
   root.querySelector<HTMLSelectElement>("#locale")!.addEventListener("change", (event) => {
-    manualLanguage = (event.currentTarget as HTMLSelectElement).value;
-    localStorage.setItem("wowtype.locale", manualLanguage);
-    locale = manualLanguage === "system" ? systemLocale() : manualLanguage;
-    render();
+    setLanguage((event.currentTarget as HTMLSelectElement).value);
   });
   root.querySelectorAll<HTMLButtonElement>("[data-window]").forEach((button) => button.addEventListener("click", () => {
     const win = getCurrentWindow();
@@ -1055,37 +1127,52 @@ function bind() {
   }));
   root.querySelector<HTMLInputElement>("#word-search")?.addEventListener("input", (event) => {
     wordQuery = (event.currentTarget as HTMLInputElement).value;
-    wordPage = 0;
-    window.clearTimeout(wordSearchTimer);
-    const list = root.querySelector<HTMLElement>("#word-list");
-    if (list) list.replaceChildren();
-    const pagination = root.querySelector<HTMLElement>(".word-pagination");
-    if (pagination) pagination.hidden = true;
-    wordSearchTimer = window.setTimeout(refreshWordList, 150);
-  });
-  root.querySelectorAll<HTMLButtonElement>("[data-word-page]").forEach((button) => button.addEventListener("click", () => {
-    wordPage += Number(button.dataset.wordPage);
     refreshWordList();
-  }));
+  });
+  root.querySelector<HTMLElement>("#word-list")?.addEventListener("click", (event) => {
+    const word = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-remove-word]")?.dataset.removeWord;
+    if (word === undefined) return;
+    void persistCustomWords(() => {
+      const removed = customWords.filter(entry => entry.word === word);
+      if (!removed.length) return false;
+      customWords = customWords.filter(entry => entry.word !== word);
+      removedWords = settings.platform === "windows" ? [] : removed;
+      return true;
+    });
+  });
+  root.querySelector<HTMLButtonElement>("#undo-word-delete")?.addEventListener("click", () => {
+    void persistCustomWords(() => {
+      if (!removedWords.length) return false;
+      const word = removedWords[0].word;
+      if (customWords.some(entry => entry.word === word)) {
+        removedWords = [];
+        return false;
+      }
+      customWords = customWords.concat(removedWords);
+      removedWords = [];
+      return true;
+    });
+  });
   root.querySelector<HTMLInputElement>("#new-word")?.addEventListener("input", event => { newWordDraft = (event.currentTarget as HTMLInputElement).value; });
   root.querySelector<HTMLInputElement>("#new-code")?.addEventListener("input", event => { newCodeDraft = (event.currentTarget as HTMLInputElement).value; });
-  root.querySelector<HTMLButtonElement>("#add-word")?.addEventListener("click", () => {
+  root.querySelector<HTMLFormElement>(".word-form")?.addEventListener("submit", event => {
+    event.preventDefault();
     const word = document.querySelector<HTMLInputElement>("#new-word")!.value.trim();
     const code = document.querySelector<HTMLInputElement>("#new-code")!.value.trim();
     if (!word || !code || /[\t\r\n]/.test(word) || /[\t\r\n]/.test(code)) {
       status(t("status.wordRequired"));
       return;
     }
-    newWordDraft = ""; newCodeDraft = ""; wordPage = 0;
+    newWordDraft = ""; newCodeDraft = "";
     root.querySelector<HTMLInputElement>("#new-word")!.value = "";
     root.querySelector<HTMLInputElement>("#new-code")!.value = "";
+    root.querySelector<HTMLInputElement>("#new-word")!.focus();
     void persistCustomWords(() => {
       customWords = customWords.filter((entry) => entry.word !== word);
       customWords.push({ code, word });
       return true;
     });
   });
-  bindWordDeleteButtons();
   root.querySelector<HTMLButtonElement>("#clear-stats")?.addEventListener("click", async () => {
     if (!await confirmAction(t("confirm.clearStats"))) return;
     try {
@@ -1117,23 +1204,11 @@ function bind() {
           return;
         }
         const contents = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
-        const previousWords = customWords;
         const importedWords = await invoke<CustomWord[]>("import_custom_words", {
           words: customWords,
           contents: contents.replace(/^\uFEFF/, ""),
         });
-        // Preserve the identity of unchanged rows for operations already queued
-        // while the import was reading the file or waiting for the backend.
-        const previousByValue = new Map<string, CustomWord[]>();
-        const wordKey = (entry: CustomWord) => JSON.stringify([entry.code, entry.word, entry.frequency ?? null, entry.extra_columns ?? null]);
-        for (let index = previousWords.length - 1; index >= 0; index--) {
-          const entry = previousWords[index];
-          const key = wordKey(entry);
-          const matches = previousByValue.get(key) ?? [];
-          matches.push(entry);
-          previousByValue.set(key, matches);
-        }
-        customWords = importedWords.map((entry) => previousByValue.get(wordKey(entry))?.pop() ?? entry);
+        customWords = importedWords;
         await saveCustomWordsNow();
       } catch (error) {
         const message = String(error || "");
@@ -1185,32 +1260,11 @@ function refreshWordList() {
   if (!list) return;
   const count = root.querySelector<HTMLElement>("#word-count");
   if (count) count.textContent = `${t("group.customWords")} (${customWords.length})`;
-  const {pageWords, pageCount, matchCount} = visibleWordPage();
-  list.innerHTML = pageWords.map(({code, word, index}) =>
-    `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${index}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
-  ).join("") || `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`;
-  root.querySelectorAll<HTMLButtonElement>("[data-word-page]").forEach((button) => {
-    button.disabled = button.dataset.wordPage === "-1" ? wordPage === 0 : wordPage >= pageCount - 1;
-  });
-  const pagination = root.querySelector<HTMLElement>(".word-pagination");
-  if (pagination) {
-    pagination.hidden = matchCount <= 50;
-    const label = pagination.querySelector("span");
-    if (label) label.textContent = t("pagination.page").replace("{current}", String(wordPage + 1)).replace("{total}", String(pageCount));
-  }
-  bindWordDeleteButtons();
-}
-
-function bindWordDeleteButtons() {
-  root.querySelectorAll<HTMLButtonElement>("[data-remove-word]").forEach(button => button.addEventListener("click", () => {
-    const entry = customWords[Number(button.dataset.removeWord)];
-    void persistCustomWords(() => {
-      const index = customWords.indexOf(entry);
-      if (index < 0) return false;
-      customWords.splice(index, 1);
-      return true;
-    });
-  }));
+  list.innerHTML = wordListMarkup();
+  const search = root.querySelector<HTMLElement>(".word-search");
+  if (search) search.hidden = customWords.length <= 8;
+  const undo = root.querySelector<HTMLButtonElement>("#undo-word-delete");
+  if (undo) undo.hidden = !removedWords.length;
 }
 
 function persistCustomWords(update?: () => boolean | void) {
@@ -1244,15 +1298,18 @@ async function saveCustomWordsNow() {
 
 async function start() {
   try {
-    const [settingsResult, wordsResult, statsResult, policyResult] = await Promise.allSettled([
+    const [settingsResult, wordsResult, statsResult, policyResult, defaultsResult] = await Promise.allSettled([
       invoke<Settings>("load_settings"),
       invoke<CustomWord[]>("load_custom_words"),
       invoke<StatsReport>("load_stats"),
       invoke<{ networkAllowed: boolean }>("network_policy"),
+      invoke<Settings>("default_settings"),
     ]);
     networkAllowed = policyResult.status === "fulfilled" && policyResult.value.networkAllowed;
+    if (defaultsResult.status === "fulfilled") defaults = defaultsResult.value;
     if (settingsResult.status === "fulfilled") settings = settingsResult.value;
-    else settings = await invoke<Settings>("default_settings");
+    else if (defaults) settings = structuredClone(defaults);
+    else throw settingsResult.reason;
     if (wordsResult.status === "fulfilled") customWords = wordsResult.value;
     if (statsResult.status === "fulfilled") statsReport = statsResult.value;
     rememberLoadedValues();
