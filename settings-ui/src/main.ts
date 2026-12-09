@@ -310,8 +310,8 @@ root.addEventListener("dblclick", (event) => {
 });
 
 function t(key: string): string { return text[key] ?? key; }
-function platformActionLabel(semantic: string, windows: string): string {
-  return t(settings.platform === "windows" ? windows : semantic);
+function platformActionLabel(key: string): string {
+  return (settings.platform === "windows" ? text[`${key}.windows`] : undefined) ?? t(key);
 }
 function icon(name: string): string { return `<span class="icon" aria-hidden="true">${name}</span>`; }
 function escape(value: string): string { return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!); }
@@ -579,7 +579,7 @@ function dropdown(id: string, key: string, label: string, values: Array<[string,
   return `<span class="select-control ${compact ? "compact-select" : ""}">
     <select ${id ? `id="${id}"` : ""} ${key ? `data-key="${key}"` : ""} tabindex="-1" aria-hidden="true">${options(values, selected)}</select>
     <button type="button" class="select-trigger" aria-label="${escape(accessibleLabel)}" aria-haspopup="listbox" aria-expanded="false">${escape(t(displayValue ?? selectedLabel))}${icon("expand_more")}</button>
-    <span class="select-menu" role="listbox" aria-label="${escape(accessibleLabel)}" hidden>${values.map(([value, optionLabel]) => `<button type="button" class="select-option" role="option" data-value="${escape(value)}" aria-selected="${value === selected}">${escape(t(optionLabel))}</button>`).join("")}${customShortcut ? `<button type="button" class="select-option select-custom-shortcut" role="option" data-custom-shortcut aria-selected="false">${platformActionLabel("shortcut.custom", "shortcut.customWindows")}</button>` : ""}</span>
+    <span class="select-menu" role="listbox" aria-label="${escape(accessibleLabel)}" hidden>${values.map(([value, optionLabel]) => `<button type="button" class="select-option" role="option" data-value="${escape(value)}" aria-selected="${value === selected}">${escape(t(optionLabel))}</button>`).join("")}${customShortcut ? `<button type="button" class="select-option select-custom-shortcut" role="option" data-custom-shortcut aria-selected="false">${platformActionLabel("shortcut.custom")}</button>` : ""}</span>
   </span>`;
 }
 
@@ -921,7 +921,7 @@ function wordsPage() {
     <button id="add-word" type="submit">${icon("add")}<span>${t("action.add")}</span></button></form>
     <p id="word-code-help" class="row-help">${t("help.wordCodeOnAdd")}</p>
     <p id="word-edit-status" class="word-import-status" role="status">${wordEditMessage ? escape(t(wordEditMessage)) : ""}</p></section>
-  <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span id="word-count">${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${platformActionLabel("action.importWords", "action.importWindows")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.export")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
+  <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span id="word-count">${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${platformActionLabel("action.importWords")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.exportWords")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
     <p id="word-import-status" class="word-import-status" role="status" aria-live="polite">${escape(wordImportMessage)}</p>
     <button type="button" id="undo-word-delete" class="status-retry" ${removedWords.length ? "" : "hidden"}>${t("action.undoDelete")}</button>
     ${settings.platform !== "windows" ? `<label class="word-search" ${customWords.length > 8 ? "" : "hidden"}>${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>` : ""}
