@@ -1963,6 +1963,8 @@ void WowtypeEngine::mergeChangedUserFiles(const std::string &userDict,
                      << (wowtype_last_error() ? wowtype_last_error() : "unknown");
             userDictStamp_.cancelSelfSave();
             historyStamp_.cancelSelfSave();
+            // 这里把错误报掉了，下次 maybeSave 看不到；记成“该存了”，下一次上屏/失焦就重试
+            unsavedCommits_ = std::max(unsavedCommits_, kSaveEvery);
         }
     }
     // 载入时没读出来的文件不动：留给上面的改名留底，别把坏文件再读一遍
@@ -2051,6 +2053,8 @@ void WowtypeEngine::pollSaveStamps(fcitx::EventSourceTime *source) {
         WLOG_W() << "WowType: 后台存盘失败：" << (wowtype_last_error() ? wowtype_last_error() : "unknown");
         userDictStamp_.cancelSelfSave();
         historyStamp_.cancelSelfSave();
+        // 错误在这里报掉了，下次 maybeSave 看不到；记成“该存了”，下一次上屏/失焦就重试
+        unsavedCommits_ = std::max(unsavedCommits_, kSaveEvery);
         source->setNextInterval(kSaveStampIdleUsec);
         source->setOneShot();
         return;
