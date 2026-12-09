@@ -3840,7 +3840,7 @@ def webdav_self_test():
         assert args[:2] == ["wowtype-sync", "webdav-dict-sync"], args
         assert "--state" in args and "--data-dir" in args and "--conf" in args
         assert args[args.index("--state") + 1] == WEBDAV_STATE_FILE
-        assert not any("secret" in part or "password" in part for part in args), args
+        assert "--pass-file" not in args and "--import-file" not in args, args
         set_args = webdav_command("webdav-set",
                                   {"WebDavUrl": " https://dav.example/ ", "WebDavUser": " me ",
                                    "WebDavInsecure": True})
