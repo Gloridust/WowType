@@ -944,6 +944,9 @@ fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()
         }
         if let Some(archive) = &archive_parent {
             verify_archive_path(repository, archive)?;
+            for staged in &moved {
+                staged.verify_archived_metadata(archive)?;
+            }
         }
         pending.persist(&exclude).map_err(|error| error.error)?;
         Ok(true)
@@ -976,9 +979,14 @@ struct LegacyMetadataMove {
     original: PathBuf,
     archive: PathBuf,
     original_parent: MetadataDirectoryIdentity,
+    metadata: MetadataDirectoryIdentity,
 }
 
 impl LegacyMetadataMove {
+    fn verify_archived_metadata(&self, archive_parent: &File) -> std::io::Result<()> {
+        verify_legacy_metadata(archive_parent, &self.archive, &self.metadata)
+    }
+
     fn restore(&self, archive_parent: &File) -> std::io::Result<()> {
         // Reopen only this entry to bound handle use. The relative move uses the
         // checked directories even if a path changes after the identity comparison.
@@ -986,6 +994,7 @@ impl LegacyMetadataMove {
         if metadata_directory_identity(&original_parent)? != self.original_parent {
             return Err(std::io::Error::other("Git metadata parent directory changed"));
         }
+        self.verify_archived_metadata(archive_parent)?;
         // Unix renames use the original open archive, which remains valid even
         // if its name changed. On Windows the handle prevents it from moving.
         move_legacy_metadata(archive_parent, &self.archive, &original_parent, &self.original)?;
@@ -1012,6 +1021,27 @@ fn verify_archive_path(repository: &Repository, archive: &File) -> std::io::Resu
 fn open_metadata_parent(path: &Path) -> std::io::Result<File> {
     use rustix::fs::{open, Mode, OFlags};
     Ok(open(path, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY, Mode::empty())?.into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn open_legacy_metadata(parent: &File, path: &Path) -> std::io::Result<File> {
+    use rustix::fs::{openat, Mode, OFlags};
+
+    Ok(openat(parent, path.file_name().unwrap(),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY, Mode::empty())?.into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn open_legacy_metadata(_parent: &File, path: &Path) -> std::io::Result<File> {
+    open_metadata_parent(path)
+}
+
+fn verify_legacy_metadata(parent: &File, path: &Path, expected: &MetadataDirectoryIdentity) -> std::io::Result<()> {
+    let actual = open_legacy_metadata(parent, path).and_then(|file| metadata_directory_identity(&file));
+    if actual.as_ref().ok() != Some(expected) {
+        return Err(std::io::Error::other(format!("Git metadata directory changed: {}", path.display())));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1131,6 +1161,9 @@ fn move_legacy_initialization_metadata(
             }
             #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
             validate_initialization_path(&source)?;
+            let original_parent = open_metadata_parent(source.parent().unwrap())?;
+            let original_identity = metadata_directory_identity(&original_parent)?;
+            let metadata = metadata_directory_identity(&open_legacy_metadata(&original_parent, &source)?)?;
             let Ok(staged) = Repository::open(&source) else { continue; };
             if !staged.is_empty().map_err(std::io::Error::other)? {
                 continue;
@@ -1149,12 +1182,14 @@ fn move_legacy_initialization_metadata(
                 metadata_directory_identity(&archive)?;
                 *archive_parent = Some(archive);
             }
-            let original_parent = open_metadata_parent(source.parent().unwrap())?;
             let archive = retained.join(&name);
             let archive_handle = archive_parent.as_ref().unwrap();
-            let original_identity = metadata_directory_identity(&original_parent)?;
+            verify_legacy_metadata(&original_parent, &source, &metadata)?;
             move_legacy_metadata(&original_parent, &source, archive_handle, &archive)?;
-            moved.push(LegacyMetadataMove { original: source, archive, original_parent: original_identity });
+            moved.push(LegacyMetadataMove {
+                original: source, archive, original_parent: original_identity, metadata,
+            });
+            moved.last().unwrap().verify_archived_metadata(archive_handle)?;
             #[cfg(unix)]
             original_parent.sync_all()?;
         }
@@ -3094,6 +3129,39 @@ mod concurrent_open_tests {
         assert!(stage.join(".git/HEAD").is_file());
         assert!(!previous.join(name).exists());
         assert!(!archive.join(name).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_exclude_migration_preserves_unrecognized_archive_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let repo = BackupRepository::open(&root).unwrap();
+        let exclude = repo.repo.path().join("info/exclude");
+        let legacy_rule = format!("/{INITIALIZATION_PREFIX}{}/\n", "[a-zA-Z0-9]".repeat(16));
+        fs::write(&exclude, &legacy_rule).unwrap();
+        let name = ".wowtype-init-0123456789abcdef";
+        let stage = root.join(name);
+        fs::create_dir_all(stage.join(INITIALIZATION_MARKER)).unwrap();
+        Repository::init(&stage).unwrap();
+
+        let archived = repo.repo.path().join(LEGACY_METADATA_ARCHIVE).join(name);
+        let moved = archived.with_file_name("kept-separately");
+        let original_at_hook = archived.clone();
+        let moved_at_hook = moved.clone();
+        EXCLUDE_MIGRATION_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::rename(&original_at_hook, moved_at_hook).unwrap();
+                fs::create_dir(&original_at_hook).unwrap();
+            }));
+        });
+
+        let failure = migrate_initialization_exclude(&repo.repo).unwrap_err();
+        assert!(failure.to_string().contains("Git metadata directory changed"));
+        assert_eq!(fs::read_to_string(exclude).unwrap(), legacy_rule);
+        assert!(!stage.join(".git").exists());
+        assert!(moved.join("HEAD").is_file());
+        assert!(archived.is_dir());
     }
 
     #[cfg(unix)]
