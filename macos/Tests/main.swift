@@ -1202,7 +1202,7 @@ withConfig({ _ in }) { c, client in
     _ = c.handle(.char(" "))
     _ = c.handle(.char("2"))
     check(c.openPanel == .phrases, "2 进常用语")
-    check(client.page?.texts.isEmpty == true && client.page?.aux == "常用语：还没有，在设置的「自定义词」里添加",
+    check(client.page?.texts.isEmpty == true && client.page?.aux == "常用语：暂无记录。可在词库管理中添加。",
           "没有自定义词时只有提示", client.page?.aux ?? "nil")
     _ = c.handle(.key(Keysym.backspace))
     check(c.openPanel == .menu, "退格返回菜单")
@@ -1247,7 +1247,7 @@ do {
     let texts = client.page?.texts ?? []
     check(texts.count == 2 && texts[0] == "dz\u{3000}北京市海淀区" && texts[1].hasPrefix("qm\u{3000}张三"),
           "常用语按文件顺序，编码在前", "\(texts)")
-    check(client.page?.aux == "常用语：选一条上屏，退格返回", "常用语的提示", client.page?.aux ?? "nil")
+    check(client.page?.aux == "常用语：选择一条插入，按退格键返回", "常用语的提示", client.page?.aux ?? "nil")
     _ = c.handle(.key(Keysym.down))
     _ = c.handle(.char(" "))
     check(client.committed == "张三\n13800000000" && c.openPanel == nil && client.page == nil, "空格上屏光标处的，收起",
@@ -1296,7 +1296,7 @@ withConfig({ _ in }) { c, client in
     _ = c.handle(.char(" "))
     _ = c.handle(.char("1"))
     check(!sampled && client.page?.texts.isEmpty == true
-              && client.page?.aux == "剪贴板：没打开，在设置里打开「记录剪贴板历史」",
+              && client.page?.aux == "剪贴板历史已关闭。可在设置中开启。",
           "剪贴板历史默认关：不取、不列", client.page?.aux ?? "nil")
     _ = c.handle(.char(" "))
     check(c.openPanel == nil && client.committed.isEmpty, "空列表按空格关上")
@@ -1311,7 +1311,7 @@ withConfig({ _ in }) { c, client in
     _ = c.handle(.char("3"))
     check(c.openPanel == .emoji(symbols: true) && client.page?.expanded == true && (client.page?.texts.count ?? 0) > 6,
           "3 进符号面板（6 列网格）", "\(client.page?.texts.count ?? 0)")
-    check(client.page?.aux == "符号：打拼音或英文搜索，Esc 关闭", "符号面板的提示", client.page?.aux ?? "nil")
+    check(client.page?.aux == "符号：输入拼音或英文搜索，按 Esc 关闭", "符号面板的提示", client.page?.aux ?? "nil")
     let first = client.page?.texts.first ?? "?"
     _ = c.handle(.char(" "))
     check(client.committed == first && recent.items.isEmpty, "空格上屏符号，不记进最近用过", client.committed)
@@ -1328,7 +1328,7 @@ withConfig({ _ in }) { c, client in
     c.recentEmoji = recent
     check(c.handle(.char(".", [.control])) && c.openPanel == .emoji(symbols: false), "Control+. 打开表情面板")
     check(client.page?.expanded == true && client.page?.texts.count == 36 && client.page?.hasNext == true
-              && client.page?.aux == "表情：打拼音或英文搜索，Esc 关闭",
+              && client.page?.aux == "表情：输入拼音或英文搜索，按 Esc 关闭",
           "不搜索时列全部 emoji，一屏 6 × 6", "\(client.page?.texts.count ?? 0) \(client.page?.aux ?? "nil")")
     type(c, "pizza")
     check(client.marked == "pizza" && client.page?.texts.first == "🍕" && client.page?.aux == "表情：pizza",
@@ -1807,7 +1807,7 @@ do {
     check(r.client.marked == "Hel" && r.client.markedCursor == 3, "译文边出边写在编辑区", r.client.marked)
     r.t.finish("Hello")
     check(!r.tick(), "译完了就不用再轮询")
-    check(r.client.marked == "Hello" && r.status == "回车上屏 · Shift+回车上屏原文 · Esc 清空",
+    check(r.client.marked == "Hello" && r.status == "回车插入译文 · Shift + 回车插入原文 · Esc 清空",
           "译完提示怎么上屏", "\(r.client.marked) / \(r.status)")
     check(r.c.handle(.key(Keysym.returnKey)), "回车吃掉")
     check(r.client.committed == "Hello" && r.c.translateSource.isEmpty && r.client.marked.isEmpty && r.client.page == nil,
@@ -1824,7 +1824,7 @@ do {
     r.tick(0.01)
     check(r.t.started == ["你好。"], "句末标点不等 0.5 秒", "\(r.t.started)")
     _ = r.c.handle(.char(" "))
-    check(r.client.committed.isEmpty && r.status == "翻译中…好了就上屏", "没译完按空格先等着", r.status)
+    check(r.client.committed.isEmpty && r.status == "正在翻译，完成后自动插入译文", "没译完按空格先等着", r.status)
     check(r.tick(), "等着时接着轮询")
     r.t.finish("Hello.")
     check(!r.tick() && r.client.committed == "Hello." && r.c.translateSource.isEmpty, "译好了自动上屏", r.client.committed)
@@ -1888,7 +1888,7 @@ do {
     check(!r.tick() && r.status == "翻译失败：连不上服务器（回车重试）" && r.client.marked == "你好",
           "出错写在底下，编辑区还是原文", "\(r.status) / \(r.client.marked)")
     _ = r.c.handle(.key(Keysym.returnKey))
-    check(r.t.started == ["你好", "你好"] && r.status == "翻译中…好了就上屏", "回车重试", "\(r.t.started) \(r.status)")
+    check(r.t.started == ["你好", "你好"] && r.status == "正在翻译，完成后自动插入译文", "回车重试", "\(r.t.started) \(r.status)")
     r.t.fail("翻译失败：连不上服务器")
     check(!r.tick() && r.client.committed.isEmpty && r.status.hasSuffix("（回车重试）"), "又出错就不等了", r.status)
 }

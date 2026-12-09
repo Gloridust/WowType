@@ -1139,8 +1139,8 @@ VOICE_KEYS = [
     ("F10", "F10"),
 ]
 
-# 「停顿多久自动结束」（VoiceSilenceTimeout，毫秒）：名字、选项、说明和 macOS、Windows 的设置一样（spec/config.json）
-VOICE_SILENCE_TITLE = "停顿多久自动结束"
+# 「静音超时时间」（VoiceSilenceTimeout，毫秒）：名字、选项、说明和 macOS、Windows 的设置一样（spec/config.json）
+VOICE_SILENCE_TITLE = "静音超时时间"
 VOICE_SILENCE_INFO = ("点按说话时没声音多久就自动结束；选「不自动结束」时再点一下语音键结束。"
                       "一次最长录 2 分钟，到了也会结束。长按说话松开就结束，不受这一项影响。")
 VOICE_SILENCE_TIMEOUTS = [
@@ -5547,7 +5547,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         header.set_title_widget(self.header_title)
         menu = Gio.Menu()
         menu.append("用文本编辑器打开自定义词", "win.open-custom")
-        menu.append("导出日志…", "win.export-log")
+        menu.append("导出日志", "win.export-log")
         menu.append("恢复默认设置", "win.reset")
         menu.append("关于 WowType", "win.about")
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
@@ -5677,7 +5677,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
                        margin_top=30, margin_bottom=30, margin_start=30, margin_end=30)
         group = Adw.PreferencesGroup()
-        self.stats_row = self.make_switch("TypingStats", "记录打字统计",
+        self.stats_row = self.make_switch("TypingStats", "输入统计",
                                           "默认关；只在本机记每天的计数，不记打的内容")
         self.add_info(self.stats_row, STATS_PRIVACY)
         self.stats_row.connect("notify::active", lambda _r, _p: GLib.idle_add(self.stats_render))
@@ -5728,7 +5728,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             # 关着：输入法什么都不记。说清楚开了以后记什么、不记什么；以前记下的还能清除
             card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
             card.add_css_class("wt-stats-card")
-            card.append(self.stats_heading("打字统计关着"))
+            card.append(self.stats_heading("输入统计已关闭"))
             for text in ("关着时 WowType 什么都不记：不计数，也不建统计文件。",
                          STATS_PRIVACY,
                          f"文件在 {STATS_FILE}，随时可以在上面清除。"):
@@ -5871,7 +5871,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         note.add_css_class("wt-stats-note")
         if total == 0:
             card.append(note)
-            card.append(self.stats_empty("还没有按键记录。用 WowType 打几个字，再回来看。"))
+            card.append(self.stats_empty("暂无按键统计。使用 WowType 输入后将在此显示。"))
             page.append(card)
             return
         card.append(note)
@@ -6053,7 +6053,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         total = sum(ranks) + scope["beyond"]
         page.append(self.stats_heading("候选命中位置"))
         if total == 0:
-            page.append(self.stats_empty("还没有候选记录。选几次候选再回来看看。"))
+            page.append(self.stats_empty("暂无候选词统计。选择候选词后将在此显示。"))
             return
         hit = f"首选命中 {ranks[0] / total:.0%}" if total else ""
         note = Gtk.Label(label=f"{hit} · 共 {total:,} 次上屏", xalign=0)
@@ -6121,7 +6121,7 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def stats_clear(self, _button):
         dialog = AlertDialog(
-            heading="清除打字统计？",
+            heading="清除输入统计？",
             body="已经记下的每天的字数、按键次数和候选位置都会删掉，不能恢复。开关保持现在的位置。")
         dialog.add_response("cancel", "取消")
         dialog.add_response("clear", "清除")
@@ -6137,7 +6137,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         except OSError as error:
             self.toast(f"清除失败：{error}")
             return
-        self.toast("已清除打字统计")
+        self.toast("输入统计已清除")
         self.stats_render()
 
     # ---------------- 常规
@@ -6253,7 +6253,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             tips.add_row(Adw.ActionRow(title=title, subtitle=subtitle))
         help_group.add(tips)
         export_row = Adw.ActionRow(title="导出日志", subtitle="不含打过的字和自定义词")
-        export_button = Gtk.Button(label="导出…", valign=Gtk.Align.CENTER)
+        export_button = Gtk.Button(label="导出日志", valign=Gtk.Align.CENTER)
         export_button.connect("clicked", self.on_export_log)
         export_row.add_suffix(export_button)
         export_row.set_activatable_widget(export_button)
@@ -6278,7 +6278,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.devmode_row.connect("notify::active", self.on_developer_mode)
         dev_group.add(self.devmode_row)
         self.devlog_row = Adw.ActionRow(title="打字记录")
-        self.devlog_export = Gtk.Button(label="导出…", valign=Gtk.Align.CENTER)
+        self.devlog_export = Gtk.Button(label="导出输入记录", valign=Gtk.Align.CENTER)
         self.devlog_export.connect("clicked", self.on_devlog_export)
         self.devlog_row.add_suffix(self.devlog_export)
         self.devlog_clear = Gtk.Button(label="清空", valign=Gtk.Align.CENTER)
@@ -6425,7 +6425,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         # 整句增强模型：安装包自带 WowType 的 nnlm.bin；微信输入法的（腾讯的，不随 WowType 分发）
         # 用户下载微信输入法的安装包后在这里导入，导入了就先用它。删除按钮只删导入的那份
         self.nnlm_row = Adw.ActionRow(title="整句增强模型")
-        self.nnlm_import = Gtk.Button(label="导入…", valign=Gtk.Align.CENTER,
+        self.nnlm_import = Gtk.Button(label="导入整句增强模型", valign=Gtk.Align.CENTER,
                                       tooltip_text="选下载好的微信输入法 macOS 版安装包（.zip）")
         self.nnlm_import.connect("clicked", self.on_nnlm_import)
         self.nnlm_row.add_suffix(self.nnlm_import)
@@ -6555,7 +6555,7 @@ class SettingsWindow(Adw.ApplicationWindow):
     def refresh_nnlm(self):
         have = os.path.isfile(NNLM_FILE)  # 导入的那份（删除按钮只删它）
         self.nnlm_row.set_subtitle(nnlm_subtitle(active_nnlm()[0]))
-        self.nnlm_import.set_label("重新导入…" if have else "导入…")
+        self.nnlm_import.set_label("替换整句增强模型" if have else "导入整句增强模型")
         self.nnlm_delete.set_visible(have)
 
     def on_nnlm_import(self, _button):
@@ -6871,7 +6871,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         elif paired:
             text = "已经配对"
         else:
-            text = "还没有配对：在一台设备上显示配对码，在另一台上输入"
+            text = "尚无已配对设备。请在另一台设备上输入配对码。"
         self.sync_pair_row.set_subtitle(GLib.markup_escape_text(text))
         self.sync_host_button.set_label("取消" if hosting else "显示配对码")
         self.sync_host_button.set_sensitive(bool(tool) and not self.sync_busy)
@@ -7385,7 +7385,7 @@ class SettingsWindow(Adw.ApplicationWindow):
                 self.status_row.set_subtitle("用 Ctrl+空格（或你设的快捷键）切换到 WowType")
                 self.status_button.set_visible(False)
             else:
-                self.status_row.set_title("WowType 还没加到输入法列表")
+                self.status_row.set_title("WowType 尚未添加到输入法列表")
                 self.status_row.set_subtitle(
                     GLib.markup_escape_text(f"加到「{group}」里就能切换过去用"))
                 self.status_button.set_label("添加")
@@ -7399,7 +7399,7 @@ class SettingsWindow(Adw.ApplicationWindow):
                 self.fcitx.group_info(got_group)
                 return
             if action == "restart":
-                self.status_row.set_title("fcitx5 还没载入 WowType")
+                self.status_row.set_title("Fcitx 5 尚未加载 WowType")
                 subtitle = "刚装完要重启一次 fcitx5 才能用"
                 label = "重启并添加"
             else:
@@ -7687,13 +7687,13 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.translate_row.connect("notify::active", self.on_translate_toggled)
         intro.add(self.translate_row)
         self.one_shot_row = self.make_switch(
-            "TranslateOneShot", "双击 Shift 单次互译", "单按 Shift 只切中英，翻完一句自动回来")
+            "TranslateOneShot", "仅翻译一句", "提交一句译文后恢复原输入状态。")
         self.add_info(self.one_shot_row, ONE_SHOT_INFO)
         self.one_shot_row.connect("notify::active", lambda *_a: self.refresh_translate_status())
         intro.add(self.one_shot_row)
         self.target_codes = [code for _, code, _ in TRANSLATE_LANGUAGES]
         self.target_row = Adw.ComboRow(
-            title="翻译成", model=Gtk.StringList.new([label for label, _, _ in TRANSLATE_LANGUAGES]))
+            title="目标语言", model=Gtk.StringList.new([label for label, _, _ in TRANSLATE_LANGUAGES]))
         self.add_info(self.target_row, "中文翻成这种语言；这种语言（和别的外文）翻成中文。")
         current = self.values.get("TranslateTarget", "en")
         self.target_row.set_selected(
@@ -7701,7 +7701,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.target_row.connect("notify::selected", lambda row, _p: self.set_value(
             "TranslateTarget", self.target_codes[row.get_selected()]))
         intro.add(self.target_row)
-        intro.add(self.make_switch("TranslateFormal", "正式语气", "默认是聊天的口吻"))
+        intro.add(self.make_switch("TranslateFormal", "使用正式语气", "关闭时使用日常语气。"))
         page.add(intro)
 
         service = Adw.PreferencesGroup(title="翻译服务")
@@ -7764,7 +7764,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         return page
 
     def make_test_row(self):
-        row = Adw.ActionRow(title="测试连接", subtitle="用「你好」试一下")
+        row = Adw.ActionRow(title="测试连接", subtitle="发送「你好」以测试翻译服务。")
         button = Gtk.Button(label="测试", valign=Gtk.Align.CENTER)
         button.connect("clicked", self.on_test_translate)
         row.add_suffix(button)
@@ -8385,7 +8385,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.list_group.set_title(f"已添加（{len(self.words)}）" if self.words else "已添加")
         self.search.set_visible(len(self.words) > 8)
         if not shown:
-            empty = Adw.ActionRow(title="还没有自定义词" if not self.words else "没找到")
+            empty = Adw.ActionRow(title="暂无自定义词条" if not self.words else "没有匹配的词条")
             empty.add_css_class("dim-label")
             self.word_box.append(empty)
             return

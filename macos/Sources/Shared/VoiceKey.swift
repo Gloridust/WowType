@@ -50,10 +50,10 @@ public struct VoiceKey: Equatable, Sendable {
     ]
 }
 
-/// 「停顿多久自动结束」（VoiceSilenceTimeout，毫秒，#285）：名字、选项、说明和 Linux、Windows 的设置一样
+/// 「静音超时时间」（VoiceSilenceTimeout，毫秒，#285）：名字、选项、说明和 Linux、Windows 的设置一样
 /// （spec/config.json，契约测试对照）。
 public enum VoiceSilence {
-    public static let title = "停顿多久自动结束"
+    public static let title = "静音超时时间"
     public static let info = "点按说话时没声音多久就自动结束；选「不自动结束」时再点一下语音键结束。"
         + "一次最长录 2 分钟，到了也会结束。长按说话松开就结束，不受这一项影响。"
     public static let choices: [(label: String, value: Int)] = [

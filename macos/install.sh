@@ -21,7 +21,7 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   [[ -x "$dest/Contents/MacOS/WowType" ]] && "$dest/Contents/MacOS/WowType" --disable || true
   stop_running
   rm -rf "$dest"
-  echo "已卸载。用户数据还在 ~/Library/Application Support/WowType，不要了可以手动删掉。"
+  echo "已卸载 WowType。用户数据保留在 ~/Library/Application Support/WowType。"
   exit 0
 fi
 
@@ -52,7 +52,7 @@ for _ in 1 2 3 4 5; do
   if "$bin" --enable >/dev/null 2>&1; then
     "$bin" --enable
     "$bin" --select || true
-    echo "装好了。菜单栏的输入法里选 WowType 就能用。"
+    echo "安装完成。请在菜单栏的输入法菜单中选择 WowType。"
     exit 0
   fi
   sleep 1

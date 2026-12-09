@@ -207,7 +207,7 @@
      "platforms": ["fcitx5", "settings", "macos", "windows"],
      "note": "语音键（fcitx5 键名）。presets 是设置界面里能选的键；macOS 上 Alt_R 是右 Option，Mac 键盘没有菜单键"},
     {"key": "VoiceSilenceTimeout", "type": "int", "default": 1500, "min": 0, "max": 60000,
-     "title": "停顿多久自动结束",
+     "title": "静音超时时间",
      "info": "点按说话时没声音多久就自动结束；选「不自动结束」时再点一下语音键结束。一次最长录 2 分钟，到了也会结束。长按说话松开就结束，不受这一项影响。",
      "choices": [{"value": 1500, "name": "1.5 秒"}, {"value": 3000, "name": "3 秒"}, {"value": 5000, "name": "5 秒"},
                  {"value": 10000, "name": "10 秒"}, {"value": 30000, "name": "30 秒"}, {"value": 0, "name": "不自动结束"}],

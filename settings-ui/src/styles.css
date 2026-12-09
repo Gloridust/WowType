@@ -60,6 +60,13 @@
 .select-control{min-inline-size:0;max-inline-size:100%}
 .select-trigger{min-width:min(132px,100%);max-width:100%}
 .select-value{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.select-trigger[title]:focus-visible[aria-expanded="false"]{overflow:visible}
+.select-trigger[title]:focus-visible[aria-expanded="false"]::after{
+  content:attr(title);position:absolute;z-index:41;right:0;top:calc(100% + 5px);
+  width:max-content;max-width:min(300px,75vw);padding:6px 10px;border:1px solid var(--outline);
+  border-radius:8px;background:var(--surface);color:var(--text);font-size:12px;line-height:1.35;
+  white-space:normal;overflow-wrap:anywhere;pointer-events:none;
+}
 .number-row .stepper{max-inline-size:100%;flex-wrap:wrap}
 .number-unit{white-space:nowrap}
 .number-row .stepper input[type=number]{width:68px}

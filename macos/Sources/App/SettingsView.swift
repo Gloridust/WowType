@@ -406,7 +406,7 @@ private struct InputPage: View {
                      selected: model.lexiconKind == .custom) {
                 if model.lexiconKind != .custom { model.chooseLexicon() }
             } trailing: {
-                Button("选择…") { model.chooseLexicon() }
+                Button("选择词库文件") { model.chooseLexicon() }
             }
             .disabled(model.lexiconBusy)
         }
@@ -648,7 +648,7 @@ private struct DeveloperGroup: View {
                 }
             RowDivider()
             ActionRow(title: "打字记录", subtitle: status) {
-                Button("导出…") { export() }
+                Button("导出输入记录") { export() }
                     .disabled(!hasRecords)
                 Button("清空", role: .destructive) { confirmClear = true }
                     .disabled(!hasFiles)
@@ -802,7 +802,7 @@ private struct NnlmGroup: View {
                   + "安装包自带 WowType 自己训的（nnlm.bin，用 LCCC 和中文维基训练，CC BY-SA 4.0）。\n\n"
                   + "也可以导入微信输入法自带的（\(NnlmInstaller.fileName)，效果相近），导入了就先用它。"
                   + "模型属于腾讯，WowType 不分发它。手上有微信输入法 macOS 版的安装包（.zip）或装好的 WeType.app 时，"
-                  + "点「导入…」选它，也可以直接选模型文件。导入后几秒生效，"
+                  + "通过「导入整句增强模型」选择安装包或模型文件。导入后几秒生效，"
                   + "放在 ~/Library/Application Support/WowType/wetype；删掉以后换回自带的。") {
             HStack(spacing: 10) {
                 RowLabel(title: "整句增强模型", subtitle: nnlm.status,
@@ -811,7 +811,7 @@ private struct NnlmGroup: View {
                     ProgressView()
                         .controlSize(.small)
                 } else {
-                    Button("导入…") { nnlm.choose() }
+                    Button("导入整句增强模型") { nnlm.choose() }
                     if nnlm.imported {
                         IconButton(symbol: "trash", help: "删除导入的模型") { nnlm.remove() }
                     }
@@ -829,7 +829,7 @@ private struct EmojiPage: View {
 
     var body: some View {
         PrefGroup("表情") {
-            SwitchRow(title: "打字时推荐 emoji", subtitle: "打「开心」「点赞」时，候选里有对应的 emoji",
+            SwitchRow(title: "输入时推荐表情", subtitle: "输入「开心」「点赞」等词语时，在候选列表中显示相关表情。",
                       isOn: $model.config.emojiSuggest)
             RowDivider()
             PickerRow(title: "表情面板快捷键",
@@ -936,7 +936,7 @@ private struct MicrophoneRow: View {
         HStack(spacing: 10) {
             RowLabel(title: "麦克风", subtitle: subtitle, subtitleColor: denied ? palette.warning : nil)
             if status == .notDetermined {
-                Button("允许使用…") {
+                Button("授予麦克风权限") {
                     AVCaptureDevice.requestAccess(for: .audio) { _ in
                         DispatchQueue.main.async { refresh() }
                     }
@@ -961,7 +961,7 @@ private struct MicrophoneRow: View {
     private var subtitle: String {
         switch status {
         case .authorized: return "已允许"
-        case .notDetermined: return "还没问过：第一次说话时系统会问"
+        case .notDetermined: return "首次使用语音输入时，系统会请求麦克风权限。"
         case .restricted: return "被系统限制了（家长控制或描述文件），WowType 用不了麦克风"
         default: return "没允许：在「系统设置 → 隐私与安全性 → 麦克风」里打开 WowType"
         }
@@ -987,13 +987,13 @@ private struct TranslatePage: View {
                   + "回车用译文，Shift+回车用原文，Esc 取消。打的是外文就翻成中文。") {
             SwitchRow(title: "互译", subtitle: translateStatus, isOn: $model.config.translate)
             RowDivider()
-            SwitchRow(title: "双击 Shift 单次互译", subtitle: "单按 Shift 只切中英，翻完一句自动回来",
+            SwitchRow(title: "仅翻译一句", subtitle: "提交一句译文后恢复原输入状态。",
                       info: oneShotInfo, isOn: $model.config.translateOneShot)
             RowDivider()
-            PickerRow(title: "翻译成", info: "中文翻成这种语言；这种语言（和别的外文）翻成中文。",
+            PickerRow(title: "目标语言", info: "中文译为所选语言，外文译为中文。",
                       selection: $model.config.translateTarget, options: translateLanguages)
             RowDivider()
-            SwitchRow(title: "正式语气", subtitle: "默认是聊天的口吻", isOn: $model.config.translateFormal)
+            SwitchRow(title: "使用正式语气", subtitle: "关闭时使用日常语气。", isOn: $model.config.translateFormal)
             RowDivider()
             // 翻译引擎：选哪个下面就出现哪个的设置（和 Linux 设置一样）。选中的是哪个从配置推出来
             PickerRow(title: "翻译引擎", subtitle: model.config.translateEngine.note,
@@ -1068,7 +1068,7 @@ private struct TranslatePage: View {
     }
 
     private var testRow: some View {
-        ActionRow(title: "测试连接", subtitle: model.translateTestResult ?? "用「你好」试一下") {
+        ActionRow(title: "测试连接", subtitle: model.translateTestResult ?? "发送「你好」以测试翻译服务。") {
             if model.translateTesting {
                 ProgressView()
                     .controlSize(.small)
@@ -1306,7 +1306,7 @@ private struct WordsPage: View {
         PrefGroup(model.words.isEmpty ? "已添加" : "已添加（\(model.words.count)）") {
             let shown = model.shownWords
             if shown.isEmpty {
-                ActionRow(title: model.words.isEmpty ? "还没有自定义词" : "没找到", dim: true)
+                ActionRow(title: model.words.isEmpty ? "暂无自定义词条" : "没有匹配的词条", dim: true)
             } else {
                 ForEach(shown.indices, id: \.self) { i in
                     if i > 0 { RowDivider() }
@@ -1923,7 +1923,7 @@ private struct StatsPage: View {
             sectionTitle("按键热力图 · 累计",
                          note: "共 \(total) 次按键，颜色越深按得越多")
             if total == 0 {
-                empty("还没有按键记录。用 WowType 打几个字，再回来看。")
+                empty("暂无按键统计。使用 WowType 输入后将在此显示。")
             } else {
                 VStack(alignment: .center, spacing: 4) {
                     ForEach(keyboardRows.indices, id: \.self) { rowIndex in
@@ -2168,7 +2168,7 @@ private struct StatsPage: View {
                              ? "首选命中 \(Int((Double(totals.selections[0]) / Double(total) * 100).rounded()))% · 共 \(total) 次上屏"
                              : "")
             if total == 0 {
-                empty("还没有候选记录。选几次候选再回来看看。")
+                empty("暂无候选词统计。选择候选词后将在此显示。")
             } else {
                 ForEach(totals.selections.indices, id: \.self) { index in
                     barRow("第 \(index + 1) 个", value: totals.selections[index],
@@ -2201,14 +2201,14 @@ private struct StatsPage: View {
 
     /// 开关是 wowtype.conf 的 TypingStats（默认关），输入法读设置文件生效；清除关着时也能点。
     private var controls: some View {
-        PrefGroup("打字统计", info: Self.privacy) {
-            SwitchRow(title: "记录打字统计", subtitle: "默认关；只在本机记每天的计数，不记打的内容",
+        PrefGroup("输入统计", info: Self.privacy) {
+            SwitchRow(title: "输入统计", subtitle: "每日汇总仅保存在此设备。",
                       isOn: $model.config.typingStats)
             RowDivider()
             ActionRow(title: "清除统计", subtitle: "删掉已经记下的全部计数", action: { showClear = true }) {
                 Button("清除", role: .destructive) { showClear = true }
             }
-            .confirmationDialog("清除打字统计？", isPresented: $showClear) {
+            .confirmationDialog("清除输入统计？", isPresented: $showClear) {
                 Button("清除", role: .destructive) { clear() }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -2220,7 +2220,7 @@ private struct StatsPage: View {
     /// 关着时：说清楚开了以后记什么、不记什么。
     private var offNote: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("打字统计关着")
+            Text("输入统计已关闭")
                 .font(.system(size: 13, weight: .bold))
                 .foregroundColor(palette.heading)
             Text("关着时 WowType 什么都不记：不计数，也不建统计文件。")
@@ -2244,7 +2244,7 @@ private struct StatsPage: View {
     private func clear() {
         do {
             try StatsStore.clear(path: path)
-            model.showToast("已清除打字统计")
+            model.showToast("输入统计已清除")
         } catch {
             model.showToast("清除失败：\(error.localizedDescription)")
         }

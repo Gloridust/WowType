@@ -1709,11 +1709,11 @@ impl<'e> Session<'e> {
         let status = if failed {
             format!("{}（回车重试）", snap.error)
         } else if t.pending {
-            "翻译中…好了就上屏".to_owned()
+            "正在翻译，完成后自动插入译文".to_owned()
         } else if !t.source.is_empty() && !done {
             "翻译中…".to_owned()
         } else if !t.source.is_empty() && self.input.is_empty() {
-            "回车上屏 · Shift+回车上屏原文 · Esc 清空".to_owned()
+            "回车插入译文 · Shift + 回车插入原文 · Esc 清空".to_owned()
         } else {
             String::new()
         };
@@ -2095,19 +2095,19 @@ impl<'e> Session<'e> {
         let empty = state.items.is_empty();
         match state.tool {
             Tool::Menu => "工具栏：数字键选择，Esc 关闭".to_owned(),
-            Tool::Clipboard if !empty => "剪贴板：选一条上屏，退格返回".to_owned(),
+            Tool::Clipboard if !empty => "剪贴板：选择一条插入，按退格键返回".to_owned(),
             Tool::Clipboard if self.config.clipboard_history => {
-                "剪贴板：还没有记录，复制过的文字会出现在这里".to_owned()
+                "剪贴板：暂无记录。复制文字后将在此显示。".to_owned()
             }
-            Tool::Clipboard => "剪贴板：没打开，在设置里打开「记录剪贴板历史」".to_owned(),
-            Tool::Phrases if empty => "常用语：还没有，在设置的「自定义词」里添加".to_owned(),
-            Tool::Phrases => "常用语：选一条上屏，退格返回".to_owned(),
+            Tool::Clipboard => "剪贴板历史已关闭。可在设置中开启。".to_owned(),
+            Tool::Phrases if empty => "常用语：暂无记录。可在词库管理中添加。".to_owned(),
+            Tool::Phrases => "常用语：选择一条插入，按退格键返回".to_owned(),
             Tool::Emoji { symbols } => {
                 let name = if symbols { "符号" } else { "表情" };
                 if state.query.is_empty() {
-                    format!("{name}：打拼音或英文搜索，Esc 关闭")
+                    format!("{name}：输入拼音或英文搜索，按 Esc 关闭")
                 } else if empty {
-                    format!("{name}：没找到「{}」", state.query)
+                    format!("{name}：没有匹配「{}」的结果", state.query)
                 } else {
                     format!("{name}：{}", state.query)
                 }

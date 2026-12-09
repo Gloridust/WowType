@@ -133,7 +133,7 @@ final class SettingsAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let app = submenu(main, "WowType")
         add(app, "关于 WowType", #selector(showAbout))
         app.addItem(.separator())
-        add(app, "恢复默认设置…", #selector(resetToDefaults))
+        add(app, "恢复默认设置", #selector(resetToDefaults))
         app.addItem(.separator())
         add(app, "隐藏 WowType", #selector(NSApplication.hide(_:)), "h", target: nil)
         add(app, "隐藏其他", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option], target: nil)

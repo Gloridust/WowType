@@ -151,7 +151,7 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "VoiceCopy", label: "switch.voiceCopy", help: "help.voiceCopy", page: "tools" },
   { target: "VoiceSilenceTimeout", label: "field.voiceSilenceTimeout", help: "help.voiceSilenceTimeout", page: "tools" },
   { target: "Translate", label: "switch.translate", help: "", page: "tools" },
-  { target: "TranslateTarget", label: "field.translateTarget", help: "", page: "tools" },
+  { target: "TranslateTarget", label: "field.translateTarget", help: "help.translateTarget", page: "tools" },
   { target: "TranslateFormal", label: "switch.translateFormal", help: "", page: "tools" },
   { target: "TranslateOneShot", label: "switch.translateOneShot", help: "help.translateOneShot", page: "tools" },
   { target: "CustomWords", label: "group.customWords", help: "help.customWords", page: "words" },
@@ -421,7 +421,6 @@ function renderStatus() {
     retry.className = "status-retry";
     retry.type = "button";
     retry.textContent = t("action.retry");
-    retry.title = retryableFailure?.[1].reason ?? "";
     retry.disabled = !retryableFailure;
     retry.addEventListener("click", () => {
       const first = retryableFailure;
@@ -916,9 +915,9 @@ function shortcutsPage() {
 }
 
 function voicePage() {
-  return `<section class="card"><h2>${t("page.voice.title")}</h2>
+  return `<section class="card" aria-label="${t("page.voice.title")}">
     ${switchRow("Voice", "switch.voice", settings.voice, "help.voice")}
-    ${switchRow("VoiceCopy", "switch.voiceCopy", settings.voiceCopy, "help.voiceCopy")}
+    ${switchRow("VoiceCopy", "switch.voiceCopy", settings.voiceCopy)}
     ${numberRow("VoiceSilenceTimeout", "field.voiceSilenceTimeout", "help.voiceTimeoutRange", settings.voiceSilenceTimeout)}
   </section>`;
 }
@@ -926,10 +925,10 @@ function voicePage() {
 function translatePage() {
   const names = new Intl.DisplayNames([locale], { type: "language" });
   const languages: Array<[string, string]> = ["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "vi", "th", "id", "ar"].map((code) => [code, names.of(code) ?? code]);
-  return `<section class="card"><h2>${t("page.translate.title")}</h2>
+  return `<section class="card" aria-label="${t("page.translate.title")}">
     ${networkAllowed ? "" : `<p class="row-help offline-policy" role="status">${t("network.offlineNotice")}</p>`}
     ${switchRow("Translate", "switch.translate", settings.translate)}
-    ${selectRow("TranslateTarget", "field.translateTarget", "", languages, settings.translateTarget)}
+    ${selectRow("TranslateTarget", "field.translateTarget", "help.translateTarget", languages, settings.translateTarget)}
     ${switchRow("TranslateFormal", "switch.translateFormal", settings.translateFormal)}
     ${switchRow("TranslateOneShot", "switch.translateOneShot", settings.translateOneShot, "help.translateOneShot")}
   </section>`;
@@ -1259,11 +1258,15 @@ function bind() {
     const error = root.querySelector<HTMLElement>("#update-error")!;
     try {
       while (pending.size) await Promise.all([...writeQueues.values(), wordWriteQueue]);
-      if (saveFailures.size) throw new Error(t("update.saveFailed"));
+      if (saveFailures.size) {
+        error.textContent = t("update.saveFailed");
+        error.hidden = false;
+        return;
+      }
       await invoke("open_legacy_update");
       error.hidden = true;
-    } catch (reason) {
-      error.textContent = `${t("update.openFailed")} ${String(reason)}`;
+    } catch {
+      error.textContent = t("update.openFailed");
       error.hidden = false;
     }
   });
@@ -1309,13 +1312,21 @@ function bind() {
   root.querySelectorAll<HTMLInputElement>("input[data-number]").forEach(input => {
     const key = input.dataset.number!;
     const { scale, increment } = numberPresentation(key);
-    input.addEventListener("change", () => commitNumber(key, numberInStorageUnits(input, scale)));
+    input.addEventListener("change", () => {
+      const value = numberInStorageUnits(input, scale);
+      if (scale !== 1 && Number.isFinite(value) && !Number.isInteger(value)) {
+        syncSettingControl(key);
+        status(t("status.numberPrecision"));
+        return;
+      }
+      commitNumber(key, value);
+    });
     input.addEventListener("keydown", event => {
       if (event.key === "Enter") input.blur();
       if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
       event.preventDefault();
       const raw = numberInStorageUnits(input, scale);
-      const base = Number.isFinite(raw) ? Math.round(raw) : Number(currentConfigValue(key));
+      const base = Number.isInteger(raw) ? raw : Number(currentConfigValue(key));
       commitNumber(key, base + (event.key === "ArrowUp" ? increment : -increment));
     });
   });

@@ -2988,8 +2988,8 @@ void runTranslateCase(Instance &instance, std::function<void()> done) {
                      type(ic, "zhongguo<sp>");
                      *source = preedit(ic);
                      type(ic, "<cr>");
-                     check(ic->committed.empty() && auxDown(ic).find("好了就上屏") != std::string::npos,
-                           "互译：先提示「好了就上屏」，实际 " + auxDown(ic));
+                     check(ic->committed.empty() && auxDown(ic).find("完成后自动插入译文") != std::string::npos,
+                           "互译：先提示「完成后自动插入译文」，实际 " + auxDown(ic));
                  },
                  [source](HarnessInputContext *ic) { return ic->committed == "EN:" + *source; }});
     s.push_back({"Shift+回车上屏原文",
