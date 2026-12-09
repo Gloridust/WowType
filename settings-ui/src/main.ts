@@ -427,6 +427,11 @@ function renderStatus() {
   const wordEditingUnavailable = pending.has("CustomWords") || Boolean(retryWordEdit);
   root.querySelectorAll<HTMLButtonElement>("#add-word, #import-words, #undo-word-delete, [data-remove-word]")
     .forEach(button => { button.disabled = wordEditingUnavailable; });
+  const cancelImport = root.querySelector<HTMLButtonElement>("#cancel-word-import");
+  if (cancelImport) {
+    cancelImport.hidden = pending.has("CustomWords") ||
+      saveFailures.get("CustomWords")?.reason !== "custom-word-import-write";
+  }
   const exportButton = root.querySelector<HTMLButtonElement>("#export-words");
   if (exportButton) exportButton.disabled = wordExporting || pending.has("CustomWords");
   const node = root.querySelector<HTMLElement>("#save-status");
@@ -435,7 +440,9 @@ function renderStatus() {
   const focusedKey = previousRetry === document.activeElement ? previousRetry?.dataset.retryKey : undefined;
   node.replaceChildren();
   node.dataset.state = saveFailures.size ? "error" : pending.size ? "saving" : saveMessage ? "saved" : "idle";
-  node.textContent = saveFailures.size ? t("status.saveFailed") : pending.size ? t("status.saving") : saveMessage;
+  node.textContent = saveFailures.size
+    ? t(saveFailures.size === 1 && saveFailures.has("CustomWords") ? "status.wordSaveFailed" : "status.saveFailed")
+    : pending.size ? t("status.saving") : saveMessage;
   if (saveFailures.size) {
     const retryableFailure = [...saveFailures.entries()].find(([key]) =>
       key === "CustomWords" ? Boolean(retryWordEdit) && !pending.has(key) : !pending.has(key) && !writeQueues.has(key));
@@ -1071,6 +1078,7 @@ function wordsPage() {
     <p id="word-edit-status" class="word-import-status" role="status">${wordEditMessage ? escape(t(wordEditMessage)) : ""}</p></section>
   <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span id="word-count">${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${platformActionLabel("action.importWords")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.exportWords")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
     <p id="word-import-status" class="word-import-status" role="status" aria-live="polite">${escape(wordImportMessage)}</p>
+    <button type="button" id="cancel-word-import" class="status-retry" hidden>${t("action.cancelImport")}</button>
     <button type="button" id="undo-word-delete" class="status-retry" ${removedWord ? "" : "hidden"}>${t("action.undoDelete")}</button>
     ${settings.platform !== "windows" ? `<label class="word-search" ${customWords.length > 8 ? "" : "hidden"}>${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>` : ""}
     <div class="word-list" id="word-list">${wordListMarkup()}</div>
@@ -1339,7 +1347,9 @@ function confirmAction(message: string): Promise<boolean> {
 
 function numberInStorageUnits(input: HTMLInputElement, scale: number) {
   if (scale === 1) return input.valueAsNumber;
-  const decimal = input.value.normalize("NFKC").trim().replace(/[,。]/g, ".");
+  const decimal = input.value.trim()
+    .replace(/[０-９＋－]/g, character => String.fromCharCode(character.charCodeAt(0) - 0xfee0))
+    .replace(/[,，．。]/g, ".");
   if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(decimal)) return NaN;
   return Number(`${decimal}e${Math.log10(scale)}`);
 }
@@ -1531,6 +1541,14 @@ function bind() {
     if (file) void importWords(file);
   });
   root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => void exportWords());
+  root.querySelector<HTMLButtonElement>("#cancel-word-import")?.addEventListener("click", () => {
+    if (pending.has("CustomWords") || saveFailures.get("CustomWords")?.reason !== "custom-word-import-write") return;
+    retryWordEdit = undefined;
+    saveFailures.delete("CustomWords");
+    wordImportStatus("", wordImportVersion);
+    renderStatus();
+    root.querySelector<HTMLButtonElement>("#import-words")?.focus();
+  });
 }
 
 async function exportWords() {
@@ -1581,12 +1599,14 @@ function importWords(file: File) {
       refreshWordList();
     } catch (error) {
       const message = String(error || "");
-      if (message === "custom-word-import-io") {
+      if (message === "custom-word-import-write") {
         // Keep the File, so large imports do not retain another decoded copy.
         retryWordEdit = run;
         saveFailures.set("CustomWords", { value: "", reason: message });
         saveMessage = "";
         wordImportStatus(t("status.importWriteFailed"), version);
+      } else if (message === "custom-word-import-read") {
+        wordImportStatus(t("status.importReadFailed"), version);
       } else if (message.startsWith("frequency-too-long:")) {
         wordImportStatus(t("status.importFrequencyTooLong").replace("{line}", message.slice("frequency-too-long:".length)), version);
       } else if (message.includes("word-limit") || message.includes("too large")) {
