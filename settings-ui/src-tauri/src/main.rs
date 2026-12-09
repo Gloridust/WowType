@@ -11,6 +11,7 @@ use serde_json::Value;
 use tauri::Manager;
 
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static CUSTOM_WORDS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -348,13 +349,24 @@ fn deserialize_extra_columns<'de, D: serde::Deserializer<'de>>(deserializer: D) 
 
 #[tauri::command]
 fn load_custom_words() -> Result<Vec<CustomWord>, String> {
-    let path = custom_words_path()?;
-    let raw = match fs::read_to_string(path) {
-        Ok(text) => text,
+    read_custom_words(&custom_words_path()?)
+}
+
+fn read_custom_words(path: &Path) -> Result<Vec<CustomWord>, String> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.to_string()),
     };
-    Ok(parse_custom_words(&raw))
+    let mut words = Vec::new();
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|error| error.to_string())?;
+        let content = if index == 0 { line.strip_prefix('\u{feff}').unwrap_or(&line) } else { &line };
+        if let Some(word) = parse_custom_word_line(content) {
+            words.push(word);
+        }
+    }
+    Ok(words)
 }
 
 #[tauri::command]
@@ -424,6 +436,7 @@ fn parse_custom_word_line(line: &str) -> Option<CustomWord> {
     Some(CustomWord { code: code.to_owned(), word: word.to_owned(), frequency, extra_columns })
 }
 
+#[cfg(test)]
 fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
     raw.strip_prefix('\u{feff}').unwrap_or(raw).lines().filter_map(parse_custom_word_line).collect()
 }
@@ -468,8 +481,137 @@ fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<
 }
 
 #[tauri::command]
-fn import_custom_words(words: Vec<CustomWord>, contents: String) -> Result<Vec<CustomWord>, String> {
-    merge_custom_word_import(words, &contents)
+async fn import_custom_words(contents: String) -> Result<Vec<CustomWord>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = CUSTOM_WORDS_WRITE_LOCK.lock().map_err(|_| "Custom word writer is unavailable")?;
+        let path = custom_words_path()?;
+        let words = merge_custom_word_import(read_custom_words(&path)?, &contents)?;
+        save_custom_words_at(&path, &words)?;
+        drop(guard);
+        reload_input_method_config();
+        Ok(words)
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CustomWordEdit {
+    Add { word: String, code: String },
+    Delete { word: String },
+    Restore { word: String, words: Vec<CustomWord> },
+}
+
+#[derive(Default, Serialize)]
+struct CustomWordEditResult {
+    rows: Vec<CustomWord>,
+    removed: Vec<CustomWord>,
+}
+
+#[tauri::command]
+async fn edit_custom_words(edit: CustomWordEdit) -> Result<CustomWordEditResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = CUSTOM_WORDS_WRITE_LOCK.lock().map_err(|_| "Custom word writer is unavailable")?;
+        let result = edit_custom_words_at(&custom_words_path()?, edit)?;
+        drop(guard);
+        reload_input_method_config();
+        Ok(result)
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordEditResult, String> {
+    let delete = matches!(edit, CustomWordEdit::Delete { .. });
+    let restore = matches!(edit, CustomWordEdit::Restore { .. });
+    let (word, added) = match edit {
+        CustomWordEdit::Add { word, code } => {
+            let word = word.trim().to_owned();
+            let entry = CustomWord { code, word: word.clone(), frequency: None, extra_columns: None };
+            (word, vec![entry])
+        }
+        CustomWordEdit::Delete { word } => (word, vec![]),
+        CustomWordEdit::Restore { word, words } => (word, words),
+    };
+    if word.is_empty() || word.contains(['\t', '\r', '\n']) || added.iter().any(|row| row.word != word) {
+        return Err("Invalid custom word edit".into());
+    }
+    let serialized = validate_custom_words(&added)?;
+    let parent = path.parent().ok_or("Custom word path has no parent")?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    let mut result = CustomWordEditResult::default();
+    let mut matched = false;
+    let mut retained = 0;
+    let mut newline = "\n";
+    let mut needs_separator = false;
+    {
+        let mut output = BufWriter::new(&mut staged);
+        match fs::File::open(path) {
+            Ok(file) => {
+                let mut source = BufReader::new(file);
+                let mut line = String::new();
+                let mut first = true;
+                let mut comment = false;
+                while source.read_line(&mut line).map_err(|error| error.to_string())? != 0 {
+                    if first && line.ends_with("\r\n") {
+                        newline = "\r\n";
+                    }
+                    let raw = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
+                    let content = if first { raw.strip_prefix('\u{feff}').unwrap_or(raw) } else { raw };
+                    let fields = custom_word_fields(content);
+                    let is_target = fields.as_ref().is_some_and(|(_, existing, _)| *existing == word);
+                    matched |= is_target;
+                    if is_target && !restore {
+                        if first && raw.starts_with('\u{feff}') {
+                            output.write_all("\u{feff}".as_bytes()).map_err(|error| error.to_string())?;
+                        }
+                        if comment {
+                            output.write_all(newline.as_bytes()).map_err(|error| error.to_string())?;
+                            needs_separator = false;
+                        }
+                        if delete {
+                            result.removed.extend(parse_custom_word_line(content));
+                        }
+                    } else {
+                        retained += usize::from(fields.is_some());
+                        output.write_all(line.as_bytes()).map_err(|error| error.to_string())?;
+                        needs_separator = !line.ends_with('\n');
+                        if restore && is_target {
+                            result.rows.extend(parse_custom_word_line(content));
+                        }
+                    }
+                    comment = content.starts_with('#');
+                    first = false;
+                    line.clear();
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if delete { return Ok(result); }
+                if let Some(header) = serialized.lines().next() {
+                    writeln!(output, "{header}").map_err(|error| error.to_string())?;
+                }
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        // 撤销删除时保留窗口外新写入的同名词，避免覆盖更新。
+        if (restore && matched) || (delete && !matched) {
+            return Ok(result);
+        }
+        if !added.is_empty() {
+            if retained + added.len() > MAX_CUSTOM_WORDS {
+                return Err("The custom word list is too large".into());
+            }
+            if needs_separator {
+                output.write_all(newline.as_bytes()).map_err(|error| error.to_string())?;
+            }
+            for row in serialized.lines().skip(1) {
+                write!(output, "{row}{newline}").map_err(|error| error.to_string())?;
+                result.rows.extend(parse_custom_word_line(row));
+            }
+        }
+        output.flush().map_err(|error| error.to_string())?;
+    }
+    staged.as_file().sync_all().map_err(|error| error.to_string())?;
+    staged.persist(path).map_err(|error| error.error.to_string())?;
+    Ok(result)
 }
 
 fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
@@ -653,22 +795,24 @@ fn preserve_custom_word_lines(existing: Option<&str>, words: &[CustomWord], vali
     String::from_utf8(output).unwrap()
 }
 
-#[tauri::command]
+#[cfg(test)]
 fn save_custom_words(words: Vec<CustomWord>) -> Result<(), String> {
-    let validated = validate_custom_words(&words)?;
-    let _guard = CONFIG_WRITE_LOCK.lock().map_err(|_| "Configuration writer is unavailable")?;
-    let path = custom_words_path()?;
+    save_custom_words_at(&custom_words_path()?, &words)
+}
+
+fn save_custom_words_at(path: &Path, words: &[CustomWord]) -> Result<(), String> {
+    let validated = validate_custom_words(words)?;
     let parent = path.parent().ok_or("Custom word path has no parent")?;
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-    match fs::File::open(&path) {
+    match fs::File::open(path) {
         Ok(mut existing) => {
             // Both passes use the same snapshot even if another process edits the file.
             let mut snapshot = tempfile::tempfile_in(parent).map_err(|error| error.to_string())?;
             io::copy(&mut existing, &mut snapshot).map_err(|error| error.to_string())?;
             snapshot.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
             let mut output = BufWriter::new(&mut staged);
-            write_custom_word_lines(BufReader::new(snapshot), &words, &validated, &mut output)
+            write_custom_word_lines(BufReader::new(snapshot), words, &validated, &mut output)
                 .map_err(|error| error.to_string())?;
             output.flush().map_err(|error| error.to_string())?;
         }
@@ -679,7 +823,6 @@ fn save_custom_words(words: Vec<CustomWord>) -> Result<(), String> {
     }
     staged.as_file().sync_all().map_err(|error| error.to_string())?;
     staged.persist(path).map_err(|error| error.error.to_string())?;
-    reload_input_method_config();
     Ok(())
 }
 
@@ -710,6 +853,36 @@ fn read_top_level(path: &Path) -> Result<BTreeMap<String, String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_edits_preserve_existing_rows_and_restore_only_the_deleted_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.tsv");
+        let unchanged = "# 用户备注\r\nlegacy42\t旧编码\t9\t额外列\r\n";
+        let original = format!("\u{feff}{unchanged}ni\t你\t40\tA\t\r\nni hao\t你\t30\tB\r\n# no trailing newline");
+        fs::write(&path, &original).unwrap();
+        let added = edit_custom_words_at(&path, CustomWordEdit::Add {
+            word: " 好 ".into(), code: " HAO ".into(),
+        }).unwrap();
+        assert_eq!(added.rows[0].code, "hao");
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{original}\r\nhao\t好\r\n"));
+
+        let deleted = edit_custom_words_at(&path, CustomWordEdit::Delete { word: "你".into() }).unwrap();
+        assert_eq!(deleted.removed.len(), 2);
+        assert_eq!(deleted.removed[0].extra_columns.as_deref(), Some("A\t"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("\u{feff}{unchanged}# no trailing newline\r\nhao\t好\r\n"));
+
+        let restored = edit_custom_words_at(&path, CustomWordEdit::Restore {
+            word: "你".into(), words: deleted.removed.clone(),
+        }).unwrap();
+        assert_eq!(restored.rows, deleted.removed);
+        let original = fs::read(&path).unwrap();
+        let ignored = edit_custom_words_at(&path, CustomWordEdit::Restore {
+            word: "你".into(), words: deleted.removed,
+        }).unwrap();
+        assert_eq!(ignored.rows, restored.rows);
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
 
     #[test]
     fn writes_missing_keys_before_sections() {
@@ -1382,7 +1555,7 @@ fn main() {
             load_custom_words,
             guess_custom_word_code,
             import_custom_words,
-            save_custom_words,
+            edit_custom_words,
             load_stats,
             clear_stats,
             open_legacy_update,

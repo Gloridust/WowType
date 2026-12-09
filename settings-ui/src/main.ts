@@ -22,6 +22,11 @@ type Settings = {
   settingsTheme: string; settingsAccent: string; fontSizeEditable: boolean; platform: string;
 };
 type CustomWord = { code: string; word: string; frequency?: string | null; extra_columns?: string | null };
+type CustomWordEdit =
+  | { kind: "add"; word: string; code: string }
+  | { kind: "delete"; word: string }
+  | { kind: "restore"; word: string; words: CustomWord[] };
+type CustomWordEditResult = { rows: CustomWord[]; removed: CustomWord[] };
 type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;activeMs:number}>; totalChars:number; activeMs:number };
 type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | "translate" | "words" | "stats" | "update";
 
@@ -59,7 +64,7 @@ let wordWriteQueue: Promise<void> = Promise.resolve();
 let wordImportsInFlight = 0;
 let wordOperationVersion = 0;
 let saveMessage = "";
-let customWordRetryPending = false;
+let retryWordEdit: (() => Promise<void>) | undefined;
 const saveFailures = new Map<string, { value: string; reason: string }>();
 let retryFocusTarget: string | null = null;
 let closeGuardBusy = false;
@@ -368,6 +373,9 @@ function syncSettingControl(key: string) {
 
 function renderStatus() {
   refreshResetControls();
+  const wordEditingUnavailable = pending.has("CustomWords") || Boolean(retryWordEdit);
+  root.querySelectorAll<HTMLButtonElement>("#add-word, #import-words, #undo-word-delete, [data-remove-word]")
+    .forEach(button => { button.disabled = wordEditingUnavailable; });
   const node = root.querySelector<HTMLElement>("#save-status");
   if (!node) return;
   const activeElement = document.activeElement;
@@ -378,7 +386,7 @@ function renderStatus() {
   node.textContent = saveFailures.size ? t("status.saveFailed") : pending.size ? t("status.saving") : saveMessage;
   if (saveFailures.size) {
     const retryableFailure = [...saveFailures.entries()].find(([key]) =>
-      key === "CustomWords" ? !customWordRetryPending : !pending.has(key) && !writeQueues.has(key));
+      key === "CustomWords" ? Boolean(retryWordEdit) && !pending.has(key) : !pending.has(key) && !writeQueues.has(key));
     const retry = document.createElement("button");
     retry.className = "status-retry";
     retry.type = "button";
@@ -390,13 +398,7 @@ function renderStatus() {
       if (!first) return;
       const [key, { value }] = first;
       if (key === "CustomWords") {
-        if (customWordRetryPending) return;
-        customWordRetryPending = true;
-        renderStatus();
-        void persistCustomWords().finally(() => {
-          customWordRetryPending = false;
-          renderStatus();
-        });
+        if (retryWordEdit && !pending.has(key)) void queueWordOperation(retryWordEdit);
         return;
       }
       retryFocusTarget = key;
@@ -1095,26 +1097,12 @@ function bind() {
   root.querySelector<HTMLElement>("#word-list")?.addEventListener("click", (event) => {
     const word = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-remove-word]")?.dataset.removeWord;
     if (word === undefined) return;
-    void persistCustomWords(() => {
-      const removed = customWords.filter(entry => entry.word === word);
-      if (!removed.length) return false;
-      customWords = customWords.filter(entry => entry.word !== word);
-      removedWords = settings.platform === "windows" ? [] : removed;
-      return true;
-    });
+    void editWords({ kind: "delete", word });
   });
   root.querySelector<HTMLButtonElement>("#undo-word-delete")?.addEventListener("click", () => {
-    void persistCustomWords(() => {
-      if (!removedWords.length) return false;
-      const word = removedWords[0].word;
-      if (customWords.some(entry => entry.word === word)) {
-        removedWords = [];
-        return false;
-      }
-      customWords = customWords.concat(removedWords);
-      removedWords = [];
-      return true;
-    });
+    if (removedWords.length) {
+      void editWords({ kind: "restore", word: removedWords[0].word, words: removedWords });
+    }
   });
   root.querySelector<HTMLInputElement>("#new-word")?.addEventListener("input", event => {
     newWordDraft = (event.currentTarget as HTMLInputElement).value;
@@ -1133,24 +1121,27 @@ function bind() {
   });
   root.querySelector<HTMLFormElement>(".word-form")?.addEventListener("submit", async event => {
     event.preventDefault();
+    if (pending.has("CustomWords") || retryWordEdit) return;
     const word = document.querySelector<HTMLInputElement>("#new-word")!.value.trim();
     window.clearTimeout(wordCodeTimer);
     if (!wordCodeEdited && !newCodeDraft.trim()) await fillWordCode(word);
-    if (currentPage !== "words" || newWordDraft.trim() !== word) return;
+    if (currentPage !== "words" || newWordDraft.trim() !== word || pending.has("CustomWords") || retryWordEdit) return;
     const code = newCodeDraft.trim();
     if (!word || !code || /[\t\r\n]/.test(word) || /[\t\r\n]/.test(code)) {
       status(t("status.wordRequired"));
       return;
     }
-    newWordDraft = ""; newCodeDraft = "";
-    wordCodeEdited = false;
-    root.querySelector<HTMLInputElement>("#new-word")!.value = "";
-    root.querySelector<HTMLInputElement>("#new-code")!.value = "";
-    root.querySelector<HTMLInputElement>("#new-word")!.focus();
-    void persistCustomWords(() => {
-      customWords = customWords.filter((entry) => entry.word !== word);
-      customWords.push({ code, word });
-      return true;
+    void editWords({ kind: "add", word, code }, () => {
+      if (newWordDraft.trim() !== word || newCodeDraft.trim() !== code) return;
+      newWordDraft = ""; newCodeDraft = "";
+      wordCodeEdited = false;
+      const wordInput = root.querySelector<HTMLInputElement>("#new-word");
+      const codeInput = root.querySelector<HTMLInputElement>("#new-code");
+      if (wordInput && codeInput) {
+        wordInput.value = "";
+        codeInput.value = "";
+        if (event.target instanceof HTMLElement && event.target.contains(document.activeElement)) wordInput.focus();
+      }
     });
   });
   root.querySelector<HTMLButtonElement>("#clear-stats")?.addEventListener("click", async () => {
@@ -1174,22 +1165,22 @@ function bind() {
     if (!file) return;
     wordImportsInFlight += 1;
     wordImportStatus("", version);
-    const versionOperation = ++wordOperationVersion;
-    pending.add("CustomWords");
-    renderStatus();
-    const operation = wordWriteQueue.then(async () => {
+    await queueWordOperation(async () => {
       try {
+        if (retryWordEdit) {
+          wordImportStatus(t("status.saveFailed"), version);
+          return;
+        }
         if (file.size > MAX_CUSTOM_WORD_IMPORT_BYTES && !await isCustomWordBackup(file)) {
           wordImportStatus(t("status.importTooLarge"), version);
           return;
         }
         const contents = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
-        const importedWords = await invoke<CustomWord[]>("import_custom_words", {
-          words: customWords,
+        customWords = await invoke<CustomWord[]>("import_custom_words", {
           contents: contents.replace(/^\uFEFF/, ""),
         });
-        customWords = importedWords;
-        await saveCustomWordsNow();
+        saveMessage = t("status.saved");
+        refreshWordList();
       } catch (error) {
         const message = String(error || "");
         if (message.startsWith("frequency-too-long:")) {
@@ -1204,12 +1195,8 @@ function bind() {
       } finally {
         if (version === wordImportVersion) input.value = "";
         wordImportsInFlight -= 1;
-        if (versionOperation === wordOperationVersion) pending.delete("CustomWords");
-        renderStatus();
       }
     });
-    wordWriteQueue = operation;
-    await operation;
   });
   root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => {
     const contents = [CUSTOM_WORD_BACKUP_HEADER, ...customWords.map(({code, word, frequency, extra_columns}) => {
@@ -1257,16 +1244,15 @@ function refreshWordList() {
   if (search) search.hidden = customWords.length <= 8;
   const undo = root.querySelector<HTMLButtonElement>("#undo-word-delete");
   if (undo) undo.hidden = !removedWords.length;
+  const wordEditingUnavailable = pending.has("CustomWords") || Boolean(retryWordEdit);
+  list.querySelectorAll<HTMLButtonElement>("[data-remove-word]").forEach(button => { button.disabled = wordEditingUnavailable; });
 }
 
-function persistCustomWords(update?: () => boolean | void) {
+function queueWordOperation(run: () => Promise<void>) {
   const versionOperation = ++wordOperationVersion;
   pending.add("CustomWords");
   renderStatus();
-  const operation = wordWriteQueue.then(async () => {
-    const changed = update?.();
-    if (changed !== false) await saveCustomWordsNow();
-    else refreshWordList();
+  const operation = wordWriteQueue.then(run).finally(() => {
     if (versionOperation === wordOperationVersion) pending.delete("CustomWords");
     renderStatus();
   });
@@ -1274,18 +1260,26 @@ function persistCustomWords(update?: () => boolean | void) {
   return operation;
 }
 
-async function saveCustomWordsNow() {
-  const snapshot = structuredClone(customWords);
-  refreshWordList();
-  try {
-    await invoke("save_custom_words", { words: snapshot });
-    saveFailures.delete("CustomWords");
-    saveMessage = t("status.saved");
-  } catch (error) {
-    saveFailures.set("CustomWords", { value: "", reason: error instanceof Error ? error.message : String(error || "") });
-    saveMessage = "";
-  }
-  renderStatus();
+function editWords(edit: CustomWordEdit, onSaved?: () => void) {
+  const run = async () => {
+    if (retryWordEdit && retryWordEdit !== run) return;
+    try {
+      const result = await invoke<CustomWordEditResult>("edit_custom_words", { edit });
+      customWords = customWords.filter(entry => entry.word !== edit.word).concat(result.rows);
+      if (edit.kind === "delete" && result.removed.length && settings.platform !== "windows") removedWords = result.removed;
+      else if (removedWords[0]?.word === edit.word) removedWords = [];
+      retryWordEdit = undefined;
+      saveFailures.delete("CustomWords");
+      saveMessage = t("status.saved");
+      onSaved?.();
+      refreshWordList();
+    } catch (error) {
+      retryWordEdit = run;
+      saveFailures.set("CustomWords", { value: "", reason: String(error || "") });
+      saveMessage = "";
+    }
+  };
+  return queueWordOperation(run);
 }
 
 async function start() {
