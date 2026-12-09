@@ -1895,8 +1895,6 @@ function importWords(file: File) {
         wordImportStatus(t("status.importFrequencyTooLong").replace("{line}", message.slice("frequency-too-long:".length)), version);
       } else if (message.startsWith("invalid-backup-code:")) {
         wordImportStatus(t("status.importInvalidBackupCode").replace("{line}", message.slice("invalid-backup-code:".length)), version);
-      } else if (message.includes("word-limit") || message.includes("too large")) {
-        wordImportStatus(t("status.importWordLimit"), version);
       } else if (message.includes("empty-import")) {
         wordImportStatus(t("status.importEmpty"), version);
       } else {

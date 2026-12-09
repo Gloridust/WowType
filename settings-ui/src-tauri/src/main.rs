@@ -595,7 +595,6 @@ fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
     raw.strip_prefix('\u{feff}').unwrap_or(raw).lines().filter_map(parse_custom_word_line).collect()
 }
 
-const MAX_CUSTOM_WORDS: usize = 100_000;
 const CUSTOM_WORD_BACKUP_HEADER: &str = "# WowType custom words: code<TAB>word[<TAB>frequency]";
 
 fn check_backup_word_code(code: &str, line: usize) -> Result<(), String> {
@@ -635,7 +634,6 @@ fn parse_custom_word_import(raw: &str) -> Result<Vec<CustomWord>, String> {
             positions.insert(entry.word.clone(), incoming.len());
             incoming.push(entry);
         }
-        if incoming.len() > MAX_CUSTOM_WORDS { return Err("word-limit".into()); }
     }
     if incoming.is_empty() { return Err("empty-import".into()); }
     if !exported_backup {
@@ -701,7 +699,6 @@ fn merge_prepared_custom_word_import(
 ) -> Result<(Vec<CustomWord>, String), String> {
     let imported_words = incoming.iter().map(|entry| entry.word.as_str()).collect::<BTreeSet<_>>();
     existing.retain(|entry| !imported_words.contains(entry.word.as_str()));
-    if existing.len() + incoming.len() > MAX_CUSTOM_WORDS { return Err("word-limit".into()); }
     existing.extend(incoming);
     // Preserve legacy rows already on disk or in a backup.
     let serialized = serialize_custom_words(&existing, existing.len())?;
@@ -801,7 +798,6 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
     let mut result = CustomWordEditResult::default();
     let mut matched = false;
-    let mut retained = 0;
     let mut newline = "\n";
     let mut needs_separator = false;
     {
@@ -836,7 +832,6 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
                             result.removed.push(original.to_owned());
                         }
                     } else {
-                        retained += usize::from(fields.is_some());
                         output.write_all(line.as_bytes()).map_err(|error| error.to_string())?;
                         needs_separator = !line.ends_with('\n');
                         if restore && is_target {
@@ -865,9 +860,6 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
             return Ok(result);
         }
         if !rows.is_empty() {
-            if retained + rows.len() > MAX_CUSTOM_WORDS {
-                return Err("The custom word list is too large".into());
-            }
             if needs_separator {
                 output.write_all(newline.as_bytes()).map_err(|error| error.to_string())?;
             }
@@ -921,7 +913,6 @@ fn validated_custom_word_code(item: &CustomWord) -> Result<String, String> {
 }
 
 fn serialize_custom_words(words: &[CustomWord], validate_from: usize) -> Result<String, String> {
-    if words.len() > MAX_CUSTOM_WORDS { return Err("The custom word list is too large".into()); }
     let mut output = String::from("# WowType custom words: code<TAB>word. Use \\\\n to add a line break in a word.\n");
     for (index, item) in words.iter().enumerate() {
         if index >= validate_from {
@@ -1550,6 +1541,29 @@ mod tests {
         let (restored, saved) = merge_custom_word_import(Vec::new(), &backup).unwrap();
         assert_eq!(restored, words);
         assert_eq!(saved, backup);
+    }
+
+    #[test]
+    fn custom_word_backup_and_edit_support_more_than_one_hundred_thousand_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.tsv");
+        let mut words = BufWriter::new(fs::File::create(&source).unwrap());
+        for index in 0..100_001 {
+            writeln!(words, "code\t词{index}\t1\t备注").unwrap();
+        }
+        words.flush().unwrap();
+        drop(words);
+
+        let backup = export_custom_words_at(&source, dir.path()).unwrap();
+        let restored = dir.path().join("restored.tsv");
+        let imported = import_custom_words_at(&restored, &fs::read_to_string(dir.path().join(backup)).unwrap()).unwrap();
+        assert_eq!(imported.rows, read_custom_words(&source).unwrap());
+
+        edit_custom_words_at(&restored, CustomWordEdit::Add { code: "xin".into(), word: "新词".into() }).unwrap();
+        let edited = read_custom_words(&restored).unwrap();
+        assert_eq!(edited.len(), 100_002);
+        assert_eq!(&edited[..100_001], &imported.rows);
+        assert_eq!(edited.last().unwrap().word, "新词");
     }
 
     #[test]

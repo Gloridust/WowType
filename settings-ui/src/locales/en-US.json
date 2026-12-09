@@ -276,7 +276,6 @@
   "status.importFailed": "Could not import the dictionary. Choose a UTF-8 text file with tab-separated codes and words.",
   "status.importFrequencyTooLong": "The frequency on line {line} is too long. Shorten it and try again.",
   "status.importTooLarge": "The file is too large to import. Choose a file smaller than 80 MiB.",
-  "status.importWordLimit": "The imported word list would exceed the 100,000 entry limit. Remove some entries and try again.",
   "nav.stats": "Input statistics",
   "page.stats.title": "Input statistics",
   "page.stats.description": "Review your daily typing totals and active time.",
