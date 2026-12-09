@@ -78,6 +78,7 @@ let searchQuery = "";
 let wordQuery = "";
 let windowsWordSelection = -1;
 let windowsWordScroll = 0;
+let windowsWordScrollOrigin = 0;
 const windowsWordRowHeight = 46;
 const windowsWordMaxScrollHeight = 16_000_000;
 let newWordDraft = "";
@@ -342,7 +343,10 @@ async function refreshMaximizeButton() {
 window.addEventListener("resize", () => {
   void refreshMaximizeButton();
   const list = root.querySelector<HTMLElement>(".windows-word-list");
-  if (list) paintWindowsWordList(list);
+  if (list) {
+    scrollWindowsWordList(list, windowsWordScroll);
+    paintWindowsWordList(list);
+  }
 });
 root.addEventListener("dblclick", (event) => {
   const target = event.target as HTMLElement;
@@ -1230,20 +1234,36 @@ function sizeWindowsWordList(list: HTMLElement) {
   list.hidden = !customWords.length;
 }
 
+function windowsWordScrollBounds(list: HTMLElement) {
+  const range = Math.max(0, list.scrollHeight - list.clientHeight);
+  const last = Math.max(0, customWords.length * windowsWordRowHeight - list.clientHeight);
+  return { range, last, lastOrigin: Math.max(0, last - range) };
+}
+
+function scrollWindowsWordList(list: HTMLElement, target: number, recenter = false) {
+  const { range, last, lastOrigin } = windowsWordScrollBounds(list);
+  const top = Math.max(0, Math.min(target, last));
+  windowsWordScrollOrigin = Math.min(windowsWordScrollOrigin, lastOrigin);
+  const offset = top - windowsWordScrollOrigin;
+  if (recenter || offset < 0 || offset > range) {
+    // Rebase only the visible segment, keeping its scroll distances at one CSS pixel per pixel.
+    windowsWordScrollOrigin = Math.max(0, Math.min(Math.floor(top - range / 2), lastOrigin));
+  }
+  list.scrollTop = top - windowsWordScrollOrigin;
+  windowsWordScroll = top;
+}
+
 function windowsWordScrollPosition(list: HTMLElement) {
-  // WebView2 clamps tall layout boxes. Map the scrollbar to the full dictionary.
-  const physicalRange = list.scrollHeight - list.clientHeight;
-  const logicalRange = customWords.length * windowsWordRowHeight - list.clientHeight;
-  const scale = physicalRange > 0 ? Math.max(1, logicalRange / physicalRange) : 1;
-  // At fractional DPI the native scrollbar can stop a pixel before scrollHeight - clientHeight.
-  const top = physicalRange > 1 && list.scrollTop >= physicalRange - 1 ? logicalRange : list.scrollTop * scale;
-  return { top, scale };
+  const { range, last } = windowsWordScrollBounds(list);
+  // Fractional DPI can put WebView2 one CSS pixel short at the lower edge.
+  const offset = range > 1 && list.scrollTop >= range - 1 ? range : list.scrollTop;
+  return Math.min(last, windowsWordScrollOrigin + offset);
 }
 
 function paintWindowsWordList(list: HTMLElement) {
   const content = list.firstElementChild as HTMLElement;
   const strip = content.firstElementChild as HTMLElement;
-  const { top } = windowsWordScrollPosition(list);
+  const top = windowsWordScrollPosition(list);
   const first = Math.max(0, Math.floor(top / windowsWordRowHeight) - 2);
   const end = Math.min(customWords.length, Math.ceil((top + list.clientHeight) / windowsWordRowHeight) + 2);
   const selectedIndex = windowsWordSelection;
@@ -1269,15 +1289,21 @@ function paintWindowsWordList(list: HTMLElement) {
 
 function bindWindowsWordList(list: HTMLElement) {
   sizeWindowsWordList(list);
-  list.scrollTop = windowsWordScroll;
+  scrollWindowsWordList(list, windowsWordScroll);
   paintWindowsWordList(list);
   let renderFrame = 0;
   list.addEventListener("scroll", () => {
-    windowsWordScroll = list.scrollTop;
     if (renderFrame) return;
     renderFrame = requestAnimationFrame(() => {
       renderFrame = 0;
-      if (list.isConnected) paintWindowsWordList(list);
+      if (!list.isConnected) return;
+      const { range, lastOrigin } = windowsWordScrollBounds(list);
+      const edge = 2 * list.clientHeight;
+      const nearStart = windowsWordScrollOrigin > 0 && list.scrollTop < edge;
+      const nearEnd = windowsWordScrollOrigin < lastOrigin && list.scrollTop > range - edge;
+      windowsWordScroll = windowsWordScrollPosition(list);
+      if (nearStart || nearEnd) scrollWindowsWordList(list, windowsWordScroll, true);
+      paintWindowsWordList(list);
     });
   }, { passive: true });
   function select(index: number) {
@@ -1285,12 +1311,12 @@ function bindWindowsWordList(list: HTMLElement) {
     if (!customWords[selectedIndex]) return;
     windowsWordSelection = selectedIndex;
     const top = selectedIndex * windowsWordRowHeight;
-    const scroll = windowsWordScrollPosition(list);
-    if (top < scroll.top) list.scrollTop = Math.floor(top / scroll.scale);
-    else if (top + windowsWordRowHeight > scroll.top + list.clientHeight) {
-      list.scrollTop = Math.ceil((top + windowsWordRowHeight - list.clientHeight) / scroll.scale);
+    const viewport = windowsWordScrollPosition(list);
+    if (top < viewport) scrollWindowsWordList(list, top);
+    else if (top + windowsWordRowHeight > viewport + list.clientHeight) {
+      scrollWindowsWordList(list, top + windowsWordRowHeight - list.clientHeight);
     }
-    windowsWordScroll = list.scrollTop;
+    windowsWordScroll = windowsWordScrollPosition(list);
     paintWindowsWordList(list);
   }
   list.addEventListener("click", event => {
@@ -1934,6 +1960,7 @@ function refreshWordList() {
   if (count) count.textContent = `${t("group.customWords")} (${customWords.length})`;
   if (settings.platform === "windows") {
     sizeWindowsWordList(list);
+    scrollWindowsWordList(list, windowsWordScroll);
     paintWindowsWordList(list);
   } else {
     list.innerHTML = wordListMarkup();
