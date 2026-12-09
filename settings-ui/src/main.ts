@@ -27,6 +27,7 @@ type SettingsPage = "candidates" | "input" | "appearance" | "emoji" | "voice" | 
 
 const root = document.querySelector<HTMLElement>("#app")!;
 const MAX_CUSTOM_WORD_IMPORT_BYTES = 80 * 1024 * 1024;
+const CUSTOM_WORD_BACKUP_HEADER = "# WowType custom words: code<TAB>word[<TAB>frequency]";
 const localeChoices: string[] = [
   "en-US", "zh-Hans", "zh-Hant", "zh-CN", "zh-Hant-CN", "zh-TW", "zh-Hans-TW",
   "zh-HK", "zh-Hans-HK", "zh-MO", "zh-Hans-MO", "zh-SG", "zh-Hant-SG", "zh-MY", "zh-Hant-MY",
@@ -1100,7 +1101,7 @@ function bind() {
     renderStatus();
     const operation = wordWriteQueue.then(async () => {
       try {
-        if (file.size > MAX_CUSTOM_WORD_IMPORT_BYTES) {
+        if (file.size > MAX_CUSTOM_WORD_IMPORT_BYTES && !await isCustomWordBackup(file)) {
           wordImportStatus(t("status.importTooLarge"), version);
           return;
         }
@@ -1145,7 +1146,7 @@ function bind() {
     await operation;
   });
   root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => {
-    const contents = ["# WowType custom words: code<TAB>word[<TAB>frequency]", ...customWords.map(({code, word, frequency, extra_columns}) => {
+    const contents = [CUSTOM_WORD_BACKUP_HEADER, ...customWords.map(({code, word, frequency, extra_columns}) => {
       const fields = [code, word];
       if (frequency != null || extra_columns != null) fields.push(frequency ?? "");
       if (extra_columns != null) fields.push(extra_columns);
@@ -1158,6 +1159,13 @@ function bind() {
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
+}
+
+async function isCustomWordBackup(file: Blob): Promise<boolean> {
+  // 最长前缀包含 UTF-8 BOM 和 CRLF，两者都在 Rust 导入器接受的格式内。
+  const bytes = await file.slice(0, CUSTOM_WORD_BACKUP_HEADER.length + 5).arrayBuffer();
+  const firstLine = new TextDecoder().decode(bytes).split(/\r?\n/, 1)[0];
+  return firstLine === CUSTOM_WORD_BACKUP_HEADER;
 }
 
 function refreshWordList() {

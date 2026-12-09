@@ -380,6 +380,8 @@ fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
     raw.strip_prefix('\u{feff}').unwrap_or(raw).lines().filter_map(parse_custom_word_line).collect()
 }
 
+const MAX_CUSTOM_WORDS: usize = 100_000;
+
 fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<CustomWord>, String> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let exported_backup = raw.lines().next() == Some("# WowType custom words: code<TAB>word[<TAB>frequency]");
@@ -406,12 +408,13 @@ fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<
             positions.insert(entry.word.clone(), incoming.len());
             incoming.push(entry);
         }
+        if incoming.len() > MAX_CUSTOM_WORDS { return Err("word-limit".into()); }
     }
     if incoming.is_empty() { return Err("empty-import".into()); }
     let imported_words = incoming.iter().map(|entry| entry.word.as_str()).collect::<BTreeSet<_>>();
     let mut merged = existing.into_iter().filter(|entry| !imported_words.contains(entry.word.as_str())).collect::<Vec<_>>();
     merged.extend(incoming);
-    if merged.len() > 100_000 { return Err("word-limit".into()); }
+    if merged.len() > MAX_CUSTOM_WORDS { return Err("word-limit".into()); }
     validate_custom_words(&merged)?;
     Ok(merged)
 }
@@ -422,7 +425,7 @@ fn import_custom_words(words: Vec<CustomWord>, contents: String) -> Result<Vec<C
 }
 
 fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
-    if words.len() > 100_000 { return Err("The custom word list is too large".into()); }
+    if words.len() > MAX_CUSTOM_WORDS { return Err("The custom word list is too large".into()); }
     let mut output = String::from("# WowType custom words: code<TAB>word. Use \\\\n to add a line break in a word.\n");
     for item in words {
         let code = item.code.trim().replace('\'', " ").replace('’', " ");
