@@ -92,8 +92,7 @@ impl Storage for wowtype_sync::webdav::WebDav {
     }
 
     fn put_new(&self, path: &str, bytes: &[u8]) -> Result<bool, String> {
-        wowtype_sync::webdav::WebDav::put_new(self, path, bytes)
-            .map_err(|error| error.to_string())
+        wowtype_sync::webdav::WebDav::put_new(self, path, bytes).map_err(|error| error.to_string())
     }
 
     fn mkcol(&self, path: &str) -> Result<(), String> {
@@ -134,6 +133,8 @@ pub struct MemoryStorage {
     pub mv_supported: bool,
     /// `true` 时 [`Storage::put`] 返回错误，用来测试上传失败。
     pub fail_put: bool,
+    /// `true` 时 [`Storage::put_new`] 返回错误，模拟不支持条件 PUT 的服务器。
+    pub put_new_unsupported: bool,
 }
 
 #[cfg(test)]
@@ -144,6 +145,7 @@ impl MemoryStorage {
             etags: Mutex::new(BTreeMap::new()),
             mv_supported: true,
             fail_put: false,
+            put_new_unsupported: false,
         }
     }
 
@@ -281,6 +283,9 @@ impl Storage for MemoryStorage {
     }
 
     fn put_new(&self, path: &str, bytes: &[u8]) -> Result<bool, String> {
+        if self.put_new_unsupported {
+            return Err("MemoryStorage: 注入的条件 PUT 不支持".into());
+        }
         let path = normalize(path);
         let mut files = self.files.lock().expect("MemoryStorage files poisoned");
         if files.contains_key(&path) {
@@ -442,6 +447,11 @@ mod tests {
         // `put_raw` 是测试夹具，不受 `fail_put` 影响。
         s.put_raw("a/z.wts", b"3");
         assert_eq!(s.get_raw("a/z.wts").unwrap(), b"3");
+
+        // 条件 PUT 不支持时返回错误，调用方可以退化成 GET + 比较 + PUT。
+        s.put_new_unsupported = true;
+        assert!(s.put_new("a/new.wts", b"4").is_err());
+        assert!(s.get_raw("a/new.wts").is_none());
     }
 
     #[test]
@@ -481,7 +491,10 @@ mod tests {
 
         // 目录路径带首尾 `/` 也能匹配。
         let kept = drop_self(
-            vec![entry("dict/devices", true), entry("dict/devices/a.wts", false)],
+            vec![
+                entry("dict/devices", true),
+                entry("dict/devices/a.wts", false),
+            ],
             "/dict/devices/",
         );
         assert_eq!(kept.len(), 1);

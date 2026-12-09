@@ -527,7 +527,7 @@ fn push_config(
     label: &str,
     now_ms: u64,
 ) {
-    if snapshot.kind != Kind::Config {
+    if snapshot.kind != Kind::Config && snapshot.kind != Kind::Master {
         warnings.push(format!("跳过云端配置快照 {label}：不是配置快照"));
         return;
     }
@@ -961,6 +961,38 @@ mod tests {
             .get_raw(crate::datasync::dict::KEYCHECK)
             .expect("下载后应补写 keycheck");
         assert!(envelope::check_keycheck(&KEY, &keycheck));
+    }
+
+    #[test]
+    fn download_accepts_master_kind_for_master_file() {
+        // spec §6.2/§9.4：master 快照用 Kind::Master；下载也要把它当一份输入。
+        let storage = MemoryStorage::new();
+        let mut master = Snapshot::config(
+            "feedfacefeedface",
+            NOW,
+            vec![SettingEntry {
+                key: "PageSize".into(),
+                value: Some("5".into()),
+                updated_ms: NOW,
+                device_id: "feedfacefeedface".into(),
+            }],
+        );
+        master.kind = Kind::Master;
+        storage.put_raw(CONFIG_MASTER, &master.encode(&KEY).unwrap());
+
+        let mut b = fixture("master-kind");
+        std::fs::write(&b.paths.conf_file, "# keep\n").unwrap();
+        let warnings = download(&mut b, &storage, true, NOW);
+        let text = conf(&b);
+        assert!(text.contains("PageSize=5"), "{text}");
+        assert!(text.contains("# keep"), "{text}");
+        assert_eq!(b.state.config_baseline["PageSize"].updated_ms, NOW);
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains("不是配置快照")),
+            "Kind::Master 的 master 不能被当成坏文件：{warnings:?}"
+        );
     }
 
     #[test]

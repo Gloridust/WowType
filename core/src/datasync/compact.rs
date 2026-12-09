@@ -8,7 +8,7 @@
 //! `devices/<id>.wts`。备份不参与普通同步。
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +45,8 @@ const BACKUP_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 const BACKUP_KEEP: usize = 20;
 /// 等本机锁最多 5 秒（与词库同步一致）。
 const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// 长整理期间刷新本机锁的间隔，远小于锁的 10 分钟过期时间。
+const LOCK_REFRESH_INTERVAL: Duration = Duration::from_secs(2 * 60);
 
 /// 整理哪一类数据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,20 +120,31 @@ fn compact_one(
         config::upload_locked(paths, state, storage, now_ms, local_lock)?
     };
 
-    // 整理可能持续很久：进入租约和合并前刷新本机锁，避免超过 10 分钟被当成死进程。
-    local_lock.refresh()?;
+    // 整理可能持续很久：长段循环里按间隔刷新本机锁，避免超过 10 分钟被当成死进程。
+    let mut keepalive = Keepalive::new(local_lock);
+    keepalive.tick()?;
 
     let key = state::load_key(paths).ok_or_else(|| "没有同步密钥（webdav.key）".to_string())?;
     let own_path = format!("{base}/{DEVICES}/{}.wts", state.device_id);
+
+    // 2. 取云端租约，整个合并/备份期间持有。租约检查要在读本机快照之前，
+    //    另一台设备正在整理时直接给出明确错误，而不是本机读取失败。
+    let _lease = lease(storage, base, &state.device_id, now_ms)?;
+
     let own_snapshot = storage
         .get(&own_path)
         .map_err(|err| format!("读取本机快照 {own_path}：{err}"))?;
-
-    // 2. 取云端租约，整个合并/备份期间持有。
-    let _lease = lease(storage, base, &state.device_id, now_ms)?;
+    keepalive.tick()?;
 
     // 3. 读所有设备快照 + 旧 master，合并成新的 master。
-    let merged = merge_devices(storage, base, &key, &state.device_id, now_ms)?;
+    let merged = merge_devices(
+        storage,
+        base,
+        &key,
+        &state.device_id,
+        now_ms,
+        &mut keepalive,
+    )?;
     let master_bytes = merged
         .snapshot
         .encode(&key)
@@ -141,18 +154,19 @@ fn compact_one(
     storage
         .put(&master_path, &master_bytes)
         .map_err(|err| format!("上传 {master_path}：{err}"))?;
+    keepalive.tick()?;
 
     // 5. 旧的设备快照和旧 master 移进 backups/<UTC>/。
     let stamp = utc_stamp(now_ms);
-    move_to_backup(storage, base, &stamp, &merged)?;
+    move_to_backup(storage, base, &stamp, &merged, &mut keepalive)?;
 
     // 6. 整理后本机仍是一份正常快照，重新上传（刚才被移进了备份）。
     storage
         .put(&own_path, &own_snapshot)
         .map_err(|err| format!("重新上传本机快照 {own_path}：{err}"))?;
+    keepalive.tick()?;
 
     // 7. 清理过期备份；8. 租约在 `_lease` 析构时释放。
-    local_lock.refresh()?;
     let cleanup = cleanup_backups(storage, base, now_ms)?;
 
     summary.devices = merged.devices;
@@ -167,6 +181,31 @@ fn compact_one(
     }
     summary.warnings.extend(cleanup.warnings);
     Ok(summary)
+}
+
+/// 长整理期间定期刷新本机锁，避免超过 10 分钟被当成死进程接管。
+struct Keepalive<'a> {
+    lock: &'a FileLock,
+    last: Instant,
+}
+
+impl<'a> Keepalive<'a> {
+    fn new(lock: &'a FileLock) -> Self {
+        Self {
+            lock,
+            last: Instant::now(),
+        }
+    }
+
+    /// 距上次刷新超过间隔时刷新；锁已被接管会返回错误。
+    fn tick(&mut self) -> Result<(), String> {
+        if self.last.elapsed() < LOCK_REFRESH_INTERVAL {
+            return Ok(());
+        }
+        self.lock.refresh()?;
+        self.last = Instant::now();
+        Ok(())
+    }
 }
 
 /// 云端租约。`Drop` 时只删除仍属于自己的那一份。
@@ -224,9 +263,10 @@ fn lease<'a>(
     };
     let bytes = serde_json::to_vec(&info).map_err(|err| format!("序列化整理租约：{err}"))?;
 
-    let created = storage
-        .put_new(&path, &bytes)
-        .map_err(|err| format!("创建整理租约 {path}：{err}"))?;
+    // 条件 PUT 成功就直接拿到；服务器不支持 If-None-Match（501/400 等）时
+    // 按 spec §8.1 退化成 GET + 比较 + PUT。错误也可能发生在文件已经创建之后
+    // （例如响应丢失），所以失败后仍要读一遍现有租约。
+    let created = matches!(storage.put_new(&path, &bytes), Ok(true));
     if created {
         return Ok(Lease {
             storage,
@@ -236,21 +276,22 @@ fn lease<'a>(
         });
     }
 
-    // 412：已有租约。读现有内容；读不懂就当过期租约覆盖。
-    let existing = storage
-        .get(&path)
-        .map_err(|err| format!("读取整理租约 {path}：{err}"))?;
-    if let Ok(current) = serde_json::from_slice::<LeaseInfo>(&existing) {
-        if current.device_id != device_id && now_ms.saturating_sub(current.at_ms) < LEASE_FRESH_MS {
-            return Err(format!(
-                "另一台设备正在整理云端数据（{}），请稍后再试",
-                current.device_id
-            ));
+    // 412 或条件 PUT 不支持：读现有内容；读不到就当没有租约。
+    if let Ok(existing) = storage.get(&path) {
+        if let Ok(current) = serde_json::from_slice::<LeaseInfo>(&existing) {
+            if current.device_id != device_id
+                && now_ms.saturating_sub(current.at_ms) < LEASE_FRESH_MS
+            {
+                return Err(format!(
+                    "另一台设备正在整理云端数据（{}），请稍后再试",
+                    current.device_id
+                ));
+            }
         }
     }
     storage
         .put(&path, &bytes)
-        .map_err(|err| format!("覆盖过期的整理租约 {path}：{err}"))?;
+        .map_err(|err| format!("创建整理租约 {path}：{err}"))?;
     Ok(Lease {
         storage,
         path,
@@ -275,6 +316,7 @@ fn merge_devices(
     key: &[u8; 20],
     device_id: &str,
     now_ms: u64,
+    keepalive: &mut Keepalive<'_>,
 ) -> Result<Merged, String> {
     let expected = if cat == DICT_DIR {
         Kind::Dict
@@ -296,6 +338,7 @@ fn merge_devices(
         let bytes = storage
             .get(&master_path)
             .map_err(|err| format!("下载 {master_path}：{err}"))?;
+        keepalive.tick()?;
         match Snapshot::decode(&bytes, key) {
             Ok(snapshot) if snapshot.kind == Kind::Master || snapshot.kind == expected => {
                 snapshots.push(snapshot);
@@ -329,6 +372,7 @@ fn merge_devices(
         let bytes = storage
             .get(&entry.path)
             .map_err(|err| format!("下载 {}：{err}", entry.path))?;
+        keepalive.tick()?;
         match Snapshot::decode(&bytes, key) {
             Ok(snapshot) if snapshot.kind == expected => {
                 devices += 1;
@@ -394,14 +438,16 @@ fn merge_dict_snapshots(snapshots: Vec<Snapshot>, device_id: &str, now_ms: u64) 
     }
 }
 
-/// 配置 master。配置下载（`config::load_cloud`）只接受 `Kind::Config`，
-/// 所以这里用 Config 种类，否则整理后其他设备会跳过 master、拿不到别人的设置。
+/// 配置 master。spec §6.2 规定 master 快照用 `Kind::Master`；下载端也要把它
+/// 当一份配置输入（`config::push_config` 接受 Config/Master 两种种类）。
 fn merge_config_snapshots(snapshots: &[Snapshot], device_id: &str, now_ms: u64) -> Snapshot {
     let entries: Vec<SettingEntry> = snapshots
         .iter()
         .flat_map(|snapshot| snapshot.settings.iter().cloned())
         .collect();
-    Snapshot::config(device_id, now_ms, merge_master_settings(entries))
+    let mut master = Snapshot::config(device_id, now_ms, merge_master_settings(entries));
+    master.kind = Kind::Master;
+    master
 }
 
 /// 每个设置键按 LWW 选一个胜者；只保留 spec 里标了 `sync` 的已知键。
@@ -445,6 +491,7 @@ fn move_to_backup(
     cat: &str,
     stamp: &str,
     merged: &Merged,
+    keepalive: &mut Keepalive<'_>,
 ) -> Result<(), String> {
     let backups = format!("{cat}/{BACKUPS}");
     let dir = format!("{backups}/{stamp}");
@@ -460,6 +507,7 @@ fn move_to_backup(
         let to = format!("{devices_dir}/{name}");
         move_file(storage, from, &to)
             .map_err(|err| format!("部分快照已备份，master 已上传；可重试：{err}"))?;
+        keepalive.tick()?;
     }
 
     if let Some(bytes) = &merged.old_master {
@@ -862,6 +910,34 @@ mod tests {
     }
 
     #[test]
+    fn lease_falls_back_when_conditional_put_is_unsupported() {
+        let mut f = fixture("lease-fallback");
+        let mut storage = MemoryStorage::new();
+        // 服务器不支持 If-None-Match：put_new 返回错误，应退化成 GET + 比较 + PUT。
+        storage.put_new_unsupported = true;
+        let lock_path = dict_path(LEASE);
+        let lock = |device: &str, at_ms: u64| {
+            serde_json::to_vec(&LeaseInfo {
+                device_id: device.into(),
+                at_ms,
+            })
+            .unwrap()
+        };
+
+        // 回退路径仍然要尊重另一台设备的新鲜租约。
+        storage.put_raw(&lock_path, &lock(DEV_OTHER, NOW - 5 * 60 * 1000));
+        let err = compact(&f.paths, &mut f.state, &storage, Category::Dict, NOW).unwrap_err();
+        assert!(err.contains("另一台设备正在整理"), "{err}");
+        assert!(storage.get_raw(&dict_path(MASTER)).is_none());
+
+        // 没有租约时 GET 读不到，PUT 接管并完成整理。
+        storage.delete(&lock_path).unwrap();
+        compact(&f.paths, &mut f.state, &storage, Category::Dict, NOW).unwrap();
+        assert!(storage.get_raw(&dict_path(MASTER)).is_some());
+        assert!(storage.get_raw(&lock_path).is_none());
+    }
+
+    #[test]
     fn move_unsupported_falls_back_to_copy_and_delete() {
         let mut f = fixture("no-move");
         let mut storage = MemoryStorage::new();
@@ -965,8 +1041,8 @@ mod tests {
 
         let master =
             Snapshot::decode(&storage.get_raw(&config_path(MASTER)).unwrap(), &KEY).unwrap();
-        // config 下载只接受 Config 快照，master 也必须是它才能被当作一份输入。
-        assert_eq!(master.kind, Kind::Config);
+        // spec §6.2：master 快照用 Kind::Master。
+        assert_eq!(master.kind, Kind::Master);
         let settings: BTreeMap<&str, &str> = master
             .settings
             .iter()
