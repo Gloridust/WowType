@@ -55,6 +55,18 @@ final class AppState: NSObject {
     /// 下一次看要不要检查更新的时刻（systemUptime）：最多一小时看一次，没网时也不会每切一次输入框就去连
     private var nextUpdateLook: TimeInterval = 0
 
+    /// 用户词库、输入习惯文件上次载入 / 自己写完时的时间戳：保存前拿它和磁盘上的比，
+    /// 区分「wowtype-sync 刚同步好」（要先读回来合并）和「自己刚才后台存盘」（不能重复合并）。
+    private var dictSaveStamp = SaveStamp()
+    private var historySaveStamp = SaveStamp()
+    private var saveStampPoll: DispatchWorkItem?
+    /// 词库 WebDAV 自动同步（启动一次 --startup，以后每 30 分钟 --periodic）。只有输入法进程起它。
+    private var dataSyncStarted = false
+    private var dataSyncTimer: Timer?
+    private var dataSyncProcess: Process?
+    private let dataSyncQueue = DispatchQueue(
+        label: "io.github.gloridust.inputmethod.WowType.DataSync", qos: .utility)
+
     /// 第几轮「切到 WowType」（InitialMode）：进程起来算第 1 轮，每次从别的输入法切回来加一。
     /// 每个输入框（输入控制器）在新的一轮里第一次用到 WowType 时按 InitialMode 定一次中 / 英
     private(set) var switchGeneration = 1
@@ -225,6 +237,11 @@ final class AppState: NSObject {
     /// 跨设备复制粘贴的配对文件（设备编号、组密钥）和中转服务的访问口令，都只有自己能读
     var syncStatePath: String { supportDir.appendingPathComponent("sync.json").path }
     var syncRelayKeyPath: String { supportDir.appendingPathComponent("sync-relay.key").path }
+    /// 词库、输入习惯和设置的 WebDAV 同步（docs/CONFIG.md）：状态、密码和同步密钥都和 Linux 一样是 0600 文件，
+    /// 密码和密钥不进命令行、也不写进 wowtype.conf。
+    var webDavStatePath: String { supportDir.appendingPathComponent("webdav.json").path }
+    var webDavPassPath: String { supportDir.appendingPathComponent("webdav.pass").path }
+    var webDavKeyPath: String { supportDir.appendingPathComponent("webdav.key").path }
     /// ClipboardSyncDeviceName 留空时用的名字：「系统设置 → 通用 → 关于本机」里的电脑名
     var syncHostName: String { Host.current().localizedName ?? ProcessInfo.processInfo.hostName }
     /// 改 wowtype.conf 的 Lexicon，只动这一项（命令行 --install-lexicon / --use-lexicon 用）。
@@ -494,6 +511,8 @@ final class AppState: NSObject {
         }
         guard let engine = makeEngine(lexicon: lexicon) else { return nil }
         applyEngineSettings(engine)
+        dictSaveStamp.recordLoaded(FileStamp(userDictPath))
+        historySaveStamp.recordLoaded(FileStamp(historyPath))
         return engine
     }
 
@@ -521,6 +540,8 @@ final class AppState: NSObject {
         // makeEngine 里载入的整句增强模型：记下是哪个、什么时候的（载没载上都记，不然载不上时每秒重载）
         let nnlm = nnlmPath()
         let nnlmStampNow = nnlm.flatMap { FileStamp($0) }
+        let dictPath = userDictPath
+        let historyPathValue = historyPath
         let start = Date()
         DispatchQueue.global(qos: .userInitiated).async {
             var used = lexicon
@@ -530,6 +551,9 @@ final class AppState: NSObject {
                 engine = self.makeEngine(lexicon: fallback)
                 used = fallback
             }
+            // 载入时读到的两个学习数据文件的时间：接手新引擎时记下来，保存前合并靠它认外部改动
+            let dictStampNow = FileStamp(dictPath)
+            let historyStampNow = FileStamp(historyPathValue)
             let loaded = engine, loadedPath = used
             DispatchQueue.main.async {
                 self.loading = false
@@ -551,6 +575,8 @@ final class AppState: NSObject {
                     self.commitsSinceSave = 0
                     self.lexiconInUse = loadedPath
                     self.lexiconStamp = loadedPath == lexicon ? stamp : fallbackStamp
+                    self.dictSaveStamp.recordLoaded(dictStampNow)
+                    self.historySaveStamp.recordLoaded(historyStampNow)
                 }
                 if self.reloadAfterLoading {
                     self.reloadAfterLoading = false
@@ -769,36 +795,156 @@ final class AppState: NSObject {
         // 上次后台写失败了现在才知道：记下来，这次接着存（写的都是整份，存成了就补上了，和 Linux 一样）
         if let error = engine.waitSaved(timeout: 0) {
             NSLog("WowType: 保存用户词库或输入习惯失败：%@", error)
+            dictSaveStamp.cancelSelfSave()
+            historySaveStamp.cancelSelfSave()
             commitsSinceSave = max(commitsSinceSave, 1)
         }
+        var dictQueued = false
+        var historyQueued = false
         if force || commitsSinceSave > 0 {
             try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
-            let dictQueued = engine.saveUserDictAsync(userDictPath)
-            let historyQueued = engine.saveHistoryAsync(historyPath)
+            // wowtype-sync 刚把同步好的文件写到磁盘上：先读回来合并，免得这次存盘把同步来的词盖掉
+            mergeChangedUserFiles(engine)
+            dictQueued = engine.saveUserDictAsync(userDictPath)
+            historyQueued = engine.saveHistoryAsync(historyPath)
+            if dictQueued { dictSaveStamp.queueSelfSave() }
+            if historyQueued { historySaveStamp.queueSelfSave() }
             if dictQueued && historyQueued {
                 commitsSinceSave = 0
             }
+            if dictQueued || historyQueued {
+                scheduleSaveStampUpdate()
+            }
         }
-        if wait, let error = engine.waitSaved() {
-            NSLog("WowType: 保存用户词库或输入习惯失败：%@", error)
+        if wait {
+            if let error = engine.waitSaved() {
+                NSLog("WowType: 保存用户词库或输入习惯失败：%@", error)
+                dictSaveStamp.cancelSelfSave()
+                historySaveStamp.cancelSelfSave()
+            } else {
+                // 后台真的写完了：现在的文件才是我们自己刚写下的
+                if dictQueued { dictSaveStamp.finishSelfSave(FileStamp(userDictPath)) }
+                if historyQueued { historySaveStamp.finishSelfSave(FileStamp(historyPath)) }
+            }
         }
     }
-}
 
-/// 文件的 (大小, 修改时间)；文件不在是 nil。用来看文件改了没有。
-struct FileStamp: Equatable {
-    let size: UInt64
-    let modified: Date
-
-    init?(_ path: String) {
-        // 自带词库是指向安装包的链接：看链接指向的文件
-        let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: real),
-              let modified = attrs[.modificationDate] as? Date
-        else {
-            return nil
+    /// 保存前合并：先看上一次排的后台存盘写完没有（写完了，现在的文件时间才是自己写下的）；
+    /// 再和记下的时间比，外部改过（wowtype-sync 同步好了）就先 load 回内存合并。和 Linux 的
+    /// mergeChangedUserFiles 一样，是尽力而为：外部同步恰好落在「读回来」和「后台写完」之间时这次还是会盖掉。
+    private func mergeChangedUserFiles(_ engine: Engine) {
+        if dictSaveStamp.pending || historySaveStamp.pending {
+            switch engine.saveStatus(timeout: 0) {
+            case .done:
+                if dictSaveStamp.pending { dictSaveStamp.finishSelfSave(FileStamp(userDictPath)) }
+                if historySaveStamp.pending { historySaveStamp.finishSelfSave(FileStamp(historyPath)) }
+            case .pending:
+                break  // 还在写：文件现在的时间不能当成自己写下的
+            case .failed:
+                dictSaveStamp.cancelSelfSave()
+                historySaveStamp.cancelSelfSave()
+                commitsSinceSave = max(commitsSinceSave, saveEvery)
+            }
         }
-        size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        self.modified = modified
+        if SaveMerge.mergeIfChanged(stamp: &dictSaveStamp, path: userDictPath,
+                                    load: { engine.loadUserDict($0) }) {
+            NSLog("WowType: 保存前合并外部改过的用户词库 %@", userDictPath)
+        }
+        if SaveMerge.mergeIfChanged(stamp: &historySaveStamp, path: historyPath,
+                                    load: { engine.loadHistory($0) }) {
+            NSLog("WowType: 保存前合并外部改过的输入习惯 %@", historyPath)
+        }
+    }
+
+    /// 后台存盘是异步的：写完了才把文件现在的时间记成「自己写下的」。
+    /// 不这样做的话，下次存盘会把刚写的文件当成外部改动，白合并一次。
+    private func scheduleSaveStampUpdate() {
+        guard dictSaveStamp.pending || historySaveStamp.pending else { return }
+        saveStampPoll?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.pollSaveStamps() }
+        saveStampPoll = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    private func pollSaveStamps() {
+        guard dictSaveStamp.pending || historySaveStamp.pending else { return }
+        guard let engine else {
+            dictSaveStamp.cancelSelfSave()
+            historySaveStamp.cancelSelfSave()
+            return
+        }
+        switch engine.saveStatus(timeout: 0) {
+        case .done:
+            if dictSaveStamp.pending { dictSaveStamp.finishSelfSave(FileStamp(userDictPath)) }
+            if historySaveStamp.pending { historySaveStamp.finishSelfSave(FileStamp(historyPath)) }
+        case .pending:
+            scheduleSaveStampUpdate()
+        case .failed:
+            dictSaveStamp.cancelSelfSave()
+            historySaveStamp.cancelSelfSave()
+            commitsSinceSave = max(commitsSinceSave, saveEvery)
+        }
+    }
+
+    // MARK: 词库 WebDAV 自动同步
+
+    /// 输入法进程启动时调一次：马上用 --startup 跑一次，以后每 30 分钟用 --periodic 跑一次。
+    /// 真要不要同步由 wowtype-sync 看 webdav.json 的 next_due_ms 决定；这里只负责把子进程叫起来，
+    /// 网络、磁盘都在子进程里，不占主线程。找不到 helper 时只记一次日志。
+    func startDataSync() {
+        guard !dataSyncStarted else { return }
+        dataSyncStarted = true
+        let helper = WebDavSync.defaultHelperPath()
+        guard FileManager.default.isExecutableFile(atPath: helper) else {
+            NSLog("WowType: 找不到同步工具 %@，词库自动同步不启用", helper)
+            return
+        }
+        spawnDataSync(startup: true)
+        let timer = Timer(timeInterval: 1800, repeats: true) { [weak self] _ in
+            self?.spawnDataSync(startup: false)
+        }
+        timer.tolerance = 60
+        RunLoop.main.add(timer, forMode: .common)
+        dataSyncTimer = timer
+    }
+
+    /// 退出时调：定时器停掉，正在跑的子进程也停掉（不等它）。
+    func stopDataSync() {
+        dataSyncStarted = false
+        dataSyncTimer?.invalidate()
+        dataSyncTimer = nil
+        dataSyncProcess?.terminate()
+        dataSyncProcess = nil
+    }
+
+    private func spawnDataSync(startup: Bool) {
+        let args = WebDavSync.dataSyncCommand(startup: startup,
+                                              statePath: webDavStatePath,
+                                              dataDir: supportDir.path,
+                                              configPath: configPath)
+        dataSyncQueue.async { [weak self] in
+            guard let self else { return }
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: args[0])
+            process.arguments = Array(args.dropFirst())
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            do {
+                try process.run()
+            } catch {
+                NSLog("WowType: 启动同步工具失败：%@", error.localizedDescription)
+                return
+            }
+            DispatchQueue.main.async { self.dataSyncProcess = process }
+            process.waitUntilExit()
+            DispatchQueue.main.async {
+                if self.dataSyncProcess === process { self.dataSyncProcess = nil }
+            }
+            if process.terminationStatus != 0 {
+                NSLog("WowType: 同步工具退出码 %d（%@）", process.terminationStatus,
+                      startup ? "启动" : "定时")
+            }
+        }
     }
 }
