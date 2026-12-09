@@ -2879,6 +2879,7 @@ def read_os_release():
 
 def update_platform(info=None, machine=None, immutable=None):
     """返回（包管理器、发布包发行版、架构、手动更新说明）。"""
+    nix_install = info is None and os.path.realpath(__file__).startswith("/nix/store/")
     info = read_os_release() if info is None else info
     machine = os.uname().machine if machine is None else machine
     immutable = os.path.exists("/run/ostree-booted") if immutable is None else immutable
@@ -2887,8 +2888,8 @@ def update_platform(info=None, machine=None, immutable=None):
     family = set(info.get("ID_LIKE", "").lower().split()) | {distro}
     variant = info.get("VARIANT_ID", "").lower()
     guide = f"安装说明：{INSTALL_GUIDE}"
-    if "nixos" in family:
-        return "", "", "", "NixOS 请更新 flake 输入后运行 nixos-rebuild switch；" + guide
+    if nix_install or "nixos" in family:
+        return "", "", "", "请通过 Nix 更新 WowType。NixOS 用户可更新 flake 输入后运行 nixos-rebuild switch。" + guide
     # deepin 25 的磐石系统基于 OSTree，但 apt-get install 照常能用，要在「不可变系统」之前认出来
     if distro == "deepin":
         codename = info.get("VERSION_CODENAME", "").lower()

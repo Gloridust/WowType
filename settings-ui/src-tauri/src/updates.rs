@@ -13,6 +13,16 @@ fn linux_update_bridge_entry(script: &str) -> bool {
         && script.lines().any(|line| line == r#"    if sys.argv[1:2] == ["--settings-update-info"]:"#)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_update_bridge_at(path: &std::path::Path) -> bool {
+    let Ok(entry) = path.canonicalize() else { return false; };
+    // Nixpkgs produces an executable wrapper. The capability file lives next to that
+    // wrapper in the package, including when the user launches through a profile symlink.
+    std::fs::read_to_string(entry.with_file_name(".wowtype-config-update-bridge"))
+        .is_ok_and(|marker| marker == "wowtype-config:1\n")
+        || std::fs::read_to_string(entry).is_ok_and(|script| linux_update_bridge_entry(&script))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UpdateCheck {
@@ -32,6 +42,7 @@ fn native_updater() -> Result<PathBuf, String> {
             .map(|exe| exe.with_file_name("wowtype-config")),
         Some(PathBuf::from("/usr/bin/wowtype-config")),
         Some(PathBuf::from("/usr/local/bin/wowtype-config")),
+        Some(PathBuf::from("/run/current-system/sw/bin/wowtype-config")),
     ];
     #[cfg(target_os = "windows")]
     let candidates = [
@@ -66,7 +77,7 @@ fn native_updater() -> Result<PathBuf, String> {
     #[cfg(target_os = "linux")]
     let supports_update_bridge = |path: &PathBuf| {
         // An old wowtype-config opens GTK for unknown flags. Check the entry point without running it.
-        std::fs::read_to_string(path).is_ok_and(|script| linux_update_bridge_entry(&script))
+        linux_update_bridge_at(path)
     };
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let supports_update_bridge = |_: &PathBuf| true;
@@ -204,5 +215,26 @@ mod tests {
         ));
         let legacy = current.replace("--settings-update-info", "--not-a-supported-argument");
         assert!(!linux_update_bridge_entry(&legacy));
+    }
+
+    #[test]
+    fn linux_update_bridge_accepts_the_versioned_nix_wrapper() {
+        let directory = tempfile::tempdir().unwrap();
+        let launcher = directory.path().join("wowtype-config");
+        let marker = directory.path().join(".wowtype-config-update-bridge");
+        // Model the binary wrapper's capability boundary without reading or running its payload.
+        std::fs::write(&launcher, b"\x7fELF\0").unwrap();
+        assert!(!linux_update_bridge_at(&launcher));
+        std::fs::write(&marker, "wowtype-config:2\n").unwrap();
+        assert!(!linux_update_bridge_at(&launcher));
+        std::fs::write(&marker, "wowtype-config:1\n").unwrap();
+        assert!(linux_update_bridge_at(&launcher));
+        #[cfg(unix)]
+        {
+            let profile = tempfile::tempdir().unwrap();
+            let link = profile.path().join("wowtype-config");
+            std::os::unix::fs::symlink(&launcher, &link).unwrap();
+            assert!(linux_update_bridge_at(&link));
+        }
     }
 }
