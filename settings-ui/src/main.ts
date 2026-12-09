@@ -23,7 +23,7 @@ type Settings = {
   typingStats: boolean; checkUpdate: boolean; betaUpdates: boolean;
   settingsTheme: string; settingsAccent: string; fontSizeEditable: boolean; platform: string;
 };
-type CustomWord = { code: string; word: string; frequency?: string | null; extra_columns?: string | null };
+type CustomWord = { code: string; word: string };
 type CustomWordEdit =
   | { kind: "add"; word: string; code: string }
   | { kind: "delete"; word: string }
@@ -1875,10 +1875,10 @@ function importWords(file: File) {
         return;
       }
       const contents = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
-      const rows = await invoke<CustomWord[]>("import_custom_words", {
+      const snapshot = await invoke<CustomWordsSnapshot>("import_custom_words", {
         contents: contents.replace(/^\uFEFF/, ""),
       });
-      replaceCustomWords({ rows, revision: null });
+      replaceCustomWords(snapshot);
       saveMessage = t("status.saved");
       refreshWordList();
     } catch (error) {

@@ -10,6 +10,7 @@ use std::{
     sync::Mutex,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tauri::Manager;
 
 mod updates;
@@ -351,30 +352,27 @@ fn deserialize_extra_columns<'de, D: serde::Deserializer<'de>>(deserializer: D) 
     })
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct CustomWordsSnapshot {
+    #[serde(serialize_with = "serialize_visible_custom_words")]
     rows: Vec<CustomWord>,
     revision: Option<String>,
 }
 
-// A revision is a freshness hint for the visible list. Missing metadata makes
-// the client refresh, rather than assume its cached rows are current.
-fn custom_words_revision(file: &fs::File) -> Option<String> {
-    let metadata = file.metadata().ok()?;
-    let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        format!("{}:{}:{}:{}", metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
-    };
-    #[cfg(windows)]
-    let identity = {
-        use std::os::windows::fs::MetadataExt;
-        metadata.creation_time().to_string()
-    };
-    #[cfg(not(any(unix, windows)))]
-    let identity = "";
-    Some(format!("{identity}:{}:{}", metadata.len(), modified.as_nanos()))
+fn serialize_visible_custom_words<S: serde::Serializer>(rows: &[CustomWord], serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct VisibleWord<'a> {
+        code: &'a str,
+        word: &'a str,
+    }
+    serializer.collect_seq(rows.iter().map(|row| VisibleWord { code: &row.code, word: &row.word }))
+}
+
+// Track the bytes seen by the editor, even when an external tool preserves file times.
+fn custom_words_revision(mut reader: impl Read) -> io::Result<String> {
+    let mut digest = Sha256::new();
+    io::copy(&mut reader, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 #[tauri::command]
@@ -392,9 +390,7 @@ fn read_custom_words_snapshot(path: &Path) -> Result<CustomWordsSnapshot, String
         }
         Err(error) => return Err(error.to_string()),
     };
-    let revision = custom_words_revision(&file);
-    let rows = read_custom_words_from(BufReader::new(file)).map_err(|error| error.to_string())?;
-    Ok(CustomWordsSnapshot { rows, revision })
+    read_custom_words_from(BufReader::new(file)).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -402,16 +398,22 @@ fn read_custom_words(path: &Path) -> Result<Vec<CustomWord>, String> {
     read_custom_words_snapshot(path).map(|snapshot| snapshot.rows)
 }
 
-fn read_custom_words_from(reader: impl BufRead) -> io::Result<Vec<CustomWord>> {
-    let mut words = Vec::new();
-    for (index, line) in reader.lines().enumerate() {
-        let line = line?;
-        let content = if index == 0 { line.strip_prefix('\u{feff}').unwrap_or(&line) } else { &line };
+fn read_custom_words_from(mut reader: impl BufRead) -> io::Result<CustomWordsSnapshot> {
+    let mut rows = Vec::new();
+    let mut digest = Sha256::new();
+    let mut line = String::new();
+    let mut first = true;
+    while reader.read_line(&mut line)? != 0 {
+        digest.update(line.as_bytes());
+        let content = custom_word_content(&line);
+        let content = if first { content.strip_prefix('\u{feff}').unwrap_or(content) } else { content };
         if let Some(word) = parse_custom_word_line(content) {
-            words.push(word);
+            rows.push(word);
         }
+        first = false;
+        line.clear();
     }
-    Ok(words)
+    Ok(CustomWordsSnapshot { rows, revision: Some(format!("{:x}", digest.finalize())) })
 }
 
 fn dictionary_candidates() -> Vec<PathBuf> {
@@ -712,12 +714,12 @@ fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<(Vec
 }
 
 #[tauri::command]
-async fn import_custom_words(contents: String) -> Result<Vec<CustomWord>, String> {
+async fn import_custom_words(contents: String) -> Result<CustomWordsSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let path = custom_words_path().map_err(|_| "custom-word-import-read")?;
-        let words = import_custom_words_at(&path, &contents)?;
+        let snapshot = import_custom_words_at(&path, &contents)?;
         reload_input_method_config();
-        Ok(words)
+        Ok(snapshot)
     }).await.map_err(|_| "custom-word-import-write")?
 }
 
@@ -732,6 +734,7 @@ enum CustomWordEdit {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CustomWordEditResult {
+    #[serde(serialize_with = "serialize_visible_custom_words")]
     rows: Vec<CustomWord>,
     removed: Vec<String>,
     source_revision: Option<String>,
@@ -805,13 +808,13 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
         let mut output = BufWriter::new(&mut staged);
         match fs::File::open(path) {
             Ok(file) => {
-                result.source_revision = custom_words_revision(&file);
-                result.revision = result.source_revision.clone();
                 let mut source = BufReader::new(file);
+                let mut digest = Sha256::new();
                 let mut line = String::new();
                 let mut first = true;
                 let mut comment = false;
                 while source.read_line(&mut line).map_err(|error| error.to_string())? != 0 {
+                    digest.update(line.as_bytes());
                     if first && line.ends_with("\r\n") {
                         newline = "\r\n";
                     }
@@ -844,6 +847,8 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
                     first = false;
                     line.clear();
                 }
+                result.source_revision = Some(format!("{:x}", digest.finalize()));
+                result.revision = result.source_revision.clone();
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 result.source_revision = Some("missing".into());
@@ -877,18 +882,17 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
         output.flush().map_err(|error| error.to_string())?;
     }
     staged.as_file().sync_all().map_err(|error| error.to_string())?;
-    if let Some(source) = &result.source_revision {
-        let current = match fs::File::open(path) {
-            Ok(file) => custom_words_revision(&file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Some("missing".into()),
-            Err(error) => return Err(error.to_string()),
-        };
-        if current.as_ref() != Some(source) {
-            return Err("custom-word-edit-conflict".into());
-        }
+    staged.rewind().map_err(|error| error.to_string())?;
+    result.revision = Some(custom_words_revision(staged.as_file()).map_err(|error| error.to_string())?);
+    let current = match fs::File::open(path) {
+        Ok(file) => custom_words_revision(file).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => "missing".into(),
+        Err(error) => return Err(error.to_string()),
+    };
+    if result.source_revision.as_deref() != Some(current.as_str()) {
+        return Err("custom-word-edit-conflict".into());
     }
-    let written = staged.persist(path).map_err(|error| error.error.to_string())?;
-    result.revision = custom_words_revision(&written);
+    staged.persist(path).map_err(|error| error.error.to_string())?;
     Ok(result)
 }
 
@@ -1086,7 +1090,7 @@ fn preserve_custom_word_lines(existing: Option<&str>, words: &[CustomWord], vali
     String::from_utf8(output).unwrap()
 }
 
-fn import_custom_words_at(path: &Path, raw: &str) -> Result<Vec<CustomWord>, String> {
+fn import_custom_words_at(path: &Path, raw: &str) -> Result<CustomWordsSnapshot, String> {
     let incoming = parse_custom_word_import(raw)?;
     let _guard = CUSTOM_WORDS_WRITE_LOCK.lock().map_err(|_| "custom-word-import-write")?;
     let parent = path.parent().ok_or("custom-word-import-read")?;
@@ -1101,7 +1105,7 @@ fn import_custom_words_at(path: &Path, raw: &str) -> Result<Vec<CustomWord>, Str
         let mut snapshot = tempfile::tempfile_in(parent).map_err(|_| "custom-word-import-write")?;
         io::copy(&mut existing, &mut snapshot).map_err(|_| "custom-word-import-write")?;
         snapshot.rewind().map_err(|_| "custom-word-import-read")?;
-        let words = read_custom_words_from(BufReader::new(&mut snapshot)).map_err(|_| "custom-word-import-read")?;
+        let words = read_custom_words_from(BufReader::new(&mut snapshot)).map_err(|_| "custom-word-import-read")?.rows;
         snapshot.rewind().map_err(|_| "custom-word-import-read")?;
         (words, Some(snapshot))
     } else {
@@ -1118,11 +1122,13 @@ fn import_custom_words_at(path: &Path, raw: &str) -> Result<Vec<CustomWord>, Str
         staged.write_all(serialized.as_bytes()).map_err(|_| "custom-word-import-write")?;
     }
     staged.as_file().sync_all().map_err(|_| "custom-word-import-write")?;
+    staged.rewind().map_err(|_| "custom-word-import-write")?;
+    let revision = custom_words_revision(staged.as_file()).map_err(|_| "custom-word-import-write")?;
     if !custom_word_snapshot_matches(path, snapshot.as_mut()).map_err(|_| "custom-word-import-read")? {
         return Err("custom-word-import-conflict".into());
     }
     staged.persist(path).map_err(|_| "custom-word-import-write")?;
-    Ok(words)
+    Ok(CustomWordsSnapshot { rows: words, revision: Some(revision) })
 }
 
 fn custom_word_snapshot_matches(path: &Path, snapshot: Option<&mut fs::File>) -> io::Result<bool> {
@@ -1240,9 +1246,14 @@ mod tests {
     fn word_edit_reports_that_the_visible_dictionary_was_outdated() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("custom.tsv");
-        fs::write(&path, "ni\tfirst\n").unwrap();
+        fs::write(&path, "ni\tfirst\nwai\tprevious\n").unwrap();
+        let timestamp = fs::metadata(&path).unwrap().modified().unwrap();
         let previous = read_custom_words_snapshot(&path).unwrap();
-        fs::write(&path, "ni\tfirst\nwai\texternal\n").unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all(b"ni\tfirst\nwai\texternal\n").unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(timestamp)).unwrap();
+        drop(file);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), timestamp);
 
         let edit = edit_custom_words_at(&path, CustomWordEdit::Add {
             code: "xin".into(), word: "local".into(),
@@ -1435,8 +1446,12 @@ mod tests {
         let path = dir.path().join("custom.tsv");
         let original = "\u{feff}# Legacy note\n abc1 \t旧词\t3\tlegacy\t\nold\t世界\n";
         fs::write(&path, original).unwrap();
-        let words = import_custom_words_at(&path, "shi jie\t世界\n").unwrap();
-        assert_eq!(words, read_custom_words(&path).unwrap());
+        let imported = import_custom_words_at(&path, "shi jie\t世界\n").unwrap();
+        let loaded = read_custom_words_snapshot(&path).unwrap();
+        assert_eq!(imported.rows, loaded.rows);
+        assert_eq!(imported.revision, loaded.revision);
+        assert_eq!(serde_json::to_value(&imported).unwrap()["rows"][0],
+                   serde_json::json!({ "code": "abc1", "word": "旧词" }));
         let saved = "\u{feff}# Legacy note\n abc1 \t旧词\t3\tlegacy\t\nshi jie\t世界\n";
         assert_eq!(fs::read_to_string(&path).unwrap(), saved);
         assert!(import_custom_words_at(&path, "abc1\t新词\n").is_err());
