@@ -570,6 +570,20 @@ fn repository_operation_lock(root: &Path) -> Arc<Mutex<()>> {
 
 const INITIALIZATION_PREFIX: &str = ".wowtype-init-";
 const INITIALIZATION_MARKER: &str = ".wowtype-owned";
+const STAGED_REPOSITORY: &str = "repository";
+
+/// 暂存元数据放在一个不构成仓库的 .git 目录内。Git 跳过该目录，
+/// 同一暂存路径下的普通文件仍可按正常规则暂存。
+fn staged_repository_path(staging: &Path) -> PathBuf {
+    staging.join(".git").join(STAGED_REPOSITORY)
+}
+
+fn remove_empty_initialization_stage(staging: &Path) {
+    let metadata = staging.join(".git");
+    let _ = fs::remove_dir(metadata.join(INITIALIZATION_MARKER));
+    let _ = fs::remove_dir(metadata);
+    let _ = fs::remove_dir(staging);
+}
 
 // Keep the ownership marker until the staged Git directory is removed, so
 // concurrent openers can recognize the stage throughout cleanup.
@@ -579,19 +593,12 @@ struct InitializationCleanup(PathBuf);
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 impl Drop for InitializationCleanup {
     fn drop(&mut self) {
-        let git = self.0.join(".git");
-        match fs::remove_dir_all(git) {
+        match fs::remove_dir_all(staged_repository_path(&self.0)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return,
         }
-        match fs::remove_dir(self.0.join(INITIALIZATION_MARKER)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return,
-        }
-        // Never remove unexpected entries, even from our own stage.
-        let _ = fs::remove_dir(&self.0);
+        remove_empty_initialization_stage(&self.0);
     }
 }
 
@@ -711,13 +718,46 @@ fn repository_directory_scan(root: &Path) -> std::io::Result<DirectoryScan> {
         if has_git {
             match fs::symlink_metadata(entry.path().join(INITIALIZATION_MARKER)) {
                 Ok(metadata) if metadata.file_type().is_dir() => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(DirectoryScan::Retry),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if !initialization_container(&entry.path().join(".git"))? {
+                        return Ok(DirectoryScan::Retry);
+                    }
+                }
                 Err(error) => return Err(error),
                 _ => return Ok(DirectoryScan::Rejected),
             }
         }
     }
     Ok(DirectoryScan::Available)
+}
+
+// 创建和清理的中间状态可以只含 .git 空目录或所有权标识。
+fn initialization_container(path: &Path) -> std::io::Result<bool> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let mut marker = false;
+    let mut repository = false;
+    for entry in entries {
+        let entry = entry?;
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+            _ => return Ok(false),
+        }
+        let name = entry.file_name();
+        if name == INITIALIZATION_MARKER {
+            marker = true;
+        } else if name == STAGED_REPOSITORY {
+            repository = true;
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(marker || !repository)
 }
 
 // Publish only a complete repository, without replacing an unrelated .git.
@@ -971,19 +1011,15 @@ impl BackupRepository {
                 let staging = staging.keep();
                 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
                 let _cleanup = InitializationCleanup(staging.clone());
-                fs::create_dir(staging.join(INITIALIZATION_MARKER))?;
+                let metadata = staging.join(".git");
+                fs::create_dir(&metadata)?;
+                fs::create_dir(metadata.join(INITIALIZATION_MARKER))?;
+                let source = staged_repository_path(&staging);
                 let mut options = git2::RepositoryInitOptions::new();
-                options.initial_head("main");
-                let staged_repo = Repository::init_opts(&staging, &options)?;
-                // 并发初始化后可能保留暂存目录，发布前写入排除规则供所有进程使用。
-                let info_dir = staged_repo.path().join("info");
-                fs::create_dir_all(&info_dir)?;
-                let mut exclude = OpenOptions::new().create(true).append(true).open(info_dir.join("exclude"))?;
-                writeln!(exclude, "\n/{}{}/", INITIALIZATION_PREFIX, "[a-zA-Z0-9]".repeat(16))?;
-                exclude.sync_all()?;
-                drop(exclude);
-                #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-                File::open(&info_dir)?.sync_all()?;
+                options.bare(true).no_reinit(true).initial_head("main");
+                let staged_repo = Repository::init_opts(&source, &options)?;
+                staged_repo.config()?.set_bool("core.bare", false)?;
+                OpenOptions::new().write(true).open(source.join("config"))?.sync_all()?;
                 for (name, contents) in [
                     ("wowtype-device-id", Uuid::new_v4().to_string()),
                     (
@@ -999,21 +1035,21 @@ impl BackupRepository {
                 // Persist the identity entries before publishing their directory.
                 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
                 {
-                    File::open(staging.join(".git"))?.sync_all()?;
+                    File::open(&source)?.sync_all()?;
+                    File::open(&metadata)?.sync_all()?;
                     File::open(&staging)?.sync_all()?;
                 }
                 if !repository_directory_available(&root)? && !git_path.exists() {
                     return Err(SyncError::RepositoryNotDedicated);
                 }
-                if let Err(error) = publish_repository(&staging.join(".git"), &git_path) {
+                if let Err(error) = publish_repository(&source, &git_path) {
                     if !git_path.exists() {
                         return Err(error.into());
                     }
                     // 另一个进程已先发布，仅在父目录经过验证的平台清理暂存目录。
                 } else {
-                    // Only the successfully published stage is cleaned up.
-                    let _ = fs::remove_dir(staging.join(INITIALIZATION_MARKER));
-                    let _ = fs::remove_dir(&staging);
+                    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+                    remove_empty_initialization_stage(&staging);
                 }
             }
         }
@@ -2423,14 +2459,15 @@ mod concurrent_open_tests {
     fn failed_initialization_cleans_only_its_known_staging_entries() {
         let dir = tempfile::tempdir().unwrap();
         let staging = dir.path().join("stage");
-        fs::create_dir_all(staging.join(".git")).unwrap();
-        fs::create_dir(staging.join(INITIALIZATION_MARKER)).unwrap();
-        fs::write(staging.join(".git/partial"), "temporary").unwrap();
+        let source = staged_repository_path(&staging);
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir(staging.join(".git").join(INITIALIZATION_MARKER)).unwrap();
+        fs::write(source.join("partial"), "temporary").unwrap();
         drop(InitializationCleanup(staging.clone()));
         assert!(!staging.exists());
 
-        fs::create_dir_all(staging.join(".git")).unwrap();
-        fs::create_dir(staging.join(INITIALIZATION_MARKER)).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir(staging.join(".git").join(INITIALIZATION_MARKER)).unwrap();
         fs::write(staging.join("unexpected"), "preserve").unwrap();
         drop(InitializationCleanup(staging.clone()));
         assert_eq!(
@@ -2586,16 +2623,20 @@ mod concurrent_open_tests {
         ));
     }
 
-    #[cfg(windows)]
     #[test]
     #[ignore = "requires Git CLI; run explicitly in an environment with Git installed"]
-    fn retained_initialization_repository_does_not_block_git_add() {
+    fn retained_initialization_metadata_does_not_hide_user_data() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
-        drop(BackupRepository::open(&root).unwrap());
         let retained = root.join(".wowtype-init-0123456789abcdef");
-        Repository::init(&retained).unwrap();
-        fs::write(root.join("user-data.txt"), "data").unwrap();
+        let metadata = staged_repository_path(&retained);
+        fs::create_dir_all(retained.join(".git").join(INITIALIZATION_MARKER)).unwrap();
+        Repository::init_bare(&metadata).unwrap();
+        drop(BackupRepository::open(&root).unwrap());
+        fs::write(retained.join("user-data.txt"), "data").unwrap();
+        let ordinary = root.join(".wowtype-init-fedcba9876543210");
+        fs::create_dir(&ordinary).unwrap();
+        fs::write(ordinary.join("user-data.txt"), "ordinary data").unwrap();
         let status = std::process::Command::new("git")
             .args(["add", "-A"])
             .current_dir(&root)
@@ -2604,8 +2645,14 @@ mod concurrent_open_tests {
         assert!(status.success());
         let repository = Repository::open(&root).unwrap();
         let index = repository.index().unwrap();
-        assert!(index.get_path(Path::new("user-data.txt"), 0).is_some());
-        assert!(retained.join(".git").exists());
+        assert_eq!(index.len(), 2);
+        for path in [
+            ".wowtype-init-0123456789abcdef/user-data.txt",
+            ".wowtype-init-fedcba9876543210/user-data.txt",
+        ] {
+            assert!(index.get_path(Path::new(path), 0).is_some());
+        }
+        assert!(metadata.join("HEAD").is_file());
     }
 
     #[test]
