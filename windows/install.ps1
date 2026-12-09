@@ -61,7 +61,18 @@ foreach ($f in @('wowtype.dll', 'wowtype-settings.exe', 'data\lexicon.tsv', 'dat
     if (-not (Test-Path -LiteralPath (Join-Path $source $f) -PathType Leaf)) { throw "安装包里没有 $f" }
 }
 
-New-Item -ItemType Directory -Force -Path (Join-Path $Target 'data') | Out-Null
+# 冲突目录不能作为程序文件覆盖，先检查后再移动任何旧程序。
+foreach ($binary in @('wowtype.dll', 'wowtype-settings.exe')) {
+    $installed = Join-Path $Target $binary
+    if (Test-Path -LiteralPath $installed -PathType Container) {
+        throw "安装位置已有同名目录：$installed。请先处理该目录后重试"
+    }
+}
+$dataPath = Join-Path $Target 'data'
+if ((Test-Path -LiteralPath $dataPath) -and -not (Test-Path -LiteralPath $dataPath -PathType Container)) {
+    throw "安装位置的数据目录被文件占用：$dataPath。请先处理该文件后重试"
+}
+New-Item -ItemType Directory -Force -Path $dataPath | Out-Null
 # 运行中的 DLL 和设置程序不能覆盖，但可以改名；下次安装时清理已退出的旧文件。
 $binaries = @('wowtype.dll', 'wowtype-settings.exe')
 foreach ($binary in $binaries) {

@@ -25,6 +25,25 @@ function Copy-Item {
     Set-Content (Join-Path $package 'wowtype-settings.exe') 'new settings'
     Set-Content (Join-Path $package 'data\lexicon.tsv') 'words'
     Set-Content (Join-Path $package 'data\english.txt') 'words'
+    foreach ($conflict in @('wowtype.dll', 'wowtype-settings.exe', 'data')) {
+        $target = Join-Path $testDir ("conflict-" + $conflict)
+        New-Item -ItemType Directory -Force -Path $target | Out-Null
+        if ($conflict -eq 'data') {
+            Set-Content -LiteralPath (Join-Path $target 'data') 'keep data file'
+        } else {
+            New-Item -ItemType Directory -Path (Join-Path $target $conflict) | Out-Null
+            Set-Content -LiteralPath (Join-Path $target "$conflict\keep.txt") 'keep directory contents'
+        }
+        $other = if ($conflict -eq 'wowtype.dll') { 'wowtype-settings.exe' } else { 'wowtype.dll' }
+        Set-Content -LiteralPath (Join-Path $target $other) 'old binary'
+        $result = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $package 'install.ps1') -Target $target 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 0 -or $result -notmatch '安装位置') { throw "Expected target conflict, got: $result" }
+        if ((Get-Content -Raw -LiteralPath (Join-Path $target $other)).Trim() -ne 'old binary') { throw "Existing binary changed for $conflict" }
+        $kept = if ($conflict -eq 'data') { Join-Path $target 'data' } else { Join-Path $target "$conflict\keep.txt" }
+        $expected = if ($conflict -eq 'data') { 'keep data file' } else { 'keep directory contents' }
+        if (-not (Test-Path -LiteralPath $kept -PathType Leaf) -or (Get-Content -Raw -LiteralPath $kept).Trim() -ne $expected) { throw "Conflict content changed for $conflict" }
+        if (@(Get-ChildItem $target -Filter '*.backup-*').Count -ne 0) { throw "Old binary moved for $conflict" }
+    }
     foreach ($failure in @('rename', 'copy')) {
         $target = Join-Path $testDir $failure
         New-Item -ItemType Directory -Force -Path $target | Out-Null
