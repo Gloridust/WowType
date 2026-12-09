@@ -306,6 +306,10 @@ Lexicon=
 
 临时试一下：`WOWTYPE_FUZZY=1 fcitx5 -r -d`。长期用写进 `~/.config/environment.d/wowtype.conf`，注销重新登录后生效。
 
+### Linux 候选窗主题
+
+启用 WowType 绿色主题后，Fcitx5 经典界面可选择跟随系统、浅色或深色，也可恢复为跟随系统。设置保存在 Fcitx5 自身的配置中，会影响使用同一经典界面的输入法。GNOME Input Method Panel 启用时，候选窗外观由桌面管理。Fcitx5 经典界面未提供按应用指定候选窗主题的接口。
+
 ### Windows
 
 Windows 版还在第一阶段（[WINDOWS.md](WINDOWS.md)）：设置在 `%LOCALAPPDATA%\WowType\wowtype.conf`，也认 `CandidateFontSize`。候选窗主题设置按“跟随系统”（默认）、“跟随当前应用”、“浅色”、“深色”的顺序显示；应用覆盖单独设置，且只在“跟随当前应用”模式下生效。配置值保持兼容：`CandidateTheme=System` 跟随系统，`Auto` 是旧配置中“跟随当前应用”的兼容值，`Light` 和 `Dark` 分别强制浅色和深色。`CandidateThemeFallback=Light`（默认）或 `Dark` 用于系统主题无法读取时。`CandidateThemeApps=C:\应用\程序.exe=Dark;C:\其他\程序.exe=Light` 按完整可执行文件路径设置应用覆盖，文件用 UTF-8 编码；新版也接受“浅色/深色”配置值。ASCII 字母不区分大小写，其他字符须完全一致；路径中若含分号，请用双引号括住路径，等号可出现在路径中。输入上下文未能提供当前焦点视图窗口、视图进程不同于前台进程或无法查询进程时不应用覆盖；代理窗口仍可能隐藏真实目标应用。Windows 没有通用可靠方式读取任意宿主应用实际主题，因此当前无法识别时会回退系统主题。这些选项只控制 WowType 候选窗，不更改宿主或系统主题。开始菜单的「WowType 设置」（或任务栏上「中」按钮右键 →「WowType 设置…」）打开设置窗口，
