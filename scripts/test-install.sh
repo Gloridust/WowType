@@ -72,6 +72,7 @@ case "$name" in
     printf '%s' "$name" >> "$FIXTURE_LOG"
     printf ' %q' "$@" >> "$FIXTURE_LOG"
     printf '\n' >> "$FIXTURE_LOG"
+    [[ "$name ${1:-}" != "apt-get update" ]] || exit "${FIXTURE_APT_UPDATE_EXIT:-0}"
     # wowtype-config --setup 的退出码：0 好了、2 要注销重新登录、3 刚重启了 fcitx5、4 还差一步、1 出错
     [[ "$name $*" != "wowtype-config --setup"* ]] || exit "${FIXTURE_SETUP_EXIT:-0}"
     ;;
@@ -245,6 +246,21 @@ assert_log 'wowtype_0.3.8_ubuntu24.04_amd64.deb'
 assert_log 'wowtype-data-rime-ice_20260101_all.deb'
 assert_log 'wowtype-config --setup --yes --no-im-config --no-restart'
 pass 'APT installs verified local packages and legacy data'
+
+reset $'ID=ubuntu\nVERSION_ID=24.04'
+asset wowtype_0.3.8_ubuntu24.04_amd64.deb
+if FIXTURE_APT_UPDATE_EXIT=100 WOWTYPE_APT_STRICT_UPDATE=1 run > "$work/output" 2>&1; then
+  fail 'APT 索引刷新失败后，CI 安装仍返回成功'
+fi
+assert_log 'apt-get update -qq -o Acquire::http::No-Cache=true -o Acquire::https::No-Cache=true -o APT::Update::Error-Mode=any'
+grep -Fq '无法刷新 APT 软件包索引' "$work/output" || fail 'CI 安装缺少 APT 索引刷新失败提示'
+if grep -Fq 'apt-get install' "$work/commands"; then fail 'APT 索引刷新失败后，CI 仍尝试安装软件包'; fi
+> "$work/commands"
+FIXTURE_APT_UPDATE_EXIT=100 WOWTYPE_APT_STRICT_UPDATE=0 run > "$work/output" 2>&1 ||
+  fail 'APT 索引刷新失败后，普通安装未能使用已有索引继续'
+assert_log 'apt-get install -y'
+if grep -Fq 'No-Cache=true' "$work/commands"; then fail '普通安装使用了 CI 的索引选项'; fi
+pass 'APT 索引刷新失败时，CI 停止安装，普通安装使用已有索引继续'
 
 reset $'ID=ubuntu\nVERSION_ID=22.04'
 asset wowtype_0.3.8_ubuntu22.04_amd64.deb
