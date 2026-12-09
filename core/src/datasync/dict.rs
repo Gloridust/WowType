@@ -153,12 +153,13 @@ pub(crate) fn sync_locked(
             saved?;
             Ok(summary)
         }
-        // 密钥不对：spec 要求直接结束，本地文件（含同步状态）一律不动。
+        // 密钥不对：本地数据文件不动，但同步状态要记下这次尝试（spec 的失败路径）。
         Err(RunError::WrongKey(message)) => {
+            record_failure(state, paths, now_ms);
             workspace.finish(false);
             Err(message)
         }
-        // 其它失败：记一次尝试和退避时间；本地数据文件保持原样（上传失败除外）。
+        // 其它失败：记一次尝试和退避时间；本地数据文件保持原样（上传/部分安装除外）。
         Err(error) => {
             let message = error.message().to_string();
             record_failure(state, paths, now_ms);
@@ -170,12 +171,14 @@ pub(crate) fn sync_locked(
 
 /// 同步过程中失败时，本地数据已经装到哪一步。
 enum RunError {
-    /// 同步密钥和云端对不上：不写任何本地状态。
+    /// 同步密钥和云端对不上：不写本地数据文件。
     WrongKey(String),
     /// 安装之前就失败了：本地数据文件没动过。
     BeforeInstall(String),
     /// 已经安装完、上传失败：本地已更新。
     AfterInstall(String),
+    /// 三个文件装到一半失败：本地数据只更新了一部分。
+    PartialInstall(String),
 }
 
 impl RunError {
@@ -187,11 +190,16 @@ impl RunError {
         Self::AfterInstall(message.into())
     }
 
+    fn partial(message: impl Into<String>) -> Self {
+        Self::PartialInstall(message.into())
+    }
+
     fn message(&self) -> &str {
         match self {
             Self::WrongKey(message)
             | Self::BeforeInstall(message)
-            | Self::AfterInstall(message) => message,
+            | Self::AfterInstall(message)
+            | Self::PartialInstall(message) => message,
         }
     }
 }
@@ -284,6 +292,9 @@ fn run_sync(
     )?;
 
     keepalive.tick()?;
+    // custom.tsv 不存在（丢了，不是空文件）时不能用基线 diff：否则基线里的每个词
+    // 都会被当成「本机刚删掉」生成墓碑，反过来压过刚恢复的云端快照。
+    let custom_present = paths.data_dir.join("custom.tsv").exists();
     let (local_user, local_history, local_custom, local_custom_text) =
         read_data(&paths.data_dir).map_err(RunError::before)?;
 
@@ -312,12 +323,12 @@ fn run_sync(
         .iter()
         .flat_map(|snapshot| snapshot.custom_words.iter().cloned())
         .collect();
-    let local_diff = custom::diff_local(
-        &local_custom,
-        &state.custom_baseline,
-        now_ms,
-        &state.device_id,
-    );
+    let baseline: &[CustomWord] = if custom_present {
+        &state.custom_baseline
+    } else {
+        &[]
+    };
+    let local_diff = custom::diff_local(&local_custom, baseline, now_ms, &state.device_id);
     let custom_words = custom::merge(local_diff, cloud_custom);
 
     write_local(
@@ -430,6 +441,7 @@ fn load_cloud(
     }
 
     // 设备快照：包括本机自己的那一份（本地数据丢了时它是唯一恢复来源）。
+    let own_path = format!("{DICT_DEVICES}/{}.wts", state.device_id);
     let entries = storage
         .list(DICT_DEVICES)
         .map_err(|err| RunError::before(format!("列出云端设备快照：{err}")))?;
@@ -439,7 +451,10 @@ fn load_cloud(
         }
         seen_file = true;
         keepalive.tick()?;
-        let cached = if full_get {
+        // 自己的快照永远重新下载：本地文件可能被截断成 0 字节（存在，看不出丢失），
+        // 只有自己的完整快照能恢复。合并幂等，多读一份不会改变结果。
+        let is_own = entry.path.trim_matches('/') == own_path;
+        let cached = if full_get || is_own {
             None
         } else {
             state.etags.get(&entry.path).map(String::as_str)
@@ -552,10 +567,12 @@ fn read_data(dir: &Path) -> Result<LocalData, String> {
         if pinyin.is_empty() || word.is_empty() {
             continue;
         }
-        // 和 UserLexicon::load_tsv 一致：缺省/非法频次按 1000。
+        // 和 UserLexicon::load_tsv 一致：缺省/非法/非有限频次按 1000。
+        // 非有限值序列化成 JSON 会变成 null，别的设备会当成坏快照。
         let freq = cols
             .next()
-            .and_then(|freq| freq.parse().ok())
+            .and_then(|freq| freq.parse::<f64>().ok())
+            .filter(|freq| freq.is_finite())
             .unwrap_or(1000.0);
         user_words.push(UserWord {
             pinyin: pinyin.to_string(),
@@ -697,12 +714,43 @@ fn validate_merged(
     Ok(())
 }
 
+/// 本地三个数据文件，安装顺序固定。
+const DATA_FILES: [&str; 3] = ["user.tsv", "history.tsv", "custom.tsv"];
+
 /// 逐个原子安装三个数据文件；`previous/` 留旧文件。
+///
+/// 每个文件单独原子，但三个之间不是。装到一半失败时要明确告诉用户
+/// 哪些已经更新、哪些没有，不能只报一个笼统的安装错误。
 fn install_all(workspace: &Workspace, paths: &Paths) -> Result<(), RunError> {
-    for name in ["user.tsv", "history.tsv", "custom.tsv"] {
+    // 先把三份合并结果都读进内存：读取失败时一个文件都还没装，本地确实没动。
+    let mut files: Vec<(&str, Vec<u8>)> = Vec::with_capacity(DATA_FILES.len());
+    for name in DATA_FILES {
         let bytes = std::fs::read(workspace.merged(name))
             .map_err(|err| RunError::before(format!("读取合并后的 {name}：{err}")))?;
-        install(workspace, &paths.data_dir.join(name), name, &bytes).map_err(RunError::before)?;
+        files.push((name, bytes));
+    }
+
+    let mut installed: Vec<&str> = Vec::new();
+    for (name, bytes) in &files {
+        match install(workspace, &paths.data_dir.join(name), name, bytes) {
+            Ok(()) => installed.push(*name),
+            Err(err) => {
+                let not_installed: Vec<&str> = DATA_FILES
+                    .iter()
+                    .copied()
+                    .filter(|candidate| !installed.contains(candidate))
+                    .collect();
+                let installed_text = if installed.is_empty() {
+                    "无".to_string()
+                } else {
+                    installed.join("、")
+                };
+                return Err(RunError::partial(format!(
+                    "本地数据只更新了一部分：已安装 {installed_text}；未安装 {}。修改 {name} 失败：{err}",
+                    not_installed.join("、")
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -840,9 +888,13 @@ mod tests {
         assert_eq!(
             std::fs::read(a.paths.data_dir.join("user.tsv")).unwrap(),
             before,
-            "密钥不对时不能改本地文件"
+            "密钥不对时不能改本地数据文件"
         );
-        assert_eq!(a.state.last_attempt_ms, 0, "密钥不对不算一次尝试");
+        // 数据文件不动，但状态要记一次失败，并按退避排下一次（spec 失败路径）。
+        assert_eq!(a.state.last_attempt_ms, NOW);
+        assert_eq!(a.state.failures, 1);
+        assert_eq!(a.state.next_due_ms, schedule::next_due(NOW, 1, 0));
+        assert_eq!(a.state.last_success_ms, 0);
     }
 
     #[test]
@@ -994,5 +1046,107 @@ mod tests {
         let custom = std::fs::read_to_string(a.paths.data_dir.join("custom.tsv")).unwrap();
         assert!(custom.contains("词条甲"), "{custom}");
         assert!(custom.contains("词条乙"), "{custom}");
+    }
+
+    #[test]
+    fn lost_custom_tsv_recovers_instead_of_tombstoning() {
+        let mut f = fixture("custom-loss");
+        let storage = MemoryStorage::new();
+        std::fs::write(f.paths.data_dir.join("custom.tsv"), "ci tiao\t词条甲\n").unwrap();
+        dict_sync(&mut f, &storage);
+        assert!(!f.state.custom_baseline.is_empty());
+
+        // custom.tsv 丢了，不是被清空：基线里的每个词都不能变成墓碑。
+        std::fs::remove_file(f.paths.data_dir.join("custom.tsv")).unwrap();
+        dict_sync(&mut f, &storage);
+
+        let text = std::fs::read_to_string(f.paths.data_dir.join("custom.tsv")).unwrap();
+        assert!(text.contains("词条甲"), "本地自定义词应恢复：{text}");
+        let snapshot =
+            Snapshot::decode(&storage.get_raw(&own_path(&f.state)).unwrap(), &KEY).unwrap();
+        assert!(
+            snapshot
+                .custom_words
+                .iter()
+                .any(|entry| entry.word == "词条甲" && entry.deleted_ms.is_none()),
+            "云端应恢复自定义词：{:?}",
+            snapshot.custom_words
+        );
+        assert!(
+            snapshot
+                .custom_words
+                .iter()
+                .all(|entry| entry.deleted_ms.is_none()),
+            "不能上传墓碑：{:?}",
+            snapshot.custom_words
+        );
+    }
+
+    #[test]
+    fn truncated_user_tsv_recovers_own_snapshot() {
+        let mut f = fixture("truncated");
+        let storage = MemoryStorage::new();
+        f.write_user(&[uw("ni hao", "你好", 5000.0)]);
+        dict_sync(&mut f, &storage);
+
+        // 文件还在但被截断成 0 字节：只看「文件不存在」发现不了，自己的快照必须每次重读。
+        std::fs::write(f.paths.data_dir.join("user.tsv"), b"").unwrap();
+        dict_sync(&mut f, &storage);
+        assert!(f.read_words().iter().any(|w| w.word == "你好"));
+
+        let snapshot =
+            Snapshot::decode(&storage.get_raw(&own_path(&f.state)).unwrap(), &KEY).unwrap();
+        assert!(
+            snapshot.user_words.iter().any(|word| word.word == "你好"),
+            "恢复后要重新上传完整快照"
+        );
+    }
+
+    #[test]
+    fn partial_install_reports_installed_files() {
+        let mut f = fixture("partial");
+        let storage = MemoryStorage::new();
+        f.write_user(&[uw("ni hao", "你好", 5000.0)]);
+        // write_atomic 的临时文件名固定：把它占成目录，只让 history.tsv 失败。
+        let blocked = f
+            .paths
+            .data_dir
+            .join(format!(".history.tsv.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
+
+        let err = crate::datasync::dict::sync(&f.paths, &mut f.state, &storage, &force(), NOW)
+            .unwrap_err();
+        assert!(err.contains("只更新了一部分"), "{err}");
+        assert!(err.contains("已安装 user.tsv"), "{err}");
+        assert!(err.contains("未安装 history.tsv、custom.tsv"), "{err}");
+        // user.tsv 确实已经换成了合并结果。
+        let user = std::fs::read_to_string(f.paths.data_dir.join("user.tsv")).unwrap();
+        assert!(user.contains("你好"), "{user}");
+        assert_eq!(f.state.failures, 1);
+    }
+
+    #[test]
+    fn non_finite_user_freq_is_sanitized() {
+        let mut f = fixture("non-finite");
+        let storage = MemoryStorage::new();
+        // serde_json 会把非有限浮点数写成 null，让别的设备以为快照坏了。
+        std::fs::write(
+            f.paths.data_dir.join("user.tsv"),
+            "ni hao\t你好\tNaN\nshi jie\t世界\tinf\n",
+        )
+        .unwrap();
+        let summary =
+            crate::datasync::dict::sync(&f.paths, &mut f.state, &storage, &force(), NOW).unwrap();
+        assert_eq!(summary.user_words, 2);
+
+        let snapshot =
+            Snapshot::decode(&storage.get_raw(&own_path(&f.state)).unwrap(), &KEY).unwrap();
+        let hello = snapshot
+            .user_words
+            .iter()
+            .find(|word| word.word == "你好")
+            .unwrap();
+        assert_eq!(hello.freq, 1000.0);
+        assert!(snapshot.user_words.iter().all(|word| word.freq.is_finite()));
     }
 }
