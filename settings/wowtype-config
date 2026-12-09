@@ -7450,11 +7450,14 @@ class SettingsWindow(Adw.ApplicationWindow):
                                         timeout=30, stdin=subprocess.DEVNULL)
                 if result.returncode == 0 and result.stdout.strip():
                     try:
-                        data = json.loads(result.stdout)
+                        parsed = json.loads(result.stdout)
                     except ValueError:
                         error = "同步工具回的状态读不懂"
-                    if data is not None and not isinstance(data, dict):
-                        data, error = None, "同步工具回的状态读不懂"
+                    else:
+                        if isinstance(parsed, dict):
+                            data = parsed
+                        else:
+                            error = "同步工具回的状态读不懂"
                 else:
                     _ok, error = webdav_result(result.stdout)
             except subprocess.TimeoutExpired:
