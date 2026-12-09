@@ -670,14 +670,30 @@ function translatePage() {
   </section>`;
 }
 
-function wordsPage() {
+function visibleWordPage() {
   const query = wordQuery.trim().toLocaleLowerCase(locale);
-  const visible = customWords.map((entry, index) => ({ ...entry, index })).reverse().filter(({ code, word }) =>
-    !query || word.toLocaleLowerCase(locale).includes(query) || code.replaceAll(" ", "").toLocaleLowerCase(locale).includes(query.replaceAll(" ", "")));
+  const codeQuery = query.replaceAll(" ", "");
+  const matches = ({code, word}: CustomWord) => !query || word.toLocaleLowerCase(locale).includes(query)
+    || code.replaceAll(" ", "").toLocaleLowerCase(locale).includes(codeQuery);
   const pageSize = 50;
-  const pageCount = Math.max(1, Math.ceil(visible.length / pageSize));
+  let matchCount = 0;
+  for (const entry of customWords) if (matches(entry)) matchCount++;
+  const pageCount = Math.max(1, Math.ceil(matchCount / pageSize));
   wordPage = Math.min(wordPage, pageCount - 1);
-  const pageWords = visible.slice(wordPage * pageSize, (wordPage + 1) * pageSize);
+  const pageWords: Array<{code: string; word: string; index: number}> = [];
+  let matched = 0;
+  for (let index = customWords.length - 1; index >= 0; index--) {
+    const entry = customWords[index];
+    if (!matches(entry)) continue;
+    if (matched >= wordPage * pageSize) pageWords.push({code: entry.code, word: entry.word, index});
+    matched++;
+    if (pageWords.length === pageSize) break;
+  }
+  return {pageWords, pageCount, matchCount};
+}
+
+function wordsPage() {
+  const {pageWords, pageCount, matchCount} = visibleWordPage();
   return `<section class="card"><h2>${icon("playlist_add")}<span>${t("group.addWord")}</span></h2>
     <p class="card-intro">${t("help.customWords")}</p>
     <div class="word-form"><label><span>${t("field.word")}</span><input id="new-word" type="text" maxlength="512" autocomplete="off" value="${escape(newWordDraft)}"></label>
@@ -689,7 +705,7 @@ function wordsPage() {
     <div class="word-list" id="word-list">${pageWords.length ? pageWords.map(({code, word, index}) =>
       `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${index}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
     ).join("") : `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`}</div>
-    <div class="word-pagination" ${visible.length <= pageSize ? "hidden" : ""}><span>${t("pagination.page").replace("{current}", String(wordPage + 1)).replace("{total}", String(pageCount))}</span><button type="button" data-word-page="-1" ${wordPage === 0 ? "disabled" : ""}>${t("action.previous")}</button><button type="button" data-word-page="1" ${wordPage >= pageCount - 1 ? "disabled" : ""}>${t("action.next")}</button></div>
+    <div class="word-pagination" ${matchCount <= 50 ? "hidden" : ""}><span>${t("pagination.page").replace("{current}", String(wordPage + 1)).replace("{total}", String(pageCount))}</span><button type="button" data-word-page="-1" ${wordPage === 0 ? "disabled" : ""}>${t("action.previous")}</button><button type="button" data-word-page="1" ${wordPage >= pageCount - 1 ? "disabled" : ""}>${t("action.next")}</button></div>
     </section>`;
 }
 
@@ -1144,11 +1160,8 @@ function refreshWordList() {
   if (!list) return;
   const count = root.querySelector<HTMLElement>("#word-count");
   if (count) count.textContent = `${t("group.customWords")} (${customWords.length})`;
-  const query = wordQuery.trim().toLocaleLowerCase(locale);
-  const visible = customWords.map((entry, index) => ({ ...entry, index })).reverse().filter(({ code, word }) => !query || word.toLocaleLowerCase(locale).includes(query) || code.replaceAll(" ", "").toLocaleLowerCase(locale).includes(query.replaceAll(" ", "")));
-  const pageCount = Math.max(1, Math.ceil(visible.length / 50));
-  wordPage = Math.min(wordPage, pageCount - 1);
-  list.innerHTML = visible.slice(wordPage * 50, (wordPage + 1) * 50).map(({code, word, index}) =>
+  const {pageWords, pageCount, matchCount} = visibleWordPage();
+  list.innerHTML = pageWords.map(({code, word, index}) =>
     `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${index}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
   ).join("") || `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`;
   root.querySelectorAll<HTMLButtonElement>("[data-word-page]").forEach((button) => {
@@ -1156,7 +1169,7 @@ function refreshWordList() {
   });
   const pagination = root.querySelector<HTMLElement>(".word-pagination");
   if (pagination) {
-    pagination.hidden = visible.length <= 50;
+    pagination.hidden = matchCount <= 50;
     const label = pagination.querySelector("span");
     if (label) label.textContent = t("pagination.page").replace("{current}", String(wordPage + 1)).replace("{total}", String(pageCount));
   }
