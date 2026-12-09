@@ -12,6 +12,8 @@ use std::{
 use serde_json::Value;
 use tauri::Manager;
 
+mod updates;
+
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static CUSTOM_WORDS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1659,23 +1661,6 @@ fn network_policy() -> NetworkPolicyStatus {
     }
 }
 
-#[tauri::command]
-fn open_legacy_update() -> Result<(), String> {
-    wowtype_platform_policy::ensure_network_allowed().map_err(|error| error.to_string())?;
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("/usr/bin/wowtype-config")
-            .args(["--page", "update"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-    #[cfg(not(target_os = "linux"))]
-    Err("Unsupported platform".into())
-}
 
 fn main() {
     tauri::Builder::default()
@@ -1696,7 +1681,9 @@ fn main() {
             edit_custom_words,
             load_stats,
             clear_stats,
-            open_legacy_update,
+            updates::installed_version,
+            updates::check_for_update,
+            updates::open_update_installer,
             platform_name,
             network_policy
         ])

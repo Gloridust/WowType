@@ -2804,6 +2804,32 @@ DATA_VERSION_FILE = "/usr/share/doc/wowtype/DATA-VERSION"
 CHECK_INTERVAL = 55 * 60
 
 
+def require_update_network():
+    tool = os.path.join(os.path.dirname(os.path.realpath(__file__)), "wowtype-sync")
+    try:
+        result = subprocess.run([tool, "network-policy"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        raise PermissionError("无法确认系统联网策略") from None
+    if result.returncode != 0:
+        raise PermissionError("当前系统的在线更新不可用")
+
+
+def settings_update_info(action):
+    """设置中心查询，复用本机包识别、发布说明和安装计划。"""
+    manager, _, _, _ = update_platform()
+    installed = package_version(manager) or (None if VERSION.startswith("@") else VERSION)
+    if action == "version":
+        print(installed or "")
+        return
+    require_update_network()
+    release = fetch_latest(action == "beta")
+    newer = bool(installed and not development_build() and parse_version(release["version"]) > parse_version(installed))
+    files, _ = plan_update(release) if newer else ([], "")
+    print(installed or "", release["version"], int(release["prerelease"]),
+          int(newer), int(bool(files)), release_highlights(release["notes"])[:6000], sep="\n")
+
+
 def current_version():
     return VERSION if not VERSION.startswith("@") else "0"
 
@@ -3261,6 +3287,7 @@ def background_check():
     if time.time() - state.get("checked", 0) < CHECK_INTERVAL:
         return 0
     try:
+        require_update_network()
         release = fetch_latest(beta_updates(values))
     except Exception:  # 没网、被限流：下次再说
         return 0
@@ -3460,6 +3487,7 @@ def install_lexicon_cli(args):
     else:
         source = args[1] if len(args) > 1 else "wanxiang"
         if source == "wanxiang":
+            require_update_network()
             release = fetch_latest()
             asset = find_lexicon_asset(release)
             if not asset:
@@ -5601,7 +5629,8 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.refresh_shift_conflict()
         self.release = None
         self.update_files = []
-        self.on_check_update()
+        if page == "update" or self.values.get("CheckUpdate") == "True":
+            self.on_check_update()
 
     def align_settings_controls(self, widget):
         """旧版 libadwaita 的 SpinRow 后缀也靠右；新版本控件使用原生行布局。"""
@@ -6511,6 +6540,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             error = version = None
             try:
                 if tarball is None:
+                    require_update_network()
                     latest = release or fetch_latest()
                     asset = find_lexicon_asset(latest)
                     if not asset:
@@ -8510,12 +8540,15 @@ class SettingsWindow(Adw.ApplicationWindow):
         return page
 
     def on_check_update(self, *_args):
+        if not self.check_button.get_sensitive():
+            return
         self.check_button.set_sensitive(False)
         self.latest_row.set_title("正在检查更新…")
         self.latest_row.set_subtitle("")
 
         def work():
             try:
+                require_update_network()
                 release = fetch_latest(self.values.get("BetaUpdates") == "True")
                 files, reason = plan_update(release) if is_newer(release) else ([], "")
                 result = (release, files, reason, None)
@@ -8582,6 +8615,7 @@ class SettingsWindow(Adw.ApplicationWindow):
 
         def work():
             try:
+                require_update_network()
                 paths = download_updates(release, files, progress)
             except Exception as e:  # noqa: BLE001
                 GLib.idle_add(self.install_failed, f"下载失败：{e}")
@@ -8861,6 +8895,15 @@ class SettingsApp(Adw.Application):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--settings-update-info"]:
+        action = sys.argv[2:3]
+        if not action or action[0] not in ("version", "stable", "beta"):
+            sys.exit(2)
+        try:
+            settings_update_info(action[0])
+        except (OSError, ValueError, RuntimeError):
+            sys.exit(1)
+        sys.exit(0)
     if "--startup" in sys.argv:
         sys.exit(startup_tasks())
     if "--check-update" in sys.argv:  # 旧版插件叫的是这个

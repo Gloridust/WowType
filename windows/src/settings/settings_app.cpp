@@ -2945,7 +2945,45 @@ int changeInputList(bool enable) {
     return ok ? 0 : 1;
 }
 
+// Return update metadata to the shared settings window over a redirected pipe.
+static int settingsUpdateInfo(std::wstring_view action) {
+    if (action != L"version" && action != L"stable" && action != L"beta") return 2;
+    std::string result = WOWTYPE_VERSION;
+    if (action != L"version") {
+        std::string error;
+        const auto release = win::fetchLatest(dataDir(), action == L"beta", WOWTYPE_VERSION, &error);
+        if (!release) return 1;
+        const auto version = update::version(release->tag);
+        if (!version) return 1;
+        const bool newer = update::isNewer(*version, WOWTYPE_VERSION);
+        // Zip/script installs must update using the same installation method.
+        DWORD uninstallSize = 0;
+        const bool managed = RegGetValueW(HKEY_LOCAL_MACHINE,
+            LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8AF92801-E722-42A0-A358-07EFD5436DF4}_is1)",
+            L"UninstallString", RRF_RT_REG_SZ, nullptr, nullptr, &uninstallSize) == ERROR_SUCCESS;
+        const bool available = newer && managed && release->assets.count(update::packageName(*version, win::arch()))
+            && release->assets.count(update::kChecksumFile);
+        result += "\n" + *version + (release->prerelease ? "\n1" : "\n0")
+            + (newer ? "\n1" : "\n0") + (available ? "\n1\n" : "\n0\n");
+        if (newer) result += update::highlights(release->notes).substr(0, 6000);
+    }
+    DWORD written = 0;
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    return WriteFile(output, result.data(), static_cast<DWORD>(result.size()), &written, nullptr)
+        && written == result.size() ? 0 : 1;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    {
+        int argc = 0;
+        LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv && argc == 3 && std::wstring_view(argv[1]) == L"--settings-update-info") {
+            const int code = settingsUpdateInfo(argv[2]);
+            LocalFree(argv);
+            return code;
+        }
+        LocalFree(argv);
+    }
     if (wcsstr(GetCommandLineW(), L"--enable-input")) {
         return changeInputList(true);
     }

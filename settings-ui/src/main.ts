@@ -33,6 +33,8 @@ type DictionarySource = {
   kind: "rimeIce" | "wanxiang" | "demo" | "unknown"; version?: string; homepage?: string;
   author?: string; license?: string; licenseText?: string;
 };
+type UpdateCheck = { installed: string; latest: string; prerelease: boolean; newer: boolean; canInstall: boolean; notes: string };
+type UpdateState = { kind: "idle" | "checking" | "error" } | { kind: "checked"; result: UpdateCheck };
 type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;activeMs:number}>; totalChars:number; activeMs:number };
 type SettingsPage = "general" | "candidates" | "input" | "appearance" | "shortcuts" | "tools" | "words" | "personalData" | "update";
 
@@ -63,6 +65,10 @@ let wordEditMessage = "";
 let wordImportMessage = "";
 let wordImportVersion = 0;
 let wordImportFailureVersion = 0;
+let installedVersion: string | undefined;
+let updateState: UpdateState = { kind: "idle" };
+let updateInstallerOpening = false;
+let updateInstallerError = "";
 let statsReport: StatsReport = { enabled: false, days: [], totalChars: 0, activeMs: 0 };
 let searchQuery = "";
 let wordQuery = "";
@@ -160,7 +166,7 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "ClearStats", label: "action.clearStats", help: "help.statsPrivacy", page: "personalData" },
   { target: "group.fuzzyPairs", label: "group.fuzzyPairs", help: "", page: "input" },
   { target: "group.autoSpaceTypes", label: "group.autoSpaceTypes", help: "", page: "input" },
-  { target: "LegacyUpdate", label: "update.manage", help: "update.legacyHelp", page: "update" },
+  { target: "ManualUpdate", label: "update.check", help: "update.installed", page: "update" },
 ];
 
 root.addEventListener("click", (event) => {
@@ -350,6 +356,10 @@ function applySettingValue(key: string, value: string) {
     if (property) (settings as unknown as Record<string, unknown>)[property] = value === "True" ? true : value === "False" ? false : value;
   }
   if (key === "TypingStats") statsReport.enabled = value === "True";
+  if (key === "BetaUpdates" && updateState.kind !== "checking") {
+    updateState = { kind: "idle" };
+    refreshUpdatePage();
+  }
   document.documentElement.dataset.theme = settings.settingsTheme.toLowerCase();
   document.documentElement.dataset.accent = settings.settingsAccent.toLowerCase();
   if (["InputScheme", "Fuzzy", "TypingStats"].includes(key)) render();
@@ -770,7 +780,6 @@ function searchResultMarkup() {
   if (!query) return "";
   const items = searchCatalog.filter(({ target, label, help, page }) => {
     if (target === "ClearStats" && !statsReport.days.length) return false;
-    if (target === "LegacyUpdate" && settings.platform !== "linux") return false;
     if (target === "CandidateFontSize" && !settings.fontSizeEditable) return false;
     if ((target.startsWith("Shuangpin") || target === "ShuangpinScheme") && settings.inputScheme !== "Shuangpin") return false;
     if (target.startsWith("Wubi") && settings.inputScheme !== "Wubi86") return false;
@@ -888,12 +897,83 @@ function appearancePage() {
 }
 
 function updatePage() {
+  const checking = updateState.kind === "checking";
+  const result = updateState.kind === "checked" ? updateState.result : undefined;
+  const channel = result && t(result.prerelease ? "update.prerelease" : "update.stable");
+  const feedback = !networkAllowed ? t("update.offline")
+    : checking ? t("update.checking")
+    : updateState.kind === "error" ? t("update.checkFailed")
+    : result?.newer ? t("update.available").replace("{version}", result.latest).replace("{channel}", channel ?? "")
+    : result && (!result.installed || !/^v?\d+\.\d+/.test(result.installed) || result.installed.includes("~git"))
+      ? t("update.latestRelease").replace("{version}", result.latest).replace("{channel}", channel ?? "")
+      : result ? t("update.upToDate") : "";
   return `<section class="card">
-    ${networkAllowed ? "" : `<p class="row-help offline-policy" role="status">${t("network.offlineNotice")}</p>`}
+    <div class="setting-row" data-setting="ManualUpdate" tabindex="-1">
+      <span class="row-copy"><span class="row-title">${t("update.installed")}</span>
+        <span class="row-help">${escape(installedVersion === undefined ? t("update.readingVersion") : installedVersion || t("update.unknownVersion"))}</span>
+      </span>
+      <button type="button" class="md3-update-button" id="manual-update" ${!networkAllowed || checking ? "disabled" : ""}>
+        ${t(updateState.kind === "error" ? "update.retry" : "update.check")}
+      </button>
+    </div>
+    <p class="row-help update-feedback" role="status" aria-live="polite">${escape(feedback)}</p>
+    ${result?.newer && networkAllowed ? `<div class="update-result">
+      <h2>${t("update.notes")}</h2>
+      <p class="update-notes">${escape(result.notes || t("update.notesUnavailable"))}</p>
+      ${result.canInstall || settings.platform === "linux" ? `<button type="button" class="md3-update-button" id="open-update-installer"
+        ${updateInstallerOpening ? "disabled" : ""}>${t(result.canInstall ? "update.install" : "update.guide")}</button>`
+        : `<p class="row-help">${t("update.noPackage")}</p>`}
+      <p class="row-help" role="alert" ${updateInstallerError ? "" : "hidden"}>${t(updateInstallerError)}</p>
+    </div>` : ""}
     ${switchRow("CheckUpdate", "switch.checkUpdate", settings.checkUpdate, "help.checkUpdate")}
     ${switchRow("BetaUpdates", "switch.betaUpdates", settings.betaUpdates, "help.betaUpdates")}
-    ${settings.platform === "linux" ? `<div class="setting-row" data-setting="LegacyUpdate" tabindex="-1"><span class="row-copy"><span class="row-title">${t("update.manage")}</span><span class="row-help">${t("update.legacyHelp")}</span></span><span class="word-actions"><button type="button" id="open-legacy-update">${icon("open_in_new")}${t("update.open")}</button></span></div><p id="update-error" role="alert" hidden></p>` : ""}
   </section>`;
+}
+
+function refreshUpdatePage(focus?: string) {
+  if (currentPage !== "update") return;
+  render();
+  if (focus) root.querySelector<HTMLElement>(focus)?.focus({ preventScroll: true });
+}
+
+async function checkForUpdate() {
+  if (!networkAllowed || updateState.kind === "checking") return;
+  updateState = { kind: "checking" };
+  updateInstallerError = "";
+  refreshUpdatePage();
+  try {
+    await writeQueues.get("BetaUpdates");
+    if (saveFailures.has("BetaUpdates")) {
+      updateState = { kind: "idle" };
+      status(t("update.saveFailed"));
+      return;
+    }
+    const beta = settings.betaUpdates;
+    const result = await invoke<UpdateCheck>("check_for_update", { beta });
+    if (result.installed) installedVersion = result.installed;
+    updateState = beta === settings.betaUpdates ? { kind: "checked", result } : { kind: "idle" };
+  } catch {
+    updateState = { kind: "error" };
+  } finally {
+    refreshUpdatePage("#manual-update");
+  }
+}
+
+async function openUpdateInstaller() {
+  if (!networkAllowed || updateInstallerOpening || updateState.kind !== "checked" || !updateState.result.newer) return;
+  updateInstallerOpening = true;
+  updateInstallerError = "";
+  refreshUpdatePage();
+  try {
+    while (pending.size) await Promise.all([...writeQueues.values(), wordWriteQueue]);
+    if (saveFailures.size) updateInstallerError = "update.saveFailed";
+    else if (updateState.kind === "checked") await invoke("open_update_installer");
+  } catch {
+    updateInstallerError = "update.openFailed";
+  } finally {
+    updateInstallerOpening = false;
+    refreshUpdatePage("#open-update-installer");
+  }
 }
 
 function shortcutsPage() {
@@ -1139,8 +1219,6 @@ function applyNetworkPolicyLocks() {
         control.disabled = !networkAllowed && !(control === checkbox && canTurnOff);
       });
   }
-  const legacyUpdate = root.querySelector<HTMLButtonElement>("#open-legacy-update");
-  if (legacyUpdate) legacyUpdate.disabled = !networkAllowed;
 }
 
 function save(key: string, value: string, previousValue?: string) {
@@ -1273,22 +1351,8 @@ function bind() {
     root.querySelector<HTMLButtonElement>("#toggle-navigation")?.click();
     root.querySelector<HTMLButtonElement>("#toggle-navigation")?.focus();
   });
-  root.querySelector<HTMLButtonElement>("#open-legacy-update")?.addEventListener("click", async () => {
-    const error = root.querySelector<HTMLElement>("#update-error")!;
-    try {
-      while (pending.size) await Promise.all([...writeQueues.values(), wordWriteQueue]);
-      if (saveFailures.size) {
-        error.textContent = t("update.saveFailed");
-        error.hidden = false;
-        return;
-      }
-      await invoke("open_legacy_update");
-      error.hidden = true;
-    } catch {
-      error.textContent = t("update.openFailed");
-      error.hidden = false;
-    }
-  });
+  root.querySelector<HTMLButtonElement>("#manual-update")?.addEventListener("click", () => void checkForUpdate());
+  root.querySelector<HTMLButtonElement>("#open-update-installer")?.addEventListener("click", () => void openUpdateInstaller());
   root.querySelectorAll<HTMLSelectElement>("select[data-key]").forEach((element) => element.addEventListener("change", () => {
     const key = element.dataset.key!;
     const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? "";
@@ -1316,6 +1380,10 @@ function bind() {
       applyNetworkPolicyLocks();
     }
     void save(key, nextValue, previous);
+    if (key === "BetaUpdates" && updateState.kind !== "checking") {
+      updateState = { kind: "idle" };
+      refreshUpdatePage("#setting-BetaUpdates");
+    }
   }));
   root.querySelectorAll<HTMLInputElement>("input[data-segment-key]").forEach(option => option.addEventListener("change", () => {
     if (!option.checked) return;
@@ -1578,6 +1646,10 @@ async function start() {
     if (savedPage && Object.hasOwn(pageContent, savedPage)) currentPage = savedPage;
     installCloseGuard();
     render();
+    void invoke<string>("installed_version").catch(() => "").then(version => {
+      installedVersion ??= version;
+      refreshUpdatePage();
+    });
     void invoke<DictionarySource[]>("dictionary_sources").catch(() => []).then(sources => {
       dictionarySources = sources;
       if (currentPage === "words") render();

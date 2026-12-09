@@ -11,6 +11,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+from contextlib import redirect_stdout
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -27,7 +28,7 @@ functions = {
     "current_version", "development_build", "dpkg_version", "read_os_release", "update_platform",
     "package_version", "install_commands", "plan_update", "download_updates", "http_open",
     "release_info", "pick_release", "fetch_latest", "fetch_latest_api", "fetch_latest_web", "web_release",
-    "release_notes", "parse_version", "release_highlights",
+    "release_notes", "parse_version", "release_highlights", "require_update_network", "settings_update_info",
 }
 constants = {"VERSION", "HOMEPAGE", "INSTALL_GUIDE", "REPO", "ENGINE_PKG", "RELEASE_API", "RELEASES_API",
              "RELEASES_PAGE", "RELEASES_LATEST_PAGE", "RELEASES_ATOM", "RELEASES_DOWNLOAD", "APP_TAG",
@@ -38,11 +39,27 @@ nodes = [node for node in tree.body if
              isinstance(target, ast.Name) and target.id in constants for target in node.targets)]
 window = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SettingsWindow")
 nodes.append(next(node for node in window.body if isinstance(node, ast.FunctionDef) and node.name == "run_installer"))
-updater = dict(hashlib=hashlib, json=json, os=os, re=re, shlex=shlex, subprocess=subprocess, urllib=urllib)
+updater = dict(__file__=str(SCRIPT), hashlib=hashlib, json=json, os=os, re=re, shlex=shlex, subprocess=subprocess, urllib=urllib)
 exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SCRIPT), "exec"), updater)
 
 
 class UpdateTests(unittest.TestCase):
+    def test_offline_update_bridge_never_fetches_release(self):
+        helper = next(node for node in nodes if isinstance(node, ast.FunctionDef)
+                      and node.name == "require_update_network")
+        with patch.dict(updater, {"update_platform": lambda: ("", "", "", ""),
+                                  "fetch_latest": Mock(), "VERSION": "0.7.18"}):
+            exec(compile(ast.Module(body=[helper], type_ignores=[]), str(SCRIPT), "exec"), updater)
+            with patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=1)) as policy:
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    updater["settings_update_info"]("version")
+                self.assertEqual(output.getvalue().strip(), "0.7.18")
+                policy.assert_not_called()
+                with self.assertRaises(PermissionError):
+                    updater["settings_update_info"]("stable")
+                updater["fetch_latest"].assert_not_called()
+
     def platform(self, info, machine="x86_64", immutable=False):
         return updater["update_platform"](info, machine, immutable)
 
