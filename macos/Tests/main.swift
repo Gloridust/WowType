@@ -1361,7 +1361,7 @@ withConfig({ _ in }) { c, client in
     client.committed = ""
     _ = c.handle(.char(".", [.control]))
     type(c, "zzqqxx")
-    check(client.page?.texts.isEmpty == true && client.page?.aux == "表情：没找到「zzqqxx」", "搜不到", client.page?.aux ?? "nil")
+    check(client.page?.texts.isEmpty == true && client.page?.aux == "表情：没有匹配「zzqqxx」的结果", "搜不到", client.page?.aux ?? "nil")
     _ = c.handle(.char(".", [.control]))
     check(c.openPanel == nil && client.page == nil && client.marked.isEmpty && client.committed.isEmpty,
           "再按一次快捷键关上")
