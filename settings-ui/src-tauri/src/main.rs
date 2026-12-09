@@ -351,20 +351,55 @@ fn deserialize_extra_columns<'de, D: serde::Deserializer<'de>>(deserializer: D) 
     })
 }
 
+#[derive(Serialize)]
+struct CustomWordsSnapshot {
+    rows: Vec<CustomWord>,
+    revision: Option<String>,
+}
+
+// A revision is a freshness hint for the visible list. Missing metadata makes
+// the client refresh, rather than assume its cached rows are current.
+fn custom_words_revision(file: &fs::File) -> Option<String> {
+    let metadata = file.metadata().ok()?;
+    let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}:{}:{}", metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
+    };
+    #[cfg(windows)]
+    let identity = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.creation_time().to_string()
+    };
+    #[cfg(not(any(unix, windows)))]
+    let identity = "";
+    Some(format!("{identity}:{}:{}", metadata.len(), modified.as_nanos()))
+}
+
 #[tauri::command]
-async fn load_custom_words() -> Result<Vec<CustomWord>, String> {
-    tauri::async_runtime::spawn_blocking(|| read_custom_words(&custom_words_path()?))
+async fn load_custom_words() -> Result<CustomWordsSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(|| read_custom_words_snapshot(&custom_words_path()?))
         .await
         .map_err(|error| error.to_string())?
 }
 
-fn read_custom_words(path: &Path) -> Result<Vec<CustomWord>, String> {
+fn read_custom_words_snapshot(path: &Path) -> Result<CustomWordsSnapshot, String> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(CustomWordsSnapshot { rows: Vec::new(), revision: Some("missing".into()) });
+        }
         Err(error) => return Err(error.to_string()),
     };
-    read_custom_words_from(BufReader::new(file)).map_err(|error| error.to_string())
+    let revision = custom_words_revision(&file);
+    let rows = read_custom_words_from(BufReader::new(file)).map_err(|error| error.to_string())?;
+    Ok(CustomWordsSnapshot { rows, revision })
+}
+
+#[cfg(test)]
+fn read_custom_words(path: &Path) -> Result<Vec<CustomWord>, String> {
+    read_custom_words_snapshot(path).map(|snapshot| snapshot.rows)
 }
 
 fn read_custom_words_from(reader: impl BufRead) -> io::Result<Vec<CustomWord>> {
@@ -695,9 +730,12 @@ enum CustomWordEdit {
 }
 
 #[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CustomWordEditResult {
     rows: Vec<CustomWord>,
     removed: Vec<String>,
+    source_revision: Option<String>,
+    revision: Option<String>,
 }
 
 #[tauri::command]
@@ -767,6 +805,8 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
         let mut output = BufWriter::new(&mut staged);
         match fs::File::open(path) {
             Ok(file) => {
+                result.source_revision = custom_words_revision(&file);
+                result.revision = result.source_revision.clone();
                 let mut source = BufReader::new(file);
                 let mut line = String::new();
                 let mut first = true;
@@ -806,6 +846,8 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                result.source_revision = Some("missing".into());
+                result.revision = result.source_revision.clone();
                 if delete { return Ok(result); }
                 if let Some(header) = serialized.lines().next() {
                     writeln!(output, "{header}").map_err(|error| error.to_string())?;
@@ -835,7 +877,18 @@ fn edit_custom_words_at(path: &Path, edit: CustomWordEdit) -> Result<CustomWordE
         output.flush().map_err(|error| error.to_string())?;
     }
     staged.as_file().sync_all().map_err(|error| error.to_string())?;
-    staged.persist(path).map_err(|error| error.error.to_string())?;
+    if let Some(source) = &result.source_revision {
+        let current = match fs::File::open(path) {
+            Ok(file) => custom_words_revision(&file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some("missing".into()),
+            Err(error) => return Err(error.to_string()),
+        };
+        if current.as_ref() != Some(source) {
+            return Err("custom-word-edit-conflict".into());
+        }
+    }
+    let written = staged.persist(path).map_err(|error| error.error.to_string())?;
+    result.revision = custom_words_revision(&written);
     Ok(result)
 }
 
@@ -1154,10 +1207,14 @@ mod tests {
         let legacy_rows = " NI42 \t 你 \t40\tA\t\r\nNi  HaO\t你\t30\tB\r\n";
         let original = format!("\u{feff}{unchanged}{legacy_rows}# no trailing newline");
         fs::write(&path, &original).unwrap();
+        let seen = read_custom_words_snapshot(&path).unwrap();
         let added = edit_custom_words_at(&path, CustomWordEdit::Add {
             word: " 好 ".into(), code: " HAO ".into(),
         }).unwrap();
         assert_eq!(added.rows[0].code, "hao");
+        assert!(seen.revision.is_some());
+        assert_eq!(added.source_revision, seen.revision);
+        assert_ne!(added.revision, seen.revision);
         assert_eq!(fs::read_to_string(&path).unwrap(), format!("{original}\r\nhao\t好\r\n"));
 
         let deleted = edit_custom_words_at(&path, CustomWordEdit::Delete { word: "你".into() }).unwrap();
@@ -1177,6 +1234,24 @@ mod tests {
         }).unwrap();
         assert_eq!(ignored.rows, restored.rows);
         assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn word_edit_reports_that_the_visible_dictionary_was_outdated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.tsv");
+        fs::write(&path, "ni\tfirst\n").unwrap();
+        let previous = read_custom_words_snapshot(&path).unwrap();
+        fs::write(&path, "ni\tfirst\nwai\texternal\n").unwrap();
+
+        let edit = edit_custom_words_at(&path, CustomWordEdit::Add {
+            code: "xin".into(), word: "local".into(),
+        }).unwrap();
+        assert_ne!(edit.source_revision, previous.revision);
+        let latest = read_custom_words_snapshot(&path).unwrap();
+        assert_eq!(edit.revision, latest.revision);
+        assert_eq!(latest.rows.iter().map(|row| row.word.as_str()).collect::<Vec<_>>(),
+                   ["first", "external", "local"]);
     }
 
     #[test]

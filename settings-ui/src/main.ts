@@ -28,7 +28,8 @@ type CustomWordEdit =
   | { kind: "add"; word: string; code: string }
   | { kind: "delete"; word: string }
   | { kind: "restore"; word: string; lines: string[] };
-type CustomWordEditResult = { rows: CustomWord[]; removed: string[] };
+type CustomWordsSnapshot = { rows: CustomWord[]; revision: string | null };
+type CustomWordEditResult = CustomWordsSnapshot & { removed: string[]; sourceRevision: string | null };
 type DictionarySource = {
   kind: "rimeIce" | "wanxiang" | "demo" | "unknown"; version?: string; homepage?: string;
   author?: string; license?: string; licenseText?: string;
@@ -60,6 +61,7 @@ let advancedInputOpen = false;
 let navigationOpen = false;
 let locatedSetting: string | undefined;
 let customWords: CustomWord[] = [];
+let customWordsRevision: string | null = null;
 let dictionarySources: DictionarySource[] | undefined;
 let wordEditMessage = "";
 let wordImportMessage = "";
@@ -1700,7 +1702,7 @@ function bind() {
     }
     void queueWordOperation(async () => {
       try {
-        customWords = await invoke<CustomWord[]>("load_custom_words");
+        await reloadCustomWords();
         refreshWordList();
       } catch {
         wordImportStatus(t("status.reloadWordsFailed"), version);
@@ -1751,6 +1753,7 @@ function importWords(file: File) {
       customWords = await invoke<CustomWord[]>("import_custom_words", {
         contents: contents.replace(/^\uFEFF/, ""),
       });
+      customWordsRevision = null;
       saveMessage = t("status.saved");
       refreshWordList();
     } catch (error) {
@@ -1821,12 +1824,28 @@ function queueWordOperation(run: () => Promise<void>) {
   return operation;
 }
 
+async function reloadCustomWords() {
+  const snapshot = await invoke<CustomWordsSnapshot>("load_custom_words");
+  customWords = snapshot.rows;
+  customWordsRevision = snapshot.revision;
+}
+
 function editWords(edit: CustomWordEdit, onSaved?: () => void) {
   const run = async () => {
     if (retryWordEdit && retryWordEdit !== run) return;
     try {
       const result = await invoke<CustomWordEditResult>("edit_custom_words", { edit });
+      wordEditStatus("");
+      const requiresReload = !result.sourceRevision || result.sourceRevision !== customWordsRevision;
       customWords = customWords.filter(entry => entry.word !== edit.word).concat(result.rows);
+      customWordsRevision = requiresReload ? null : result.revision;
+      if (requiresReload) {
+        try {
+          await reloadCustomWords();
+        } catch {
+          wordEditStatus("status.wordReloadAfterEditFailed");
+        }
+      }
       if (edit.kind === "delete" && result.removed.length && settings.platform !== "windows") removedWord = { word: edit.word, lines: result.removed };
       else if (removedWord?.word === edit.word) removedWord = undefined;
       retryWordEdit = undefined;
@@ -1840,6 +1859,7 @@ function editWords(edit: CustomWordEdit, onSaved?: () => void) {
         root.querySelector<HTMLInputElement>("#new-code")?.focus();
         return;
       }
+      if (error === "custom-word-edit-conflict") wordEditStatus("status.wordEditConflict");
       retryWordEdit = run;
       saveFailures.set("CustomWords", { value: "", reason: String(error || "") });
       saveMessage = "";
@@ -1852,7 +1872,7 @@ async function start() {
   try {
     const [settingsResult, wordsResult, statsResult, policyResult, defaultsResult] = await Promise.allSettled([
       invoke<Settings>("load_settings"),
-      invoke<CustomWord[]>("load_custom_words"),
+      reloadCustomWords(),
       invoke<StatsReport>("load_stats"),
       invoke<{ networkAllowed: boolean }>("network_policy"),
       invoke<Settings>("default_settings"),
@@ -1862,7 +1882,7 @@ async function start() {
     if (settingsResult.status === "fulfilled") settings = settingsResult.value;
     else if (defaults) settings = structuredClone(defaults);
     else throw settingsResult.reason;
-    if (wordsResult.status === "fulfilled") customWords = wordsResult.value;
+    if (wordsResult.status === "rejected") wordEditMessage = "status.wordLoadFailed";
     if (statsResult.status === "fulfilled") statsReport = statsResult.value;
     rememberLoadedValues();
     const storedPage = localStorage.getItem("wowtype.settings.page") ?? "";
