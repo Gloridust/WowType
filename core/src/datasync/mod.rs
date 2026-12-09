@@ -11,3 +11,4 @@ pub mod schedule;
 pub mod settings;
 pub mod snapshot;
 pub mod state;
+pub mod storage;
