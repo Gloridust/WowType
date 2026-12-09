@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     fs,
-    io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -509,8 +509,10 @@ fn save_custom_words(words: Vec<CustomWord>) -> Result<(), String> {
             let mut snapshot = tempfile::tempfile_in(parent).map_err(|error| error.to_string())?;
             io::copy(&mut existing, &mut snapshot).map_err(|error| error.to_string())?;
             snapshot.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
-            write_custom_word_lines(BufReader::new(snapshot), &words, &validated, &mut staged)
+            let mut output = BufWriter::new(&mut staged);
+            write_custom_word_lines(BufReader::new(snapshot), &words, &validated, &mut output)
                 .map_err(|error| error.to_string())?;
+            output.flush().map_err(|error| error.to_string())?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             staged.write_all(validated.as_bytes()).map_err(|error| error.to_string())?;
