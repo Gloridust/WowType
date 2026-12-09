@@ -523,7 +523,8 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
         original.get_mut(word).and_then(VecDeque::pop_front).unwrap_or_else(|| OriginalWord {
             line: validated_line.to_owned(), comments: None,
         })
-    });
+    }).peekable();
+    let mut in_place_comments = None;
     let mut first = true;
     let mut position = 0u64;
     loop {
@@ -540,15 +541,24 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
             } else { content }
         } else { content };
         if let Some(&end) = moved_comments.get(&start) {
-            existing.seek(SeekFrom::Start(end))?;
-            position = end;
+            let begin = start + if first && has_bom { 3 } else { 0 };
+            if ordered.peek().is_some_and(|next| next.comments == Some((begin, end))) {
+                in_place_comments = Some((begin, end));
+                writeln!(output, "{content}")?;
+            } else {
+                existing.seek(SeekFrom::Start(end))?;
+                position = end;
+            }
         } else if custom_word_fields(content).is_some() {
             if retained_positions.contains(&start) {
                 if let Some(next) = ordered.next() {
                     if let Some((begin, end)) = next.comments {
-                        write_comments(&mut existing, output, begin, end)?;
-                        existing.seek(SeekFrom::Start(next_position))?;
+                        if in_place_comments != Some((begin, end)) {
+                            write_comments(&mut existing, output, begin, end)?;
+                            existing.seek(SeekFrom::Start(next_position))?;
+                        }
                     }
+                    in_place_comments = None;
                     writeln!(output, "{}", next.line)?;
                 }
             } else if orphaned_comment_positions.contains(&start) {
@@ -720,6 +730,44 @@ mod tests {
         let validated = validate_custom_words(&words).unwrap();
         assert_eq!(preserve_custom_word_lines(Some(raw), &words, &validated),
             "\u{feff}# 甲的备注\n\n# 丙的备注\ncc\t丙\n# 乙的备注\nbb\t乙\n");
+    }
+
+    #[test]
+    fn unchanged_comments_are_written_without_repeated_seeks() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct CountingReader<'a> {
+            inner: io::Cursor<&'a [u8]>,
+            seeks: Rc<Cell<usize>>,
+        }
+        impl Read for CountingReader<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> { self.inner.read(buffer) }
+        }
+        impl BufRead for CountingReader<'_> {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> { self.inner.fill_buf() }
+            fn consume(&mut self, amount: usize) { self.inner.consume(amount); }
+        }
+        impl Seek for CountingReader<'_> {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.seeks.set(self.seeks.get() + 1);
+                self.inner.seek(position)
+            }
+        }
+
+        let mut raw = String::from("\u{feff}");
+        for index in 0..1000 {
+            raw.push_str(&format!("# 备注 {index}\n# 第二行\naa\t词{index}\n"));
+        }
+        let mut words = parse_custom_words(&raw);
+        words.push(CustomWord { code: "bb".into(), word: "新增".into(), frequency: None, extra_columns: Vec::new() });
+        let validated = validate_custom_words(&words).unwrap();
+        let seeks = Rc::new(Cell::new(0));
+        let reader = CountingReader { inner: io::Cursor::new(raw.as_bytes()), seeks: seeks.clone() };
+        let mut output = Vec::new();
+        write_custom_word_lines(reader, &words, &validated, &mut output).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), format!("{raw}bb\t新增\n"));
+        assert_eq!(seeks.get(), 1);
     }
 
     #[test]
