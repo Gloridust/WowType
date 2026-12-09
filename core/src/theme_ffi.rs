@@ -1,6 +1,7 @@
 //! 候选窗主题策略的 C ABI，供各平台原生界面薄适配层调用。
 
-use std::ffi::CStr;
+use std::cell::RefCell;
+use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 
 unsafe fn text<'a>(value: *const c_char) -> &'a str {
@@ -60,4 +61,47 @@ pub unsafe extern "C" fn wowtype_theme_needs_application_context(
     } else {
         0
     }
+}
+
+thread_local! {
+    static UPDATED_OVERRIDES: RefCell<CString> = RefCell::new(CString::default());
+}
+
+/// Returns 0 for light, 1 for dark, or -1 for no explicit application rule.
+///
+/// # Safety
+/// Each non-null argument must be a valid, NUL-terminated UTF-8 string for this call.
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_theme_application_override(
+    overrides: *const c_char, application: *const c_char,
+) -> c_int {
+    match crate::theme::application_override(unsafe { text(overrides) }, unsafe { text(application) }) {
+        Some(false) => 0,
+        Some(true) => 1,
+        None => -1,
+    }
+}
+
+/// Sets a rule for the given app, or removes it when dark is -1.
+/// The result is borrowed until the next call on the same thread.
+///
+/// # Safety
+/// Each non-null argument must be a valid, NUL-terminated UTF-8 string for this call.
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_theme_set_application_override(
+    overrides: *const c_char, application: *const c_char, dark: c_int,
+) -> *const c_char {
+    if !matches!(dark, -1..=1) {
+        return std::ptr::null();
+    }
+    let update = crate::theme::set_application_override(
+        unsafe { text(overrides) }, unsafe { text(application) }, optional_bool(dark),
+    );
+    let Some(update) = update.and_then(|rules| CString::new(rules).ok()) else {
+        return std::ptr::null();
+    };
+    UPDATED_OVERRIDES.with(|slot| {
+        *slot.borrow_mut() = update;
+        slot.borrow().as_ptr()
+    })
 }

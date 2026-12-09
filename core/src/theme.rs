@@ -71,7 +71,7 @@ fn split_rule(item: &str) -> Option<(&str, &str)> {
     Some((path, trim(&item[separator + 1..])))
 }
 
-fn application_override(overrides: &str, application: &str) -> Option<bool> {
+pub(crate) fn application_override(overrides: &str, application: &str) -> Option<bool> {
     if application.is_empty() {
         return None;
     }
@@ -93,6 +93,32 @@ fn application_override(overrides: &str, application: &str) -> Option<bool> {
         }
     }
     None
+}
+
+/// Set or clear a rule while preserving other applications and the existing syntax.
+/// Bundle identifiers use the same key syntax as executable paths.
+pub(crate) fn set_application_override(
+    overrides: &str, application: &str, dark: Option<bool>,
+) -> Option<String> {
+    if application.is_empty() || application.contains(['"', '\r', '\n']) {
+        return None;
+    }
+    let mut rules = entries(overrides)
+        .filter_map(|(rule, valid)| {
+            let matches = valid && split_rule(rule)
+                .is_some_and(|(name, _)| equal_ascii_case(name, application));
+            (!matches && !rule.is_empty()).then_some(rule)
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    if let Some(dark) = dark {
+        if !rules.is_empty() {
+            rules.push(';');
+        }
+        let value = if dark { "Dark" } else { "Light" };
+        rules.push_str(&format!("\"{application}\"={value}"));
+    }
+    Some(rules)
 }
 
 /// 原生层仅在主题模式可能使用应用路径时查询输入上下文。
@@ -130,6 +156,17 @@ pub fn candidate_dark(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_application_override_preserves_unrelated_rules() {
+        let legacy = r#""C:\Program Files\Tool;Test.exe"=Light;com.example.Editor=Dark;COM.EXAMPLE.EDITOR=Light"#;
+        let updated = set_application_override(legacy, "com.example.Editor", Some(false)).unwrap();
+        assert_eq!(application_override(&updated, "com.example.editor"), Some(false));
+        assert_eq!(application_override(&updated, r"C:\Program Files\Tool;Test.exe"), Some(false));
+        let cleared = set_application_override(&updated, "com.example.Editor", None).unwrap();
+        assert_eq!(application_override(&cleared, "com.example.Editor"), None);
+        assert_eq!(cleared, r#""C:\Program Files\Tool;Test.exe"=Light"#);
+    }
 
     #[test]
     fn mode_priority_and_fallbacks() {

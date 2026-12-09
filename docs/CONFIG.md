@@ -314,6 +314,8 @@ Windows 版还在第一阶段（[WINDOWS.md](WINDOWS.md)）：设置在 `%LOCALA
 
 ### macOS
 
+在原生设置的「常规 → 外观」可选择候选窗跟随系统、跟随当前应用、浅色或深色。跟随当前应用时，可在「应用主题覆盖」中选择已安装的应用并指定浅色或深色。选择「跟随候选窗主题」可清除该应用的覆盖。输入法从输入会话取得应用标识。宿主应用外观无法读取时，候选窗跟随系统。配置用 `CandidateThemeApps` 保存应用的 bundle ID，例如 `com.apple.TextEdit=Dark`。
+
 macOS 上的设置在 `~/Library/Application Support/WowType/wowtype.conf`，**键名、取值、默认值和上面一样**（只有 `EmojiKey` 的默认值不同，见下），Linux 上的文件拷过去就能用。
 点菜单栏里的 WowType 图标 →「WowType 设置…」打开设置窗口（页面和 Linux 的设置界面一样：常规、输入、表情、语音、翻译、自定义词，
 macOS 还没有的功能不列；Linux 单独一页的「更新」在「常规」页里）。窗口只改它认识的键，文件里的注释、不认识的键、`[分组]` 原样留着，

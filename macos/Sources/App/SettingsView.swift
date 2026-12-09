@@ -276,6 +276,27 @@ private struct GeneralPage: View {
         }
         PrefGroup("外观") {
             StepperRow(title: "候选字号", value: $model.config.candidateFontSize, range: 10...40)
+            RowDivider()
+            PickerRow(title: "候选窗主题", selection: $model.config.candidateTheme,
+                      options: WowtypeConfig.CandidateTheme.displayOrder.map { ($0.name, $0) },
+                      defaultValue: WowtypeConfig().candidateTheme)
+            if model.config.candidateTheme == .application {
+                RowDivider()
+                ExpanderRow(title: "应用主题覆盖", subtitle: "无法读取应用外观时跟随系统") {
+                    ActionRow(title: "指定应用", subtitle: model.candidateThemeApp?.name) {
+                        Button("选择应用", action: model.chooseCandidateThemeApplication)
+                    }
+                    if let app = model.candidateThemeApp {
+                        RowDivider()
+                        PickerRow(title: "应用内候选窗主题",
+                                  selection: Binding(
+                                    get: { model.config.candidateThemeOverride(for: app.id) },
+                                    set: { model.config.setCandidateThemeOverride($0, for: app.id) }),
+                                  options: [("跟随候选窗主题", .system), ("浅色", .light), ("深色", .dark)],
+                                  defaultValue: WowtypeConfig().candidateThemeOverride(for: app.id))
+                    }
+                }
+            }
         }
         // 设置窗口自己的样子（不管候选框），和 Linux、Windows 的设置窗口一样
         PrefGroup("设置窗口") {
@@ -1613,6 +1634,7 @@ private struct PickerRow<Value: Hashable>: View {
     var info: String?
     @Binding var selection: Value
     let options: [(String, Value)]
+    var defaultValue: Value? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -1626,6 +1648,11 @@ private struct PickerRow<Value: Hashable>: View {
             .labelsHidden()
             .pickerStyle(.menu)
             .fixedSize()
+            if let defaultValue {
+                Button("恢复默认") { selection = defaultValue }
+                    .disabled(selection == defaultValue)
+                    .accessibilityLabel("恢复默认 · \(title)")
+            }
         }
         .rowPadding()
     }

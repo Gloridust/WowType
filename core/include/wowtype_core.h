@@ -30,6 +30,10 @@ int wowtype_theme_candidate_dark(const char *mode, const char *fallback, const c
                                  const char *application, int application_dark, int system_dark);
 /* 主题模式会读取按应用覆盖时返回 1；系统/强制主题或无覆盖时返回 0。 */
 int wowtype_theme_needs_application_context(const char *mode, const char *overrides);
+/* 0: light, 1: dark, -1: no specific rule. */
+int wowtype_theme_application_override(const char *overrides, const char *application);
+/* Updates one rule (-1 removes it). Copy the result before the next call on this thread. */
+const char *wowtype_theme_set_application_override(const char *overrides, const char *application, int dark);
 
 typedef struct WowtypeEngineHandle WowtypeEngineHandle;
 typedef struct WowtypeCandidates WowtypeCandidates;

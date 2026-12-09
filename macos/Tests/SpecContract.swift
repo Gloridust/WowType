@@ -125,6 +125,8 @@ func checkConfigContract() {
         ("WindowMode", WowtypeConfig.WindowMode.allCases.map(\.rawValue)),
         ("SelectKeys", WowtypeConfig.SelectKeys.allCases.map(\.rawValue)),
         ("TranslateTarget", WowtypeConfig.translateTargets),
+        ("CandidateTheme", WowtypeConfig.CandidateTheme.allCases.map(\.rawValue)),
+        ("CandidateThemeFallback", [WowtypeConfig.SettingsTheme.light.rawValue, WowtypeConfig.SettingsTheme.dark.rawValue]),
         ("SettingsTheme", WowtypeConfig.SettingsTheme.allCases.map(\.rawValue)),
         ("SettingsAccent", WowtypeConfig.accentPresets.map(\.value)),
     ]
@@ -132,6 +134,18 @@ func checkConfigContract() {
         let expected = byKey[key].map(enumValues) ?? []
         check(values == expected, "契约：\(key) 的可选值", "规格 \(expected)，macOS \(values)")
     }
+    var theme = WowtypeConfig.parse("CandidateTheme=Auto\nCandidateThemeFallback=Dark\n")
+    check(theme.candidateUsesDarkTheme(application: "", systemDark: nil), "Candidate fallback without system appearance")
+    theme.setCandidateThemeOverride(.dark, for: "com.apple.TextEdit")
+    check(theme.candidateThemeOverride(for: "com.apple.TextEdit") == .dark, "Candidate override picker value")
+    check(theme.candidateUsesDarkTheme(application: "com.apple.TextEdit", systemDark: false)
+          && !theme.candidateUsesDarkTheme(application: "com.apple.Preview", systemDark: false),
+          "Candidate theme override and system fallback")
+    theme.candidateTheme = .system
+    check(!theme.candidateUsesDarkTheme(application: "com.apple.TextEdit", systemDark: false),
+          "System appearance ignores individual overrides")
+    theme.setCandidateThemeOverride(.system, for: "com.apple.TextEdit")
+    check(theme.candidateThemeApps.isEmpty, "Clearing one app's override restores default behavior")
     let schemeNames = (byKey["InputScheme"]?["values"]?.array ?? []).map {
         ($0["name"]?.string ?? "", $0["value"]?.string ?? "")
     }
