@@ -218,7 +218,15 @@ root.addEventListener("click", (event) => {
     }
     const nextValue = option.dataset.value!;
     const key = select.dataset.key;
-    if (select.value === nextValue) return;
+    if (select.value === nextValue) {
+      if (key && Object.hasOwn(shortcutSettingLabels, key)) {
+        supersedeShortcutReset(key);
+        saveFailures.delete(key);
+        saveMessage = "";
+        renderStatus();
+      }
+      return;
+    }
     if (key && Object.hasOwn(shortcutSettingLabels, key) && shortcutBinding(select.value) !== shortcutBinding(nextValue)) {
       const usedBy = shortcutConflict(key, nextValue);
       if (usedBy) {
@@ -580,6 +588,7 @@ function addResetControl(anchor: HTMLElement, label: string, keys: string[], pag
         setLanguage(value);
         continue;
       }
+      if (Object.hasOwn(shortcutSettingLabels, key)) supersedeShortcutReset(key);
       applySettingValue(key, value);
       if (isNetworkSetting(key)) {
         syncNetworkSettingHint(key);
@@ -758,6 +767,13 @@ function shortcutResetConflict(changes: SettingChange[]) {
   }
 }
 
+function supersedeShortcutReset(key: string) {
+  if (!retryShortcutReset) return;
+  const remaining = retryShortcutReset.filter(change => change.key !== key);
+  retryShortcutReset = remaining.length ? remaining : undefined;
+  if (!retryShortcutReset) saveFailures.delete(shortcutResetKey);
+}
+
 function saveShortcutReset(changes: SettingChange[]) {
   if (shortcutSavePending()) return;
   const conflict = shortcutResetConflict(changes);
@@ -850,9 +866,14 @@ function recordShortcut(key: string, trigger: HTMLButtonElement) {
     const conflict = shortcutConflict(key, value);
     if (conflict) { event.preventDefault(); showConflict(value, conflict); return; }
     const previous = currentConfigValue(key);
+    supersedeShortcutReset(key);
     if (previous !== value) {
       applySettingValue(key, value);
       void save(key, value, previous);
+    } else {
+      saveFailures.delete(key);
+      saveMessage = "";
+      renderStatus();
     }
   });
   dialog.addEventListener("close", () => { dialog.remove(); trigger.focus({ preventScroll: true }); }, { once: true });
@@ -1388,10 +1409,6 @@ function save(key: string, value: string, previousValue?: string) {
     try {
       await invoke("save_setting", { key, value });
       persistedValues.set(key, value);
-      if (retryShortcutReset?.some(change => change.key === key && change.value !== value)) {
-        retryShortcutReset = undefined;
-        saveFailures.delete(shortcutResetKey);
-      }
       if (writeVersions.get(key) === version) {
         pending.delete(key);
         saveFailures.delete(key);
@@ -1516,6 +1533,7 @@ function bind() {
   root.querySelector<HTMLButtonElement>("#open-update-installer")?.addEventListener("click", () => void openUpdateInstaller());
   root.querySelectorAll<HTMLSelectElement>("select[data-key]").forEach((element) => element.addEventListener("change", () => {
     const key = element.dataset.key!;
+    if (Object.hasOwn(shortcutSettingLabels, key)) supersedeShortcutReset(key);
     const previous = persistedValues.get(key) ?? currentConfigValue(key) ?? "";
     const property = selectProperties[key];
     if (key === "SettingsTheme") settings.settingsTheme = element.value;
