@@ -148,11 +148,15 @@ void EngineHost::loadConfig() {
     }
 }
 
-void EngineHost::checkForChanges() {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+void EngineHost::refreshConfig() {
     if (configGeneration_ == 0 || !sameStamp(fileStamp(configPath()), configStamp_)) {
         loadConfig();
     }
+}
+
+void EngineHost::checkForChanges() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    refreshConfig();
     if (WowtypeEngineHandle *engine = engine_.load()) {
         // 别的应用进程刚存过学到的词：合并进来；自己攒着没存的、隔了一会儿了：存
         mergeLearning(engine);

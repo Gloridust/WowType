@@ -1213,6 +1213,7 @@ STDMETHODIMP TextService::OnSetThreadFocus() {
     }
     if (window_ && page_ && composer_ && composer_->hasPendingText()) {
         auto &host = EngineHost::instance();
+        host.refreshConfig();
         window_->show(*page_, anchor_, host.config(),
                       candidateThemeApplication(threadMgr_.Get(), currentContext()), host.configGeneration());
     }
