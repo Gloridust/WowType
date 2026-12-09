@@ -322,7 +322,16 @@ function t(key: string, accessible = false): string {
 function platformActionLabel(key: string): string {
   return (settings.platform === "windows" ? text[`${key}.windows`] : undefined) ?? t(key);
 }
-function icon(name: string): string { return `<span class="icon" aria-hidden="true">${name}</span>`; }
+type MaterialSymbol =
+  | "add" | "ads_click" | "close" | "close_fullscreen" | "content_copy" | "crop_square"
+  | "delete" | "expand_more" | "extension" | "file_download" | "file_upload" | "folder"
+  | "keyboard" | "keyboard_command_key" | "menu" | "menu_book" | "open_in_new" | "palette"
+  | "playlist_add" | "refresh" | "remove" | "restart_alt" | "search" | "settings"
+  | "tune" | "update" | "view_agenda";
+
+function icon(name: MaterialSymbol): string {
+  return `<span class="icon" aria-hidden="true">${name}</span>`;
+}
 function escape(value: string): string { return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!); }
 
 function currentConfigValue(key: string, config = settings): string | undefined {
@@ -784,9 +793,9 @@ function numberRow(key: string, label: string, help: string, value: number) {
   const unitId = `unit-${key}`;
   return `<div class="setting-row number-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span>
     <span class="control-wrap stepper">
-      <button type="button" data-step="-${increment}" data-target="${key}" aria-label="${t("action.decrease")}" ${value <= min ? "disabled" : ""}>${icon("remove")}</button>
+      <button type="button" data-step="-${increment}" data-target="${key}" aria-label="${t("action.decrease")}" title="${t("action.decrease")}" ${value <= min ? "disabled" : ""}>${icon("remove")}</button>
       <input ${scale === 1 ? `type="number" min="${min}" max="${max}" step="1"` : `type="text" inputmode="decimal" aria-describedby="${unitId}"`} id="setting-${key}" data-number="${key}" aria-label="${t(label)}" value="${value / scale}">
-      <button type="button" data-step="${increment}" data-target="${key}" aria-label="${t("action.increase")}" ${value >= max ? "disabled" : ""}>${icon("add")}</button>
+      <button type="button" data-step="${increment}" data-target="${key}" aria-label="${t("action.increase")}" title="${t("action.increase")}" ${value >= max ? "disabled" : ""}>${icon("add")}</button>
       ${unit ? `<span class="number-unit row-help" id="${unitId}">${t(unit)}</span>` : ""}
     </span></div>`;
 }
@@ -936,7 +945,7 @@ function updatePage() {
         <span class="row-help">${escape(installedVersion === undefined ? t("update.readingVersion") : installedVersion || t("update.unknownVersion"))}</span>
       </span>
       <button type="button" class="md3-update-button" id="manual-update" ${!networkAllowed || checking ? "disabled" : ""}>
-        ${t(updateState.kind === "error" ? "update.retry" : "update.check")}
+        ${icon("refresh")}${t(updateState.kind === "error" ? "update.retry" : "update.check")}
       </button>
     </div>
     <p class="row-help update-feedback" role="status" aria-live="polite">${escape(feedback)}</p>
@@ -1064,7 +1073,7 @@ function displayedWords() {
 
 function wordListMarkup() {
   return displayedWords().map(({code, word}) =>
-    `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${escape(word)}" aria-label="${t("action.delete")}">${icon("delete")}</button></div>`
+    `<div class="word-item"><span class="word-item-copy"><span class="row-title">${escape(word.replaceAll("\\n", "↵"))}</span><span class="row-help">${escape(code)}</span></span><button type="button" class="icon-button" data-remove-word="${escape(word)}" aria-label="${t("action.delete")} · ${escape(word)}" title="${t("action.delete")}">${icon("delete")}</button></div>`
   ).join("") || `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`;
 }
 
@@ -1096,8 +1105,8 @@ function dictionarySourceMarkup() {
     return `<div class="dictionary-source"><h3>${t(`dictionary.${kind}`)}</h3>
       <p class="row-help">${[t("dictionary.available"), ...details].map(escape).join(" · ")}</p>
       ${homepage ? `<div class="dictionary-link"><input type="url" aria-label="${t("dictionary.address")}" readonly value="${escape(homepage)}">
-        <div class="word-actions"><button type="button" data-copy-source>${t("dictionary.copy")}</button>
-          ${networkAllowed ? `<button type="button" data-open-source="${kind}">${t("dictionary.open")}</button>` : ""}</div>
+        <div class="word-actions"><button type="button" data-copy-source>${icon("content_copy")}${t("dictionary.copy")}</button>
+          ${networkAllowed ? `<button type="button" data-open-source="${kind}">${icon("open_in_new")}${t("dictionary.open")}</button>` : ""}</div>
         <span class="row-help" role="status" data-source-status></span></div>` : ""}
       ${licenseText ? `<details><summary>${t("dictionary.localLicense")}</summary><pre>${escape(licenseText)}</pre></details>` : ""}
     </div>`;
@@ -1174,7 +1183,7 @@ const navigationGroups: Array<{ label: string; pages: SettingsPage[] }> = [
   { label: "nav.maintenance", pages: ["personalData", "update"] },
 ];
 
-const pageContent: Record<SettingsPage, { icon: string; render: () => string }> = {
+const pageContent: Record<SettingsPage, { icon: MaterialSymbol; render: () => string }> = {
   general: { icon: "settings", render: generalPage },
   input: { icon: "keyboard", render: inputPage },
   candidates: { icon: "view_agenda", render: candidatesPage },
