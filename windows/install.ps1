@@ -61,8 +61,14 @@ foreach ($f in @('wowtype.dll', 'wowtype-settings.exe', 'data\lexicon.tsv', 'dat
     if (-not (Test-Path -LiteralPath (Join-Path $source $f) -PathType Leaf)) { throw "安装包里没有 $f" }
 }
 
-# 冲突目录不能作为文件覆盖，先检查后再移动任何旧程序。
-foreach ($file in @('wowtype.dll', 'wowtype-settings.exe', 'data\lexicon.tsv', 'data\english.txt')) {
+# 只替换安装包携带的程序和数据文件。其他文件留在原位。
+$binaries = @('wowtype.dll', 'wowtype-settings.exe')
+$sourceData = Join-Path $source 'data'
+$dataFiles = @(Get-ChildItem -LiteralPath $sourceData -File -Recurse -Force | ForEach-Object {
+    Join-Path 'data' $_.FullName.Substring($sourceData.Length + 1)
+})
+$filesToInstall = $binaries + $dataFiles
+foreach ($file in $filesToInstall) {
     $installed = Join-Path $Target $file
     if (Test-Path -LiteralPath $installed -PathType Container) {
         throw "安装位置已有同名目录：$installed。请先处理该目录后重试"
@@ -72,9 +78,7 @@ $dataPath = Join-Path $Target 'data'
 if ((Test-Path -LiteralPath $dataPath) -and -not (Test-Path -LiteralPath $dataPath -PathType Container)) {
     throw "安装位置的数据目录被文件占用：$dataPath。请先处理该文件后重试"
 }
-New-Item -ItemType Directory -Force -Path $dataPath | Out-Null
 # 运行中的 DLL 和设置程序不能覆盖，但可以改名；下次安装时清理已退出的旧文件。
-$binaries = @('wowtype.dll', 'wowtype-settings.exe')
 foreach ($binary in $binaries) {
     Get-ChildItem -Path $Target -Filter "$binary.old-*" -ErrorAction SilentlyContinue | ForEach-Object {
         try { Remove-Item -Force $_.FullName } catch {}
@@ -83,45 +87,47 @@ foreach ($binary in $binaries) {
 $renamed = @{}
 $copyAttempted = @()
 try {
-    foreach ($binary in $binaries) {
-        $installed = Join-Path $Target $binary
+    foreach ($file in $filesToInstall) {
+        $installed = Join-Path $Target $file
+        $name = Split-Path -Leaf $installed
+        $directory = Split-Path -Parent $installed
         if (Test-Path -LiteralPath $installed -PathType Leaf) {
-            $oldName = "$binary.backup-" + [guid]::NewGuid().ToString('N')
+            $oldName = "$name.backup-" + [guid]::NewGuid().ToString('N')
             Rename-Item -LiteralPath $installed -NewName $oldName
-            $renamed[$binary] = Join-Path $Target $oldName
+            $renamed[$file] = Join-Path $directory $oldName
         }
-    }
-    foreach ($binary in $binaries) {
-        $copyAttempted += $binary
-        Copy-Item -Force -LiteralPath (Join-Path $source $binary) -Destination (Join-Path $Target $binary)
+        New-Item -ItemType Directory -Force -Path $directory | Out-Null
+        $copyAttempted += $file
+        Copy-Item -Force -LiteralPath (Join-Path $source $file) -Destination $installed
     }
 } catch {
     $installError = $_
-    foreach ($binary in $copyAttempted) {
-        $installed = Join-Path $Target $binary
+    foreach ($file in $copyAttempted) {
+        $installed = Join-Path $Target $file
         try { Remove-Item -Force -LiteralPath $installed -ErrorAction Stop } catch {
             if (Test-Path -LiteralPath $installed) { Write-Warning "无法清理未完成的安装文件 $installed：$($_.Exception.Message)" }
         }
     }
-    foreach ($binary in $binaries) {
-        if ($renamed.ContainsKey($binary)) {
-            try { Rename-Item -LiteralPath $renamed[$binary] -NewName $binary -ErrorAction Stop } catch {
-                Write-Warning "无法恢复 $binary，旧文件保留在 $($renamed[$binary])：$($_.Exception.Message)"
-            }
+    foreach ($file in $renamed.Keys) {
+        try { Rename-Item -LiteralPath $renamed[$file] -NewName (Split-Path -Leaf $file) -ErrorAction Stop } catch {
+            Write-Warning "无法恢复 $file，旧文件保留在 $($renamed[$file])：$($_.Exception.Message)"
         }
     }
     throw $installError
 }
 # 只有安装成功的旧文件才能在下次安装时清理；恢复失败的备份保留供用户处理。
-foreach ($binary in $binaries) {
-    if ($renamed.ContainsKey($binary)) {
-        $oldName = "$binary.old-" + [guid]::NewGuid().ToString('N')
-        try { Rename-Item -LiteralPath $renamed[$binary] -NewName $oldName -ErrorAction Stop } catch {
-            Write-Warning "旧文件保留在 $($renamed[$binary])：$($_.Exception.Message)"
+foreach ($file in $renamed.Keys) {
+    try {
+        if ($file -in $binaries) {
+            $oldName = "$file.old-" + [guid]::NewGuid().ToString('N')
+            Rename-Item -LiteralPath $renamed[$file] -NewName $oldName -ErrorAction Stop
+        } else {
+            Remove-Item -Force -LiteralPath $renamed[$file] -ErrorAction Stop
         }
+    } catch {
+        Write-Warning "旧文件保留在 $($renamed[$file])：$($_.Exception.Message)"
     }
 }
-Copy-Item -Force -Recurse (Join-Path $source 'data\*') (Join-Path $Target 'data')
 foreach ($f in @('install.ps1', 'LICENSE', 'README.txt')) {
     if (Test-Path (Join-Path $source $f)) { Copy-Item -Force (Join-Path $source $f) $Target }
 }

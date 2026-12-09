@@ -16,6 +16,7 @@ function Rename-Item {
 function Copy-Item {
     param([switch]$Force, $LiteralPath, $Destination)
     if ($env:WOWTYPE_TEST_FAILURE -in @('copy', 'restore') -and $LiteralPath -like '*wowtype-settings.exe') { throw 'Injected copy failure' }
+    if ($env:WOWTYPE_TEST_FAILURE -eq 'data-copy' -and $LiteralPath -like '*\data\lexicon.tsv') { throw 'Injected data-copy failure' }
     Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters
 }
 '@
@@ -44,17 +45,24 @@ function Copy-Item {
         if (-not (Test-Path -LiteralPath $kept -PathType Leaf) -or (Get-Content -Raw -LiteralPath $kept).Trim() -ne $expected) { throw "Conflict content changed for $conflict" }
         if (@(Get-ChildItem $target -Filter '*.backup-*').Count -ne 0) { throw "Old binary moved for $conflict" }
     }
-    foreach ($failure in @('rename', 'copy')) {
+    foreach ($failure in @('rename', 'copy', 'data-copy')) {
         $target = Join-Path $testDir $failure
-        New-Item -ItemType Directory -Force -Path $target | Out-Null
+        $dataDir = Join-Path $target 'data'
+        New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
         Set-Content (Join-Path $target 'wowtype.dll') 'old dll'
         Set-Content (Join-Path $target 'wowtype-settings.exe') 'old settings'
+        Set-Content -LiteralPath (Join-Path $dataDir 'lexicon.tsv') 'old lexicon'
+        Set-Content -LiteralPath (Join-Path $dataDir 'english.txt') 'old English'
+        Set-Content -LiteralPath (Join-Path $dataDir 'unrelated.tsv') 'unrelated data'
         $env:WOWTYPE_TEST_FAILURE = $failure
         $result = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $package 'install.ps1') -Target $target 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0 -or $result -notmatch "Injected $failure failure") { throw "Expected $failure failure, got: $result" }
         if ((Get-Content -Raw (Join-Path $target 'wowtype.dll')).Trim() -ne 'old dll') { throw "DLL was not restored after $failure failure" }
         if ((Get-Content -Raw (Join-Path $target 'wowtype-settings.exe')).Trim() -ne 'old settings') { throw "Settings program was not restored after $failure failure" }
-        if (@(Get-ChildItem $target -Filter '*.backup-*').Count -ne 0) { throw "Old files were not restored after $failure failure" }
+        if ((Get-Content -LiteralPath (Join-Path $dataDir 'lexicon.tsv')) -ne 'old lexicon' -or
+            (Get-Content -LiteralPath (Join-Path $dataDir 'english.txt')) -ne 'old English' -or
+            (Get-Content -LiteralPath (Join-Path $dataDir 'unrelated.tsv')) -ne 'unrelated data') { throw "Dictionary files changed after $failure failure" }
+        if (@(Get-ChildItem -LiteralPath $target -Filter '*.backup-*' -Recurse).Count -ne 0) { throw "Old files were not restored after $failure failure" }
     }
     $target = Join-Path $testDir 'restore'
     New-Item -ItemType Directory -Force -Path $target | Out-Null
