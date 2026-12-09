@@ -187,18 +187,37 @@ impl Snapshot {
 
     /// 编码：JSON → gzip → 加密信封。
     pub fn encode(&self, sync_key: &[u8; 20]) -> Result<Vec<u8>> {
+        self.encode_with_limits(sync_key, MAX_DECOMPRESSED, MAX_SEALED)
+    }
+
+    /// 实际编码流程。上限作为参数传入，测试可以用很小的值验证两处检查。
+    fn encode_with_limits(
+        &self,
+        sync_key: &[u8; 20],
+        max_json: u64,
+        max_sealed: usize,
+    ) -> Result<Vec<u8>> {
         let device_id = hex_device_id(&self.device_id)?;
         let json = serde_json::to_vec(self)?;
+        // 与 decode 对称：压缩前就拒绝超过解压上限的明文，避免产出自己解不开的文件。
+        if json.len() as u64 > max_json {
+            bail!("snapshot is larger than {max_json} bytes before compression");
+        }
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(&json)?;
         let compressed = encoder.finish()?;
-        Ok(envelope::seal(
+        let sealed = envelope::seal(
             self.kind.byte(),
             device_id,
             self.created_ms,
             &compressed,
             &envelope::data_key(sync_key),
-        ))
+        );
+        // 压缩率差的数据可能撑破信封上限，编码时就拒绝。
+        if sealed.len() > max_sealed {
+            bail!("snapshot is larger than {max_sealed} bytes after encryption");
+        }
+        Ok(sealed)
     }
 
     /// 解码：加密信封 → gunzip → 校验 → JSON。
@@ -441,6 +460,51 @@ mod tests {
         // 直接构造超过 MAX_SEALED 的输入，应在解信封之前就拒绝。
         let huge = vec![0u8; MAX_SEALED + 1];
         assert!(Snapshot::decode(&huge, &key).is_err());
+    }
+
+    #[test]
+    fn encode_enforces_the_same_size_budgets_as_decode() {
+        let snap = Snapshot::config("0123456789abcdef", 1, vec![]);
+        let key = [3u8; 20];
+
+        // 明文超过解压上限：压缩前就拒绝。
+        let err = snap
+            .encode_with_limits(&key, 1, MAX_SEALED)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("before compression"), "{err}");
+
+        // 信封超过上传上限：加密后拒绝（用小上限，避免构造 16 MiB 数据）。
+        let err = snap
+            .encode_with_limits(&key, MAX_DECOMPRESSED, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("after encryption"), "{err}");
+
+        // 正常上限仍能编解码。
+        let bytes = snap
+            .encode_with_limits(&key, MAX_DECOMPRESSED, MAX_SEALED)
+            .unwrap();
+        assert_eq!(Snapshot::decode(&bytes, &key).unwrap(), snap);
+    }
+
+    #[test]
+    fn rejects_malformed_device_id() {
+        let key = [3u8; 20];
+        // 长度不对、奇数字符、非十六进制，以及多字节字符跨越字节对边界。
+        for device_id in [
+            "",
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "zzzzzzzzzzzzzzzz",
+            "0123456789abcéx",
+        ] {
+            let snap = Snapshot::config(device_id, 1, vec![]);
+            assert!(
+                snap.encode(&key).is_err(),
+                "device_id {device_id:?} should be rejected"
+            );
+        }
     }
 
     #[test]
