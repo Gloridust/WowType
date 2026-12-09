@@ -141,7 +141,7 @@ DEVLOG_WARNING = (
     "密码框里的不记；但终端里的密码提示这类没有标成密码框的地方，在中文模式下打的密码会被记下来。\n\n"
     "记录只存在本机，不上传，「导出日志」也不带它。调试完请关掉，并清空记录。")
 DEVLOG_INFO = (
-    "调排序用：记下每次上屏打的拼音、当时的候选和选了第几个，放弃的、上屏后马上退格的也记。"
+    f"用于排查候选排序。记录输入的拼音、候选和选词位置，也记录放弃输入及上屏后立即按 {key_label('Backspace')} 的操作。"
     "用 tools/devlog.py 看汇总、转成评测用例。默认关，记录是明文的。")
 VOICE_MODEL_DIR = os.environ.get("WOWTYPE_VOICE_MODEL_DIR") or os.path.join(DATA_DIR, "wtlocal")
 STATE_DIR = os.path.join(_xdg("XDG_STATE_HOME", "~/.local/state"), "wowtype")
