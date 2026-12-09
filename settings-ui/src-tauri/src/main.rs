@@ -381,9 +381,11 @@ fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
 }
 
 fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<CustomWord>, String> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let exported_backup = raw.lines().next() == Some("# WowType custom words: code<TAB>word[<TAB>frequency]");
     let mut incoming = Vec::<CustomWord>::new();
     let mut positions = BTreeMap::<String, usize>::new();
-    for (index, line) in raw.strip_prefix('\u{feff}').unwrap_or(raw).lines().enumerate() {
+    for (index, line) in raw.lines().enumerate() {
         if line.is_empty() || line.starts_with('#') { continue; }
         let mut fields = line.splitn(4, '\t');
         let (Some(code), Some(word)) = (fields.next(), fields.next()) else { continue; };
@@ -396,7 +398,9 @@ fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<Vec<
         }
         let extra_columns = fields.next().map(str::to_owned);
         let entry = CustomWord { code: code.to_owned(), word: word.to_owned(), frequency, extra_columns };
-        if let Some(&position) = positions.get(&entry.word) {
+        if exported_backup {
+            incoming.push(entry);
+        } else if let Some(&position) = positions.get(&entry.word) {
             incoming[position] = entry;
         } else {
             positions.insert(entry.word.clone(), incoming.len());
@@ -835,6 +839,19 @@ mod tests {
         let too_long_frequency = format!("ni\t你好\t{}", "x".repeat(129));
         assert_eq!(merge_custom_word_import(Vec::new(), &too_long_frequency).unwrap_err(), "frequency-too-long:1");
         assert_eq!(merge_custom_word_import(Vec::new(), "# empty\ninvalid\n").unwrap_err(), "empty-import");
+    }
+
+    #[test]
+    fn custom_word_import_preserves_multiple_codes_from_exported_backup() {
+        let backup = "\u{feff}# WowType custom words: code<TAB>word[<TAB>frequency]\r\nni\t你\t1\tfirst\t\r\nhello\t你\t2\tsecond\r\nni\t你\t1\tfirst\t\r\nhao\t好\r\n";
+        let existing = parse_custom_words("old\t你\nother\t其他\n");
+        let merged = merge_custom_word_import(existing, backup).unwrap();
+        assert_eq!(merged.iter().map(|entry| entry.code.as_str()).collect::<Vec<_>>(), ["other", "ni", "hello", "ni", "hao"]);
+        assert_eq!(merged[1].extra_columns.as_deref(), Some("first\t"));
+        assert_eq!(merged[2].extra_columns.as_deref(), Some("second"));
+        assert_eq!(merged[1], merged[3]);
+        let saved = validate_custom_words(&merged).unwrap();
+        assert!(saved.contains("ni\t你\t1\tfirst\t\nhello\t你\t2\tsecond\nni\t你\t1\tfirst\t\n"));
     }
 
     #[test]
