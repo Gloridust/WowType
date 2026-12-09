@@ -13,6 +13,8 @@
 
 pub mod cli;
 pub mod crypto;
+pub mod envelope;
+pub mod keytext;
 pub mod store;
 pub mod pairing;
 pub mod lan;
