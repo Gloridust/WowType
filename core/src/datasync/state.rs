@@ -5,14 +5,17 @@
 //! 三类文件都是 0600；坏文件报错而不是当成空状态，避免悄悄覆盖用户数据。
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::datasync::settings::BaselineEntry;
 use crate::datasync::snapshot::CustomWord;
-use wowtype_sync::crypto::{hex_decode, hex_encode};
+use wowtype_sync::crypto::{hex_decode, hex_encode, random};
 
 /// 同步用到的本机路径。
 #[derive(Debug, Clone)]
@@ -96,7 +99,8 @@ pub fn load(paths: &Paths) -> Result<SyncState, String> {
     let text = match std::fs::read_to_string(&paths.state_file) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(SyncState::fresh(""));
+            // 从来没过配置：生成一个 16 位十六进制的设备号，别留空。
+            return Ok(SyncState::fresh(&hex_encode(&random::<8>())));
         }
         Err(err) => return Err(format!("读取 {}：{err}", paths.state_file.display())),
     };
@@ -106,6 +110,9 @@ pub fn load(paths: &Paths) -> Result<SyncState, String> {
 
 /// 原子写 `webdav.json`，权限 0600。
 pub fn save(paths: &Paths, state: &SyncState) -> Result<(), String> {
+    if state.device_id.is_empty() {
+        return Err("同步状态缺少设备号，拒绝写入".to_string());
+    }
     let mut bytes =
         serde_json::to_vec_pretty(state).map_err(|err| format!("序列化同步状态：{err}"))?;
     bytes.push(b'\n');
@@ -143,21 +150,67 @@ pub fn save_pass(paths: &Paths, pass: &str) -> Result<(), String> {
 }
 
 /// 整份原子写一个秘密文件：先收紧旧文件的权限，写完再把新文件收紧到 0600。
+///
+/// 临时文件也用 0600 创建（不用 `fsutil::write_atomic`，它的临时文件按 umask 建，
+/// 在 0755 的配置目录里会短暂暴露出密钥）；写完改名，失败时删掉临时文件。
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
-            create_dir_if_missing(dir)?;
+            create_private_dir(dir)?;
         }
     }
-    set_private_mode(path);
-    crate::fsutil::write_atomic(path, bytes)
-        .map_err(|err| format!("写入 {}：{err}", path.display()))?;
-    set_private_mode(path);
-    Ok(())
+    set_private_mode(path)?;
+
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{}.{}.{seq}.secret.tmp",
+        name.unwrap_or_default(),
+        std::process::id()
+    ));
+
+    let written = (|| -> std::io::Result<()> {
+        let mut file = private_create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入 {}：{err}", tmp.display()));
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("改名为 {}：{err}", path.display()));
+    }
+    set_private_mode(path)
+}
+
+#[cfg(unix)]
+fn private_create(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // 以前留下的同名临时文件权限可能更松。
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn private_create(path: &Path) -> std::io::Result<File> {
+    File::create(path)
 }
 
 /// 配置目录不存在时建出来（0700）；已经存在就不动它的权限。
-fn create_dir_if_missing(dir: &Path) -> Result<(), String> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -174,15 +227,19 @@ fn create_dir_if_missing(dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn set_private_mode(path: &Path) {
+fn set_private_mode(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     if path.exists() {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("设置 {} 权限：{err}", path.display()))?;
     }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn set_private_mode(_path: &Path) {}
+fn set_private_mode(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
 
 /// 当前时间（毫秒）。
 pub(crate) fn now_ms() -> u64 {
@@ -290,6 +347,15 @@ mod tests {
         {
             assert_eq!(mode(&paths.pass_file()), 0o600);
         }
+
+        // 原子写的临时文件不能留在目录里。
+        let leftovers: Vec<String> = std::fs::read_dir(&*dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "临时文件没删：{leftovers:?}");
     }
 
     #[test]
@@ -297,7 +363,7 @@ mod tests {
         let dir = Temp::new();
         let paths = paths(&dir);
 
-        // 还没配置：按新装处理。
+        // 还没配置：按新装处理，并生成一个非空的 16 位十六进制设备号。
         let fresh = state_mod::load(&paths).unwrap();
         assert_eq!(fresh.version, 1);
         assert!(fresh.auto_sync);
@@ -306,6 +372,12 @@ mod tests {
         assert!(fresh.etags.is_empty());
         assert!(fresh.config_baseline.is_empty());
         assert!(fresh.custom_baseline.is_empty());
+        assert_eq!(fresh.device_id.len(), 16);
+        assert!(fresh.device_id.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // 空的设备号不能落盘。
+        assert!(state_mod::save(&paths, &SyncState::fresh("")).is_err());
+        assert!(!paths.state_file.exists());
 
         // 坏文件必须报错，而且不能改动它（调用方据此拒绝覆盖）。
         std::fs::write(&paths.state_file, "{ 这不是 JSON").unwrap();

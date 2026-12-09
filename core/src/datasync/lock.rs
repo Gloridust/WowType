@@ -5,13 +5,13 @@
 //! 匹配时删除，避免接管过期锁之后又把别人的新锁删掉。
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::datasync::state::now_ms;
+use crate::datasync::state::{create_private_dir, now_ms};
 use wowtype_sync::crypto::{hex_encode, random};
 
 /// 锁超过这么久没更新就当持有进程已经死了。
@@ -41,6 +41,43 @@ impl FileLock {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// 把 `at_ms` 刷新成现在。长时间运行的同步要定期调用，否则超过 10 分钟会被当成
+    /// 死进程留下的锁接管。锁已经被别人接管（token 不匹配）时返回错误，调用方应中止。
+    pub fn refresh(&self) -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .map_err(|err| format!("打开锁文件 {}：{err}", self.path.display()))?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|err| format!("读取锁文件 {}：{err}", self.path.display()))?;
+        let info: LockInfo = serde_json::from_str(&text)
+            .map_err(|err| format!("锁文件 {} 内容坏了：{err}", self.path.display()))?;
+        if info.token != self.token {
+            return Err(format!("锁已被其他进程接管（{}）", self.path.display()));
+        }
+        let bytes = serde_json::to_vec(&LockInfo {
+            token: self.token.clone(),
+            pid: std::process::id(),
+            at_ms: now_ms(),
+        })
+        .map_err(|err| format!("序列化锁：{err}"))?;
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.set_len(0))
+            .and_then(|_| file.write_all(&bytes))
+            .and_then(|_| file.sync_all())
+            .map_err(|err| format!("刷新锁文件 {}：{err}", self.path.display()))?;
+        // 写回后再读路径确认期间没被替换（被替换时我们写的是已经 unlink 的旧 inode）。
+        if read_token(&self.path).as_deref() != Some(self.token.as_str()) {
+            return Err(format!(
+                "刷新锁时锁文件已被其他进程替换（{}）",
+                self.path.display()
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for FileLock {
@@ -62,7 +99,7 @@ impl Drop for FileLock {
 pub fn acquire(path: &Path, wait: Duration) -> Result<FileLock, String> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir).map_err(|err| format!("创建 {}：{err}", dir.display()))?;
+            create_private_dir(dir)?;
         }
     }
     let deadline = Instant::now().checked_add(wait);
@@ -96,13 +133,30 @@ enum TryLock {
 /// 试一次：create-new 成功就拿到；已存在且过期就删掉重试。
 fn try_acquire(path: &Path) -> Result<FileLock, TryLock> {
     let mut stale_retries = 0;
+    let mut verify_retries = 0;
     loop {
         match create_lock(path) {
-            Ok(lock) => return Ok(lock),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if !is_stale(path) {
-                    return Err(TryLock::Busy);
+            Ok(lock) => {
+                // create-new 和返回之间还有一个极小的窗口可能被接管：读回来确认还是自己的。
+                if read_token(path).as_deref() == Some(lock.token.as_str()) {
+                    return Ok(lock);
                 }
+                // token 不匹配时 Drop 不会删别人的锁。
+                drop(lock);
+                verify_retries += 1;
+                if verify_retries >= 3 {
+                    return Err(TryLock::Failed(format!(
+                        "锁文件 {} 创建后被其他进程替换",
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // 判断过期时顺手留下当时的内容；删之前再读一次，内容变了说明别人
+                // 已经接管或刷新，绝不能按旧判断删掉新锁。
+                let Some(stale) = stale_snapshot(path) else {
+                    return Err(TryLock::Busy);
+                };
                 if stale_retries >= 3 {
                     return Err(TryLock::Failed(format!(
                         "无法接管过期锁文件 {}",
@@ -110,8 +164,7 @@ fn try_acquire(path: &Path) -> Result<FileLock, TryLock> {
                     )));
                 }
                 stale_retries += 1;
-                // 上一个进程留下的。别人先删掉也没关系，下一轮 create-new 决定胜负。
-                let _ = std::fs::remove_file(path);
+                remove_if_unchanged(path, &stale);
             }
             Err(err) => {
                 return Err(TryLock::Failed(format!(
@@ -121,6 +174,40 @@ fn try_acquire(path: &Path) -> Result<FileLock, TryLock> {
             }
         }
     }
+}
+
+/// 读锁文件的 token；文件不存在或内容坏了返回 `None`。
+fn read_token(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<LockInfo>(&text)
+        .ok()
+        .map(|info| info.token)
+}
+
+/// 判断锁是否过期，过期时返回当时文件内容的快照（供删除前重新比对）。
+fn stale_snapshot(path: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    let stale = match serde_json::from_slice::<LockInfo>(&bytes) {
+        Ok(info) => now_ms().saturating_sub(info.at_ms) > STALE_MS,
+        // 刚建好还没写完、或内容坏了：按文件年龄判断，避免永远卡住。
+        Err(_) => std::fs::metadata(path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age > STALE),
+    };
+    stale.then_some(bytes)
+}
+
+/// 只有内容还是判断过期时看到的那一份才删；返回是否真的删掉。
+fn remove_if_unchanged(path: &Path, stale: &[u8]) -> bool {
+    let Ok(current) = std::fs::read(path) else {
+        return false;
+    };
+    if current != stale {
+        return false;
+    }
+    std::fs::remove_file(path).is_ok()
 }
 
 fn create_lock(path: &Path) -> std::io::Result<FileLock> {
@@ -157,25 +244,6 @@ fn open_new(path: &Path) -> std::io::Result<File> {
 #[cfg(not(unix))]
 fn open_new(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
-}
-
-/// 过期：内容是完整 JSON 就看 `at_ms`；刚建好还没写完/内容坏了就看文件年龄。
-fn is_stale(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    let at_ms = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<LockInfo>(&text).ok())
-        .map(|info| info.at_ms);
-    match at_ms {
-        Some(at_ms) => now_ms().saturating_sub(at_ms) > STALE_MS,
-        None => metadata
-            .modified()
-            .ok()
-            .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
-            .is_some_and(|age| age > STALE),
-    }
 }
 
 #[cfg(test)]
@@ -260,6 +328,78 @@ mod tests {
             .set_modified(old)
             .unwrap();
         assert!(acquire(&path, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn refresh_prevents_stale_takeover() {
+        let dir = Temp::new();
+        let path = dir.join("webdav.lock");
+        let lock = acquire(&path, Duration::ZERO).unwrap();
+        // 模拟锁已经放了 11 分钟：按旧判断会被当成死进程留下的。
+        write_lock(
+            &path,
+            lock.token(),
+            now_ms().saturating_sub(STALE_MS + 1000),
+        );
+        assert!(stale_snapshot(&path).is_some());
+        lock.refresh().unwrap();
+        assert!(stale_snapshot(&path).is_none(), "刷新后不该再是过期锁");
+        assert!(
+            acquire(&path, Duration::ZERO).is_err(),
+            "刷新后不能被别的进程接管"
+        );
+        // 原来的持有者仍然有效，可以继续刷新。
+        lock.refresh().unwrap();
+    }
+
+    #[test]
+    fn refresh_fails_after_takeover() {
+        let dir = Temp::new();
+        let path = dir.join("webdav.lock");
+        let lock = acquire(&path, Duration::ZERO).unwrap();
+        write_lock(&path, "someone-else", now_ms());
+        assert!(lock.refresh().is_err(), "token 不匹配要报错");
+        drop(lock);
+        assert_eq!(read_token(&path).as_deref(), Some("someone-else"));
+    }
+
+    #[test]
+    fn takeover_only_removes_the_lock_it_judged_stale() {
+        let dir = Temp::new();
+        let path = dir.join("webdav.lock");
+        let old = now_ms().saturating_sub(STALE_MS + 1000);
+        write_lock(&path, "dead-process", old);
+        let stale = stale_snapshot(&path).unwrap();
+        // 另一个进程抢先接管，内容已经变了：不能按旧判断删。
+        write_lock(&path, "winner", now_ms());
+        assert!(!remove_if_unchanged(&path, &stale));
+        assert_eq!(read_token(&path).as_deref(), Some("winner"));
+
+        // 内容没变时才删。
+        write_lock(&path, "dead-again", old);
+        let stale = stale_snapshot(&path).unwrap();
+        assert!(remove_if_unchanged(&path, &stale));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn own_token_is_visible_after_acquire() {
+        let dir = Temp::new();
+        let path = dir.join("webdav.lock");
+        let lock = acquire(&path, Duration::ZERO).unwrap();
+        assert_eq!(read_token(&path).as_deref(), Some(lock.token()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_creates_config_dir_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Temp::new();
+        let config = dir.join("config");
+        let path = config.join("webdav.lock");
+        let _lock = acquire(&path, Duration::ZERO).unwrap();
+        let mode = std::fs::metadata(&config).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     #[test]
