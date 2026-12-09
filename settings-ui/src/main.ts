@@ -53,6 +53,7 @@ let newWordDraft = "";
 let newCodeDraft = "";
 let wordCodeEdited = false;
 let wordCodeTimer: number | undefined;
+let wordCodeQueue = Promise.resolve();
 let removedWords: CustomWord[] = [];
 let wordWriteQueue: Promise<void> = Promise.resolve();
 let wordImportsInFlight = 0;
@@ -95,7 +96,7 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "PageSize", label: "field.pageSize", help: "", page: "candidates" },
   { target: "CandidateFontSize", label: "field.fontSize", help: "help.fontSize", page: "candidates" },
   { target: "ArrowKeys", label: "field.arrowKeys", help: "help.arrowKeys", page: "candidates" },
-  { target: "PageKeysMinusEqual", label: "group.pageKeys", help: "", page: "candidates" },
+  { target: "group.pageKeys", label: "group.pageKeys", help: "", page: "candidates" },
   { target: "PageKeysMinusEqual", label: "switch.minusEqual", help: "", page: "candidates" },
   { target: "PageKeysBracket", label: "switch.brackets", help: "", page: "candidates" },
   { target: "PageKeysCommaPeriod", label: "switch.commaPeriod", help: "", page: "candidates" },
@@ -416,7 +417,7 @@ function renderStatus() {
     }
   } else if (restoreRetryFocus) {
     const row = retryFocusTarget
-      ? root.querySelector<HTMLElement>(`.setting-row[data-setting="${CSS.escape(retryFocusTarget)}"]`)
+      ? root.querySelector<HTMLElement>(`[data-setting="${CSS.escape(retryFocusTarget)}"]`)
       : null;
     if (row) row.focus({ preventScroll: true });
     else {
@@ -616,7 +617,7 @@ function candidatesPage() {
 }
 
 function checkboxGroup(title: string, options: Array<[key: string, label: string, checked: boolean]>) {
-  return `<fieldset class="checkbox-group"><legend><span>${t(title)}</span></legend><div class="checkbox-options">${options.map(([key, label, checked]) =>
+  return `<fieldset class="checkbox-group" data-setting="${title}" tabindex="-1"><legend><span>${t(title)}</span></legend><div class="checkbox-options">${options.map(([key, label, checked]) =>
     `<label class="checkbox-option" data-setting="${key}" tabindex="-1"><input id="setting-${key}" type="checkbox" data-key="${key}" ${checked ? "checked" : ""}><span>${escape(t(label))}</span></label>`
   ).join("")}</div></fieldset>`;
 }
@@ -1233,12 +1234,16 @@ async function isCustomWordBackup(file: Blob): Promise<boolean> {
   return firstLine === CUSTOM_WORD_BACKUP_HEADER;
 }
 
-async function fillWordCode(word: string) {
-  const guess = word ? await invoke<string | null>("guess_custom_word_code", { word }).catch(() => null) : null;
-  if (wordCodeEdited || newWordDraft.trim() !== word) return;
-  newCodeDraft = guess ?? "";
-  const input = root.querySelector<HTMLInputElement>("#new-code");
-  if (input) input.value = newCodeDraft;
+function fillWordCode(word: string) {
+  wordCodeQueue = wordCodeQueue.then(async () => {
+    if (wordCodeEdited || newWordDraft.trim() !== word) return;
+    const guess = word ? await invoke<string | null>("guess_custom_word_code", { word }).catch(() => null) : null;
+    if (wordCodeEdited || newWordDraft.trim() !== word) return;
+    newCodeDraft = guess ?? "";
+    const input = root.querySelector<HTMLInputElement>("#new-code");
+    if (input) input.value = newCodeDraft;
+  });
+  return wordCodeQueue;
 }
 
 function refreshWordList() {

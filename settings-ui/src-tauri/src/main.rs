@@ -375,7 +375,10 @@ async fn guess_custom_word_code(word: String) -> Option<String> {
             candidates.push(directory.join("lexicon.tsv"));
         }
         #[cfg(target_os = "linux")]
-        candidates.push(PathBuf::from("/usr/share/wowtype/lexicon.tsv"));
+        candidates.extend([
+            PathBuf::from("/usr/share/wowtype/lexicon.tsv"),
+            PathBuf::from("/usr/share/wowtype/demo_lexicon.tsv"),
+        ]);
         #[cfg(target_os = "windows")]
         {
             if let Ok(executable) = env::current_exe() {
