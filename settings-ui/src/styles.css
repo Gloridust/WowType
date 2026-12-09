@@ -162,6 +162,8 @@
 .update-notes{max-height:220px;white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;margin:0 0 12px;font-size:13px}
 
 .windows-word-list{height:min(45vh,330px);overflow:auto;overflow-anchor:none;overscroll-behavior:contain}
+.windows-word-list>div{position:relative;overflow:clip}
+.windows-word-list>div>div{position:absolute;left:0;right:0}
 .windows-word-list:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 .windows-word-row{height:46px;min-height:0;justify-content:space-between;padding:0 8px;cursor:default}
 .windows-word-row[aria-selected="true"]{background:var(--primary-container)}

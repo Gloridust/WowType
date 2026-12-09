@@ -79,6 +79,7 @@ let wordQuery = "";
 let windowsWordSelection = -1;
 let windowsWordScroll = 0;
 const windowsWordRowHeight = 46;
+const windowsWordMaxScrollHeight = 16_000_000;
 let newWordDraft = "";
 let newCodeDraft = "";
 let removedWord: { word: string; lines: string[] } | undefined;
@@ -1223,14 +1224,28 @@ function updateWindowsWordAction() {
   if (description.textContent !== message) description.textContent = message;
 }
 
-function paintWindowsWordList(list: HTMLElement) {
-  // Retain the Windows list's full range without creating a DOM node for each word.
+function sizeWindowsWordList(list: HTMLElement) {
   const content = list.firstElementChild as HTMLElement;
-  content.style.height = `${customWords.length * windowsWordRowHeight}px`;
-  content.style.paddingTop = "0";
+  content.style.height = `${Math.min(customWords.length * windowsWordRowHeight, windowsWordMaxScrollHeight)}px`;
   list.hidden = !customWords.length;
-  const first = Math.max(0, Math.floor(list.scrollTop / windowsWordRowHeight) - 2);
-  const end = Math.min(customWords.length, Math.ceil((list.scrollTop + list.clientHeight) / windowsWordRowHeight) + 2);
+}
+
+function windowsWordScrollPosition(list: HTMLElement) {
+  // WebView2 clamps tall layout boxes. Map the scrollbar to the full dictionary.
+  const physicalRange = list.scrollHeight - list.clientHeight;
+  const logicalRange = customWords.length * windowsWordRowHeight - list.clientHeight;
+  const scale = physicalRange > 0 ? Math.max(1, logicalRange / physicalRange) : 1;
+  // At fractional DPI the native scrollbar can stop a pixel before scrollHeight - clientHeight.
+  const top = physicalRange > 1 && list.scrollTop >= physicalRange - 1 ? logicalRange : list.scrollTop * scale;
+  return { top, scale };
+}
+
+function paintWindowsWordList(list: HTMLElement) {
+  const content = list.firstElementChild as HTMLElement;
+  const strip = content.firstElementChild as HTMLElement;
+  const { top } = windowsWordScrollPosition(list);
+  const first = Math.max(0, Math.floor(top / windowsWordRowHeight) - 2);
+  const end = Math.min(customWords.length, Math.ceil((top + list.clientHeight) / windowsWordRowHeight) + 2);
   const selectedIndex = windowsWordSelection;
   const rows = customWords.slice(first, end).map(({code, word}, offset) => {
     const index = first + offset;
@@ -1240,8 +1255,8 @@ function paintWindowsWordList(list: HTMLElement) {
       <span class="row-title" title="${escape(shown)}">${escape(shown)}</span>
       <span class="row-help" title="${escape(code)}">${escape(code)}</span></div>`;
   });
-  content.style.paddingTop = `${first * windowsWordRowHeight}px`;
-  content.innerHTML = rows.join("");
+  strip.style.top = `${list.scrollTop + first * windowsWordRowHeight - top}px`;
+  strip.innerHTML = rows.join("");
   if (selectedIndex >= first && selectedIndex < end) {
     list.setAttribute("aria-activedescendant", `custom-word-${selectedIndex}`);
   } else {
@@ -1253,7 +1268,7 @@ function paintWindowsWordList(list: HTMLElement) {
 }
 
 function bindWindowsWordList(list: HTMLElement) {
-  (list.firstElementChild as HTMLElement).style.height = `${customWords.length * windowsWordRowHeight}px`;
+  sizeWindowsWordList(list);
   list.scrollTop = windowsWordScroll;
   paintWindowsWordList(list);
   let renderFrame = 0;
@@ -1270,12 +1285,13 @@ function bindWindowsWordList(list: HTMLElement) {
     if (!customWords[selectedIndex]) return;
     windowsWordSelection = selectedIndex;
     const top = selectedIndex * windowsWordRowHeight;
-    if (top < list.scrollTop) list.scrollTop = top;
-    else if (top + windowsWordRowHeight > list.scrollTop + list.clientHeight) {
-      list.scrollTop = top + windowsWordRowHeight - list.clientHeight;
+    const scroll = windowsWordScrollPosition(list);
+    if (top < scroll.top) list.scrollTop = Math.floor(top / scroll.scale);
+    else if (top + windowsWordRowHeight > scroll.top + list.clientHeight) {
+      list.scrollTop = Math.ceil((top + windowsWordRowHeight - list.clientHeight) / scroll.scale);
     }
+    windowsWordScroll = list.scrollTop;
     paintWindowsWordList(list);
-    list.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
   list.addEventListener("click", event => {
     const row = (event.target as HTMLElement).closest<HTMLElement>("[data-word-index]");
@@ -1322,7 +1338,7 @@ function wordsPage() {
     ${settings.platform !== "windows" ? `<label class="word-search" ${customWords.length > 8 ? "" : "hidden"}>${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>` : ""}
     ${settings.platform === "windows" ? `
       <div class="word-list windows-word-list" id="word-list" role="listbox" aria-labelledby="word-count"
-        tabindex="0" ${customWords.length ? "" : "hidden"}><div></div></div>
+        tabindex="0" ${customWords.length ? "" : "hidden"}><div><div></div></div></div>
       <p id="windows-word-empty" class="empty-state" ${customWords.length ? "hidden" : ""}>${t("status.noCustomWords")}</p>
       <div class="word-actions windows-word-actions"><span id="windows-word-selection" class="row-help" hidden></span>
         <button type="button" id="delete-selected-word" aria-describedby="windows-word-selection" disabled>
@@ -1917,6 +1933,7 @@ function refreshWordList() {
   const count = root.querySelector<HTMLElement>("#word-count");
   if (count) count.textContent = `${t("group.customWords")} (${customWords.length})`;
   if (settings.platform === "windows") {
+    sizeWindowsWordList(list);
     paintWindowsWordList(list);
   } else {
     list.innerHTML = wordListMarkup();
