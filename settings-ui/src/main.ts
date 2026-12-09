@@ -76,6 +76,9 @@ let updateInstallerError = "";
 let statsReport: StatsReport = { enabled: false, days: [], totalChars: 0, activeMs: 0 };
 let searchQuery = "";
 let wordQuery = "";
+let windowsWordSelection = -1;
+let windowsWordScroll = 0;
+const windowsWordRowHeight = 46;
 let newWordDraft = "";
 let newCodeDraft = "";
 let removedWord: { word: string; lines: string[] } | undefined;
@@ -335,7 +338,11 @@ async function refreshMaximizeButton() {
   button.innerHTML = icon(maximized ? "close_fullscreen" : "crop_square");
 }
 
-window.addEventListener("resize", () => { void refreshMaximizeButton(); });
+window.addEventListener("resize", () => {
+  void refreshMaximizeButton();
+  const list = root.querySelector<HTMLElement>(".windows-word-list");
+  if (list) paintWindowsWordList(list);
+});
 root.addEventListener("dblclick", (event) => {
   const target = event.target as HTMLElement;
   if (settings?.platform === "macos" || !target.closest("[data-tauri-drag-region]") || target.closest(".title-actions")) return;
@@ -480,6 +487,8 @@ function renderStatus() {
     cancelImport.hidden = pending.has("CustomWords") ||
       !retryableWordImportError(saveFailures.get("CustomWords")?.reason);
   }
+  const deleteWord = root.querySelector<HTMLButtonElement>("#delete-selected-word");
+  if (deleteWord) deleteWord.disabled = wordEditingUnavailable || windowsWordSelection < 0;
   const exportButton = root.querySelector<HTMLButtonElement>("#export-words");
   if (exportButton) exportButton.disabled = Boolean(wordExportJob) || pending.has("CustomWords");
   const node = root.querySelector<HTMLElement>("#save-status");
@@ -1182,7 +1191,6 @@ function translatePage() {
 }
 
 function displayedWords() {
-  if (settings.platform === "windows") return customWords;
   const query = customWords.length > 8 ? wordQuery.trim().toLowerCase() : "";
   const codeQuery = query.replaceAll(" ", "");
   const shown: CustomWord[] = [];
@@ -1200,6 +1208,85 @@ function wordListMarkup() {
   ).join("") || `<p class="empty-state">${t(customWords.length ? "status.noSearchMatches" : "status.noCustomWords")}</p>`;
 }
 
+function paintWindowsWordList(list: HTMLElement) {
+  // Retain the Windows list's full range without creating a DOM node for each word.
+  const content = list.firstElementChild as HTMLElement;
+  content.style.height = `${customWords.length * windowsWordRowHeight}px`;
+  content.style.paddingTop = "0";
+  list.hidden = !customWords.length;
+  const first = Math.max(0, Math.floor(list.scrollTop / windowsWordRowHeight) - 2);
+  const end = Math.min(customWords.length, Math.ceil((list.scrollTop + list.clientHeight) / windowsWordRowHeight) + 2);
+  const rows = customWords.slice(first, end).map(({code, word}, offset) => {
+    const index = first + offset;
+    const shown = word.replaceAll("\\n", "↵");
+    return `<div id="custom-word-${index}" class="word-item windows-word-row" role="option" data-word-index="${index}"
+      aria-posinset="${index + 1}" aria-setsize="${customWords.length}" aria-selected="${index === windowsWordSelection}">
+      <span class="row-title" title="${escape(shown)}">${escape(shown)}</span>
+      <span class="row-help" title="${escape(code)}">${escape(code)}</span></div>`;
+  });
+  content.style.paddingTop = `${first * windowsWordRowHeight}px`;
+  content.innerHTML = rows.join("");
+  if (windowsWordSelection >= first && windowsWordSelection < end) {
+    list.setAttribute("aria-activedescendant", `custom-word-${windowsWordSelection}`);
+  } else {
+    list.removeAttribute("aria-activedescendant");
+  }
+  const empty = root.querySelector<HTMLElement>("#windows-word-empty");
+  if (empty) empty.hidden = Boolean(customWords.length);
+  const deleteWord = root.querySelector<HTMLButtonElement>("#delete-selected-word");
+  if (deleteWord) deleteWord.disabled = pending.has("CustomWords") || Boolean(retryWordEdit) || windowsWordSelection < 0;
+}
+
+function bindWindowsWordList(list: HTMLElement) {
+  (list.firstElementChild as HTMLElement).style.height = `${customWords.length * windowsWordRowHeight}px`;
+  list.scrollTop = windowsWordScroll;
+  paintWindowsWordList(list);
+  let renderFrame = 0;
+  list.addEventListener("scroll", () => {
+    windowsWordScroll = list.scrollTop;
+    if (renderFrame) return;
+    renderFrame = requestAnimationFrame(() => {
+      renderFrame = 0;
+      if (list.isConnected) paintWindowsWordList(list);
+    });
+  }, { passive: true });
+  function select(index: number) {
+    windowsWordSelection = Math.max(0, Math.min(index, customWords.length - 1));
+    const top = windowsWordSelection * windowsWordRowHeight;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (top + windowsWordRowHeight > list.scrollTop + list.clientHeight) {
+      list.scrollTop = top + windowsWordRowHeight - list.clientHeight;
+    }
+    paintWindowsWordList(list);
+    list.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  list.addEventListener("click", event => {
+    const row = (event.target as HTMLElement).closest<HTMLElement>("[data-word-index]");
+    if (!row) return;
+    list.focus({ preventScroll: true });
+    select(Number(row.dataset.wordIndex));
+  });
+  list.addEventListener("keydown", event => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    const page = Math.max(1, Math.floor(list.clientHeight / windowsWordRowHeight));
+    const index = Math.max(0, windowsWordSelection);
+    const destinations: Record<string, number> = {
+      ArrowDown: windowsWordSelection + 1, ArrowUp: index - 1,
+      Home: 0, End: customWords.length - 1,
+      PageDown: index + page, PageUp: index - page,
+    };
+    if (!Object.hasOwn(destinations, event.key)) return;
+    event.preventDefault();
+    select(destinations[event.key]!);
+  });
+  root.querySelector<HTMLButtonElement>("#delete-selected-word")?.addEventListener("click", () => {
+    const entry = customWords[windowsWordSelection];
+    if (!entry) return;
+    list.focus({ preventScroll: true });
+    void editWords({ kind: "delete", word: entry.word });
+  });
+}
+
 function wordsPage() {
   return `<section class="card"><h2>${icon("playlist_add")}<span>${t("group.addWord")}</span></h2>
     <p class="card-intro">${t("help.customWords")}</p>
@@ -1214,7 +1301,13 @@ function wordsPage() {
     <button type="button" id="cancel-word-import" class="status-retry" hidden>${t("action.cancelImport")}</button>
     <button type="button" id="undo-word-delete" class="status-retry" ${removedWord ? "" : "hidden"}>${t("action.undoDelete")}</button>
     ${settings.platform !== "windows" ? `<label class="word-search" ${customWords.length > 8 ? "" : "hidden"}>${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>` : ""}
-    <div class="word-list" id="word-list">${wordListMarkup()}</div>
+    ${settings.platform === "windows" ? `
+      <div class="word-list windows-word-list" id="word-list" role="listbox" aria-labelledby="word-count"
+        tabindex="0" ${customWords.length ? "" : "hidden"}><div></div></div>
+      <p id="windows-word-empty" class="empty-state" ${customWords.length ? "hidden" : ""}>${t("status.noCustomWords")}</p>
+      <div class="word-actions windows-word-actions"><button type="button" id="delete-selected-word" disabled>
+        ${icon("delete")}<span>${t("action.deleteSelectedWord")}</span></button></div>`
+      : `<div class="word-list" id="word-list">${wordListMarkup()}</div>`}
     </section>
     <section class="card dictionary-sources" data-setting="DictionarySources" tabindex="-1">
       <h2>${t("dictionary.sources")}</h2><div id="dictionary-source-content">${dictionarySourceMarkup()}</div>
@@ -1630,7 +1723,9 @@ function bind() {
     wordQuery = (event.currentTarget as HTMLInputElement).value;
     refreshWordList();
   });
-  root.querySelector<HTMLElement>("#word-list")?.addEventListener("click", (event) => {
+  const windowsWords = root.querySelector<HTMLElement>(".windows-word-list");
+  if (windowsWords) bindWindowsWordList(windowsWords);
+  root.querySelector<HTMLElement>("#word-list:not(.windows-word-list)")?.addEventListener("click", (event) => {
     const word = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-remove-word]")?.dataset.removeWord;
     if (word === undefined) return;
     void editWords({ kind: "delete", word });
@@ -1803,7 +1898,12 @@ function refreshWordList() {
   if (!list) return;
   const count = root.querySelector<HTMLElement>("#word-count");
   if (count) count.textContent = `${t("group.customWords")} (${customWords.length})`;
-  list.innerHTML = wordListMarkup();
+  if (settings.platform === "windows") {
+    windowsWordSelection = -1;
+    paintWindowsWordList(list);
+  } else {
+    list.innerHTML = wordListMarkup();
+  }
   const search = root.querySelector<HTMLElement>(".word-search");
   if (search) search.hidden = customWords.length <= 8;
   const undo = root.querySelector<HTMLButtonElement>("#undo-word-delete");

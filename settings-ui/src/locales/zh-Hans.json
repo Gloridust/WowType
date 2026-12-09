@@ -249,6 +249,7 @@
   "field.wordCode": "输入编码",
   "field.searchWords": "搜索词条",
   "action.add": "添加词条",
+  "action.deleteSelectedWord": "删除选中词条",
   "action.delete": "删除",
   "status.noCustomWords": "暂无自定义词条。可添加词条或导入词库。",
   "status.noSearchMatches": "没有找到匹配的词条。",
