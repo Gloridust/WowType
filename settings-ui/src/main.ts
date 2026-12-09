@@ -129,7 +129,7 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "TranslateModeKey", label: "field.translateModeKey", help: "help.translateModeKey", page: "shortcuts" },
   { target: "InitialMode", label: "field.initialMode", help: "", page: "general" },
   { target: "WindowMode", label: "field.windowMode", help: "help.windowMode", page: "general" },
-  { target: "Traditional", label: "switch.traditional", help: "", page: "input" },
+  { target: "Traditional", label: "field.outputScript", help: "help.outputScript", page: "input" },
   { target: "PunctuationStyle", label: "field.punctuationStyle", help: "", page: "input" },
   ...["FuzzyZh", "FuzzyCh", "FuzzySh", "FuzzyNL", "FuzzyFH", "FuzzyRL", "FuzzyAn", "FuzzyEn", "FuzzyIn", "FuzzyIan", "FuzzyUan", "FuzzyUn", "FuzzyAnAi", "FuzzyHuangWang", "FuzzyUnIong", "FuzzyEngOng"].map((key) => ({ target: key, label: `fuzzy.${key}`, help: "", page: "input" as const })),
   { target: "Fuzzy", label: "switch.fuzzy", help: "", page: "input" },
@@ -156,7 +156,7 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "TranslateOneShot", label: "switch.translateOneShot", help: "help.translateOneShot", page: "tools" },
   { target: "CustomWords", label: "group.customWords", help: "help.customWords", page: "words" },
   { target: "DictionarySources", label: "dictionary.sources", help: "", page: "words" },
-  { target: "TypingStats", label: "switch.typingStats", help: "help.typingStats", page: "personalData" },
+  { target: "TypingStats", label: "switch.typingStats", help: "help.statsPrivacy", page: "personalData" },
   { target: "ClearStats", label: "action.clearStats", help: "help.statsPrivacy", page: "personalData" },
   { target: "group.fuzzyPairs", label: "group.fuzzyPairs", help: "", page: "input" },
   { target: "group.autoSpaceTypes", label: "group.autoSpaceTypes", help: "", page: "input" },
@@ -769,6 +769,7 @@ function searchResultMarkup() {
   const query = searchQuery.trim().toLocaleLowerCase(locale);
   if (!query) return "";
   const items = searchCatalog.filter(({ target, label, help, page }) => {
+    if (target === "ClearStats" && !statsReport.days.length) return false;
     if (target === "LegacyUpdate" && settings.platform !== "linux") return false;
     if (target === "CandidateFontSize" && !settings.fontSizeEditable) return false;
     if ((target.startsWith("Shuangpin") || target === "ShuangpinScheme") && settings.inputScheme !== "Shuangpin") return false;
@@ -832,13 +833,13 @@ function inputPage() {
     ${settings.inputScheme === "Wubi86" ? `${switchRow("WubiAutoCommit","switch.wubiAutoCommit",settings.wubiAutoCommit)}${switchRow("WubiHint","switch.wubiHint",settings.wubiHint)}` : ""}
   </section>
   <section class="card"><h2>${icon("tune")}<span>${t("group.inputBehavior")}</span></h2>
-    ${switchRow("Traditional","switch.traditional",settings.traditional)}
+    ${segmentedRow("Traditional", "field.outputScript", "help.outputScript", [["False", "option.simplifiedChinese"], ["True", "option.traditionalChinese"]], settings.traditional ? "True" : "False")}
     ${segmentedRow("PunctuationStyle","field.punctuationStyle","",[["Fullwidth","option.fullwidth"],["Halfwidth","option.halfwidth"]],settings.punctuationStyle)}
   </section>
   <section class="card"><h2>${t("page.emoji.title")}</h2>
     ${switchRow("EmojiSuggest", "switch.emojiSuggest", settings.emojiSuggest, "help.emojiSuggest")}
   </section>
-  <section class="card"><h2>${icon("spellcheck")}<span>${t("group.fuzzy")}</span></h2>
+  <section class="card" aria-label="${t("group.fuzzy")}">
     ${switchRow("Fuzzy","switch.fuzzy",settings.fuzzy)}
     ${settings.fuzzy ? checkboxGroup("group.fuzzyPairs", fuzzyKeys.map(([key]) => [key, `fuzzy.${key}`, settings.fuzzyPairs[key] ?? false])) : ""}
     ${switchRow("TypoCorrection","switch.typoCorrection",settings.typoCorrection)}
@@ -876,7 +877,7 @@ function generalPage() {
 }
 
 function clipboardPage() {
-  return `<section class="card"><h2>${t("page.clipboard.title")}</h2>${switchRow("ClipboardHistory", "switch.clipboardHistory", settings.clipboardHistory, settings.platform === "linux" ? "help.clipboardHistoryLinux" : "help.clipboardHistory")}</section>`;
+  return `<section class="card personal-data-group" aria-label="${t("page.clipboard.title")}">${switchRow("ClipboardHistory", "switch.clipboardHistory", settings.clipboardHistory, settings.platform === "linux" ? "help.clipboardHistoryLinux" : "help.clipboardHistory")}</section>`;
 }
 
 function appearancePage() {
@@ -995,7 +996,12 @@ function dictionarySourceMarkup() {
 
 function statsPage() {
   const number = (value: number) => new Intl.NumberFormat(locale).format(value);
-  const activeMinutes = Math.floor(statsReport.activeMs / 60_000);
+  const duration = (milliseconds: number) => {
+    const inMinutes = milliseconds >= 60_000;
+    const unit = inMinutes ? "minute" : "second";
+    return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "long" })
+      .format(Math.floor(milliseconds / (inMinutes ? 60_000 : 1000)));
+  };
   const validDays = statsReport.days.flatMap((day) => {
     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day.date);
     if (!match) return [];
@@ -1010,17 +1016,25 @@ function statsPage() {
   const maxChars = Math.max(1, ...validDays.map((day) => day.chars));
   const rows = validDays.map(({parsed, chars, activeMs}) => {
     const day = new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(parsed);
-    const minutes = Math.floor(activeMs / 60_000);
     const width = Math.round(chars / maxChars * 100);
-    return `<div class="stats-day"><span>${escape(day)}</span><div class="stats-bar"><i style="width:${width}%"></i></div><strong>${number(chars)}</strong><span class="row-help">${t("label.activeMinutes").replace("{minutes}", number(minutes))}</span></div>`;
+    return `<div class="stats-day"><span>${escape(day)}</span><div class="stats-bar"><i style="width:${width}%"></i></div><strong>${number(chars)}</strong><span class="row-help">${t("label.inputDuration").replace("{duration}", duration(activeMs))}</span></div>`;
   }).join("");
-  return `<section class="card" aria-label="${t("group.typingStats")}">
-    ${switchRow("TypingStats", "switch.typingStats", statsReport.enabled, "help.typingStats")}
-    <div class="stats-summary"><div><span>${t("field.totalCharacters")}</span><strong>${number(statsReport.totalChars)}</strong></div><div><span>${t("field.activeTime")}</span><strong>${t("format.minutes").replace("{minutes}", number(activeMinutes))}</strong></div></div>
-    <p class="card-intro">${t("help.statsPrivacy")}</p>
-    <button type="button" id="clear-stats" class="text-button" data-setting="ClearStats" ${statsReport.days.length ? "" : "disabled"}>${icon("delete")}<span>${t("action.clearStats")}</span></button>
-  </section><section class="card"><h2>${icon("calendar_month")}<span>${t("group.dailyStats")}</span></h2>
-    <div class="stats-days">${rows || `<p class="empty-state">${t("status.noStats")}</p>`}</div></section>`;
+  return `<section class="card personal-data-group" aria-label="${t("group.typingStats")}">
+    ${switchRow("TypingStats", "switch.typingStats", statsReport.enabled, "help.statsPrivacy")}
+    ${rows ? `<div class="stats-detail">
+      ${statsReport.enabled ? "" : `<p class="row-help">${t("status.statsPaused")}</p>`}
+      <h2>${t("group.cumulativeStats")}</h2>
+      <div class="stats-summary">
+        <div><span>${t("field.totalCharacters")}</span><strong>${number(statsReport.totalChars)}</strong></div>
+        <div><span>${t("field.activeTime")}</span><strong>${duration(statsReport.activeMs)}</strong></div>
+      </div>
+      <p class="row-help stats-method">${t("help.inputDuration")}</p>
+      <h2>${t("group.dailyStats")}</h2>
+      <p class="row-help">${t("help.dailyStats")}</p>
+      <div class="stats-days">${rows}</div>
+      <button type="button" id="clear-stats" class="text-button" data-setting="ClearStats" tabindex="-1">${icon("delete")}<span>${t("action.clearStats")}</span></button>
+    </div>` : statsReport.enabled ? `<p class="row-help stats-method">${t("status.noStats")}</p>` : ""}
+  </section>`;
 }
 
 const navigationGroups: Array<{ label: string; pages: SettingsPage[] }> = [

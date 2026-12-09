@@ -139,3 +139,14 @@
   .page-heading h1{font-size:20px}
   .page-reset{max-width:50%;min-width:0}
 }
+
+.personal-data-group + .personal-data-group{margin-top:26px}
+.personal-data-group .switch-row .row-title{font-weight:650}
+.stats-detail{padding-top:10px}
+.stats-detail h2{margin-top:10px}
+.stats-detail .stats-summary{margin:6px 0 8px}
+.stats-method{margin:6px 0 14px}
+.stats-detail .stats-days{margin-top:8px}
+.stats-detail .text-button{margin:12px 0 0}
+.stats-detail .stats-day{grid-template-columns:minmax(max-content,1fr) minmax(20px,1fr) minmax(36px,auto) minmax(max-content,auto)}
+@media(max-width:440px){.stats-detail .stats-day{grid-template-columns:minmax(max-content,1fr) auto auto}.stats-detail .stats-bar{display:none}}
