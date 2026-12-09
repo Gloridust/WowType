@@ -4698,6 +4698,7 @@ dependencies = [
  "anyhow",
  "libc",
  "serde_json",
+ "wowtype-platform-policy",
  "wowtype-sync",
  "wowtype-voice",
 ]
