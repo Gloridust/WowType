@@ -6814,7 +6814,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.sync_pair_row.add_suffix(self.sync_unpair_button)
         group.add(self.sync_pair_row)
 
-        self.sync_code_row = EntryRow(title="输入另一台设备上显示的配对码", show_apply_button=False)
+        self.sync_code_row = EntryRow(title="另一台设备的配对码", show_apply_button=False)
         self.sync_code_row.set_input_purpose(Gtk.InputPurpose.DIGITS)
         self.sync_code_row.connect("entry-activated", self.on_sync_join)
         self.sync_join_button = Gtk.Button(label="配对", valign=Gtk.Align.CENTER)
@@ -6823,14 +6823,14 @@ class SettingsWindow(Adw.ApplicationWindow):
         group.add(self.sync_code_row)
 
         more = Adw.ExpanderRow(title="更多选项")
-        more.add_row(self.make_switch("ClipboardSyncLan", "同一个局域网里直接传", None))
-        self.sync_relay_row = EntryRow(title="中转服务地址（https://…，不用就留空）",
+        more.add_row(self.make_switch("ClipboardSyncLan", "局域网直连", None))
+        self.sync_relay_row = EntryRow(title="中转服务地址（可选）",
                                        show_apply_button=False)
         self.sync_relay_row.set_text(self.values["ClipboardSyncRelayUrl"])
         self.sync_relay_row.connect("changed", lambda row: self.set_value(
             "ClipboardSyncRelayUrl", row.get_text().strip()))
         more.add_row(self.sync_relay_row)
-        self.sync_token_row = PasswordEntryRow(title="中转服务的访问口令")
+        self.sync_token_row = PasswordEntryRow(title="中转服务访问口令")
         self.sync_token_row.set_text(read_translate_key(SYNC_RELAY_KEY_FILE))
         self.sync_token_row.connect("changed", self.on_sync_token_changed)
         more.add_row(self.sync_token_row)
@@ -6844,8 +6844,8 @@ class SettingsWindow(Adw.ApplicationWindow):
         name.connect("changed", lambda row: self.set_value(
             "ClipboardSyncDeviceName", row.get_text().strip()))
         more.add_row(name)
-        more.add_row(self.make_switch("ClipboardSyncPaste", "收到的放进系统剪贴板",
-                                      "关掉以后只出现在 v + 空格的「剪贴板」里"))
+        more.add_row(self.make_switch("ClipboardSyncPaste", "将收到的内容加入系统剪贴板",
+                                      "关闭后，收到的内容仍可在 WowType 工具栏的剪贴板中查看。"))
         group.add(more)
         self.sync_more = more
         self.sync_host = None       # 正在显示配对码时的 wowtype-sync 进程
@@ -6993,7 +6993,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         dialog = AlertDialog(
             heading="取消配对？",
             body="这台设备不再收到别的设备复制的内容，也不再把这里复制的发出去。"
-                 "别的设备之间不受影响；以后想恢复，重新配一次对就行。")
+                 "其他设备之间仍可同步。如需让此设备重新加入，请再次配对。")
         dialog.add_response("cancel", "不取消")
         dialog.add_response("unpair", "取消配对")
         dialog.set_response_appearance("unpair", ResponseAppearance.DESTRUCTIVE)

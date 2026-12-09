@@ -58,7 +58,7 @@
   "switch.toolbar": "工具栏",
   "help.toolbar": "全拼模式下输入 v 再按空格打开工具栏。",
   "switch.clipboardHistory": "剪贴板历史",
-  "help.clipboardHistory": "复制的内容可能包含密码等敏感信息。Linux 上，如果输入法已通过系统配置强制记录，关闭此设置后仍会记录。",
+  "help.clipboardHistory": "复制的内容可能包含密码等敏感信息。",
   "group.updates": "更新",
   "page.update.description": "管理更新检查和预发布版本。",
   "switch.checkUpdate": "自动检查更新",
@@ -291,5 +291,6 @@
   "page.appearance.title": "外观",
   "page.appearance.description": "选择设置窗口的外观模式和强调色。",
   "help.translateTarget": "中文译为所选语言，外文译为中文。",
-  "status.numberPrecision": "请输入以秒为单位的数字，最多保留三位小数。"
+  "status.numberPrecision": "请输入以秒为单位的数字，最多保留三位小数。",
+  "help.clipboardHistoryLinux": "复制的内容可能包含密码等敏感信息。Linux 上，如果输入法已通过系统配置强制记录，关闭此设置后仍会记录。"
 }

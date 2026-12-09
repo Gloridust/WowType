@@ -871,7 +871,7 @@ function generalPage() {
 }
 
 function clipboardPage() {
-  return `<section class="card"><h2>${t("page.clipboard.title")}</h2>${switchRow("ClipboardHistory", "switch.clipboardHistory", settings.clipboardHistory, "help.clipboardHistory")}</section>`;
+  return `<section class="card"><h2>${t("page.clipboard.title")}</h2>${switchRow("ClipboardHistory", "switch.clipboardHistory", settings.clipboardHistory, settings.platform === "linux" ? "help.clipboardHistoryLinux" : "help.clipboardHistory")}</section>`;
 }
 
 function appearancePage() {
@@ -1009,7 +1009,7 @@ function statsPage() {
     const width = Math.round(chars / maxChars * 100);
     return `<div class="stats-day"><span>${escape(day)}</span><div class="stats-bar"><i style="width:${width}%"></i></div><strong>${number(chars)}</strong><span class="row-help">${t("label.activeMinutes").replace("{minutes}", number(minutes))}</span></div>`;
   }).join("");
-  return `<section class="card"><h2>${icon("bar_chart")}<span>${t("group.typingStats")}</span></h2>
+  return `<section class="card" aria-label="${t("group.typingStats")}">
     ${switchRow("TypingStats", "switch.typingStats", statsReport.enabled, "help.typingStats")}
     <div class="stats-summary"><div><span>${t("field.totalCharacters")}</span><strong>${number(statsReport.totalChars)}</strong></div><div><span>${t("field.activeTime")}</span><strong>${t("format.minutes").replace("{minutes}", number(activeMinutes))}</strong></div></div>
     <p class="card-intro">${t("help.statsPrivacy")}</p>

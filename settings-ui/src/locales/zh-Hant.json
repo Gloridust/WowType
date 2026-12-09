@@ -58,7 +58,7 @@
   "switch.toolbar": "工具列",
   "help.toolbar": "全拼模式下輸入 v 再按空格開啟工具列。",
   "switch.clipboardHistory": "剪貼簿記錄",
-  "help.clipboardHistory": "複製的內容可能含有密碼等敏感資訊。在 Linux 上，若輸入法已透過系統設定強制記錄，關閉此設定後仍會記錄。",
+  "help.clipboardHistory": "複製的內容可能含有密碼等敏感資訊。",
   "group.updates": "更新",
   "page.update.description": "管理更新檢查和預發布版本。",
   "switch.checkUpdate": "自動檢查更新",
@@ -291,5 +291,6 @@
   "page.appearance.title": "外觀",
   "page.appearance.description": "選擇設定視窗的外觀模式與強調色。",
   "help.translateTarget": "中文譯為所選語言，外文譯為中文。",
-  "status.numberPrecision": "請輸入以秒為單位的數字，最多保留三位小數。"
+  "status.numberPrecision": "請輸入以秒為單位的數字，最多保留三位小數。",
+  "help.clipboardHistoryLinux": "複製的內容可能含有密碼等敏感資訊。在 Linux 上，若輸入法已透過系統設定強制記錄，關閉此設定後仍會記錄。"
 }

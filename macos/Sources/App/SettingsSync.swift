@@ -122,7 +122,7 @@ final class SyncSettings: ObservableObject {
         let alert = NSAlert()
         alert.messageText = "取消配对？"
         alert.informativeText = "这台设备不再收到别的设备复制的内容，也不再把这里复制的发出去。"
-            + "别的设备之间不受影响；以后想恢复，重新配一次对就行。"
+            + "其他设备之间仍可同步。如需让此设备重新加入，请再次配对。"
         alert.addButton(withTitle: "取消配对")
         alert.addButton(withTitle: "不取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
