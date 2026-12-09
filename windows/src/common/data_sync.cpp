@@ -174,8 +174,14 @@ std::string freshState(std::optional<bool> autoSync, std::optional<bool> insecur
 bool dataSyncEnabled(bool clipboardSync, bool webdavAutoSync) { return clipboardSync || webdavAutoSync; }
 
 bool webdavAutoSync(std::string_view stateText) {
-    const WebdavState state = parseWebdavState(stateText);
-    return state.parsed && state.autoSync;
+    // 必须是有效的 JSON 对象，而且明确写了 auto_sync: true。没写这个字段的部分文件不算打开
+    // （全新安装没有 webdav.json；默认值不能替用户做决定，免得悄悄起后台进程）。
+    Json json;
+    if (stateText.empty() || !parseJson(std::string(stateText), json) || json.kind != Json::Kind::Object) {
+        return false;
+    }
+    const Json *value = json.field("auto_sync");
+    return value && value->truthy();
 }
 
 bool dataSyncEnabled(const Config &config, std::string_view webdavState) {

@@ -21,6 +21,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +35,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -415,11 +417,37 @@ std::wstring controlText(HWND control) {
     return text;
 }
 
+std::string trimmed(std::string_view text) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' ||
+                             text.front() == '\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' ||
+                             text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    return std::string(text);
+}
+
+/// URL 的 scheme 不区分大小写（和 Linux、macOS 的 lower().startswith 一样）。
+bool startsWithIgnoreCase(std::string_view text, std::string_view prefix) {
+    if (text.size() < prefix.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(text[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // WebDAV 数据同步（和 Linux、macOS 的路径规则一样：webdav.json / webdav.pass / webdav.key 在配置目录，
 /// Windows 的配置目录就是 %LOCALAPPDATA%\WowType\）。wowtype-sync.exe 和设置程序在同一个目录。
-std::wstring webdavStateFile() { return dataDir() + L"\\webdav.json"; }
-std::wstring webdavPassFile() { return dataDir() + L"\\webdav.pass"; }
-std::wstring webdavKeyFile() { return dataDir() + L"\\webdav.key"; }
+std::wstring webdavStateFile() { return dataDir() + L"\\" + widen(datasync::kStateFile); }
+std::wstring webdavPassFile() { return dataDir() + L"\\" + widen(datasync::kPassFile); }
+std::wstring webdavKeyFile() { return dataDir() + L"\\" + widen(datasync::kKeyFile); }
 std::wstring webdavConfFile() { return dataDir() + L"\\wowtype.conf"; }
 std::wstring webdavHelperFile() { return installDir() + L"\\wowtype-sync.exe"; }
 
@@ -696,6 +724,8 @@ public:
             page = customPage();
         } else if (title == L"统计") {
             page = statsPage();
+        } else if (title == L"同步") {
+            page = syncPage();
         }
         if (page >= 0) {
             TabCtrl_SetCurSel(tabs_, page);
@@ -2244,7 +2274,7 @@ void SettingsWindow::refreshWebdavStatus() {
         const bool key = fileExists(webdavKeyFile());
         setWebdavStatus(widen(datasync::webdavStatusSummary(state, password, key)));
         refreshWebdavKeyRow();
-        updateAgentFromConfig(fromControls());
+        updateAgentFromConfig(base_);
     });
 }
 
@@ -2295,10 +2325,10 @@ void SettingsWindow::saveWebdav() {
         return;
     }
     const std::wstring password = controlText(webdavPass_);
-    const std::string cleanUrl = narrow(controlText(webdavUrl_));
-    const std::string cleanUser = narrow(controlText(webdavUser_));
+    const std::string cleanUrl = trimmed(narrow(controlText(webdavUrl_)));
+    const std::string cleanUser = trimmed(narrow(controlText(webdavUser_)));
     const std::string cleanPassword = narrow(password);
-    if (cleanUrl.rfind("http://", 0) != 0 && cleanUrl.rfind("https://", 0) != 0) {
+    if (!startsWithIgnoreCase(cleanUrl, "http://") && !startsWithIgnoreCase(cleanUrl, "https://")) {
         setWebdavStatus(L"WebDAV 地址要以 http:// 或 https:// 开头");
         return;
     }
@@ -2344,7 +2374,7 @@ void SettingsWindow::saveWebdav() {
             }
             SetWindowTextW(webdavPass_, L"");
             refreshWebdav();
-            updateAgentFromConfig(fromControls());
+            updateAgentFromConfig(base_);
             setWebdavStatus(L"WebDAV 设置已保存，连接正常");
         },
         cleanup);
@@ -2455,7 +2485,7 @@ void SettingsWindow::generateWebdavKey() {
         }
         webdavKeyShown_.clear();
         refreshWebdav();
-        updateAgentFromConfig(fromControls());
+        updateAgentFromConfig(base_);
         setWebdavStatus(L"已生成新密钥；其他设备要输入新密钥才能继续同步");
     });
 }
@@ -2509,7 +2539,7 @@ void SettingsWindow::importWebdavKey() {
             SetWindowTextW(webdavKeyImport_, L"输入密钥");
             SetWindowTextW(webdavKeyInput_, L"");
             refreshWebdav();
-            updateAgentFromConfig(fromControls());
+            updateAgentFromConfig(base_);
             setWebdavStatus(L"已输入同步密钥");
         },
         cleanup);
@@ -2610,7 +2640,7 @@ void SettingsWindow::webdavConfigDownload() {
         }
         // 配置变了：窗口里的控件跟着重读（下载会覆盖同名的本地设置）。
         load();
-        updateAgentFromConfig(fromControls());
+        updateAgentFromConfig(base_);
         setWebdavStatus(L"配置已下载，重启输入法后生效");
     });
 }
@@ -2633,7 +2663,7 @@ void SettingsWindow::setWebdavAutoSync(bool on) {
         setWebdavStatus(L"保存自动同步开关失败");
         return;
     }
-    updateAgentFromConfig(fromControls());
+    updateAgentFromConfig(base_);
     setWebdavStatus(on ? L"已打开自动同步词库：启动时补一次，以后每 12 小时"
                        : L"已关闭自动同步词库");
 }
@@ -2658,7 +2688,7 @@ void SettingsWindow::setWebdavInsecure(bool on) {
     }
     setWebdavStatus(on ? L"已打开：接受自签名证书（只在信任服务器时用）"
                        : L"已关闭：接受自签名证书");
-    updateAgentFromConfig(fromControls());
+    updateAgentFromConfig(base_);
 }
 
 void SettingsWindow::runWebdav(std::vector<std::string> args, const std::wstring &note,
@@ -3559,6 +3589,8 @@ struct SyncAgent {
     /// 这两样任一开着代理才跑；定时器只看 dataSync。
     bool clipboard = false;
     bool dataSync = false;
+    /// 剪贴板监听只在 ClipboardSync 开着时加（关着时不读剪贴板内容，隐私）。
+    bool listening = false;
 };
 
 SyncAgent *syncAgent = nullptr;
@@ -3726,8 +3758,21 @@ void spawnDataSync(bool startup) {
 
 void tickSyncAgent(HWND hwnd, SyncAgent &agent) {
     if (!configureSyncAgent(agent)) {
+        // 两样都关了：连登录启动也别留，然后退出。
+        setSyncAgent(false);
         DestroyWindow(hwnd);
         return;
+    }
+    // 剪贴板同步关着时不加监听、也不读剪贴板内容（只开数据同步的用户不该被读到剪贴板）。
+    if (agent.clipboard && !agent.listening) {
+        AddClipboardFormatListener(hwnd);
+        agent.listening = true;
+        // 刚打开时把剪贴板现在的内容当基准（和以前启动时一样）。
+        agent.text = readClipboardText(hwnd);
+    } else if (!agent.clipboard && agent.listening) {
+        RemoveClipboardFormatListener(hwnd);
+        agent.listening = false;
+        agent.text.reset();
     }
     if (!agent.clipboard || !agent.sync) {
         return;
@@ -3756,7 +3801,8 @@ void tickSyncAgent(HWND hwnd, SyncAgent &agent) {
 LRESULT CALLBACK syncAgentProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_CLIPBOARDUPDATE:
-        if (syncAgent) {
+        // 剪贴板同步关着时连内容都不读（数据同步代理不需要剪贴板）。
+        if (syncAgent && syncAgent->clipboard) {
             syncAgent->text = readClipboardText(hwnd);
         }
         return 0;
@@ -3816,8 +3862,7 @@ int runSyncAgent(HINSTANCE instance) {
     syncAgent = &agent;
     // 安装程序换完新版本以后把它再起起来
     RegisterApplicationRestart(L"--sync-agent", 0);
-    agent.text = readClipboardText(hwnd);
-    AddClipboardFormatListener(hwnd);
+    // 剪贴板监听和第一份剪贴板内容由 tickSyncAgent 按 ClipboardSync 开关决定（关着时不读）。
     SetTimer(hwnd, 1, 1000, nullptr);
     // 30 分钟醒一次，调同目录的 wowtype-sync.exe webdav-dict-sync --periodic；启动时 configureSyncAgent
     // 已经补跑过一次 --startup。只有这个单例代理有定时器，TSF 的应用进程没有。

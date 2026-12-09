@@ -19,7 +19,6 @@ namespace wowtype::datasync {
 inline constexpr const char *kStateFile = "webdav.json";
 inline constexpr const char *kPassFile = "webdav.pass";
 inline constexpr const char *kKeyFile = "webdav.key";
-inline constexpr const char *kStatusFile = "webdav-status.json";
 
 /// webdav.json 里的字段（webdav-status 的 JSON 也能用）。没有文件、读不懂时 parsed=false。
 struct WebdavState {

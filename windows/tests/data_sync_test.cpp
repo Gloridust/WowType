@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,8 @@ void agentStartCondition() {
     Config config;
     config.setValue("ClipboardSync", "False");
     check(!dataSyncEnabled(config, ""), "no config, no agent");
+    check(!dataSyncEnabled(config, "{}"), "partial state without auto_sync is off");
+    check(!dataSyncEnabled(config, R"({"version":1})"), "auto_sync missing is off");
     check(!dataSyncEnabled(config, R"({"auto_sync":false})"), "auto sync off, clipboard off");
     check(dataSyncEnabled(config, R"({"auto_sync":true})"), "auto sync on starts the agent");
     check(dataSyncEnabled(config, R"({"version":1,"auto_sync":true,"last_success_ms":1})"),
