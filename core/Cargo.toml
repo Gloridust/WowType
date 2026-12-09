@@ -53,6 +53,10 @@ anyhow = "1.0"
 libc = "0.2"
 # 翻译：拼 OpenAI 格式的请求、解析流式返回
 serde_json = "1"
+# WebDAV 数据同步：快照 JSON 的序列化
+serde = { version = "1", features = ["derive"] }
+# WebDAV 数据同步：快照 JSON 的 gzip 压缩
+flate2 = "1"
 # 语音输入（麦克风 + 微信离线识别模型）。Linux 需要 libasound2-dev
 wowtype-voice = { path = "../voice", features = ["capture"], optional = true }
 # 跨设备剪贴板（配对、加密、局域网、自建中转）。带进来几个纯 Rust 的加密库

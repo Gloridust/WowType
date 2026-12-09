@@ -10,6 +10,8 @@ pub mod calc;
 pub mod clipboard;
 pub mod convert;
 pub mod datamark;
+#[cfg(feature = "sync")]
+pub mod datasync;
 pub mod datetime;
 pub mod devlog;
 pub mod devlog_ffi;
