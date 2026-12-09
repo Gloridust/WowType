@@ -1104,7 +1104,7 @@ function bind() {
           wordImportStatus(t("status.importTooLarge"), version);
           return;
         }
-        const contents = await file.text();
+        const contents = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
         const previousWords = customWords;
         const importedWords = await invoke<CustomWord[]>("import_custom_words", {
           words: customWords,
