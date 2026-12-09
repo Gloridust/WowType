@@ -1,4 +1,7 @@
 {
+  "page.dictionary.title": "詞庫管理",
+  "page.tools.title": "輔助輸入",
+  "page.personalData.title": "個人資料",
   "nav.basic": "基礎設定",
   "preview.layout": "候選版面預覽",
   "preview.fcitxLook": "候選視窗的字型和色彩由 Fcitx 主題決定。",

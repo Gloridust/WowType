@@ -1,4 +1,7 @@
 {
+  "page.dictionary.title": "词库管理",
+  "page.tools.title": "辅助输入",
+  "page.personalData.title": "个人数据",
   "nav.basic": "基础设置",
   "preview.layout": "候选布局预览",
   "preview.fcitxLook": "候选窗字体和颜色由 Fcitx 主题决定。",

@@ -29,7 +29,7 @@ type CustomWordEdit =
   | { kind: "restore"; word: string; words: CustomWord[] };
 type CustomWordEditResult = { rows: CustomWord[]; removed: CustomWord[] };
 type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;activeMs:number}>; totalChars:number; activeMs:number };
-type SettingsPage = "general" | "candidates" | "input" | "appearance" | "shortcuts" | "emoji" | "voice" | "translate" | "words" | "clipboard" | "stats" | "update";
+type SettingsPage = "general" | "candidates" | "input" | "appearance" | "shortcuts" | "tools" | "emoji" | "words" | "personalData" | "update";
 
 const root = document.querySelector<HTMLElement>("#app")!;
 const MAX_CUSTOM_WORD_IMPORT_BYTES = 80 * 1024 * 1024;
@@ -49,6 +49,7 @@ let networkAllowed = false;
 let pending = new Set<string>();
 let currentPage: SettingsPage = "general";
 const pageOffsets = new Map<SettingsPage, number>();
+let advancedInputOpen = false;
 let navigationOpen = false;
 let locatedSetting: string | undefined;
 let customWords: CustomWord[] = [];
@@ -139,20 +140,20 @@ const searchCatalog: Array<{ target: string; label: string; help: string; page: 
   { target: "DateTime", label: "switch.dateTime", help: "help.dateTime", page: "input" },
   { target: "Calculator", label: "switch.calculator", help: "help.calculator", page: "input" },
   { target: "Toolbar", label: "switch.toolbar", help: "help.toolbar", page: "general" },
-  { target: "ClipboardHistory", label: "switch.clipboardHistory", help: "help.clipboardHistory", page: "clipboard" },
+  { target: "ClipboardHistory", label: "switch.clipboardHistory", help: "help.clipboardHistory", page: "personalData" },
   { target: "EmojiSuggest", label: "switch.emojiSuggest", help: "help.emojiSuggest", page: "emoji" },
   { target: "EmojiKey", label: "field.emojiKey", help: "help.emojiKey", page: "shortcuts" },
-  { target: "Voice", label: "switch.voice", help: "help.voice", page: "voice" },
+  { target: "Voice", label: "switch.voice", help: "help.voice", page: "tools" },
   { target: "VoiceKey", label: "field.voiceKey", help: "help.voiceKey", page: "shortcuts" },
-  { target: "VoiceCopy", label: "switch.voiceCopy", help: "help.voiceCopy", page: "voice" },
-  { target: "VoiceSilenceTimeout", label: "field.voiceSilenceTimeout", help: "help.voiceSilenceTimeout", page: "voice" },
-  { target: "Translate", label: "switch.translate", help: "", page: "translate" },
-  { target: "TranslateTarget", label: "field.translateTarget", help: "", page: "translate" },
-  { target: "TranslateFormal", label: "switch.translateFormal", help: "", page: "translate" },
-  { target: "TranslateOneShot", label: "switch.translateOneShot", help: "help.translateOneShot", page: "translate" },
+  { target: "VoiceCopy", label: "switch.voiceCopy", help: "help.voiceCopy", page: "tools" },
+  { target: "VoiceSilenceTimeout", label: "field.voiceSilenceTimeout", help: "help.voiceSilenceTimeout", page: "tools" },
+  { target: "Translate", label: "switch.translate", help: "", page: "tools" },
+  { target: "TranslateTarget", label: "field.translateTarget", help: "", page: "tools" },
+  { target: "TranslateFormal", label: "switch.translateFormal", help: "", page: "tools" },
+  { target: "TranslateOneShot", label: "switch.translateOneShot", help: "help.translateOneShot", page: "tools" },
   { target: "CustomWords", label: "group.customWords", help: "help.customWords", page: "words" },
-  { target: "TypingStats", label: "switch.typingStats", help: "help.typingStats", page: "stats" },
-  { target: "ClearStats", label: "action.clearStats", help: "help.statsPrivacy", page: "stats" },
+  { target: "TypingStats", label: "switch.typingStats", help: "help.typingStats", page: "personalData" },
+  { target: "ClearStats", label: "action.clearStats", help: "help.statsPrivacy", page: "personalData" },
   { target: "group.fuzzyPairs", label: "group.fuzzyPairs", help: "", page: "input" },
   { target: "group.autoSpaceTypes", label: "group.autoSpaceTypes", help: "", page: "input" },
   { target: "LegacyUpdate", label: "update.manage", help: "update.legacyHelp", page: "update" },
@@ -611,9 +612,9 @@ function numberRow(key: string, label: string, help: string, value: number, unit
 
 
 const pageTitleKeys: Record<SettingsPage, string> = {
-  general: "page.general.title", shortcuts: "page.shortcuts.title", clipboard: "page.clipboard.title",
-  candidates: "page.candidates.title", input: "page.input.title", appearance: "page.appearance.title", emoji: "page.emoji.title",
-  voice: "page.voice.title", translate: "page.translate.title", words: "page.words.title", stats: "page.stats.title", update: "group.updates",
+  general: "page.general.title", shortcuts: "page.shortcuts.title", personalData: "page.personalData.title",
+  candidates: "page.candidates.title", input: "page.input.title", appearance: "page.appearance.title", tools: "page.tools.title",
+  words: "page.dictionary.title", emoji: "page.emoji.title", update: "group.updates",
 };
 
 function searchResultMarkup() {
@@ -691,7 +692,8 @@ function inputPage() {
     ${settings.fuzzy ? checkboxGroup("group.fuzzyPairs", fuzzyKeys.map(([key]) => [key, `fuzzy.${key}`, settings.fuzzyPairs[key] ?? false])) : ""}
     ${switchRow("TypoCorrection","switch.typoCorrection",settings.typoCorrection)}
   </section>
-  <section class="card"><h2>${icon("more_horiz")}<span>${t("group.advancedInput")}</span></h2>
+  <details class="card advanced-settings" data-expanded="input" ${advancedInputOpen ? "open" : ""}>
+    <summary>${t("group.advancedInput")}</summary>
     ${switchRow("RareExtChars","switch.rareExtChars",settings.rareExtChars)}
     ${switchRow("InlineSpaceSeparator","switch.inlineSpaceSeparator",settings.inlineSpaceSeparator)}
     ${switchRow("AutoSpace","switch.autoSpace",settings.autoSpace,"help.autoSpace")}
@@ -702,7 +704,7 @@ function inputPage() {
     ${switchRow("AutoPairPunct","switch.autoPairPunct",settings.autoPairPunct,"help.autoPairPunct")}
     ${switchRow("DateTime","switch.dateTime",settings.dateTime,"help.dateTime")}
     ${switchRow("Calculator","switch.calculator",settings.calculator,"help.calculator")}
-  </section>`;
+  </details>`;
 }
 
 function generalPage() {
@@ -724,7 +726,7 @@ function generalPage() {
 }
 
 function clipboardPage() {
-  return `<section class="card">${switchRow("ClipboardHistory", "switch.clipboardHistory", settings.clipboardHistory, "help.clipboardHistory")}</section>`;
+  return `<section class="card"><h2>${t("page.clipboard.title")}</h2>${switchRow("ClipboardHistory", "switch.clipboardHistory", settings.clipboardHistory, "help.clipboardHistory")}</section>`;
 }
 
 function appearancePage() {
@@ -772,7 +774,7 @@ function shortcutsPage() {
 }
 
 function voicePage() {
-  return `<section class="card">
+  return `<section class="card"><h2>${t("page.voice.title")}</h2>
     ${switchRow("Voice", "switch.voice", settings.voice, "help.voice")}
     ${switchRow("VoiceCopy", "switch.voiceCopy", settings.voiceCopy, "help.voiceCopy")}
     ${numberRow("VoiceSilenceTimeout", "field.voiceSilenceTimeout", "help.voiceTimeoutRange", settings.voiceSilenceTimeout, "unit.milliseconds", 500)}
@@ -782,7 +784,7 @@ function voicePage() {
 function translatePage() {
   const names = new Intl.DisplayNames([locale], { type: "language" });
   const languages: Array<[string, string]> = ["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "vi", "th", "id", "ar"].map((code) => [code, names.of(code) ?? code]);
-  return `<section class="card">
+  return `<section class="card"><h2>${t("page.translate.title")}</h2>
     ${networkAllowed ? "" : `<p class="row-help offline-policy" role="status">${t("network.offlineNotice")}</p>`}
     ${switchRow("Translate", "switch.translate", settings.translate)}
     ${selectRow("TranslateTarget", "field.translateTarget", "", languages, settings.translateTarget)}
@@ -856,8 +858,8 @@ function statsPage() {
 
 const navigationGroups: Array<{ label: string; pages: SettingsPage[] }> = [
   { label: "nav.basic", pages: ["general", "input", "candidates", "appearance", "shortcuts"] },
-  { label: "nav.extensions", pages: ["words", "emoji", "voice", "translate", "clipboard"] },
-  { label: "nav.maintenance", pages: ["stats", "update"] },
+  { label: "nav.extensions", pages: ["words", "emoji", "tools"] },
+  { label: "nav.maintenance", pages: ["personalData", "update"] },
 ];
 
 const pageContent: Record<SettingsPage, { icon: string; render: () => string }> = {
@@ -867,11 +869,9 @@ const pageContent: Record<SettingsPage, { icon: string; render: () => string }> 
   appearance: { icon: "palette", render: appearancePage },
   shortcuts: { icon: "keyboard_command_key", render: shortcutsPage },
   words: { icon: "menu_book", render: wordsPage },
+  tools: { icon: "extension", render: () => voicePage() + translatePage() },
   emoji: { icon: "emoji_emotions", render: emojiPage },
-  voice: { icon: "mic", render: voicePage },
-  translate: { icon: "translate", render: translatePage },
-  clipboard: { icon: "content_paste", render: clipboardPage },
-  stats: { icon: "bar_chart", render: statsPage },
+  personalData: { icon: "folder", render: () => clipboardPage() + statsPage() },
   update: { icon: "update", render: updatePage },
 };
 
@@ -931,7 +931,12 @@ function render() {
   applyNetworkPolicyLocks();
   const content = root.querySelector<HTMLElement>(".content");
   if (content) content.scrollTop = pageOffsets.get(currentPage) ?? 0;
-  if (locatedSetting) root.querySelector<HTMLElement>(`[data-setting="${CSS.escape(locatedSetting)}"]`)?.classList.add("setting-located");
+  if (locatedSetting) {
+    const target = root.querySelector<HTMLElement>(`[data-setting="${CSS.escape(locatedSetting)}"]`);
+    target?.classList.add("setting-located");
+    const details = target?.closest("details");
+    if (details) details.open = true;
+  }
   if (oldActiveId) {
     const replacement = root.querySelector<HTMLInputElement>(`#${CSS.escape(oldActiveId)}`);
     if (replacement?.disabled) replacement.closest<HTMLElement>("[data-setting]")?.focus({ preventScroll: true });
@@ -1041,6 +1046,9 @@ function commitNumber(key: string, raw: number) {
 }
 
 function bind() {
+  root.querySelector<HTMLDetailsElement>('[data-expanded="input"]')?.addEventListener("toggle", event => {
+    advancedInputOpen = (event.currentTarget as HTMLDetailsElement).open;
+  });
   const search = root.querySelector<HTMLInputElement>("#settings-search")!;
     search.addEventListener("input", () => {
     searchQuery = search.value;
@@ -1385,7 +1393,9 @@ async function start() {
     if (wordsResult.status === "fulfilled") customWords = wordsResult.value;
     if (statsResult.status === "fulfilled") statsReport = statsResult.value;
     rememberLoadedValues();
-    const savedPage = localStorage.getItem("wowtype.settings.page") as SettingsPage | null;
+    const storedPage = localStorage.getItem("wowtype.settings.page") ?? "";
+    const previousPages: Record<string, SettingsPage> = { voice: "tools", translate: "tools", clipboard: "personalData", stats: "personalData" };
+    const savedPage = previousPages[storedPage] ?? storedPage as SettingsPage;
     if (savedPage && Object.hasOwn(pageContent, savedPage)) currentPage = savedPage;
     installCloseGuard();
     render();

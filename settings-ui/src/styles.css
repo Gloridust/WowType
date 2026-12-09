@@ -69,6 +69,8 @@
 .segmented-control input:checked+span{color:var(--primary);background:var(--primary-container);border-color:var(--primary);font-weight:650}
 .segmented-control input:focus-visible+span,button:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
 .setting-located{background:var(--primary-container);border-radius:8px;box-shadow:inset 3px 0 var(--primary)}
+.advanced-settings summary{min-height:42px;padding:12px 2px;color:var(--primary);font-size:14px;font-weight:650;cursor:pointer}
+.advanced-settings summary:focus-visible{outline:2px solid var(--primary)}
 #save-status[data-state="error"]{color:var(--error,#ad231a)}
 .candidate-layout-preview{margin-bottom:20px}
 .candidate-layout-preview h2{font-size:14px;line-height:1.4;margin:0 0 8px}

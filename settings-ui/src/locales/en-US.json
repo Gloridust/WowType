@@ -1,4 +1,7 @@
 {
+  "page.dictionary.title": "Dictionaries",
+  "page.tools.title": "Input tools",
+  "page.personalData.title": "Personal data",
   "nav.basic": "Basics",
   "preview.layout": "Candidate layout preview",
   "preview.fcitxLook": "The Fcitx theme controls candidate window fonts and colors.",
