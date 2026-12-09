@@ -1162,13 +1162,16 @@ fn move_legacy_initialization_metadata(
             #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
             validate_initialization_path(&source)?;
             let original_parent = open_metadata_parent(source.parent().unwrap())?;
-            let original_identity = metadata_directory_identity(&original_parent)?;
-            let metadata = metadata_directory_identity(&open_legacy_metadata(&original_parent, &source)?)?;
+            let directory = open_legacy_metadata(&original_parent, &source)?;
             let Ok(staged) = Repository::open(&source) else { continue; };
             if !staged.is_empty().map_err(std::io::Error::other)? {
                 continue;
             }
             drop(staged);
+            let original_identity = metadata_directory_identity(&original_parent)?;
+            let metadata = metadata_directory_identity(&directory)?;
+            // Windows must close this handle before moving its directory entry.
+            drop(directory);
             if archive_parent.is_none() {
                 match fs::create_dir(&retained) {
                     Ok(()) => {}
