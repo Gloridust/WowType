@@ -617,12 +617,14 @@ fn validate_initialization_path(root: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let current_user = rustix::process::geteuid().as_raw();
-    for (index, path) in root.ancestors().enumerate() {
+    let components = root.ancestors().collect::<Vec<_>>();
+    let mut private_ancestor = false;
+    for path in components.into_iter().rev() {
         let metadata = fs::symlink_metadata(path)?;
         let mode = metadata.mode();
         let trusted_owner = metadata.uid() == current_user || metadata.uid() == 0;
-        let shared_writable = mode & 0o022 != 0;
-        let protected_sticky_parent = index > 0 && mode & 0o1000 != 0;
+        let shared_writable = mode & 0o002 != 0 || (mode & 0o020 != 0 && !private_ancestor);
+        let protected_sticky_parent = path != root && mode & 0o1000 != 0;
         if !metadata.is_dir() || !trusted_owner || (shared_writable && !protected_sticky_parent) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -631,6 +633,12 @@ fn validate_initialization_path(root: &Path) -> std::io::Result<()> {
                     path.display()
                 ),
             ));
+        }
+        // The POSIX access ACL mask shares the group mode bits on Linux.
+        // Without search permission on an owned ancestor, neither named ACL
+        // users nor group/other users can reach the group-writable directory.
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            private_ancestor |= metadata.uid() == current_user && mode & 0o011 == 0;
         }
     }
     Ok(())
@@ -2930,6 +2938,22 @@ mod concurrent_open_tests {
             BackupRepository::open(&root),
             Err(SyncError::RepositoryNotDedicated)
         ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn initialization_allows_group_write_inside_a_private_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let parent = dir.path().join("group-writable");
+        let root = parent.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o770)).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(BackupRepository::open(&root).is_ok());
+        assert_eq!(fs::symlink_metadata(&root).unwrap().permissions().mode() & 0o777, 0o770);
     }
 
     #[cfg(unix)]
