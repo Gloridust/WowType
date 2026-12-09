@@ -559,10 +559,11 @@ fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
 }
 
 const MAX_CUSTOM_WORDS: usize = 100_000;
+const CUSTOM_WORD_BACKUP_HEADER: &str = "# WowType custom words: code<TAB>word[<TAB>frequency]";
 
 fn parse_custom_word_import(raw: &str) -> Result<Vec<CustomWord>, String> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let exported_backup = raw.lines().next() == Some("# WowType custom words: code<TAB>word[<TAB>frequency]");
+    let exported_backup = raw.lines().next() == Some(CUSTOM_WORD_BACKUP_HEADER);
     let mut incoming = Vec::<CustomWord>::new();
     let mut positions = BTreeMap::<String, usize>::new();
     for (index, line) in raw.lines().enumerate() {
@@ -599,6 +600,54 @@ fn parse_custom_word_import(raw: &str) -> Result<Vec<CustomWord>, String> {
         }
     }
     Ok(incoming)
+}
+
+#[tauri::command]
+async fn export_custom_words(app: tauri::AppHandle) -> Result<String, String> {
+    let directory = app.path().download_dir().map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        export_custom_words_at(&custom_words_path()?, &directory).map_err(|error| error.to_string())
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn export_custom_words_at(path: &Path, directory: &Path) -> io::Result<String> {
+    let source = match fs::File::open(path) {
+        Ok(file) => Some(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    fs::create_dir_all(directory)?;
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    {
+        let mut output = BufWriter::new(&mut staged);
+        writeln!(output, "{CUSTOM_WORD_BACKUP_HEADER}")?;
+        if let Some(source) = source {
+            for (index, line) in BufReader::new(source).lines().enumerate() {
+                let line = line?;
+                let content = if index == 0 { line.strip_prefix('\u{feff}').unwrap_or(&line) } else { &line };
+                if custom_word_fields(content).is_some() {
+                    // Keep the complete TSV row, including legacy codes and extra columns.
+                    if content.ends_with('\r') {
+                        writeln!(output, "{content}\r")?;
+                    } else {
+                        writeln!(output, "{content}")?;
+                    }
+                }
+            }
+        }
+        output.flush()?;
+    }
+    staged.as_file().sync_all()?;
+    for suffix in 0..u32::MAX {
+        let name = if suffix == 0 { "wowtype-custom-words.tsv".into() }
+            else { format!("wowtype-custom-words ({suffix}).tsv") };
+        match staged.persist_noclobber(directory.join(&name)) {
+            Ok(_) => return Ok(name),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => staged = error.file,
+            Err(error) => return Err(error.error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "No unused dictionary backup name is available"))
 }
 
 fn merge_prepared_custom_word_import(
@@ -1345,6 +1394,24 @@ mod tests {
     }
 
     #[test]
+    fn custom_word_export_preserves_latest_rows_and_never_replaces_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.tsv");
+        let downloads = dir.path().join("Downloads");
+        fs::write(&path, "\u{feff}# note\r\nni\t你\r\n").unwrap();
+        let first = export_custom_words_at(&path, &downloads).unwrap();
+        fs::write(&path, "\u{feff}# note\r\nni\t你\r\nFIN1\t新词\t2\tlegacy\t\r\r\n").unwrap();
+        let second = export_custom_words_at(&path, &downloads).unwrap();
+        assert_ne!(first, second);
+        let old = fs::read_to_string(downloads.join(first)).unwrap();
+        let latest = fs::read_to_string(downloads.join(second)).unwrap();
+        assert_eq!(parse_custom_words(&old).len(), 1);
+        assert_eq!(parse_custom_words(&latest), read_custom_words(&path).unwrap());
+        assert_eq!(parse_custom_word_import(&latest).unwrap().len(), 2);
+        assert!(!latest.contains("# note"));
+    }
+
+    #[test]
     fn custom_word_import_detects_an_external_save_after_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("custom.tsv");
@@ -1821,6 +1888,7 @@ fn main() {
             dictionary_sources,
             open_dictionary_homepage,
             import_custom_words,
+            export_custom_words,
             edit_custom_words,
             load_stats,
             clear_stats,

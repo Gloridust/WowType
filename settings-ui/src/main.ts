@@ -63,6 +63,8 @@ let customWords: CustomWord[] = [];
 let dictionarySources: DictionarySource[] | undefined;
 let wordEditMessage = "";
 let wordImportMessage = "";
+let wordExportMessage = "";
+let wordExportFailureVersion = 0;
 let wordImportVersion = 0;
 let wordImportFailureVersion = 0;
 let installedVersion: string | undefined;
@@ -76,7 +78,7 @@ let newWordDraft = "";
 let newCodeDraft = "";
 let removedWord: { word: string; lines: string[] } | undefined;
 let wordWriteQueue: Promise<void> = Promise.resolve();
-let wordExporting = false;
+let wordExportJob: Promise<void> | undefined;
 let wordImportsInFlight = 0;
 let wordOperationVersion = 0;
 let saveMessage = "";
@@ -446,7 +448,7 @@ function renderStatus() {
       !retryableWordImportError(saveFailures.get("CustomWords")?.reason);
   }
   const exportButton = root.querySelector<HTMLButtonElement>("#export-words");
-  if (exportButton) exportButton.disabled = wordExporting || pending.has("CustomWords");
+  if (exportButton) exportButton.disabled = Boolean(wordExportJob) || pending.has("CustomWords");
   const node = root.querySelector<HTMLElement>("#save-status");
   if (!node) return;
   const previousRetry = node.querySelector<HTMLButtonElement>(".status-retry");
@@ -1091,6 +1093,7 @@ function wordsPage() {
     <p id="word-edit-status" class="word-import-status" role="status">${wordEditMessage ? escape(t(wordEditMessage)) : ""}</p></section>
   <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span id="word-count">${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${platformActionLabel("action.importWords")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.exportWords")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
     <p id="word-import-status" class="word-import-status" role="status" aria-live="polite">${escape(wordImportMessage)}</p>
+    <p id="word-export-status" class="word-import-status" role="status">${escape(wordExportMessage)}</p>
     <button type="button" id="cancel-word-import" class="status-retry" hidden>${t("action.cancelImport")}</button>
     <button type="button" id="undo-word-delete" class="status-retry" ${removedWord ? "" : "hidden"}>${t("action.undoDelete")}</button>
     ${settings.platform !== "windows" ? `<label class="word-search" ${customWords.length > 8 ? "" : "hidden"}>${icon("search")}<input id="word-search" type="search" value="${escape(wordQuery)}" placeholder="${t("field.searchWords")}" aria-label="${t("field.searchWords")}"></label>` : ""}
@@ -1564,31 +1567,24 @@ function bind() {
   });
 }
 
-async function exportWords() {
-  if (wordExporting || pending.has("CustomWords")) return;
-  wordExporting = true;
-  renderStatus();
-  try {
-    // Back up the on-disk dictionary, including changes made by another window or editor.
-    const words = await invoke<CustomWord[]>("load_custom_words");
-    const contents = [CUSTOM_WORD_BACKUP_HEADER, ...words.map(({code, word, frequency, extra_columns}) => {
-      const fields = [code, word];
-      if (frequency != null || extra_columns != null) fields.push(frequency ?? "");
-      if (extra_columns != null) fields.push(extra_columns);
-      return fields.join("\t");
-    })].join("\n") + "\n";
-    const url = URL.createObjectURL(new Blob([contents], { type: "text/tab-separated-values;charset=utf-8" }));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "wowtype-custom-words.tsv";
-    link.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  } catch {
-    status(t("status.exportFailed"));
-  } finally {
-    wordExporting = false;
+function exportWords() {
+  if (wordExportJob || pending.has("CustomWords")) return;
+  const setMessage = (message: string) => {
+    wordExportMessage = message;
+    const node = root.querySelector<HTMLElement>("#word-export-status");
+    if (node) node.textContent = message;
+  };
+  setMessage(t("status.exporting"));
+  wordExportJob = invoke<string>("export_custom_words").then(name => {
+    setMessage(t("status.exportSaved").replace("{file}", name));
+  }).catch(() => {
+    wordExportFailureVersion += 1;
+    setMessage(t("status.exportFailed"));
+  }).finally(() => {
+    wordExportJob = undefined;
     renderStatus();
-  }
+  });
+  renderStatus();
 }
 
 function importWords(file: File) {
@@ -1747,17 +1743,23 @@ async function start() {
 
 function installCloseGuard() {
   void getCurrentWindow().onCloseRequested((event) => {
-    if (allowWindowClose || (pending.size === 0 && wordImportsInFlight === 0 && saveFailures.size === 0)) return;
+    if (allowWindowClose || (pending.size === 0 && wordImportsInFlight === 0 && !wordExportJob && saveFailures.size === 0)) return;
     event.preventDefault();
     if (closeGuardBusy) return;
     closeGuardBusy = true;
     const importFailuresAtClose = wordImportFailureVersion;
+    const exportFailuresAtClose = wordExportFailureVersion;
     const drain = async () => {
-      while (pending.size || wordImportsInFlight > 0) {
-        await Promise.all([...writeQueues.values(), wordWriteQueue]);
+      while (pending.size || wordImportsInFlight > 0 || wordExportJob) {
+        await Promise.all([...writeQueues.values(), wordWriteQueue, wordExportJob]);
       }
       if (wordImportFailureVersion > importFailuresAtClose && wordImportMessage &&
           !(await confirmAction(t("confirm.closeAfterImportError")))) {
+        closeGuardBusy = false;
+        return;
+      }
+      if (wordExportFailureVersion > exportFailuresAtClose &&
+          !(await confirmAction(t("confirm.closeAfterExportError")))) {
         closeGuardBusy = false;
         return;
       }
@@ -1766,7 +1768,7 @@ function installCloseGuard() {
         return;
       }
       closeGuardBusy = false;
-      if (pending.size === 0 && wordImportsInFlight === 0) {
+      if (pending.size === 0 && wordImportsInFlight === 0 && !wordExportJob) {
         allowWindowClose = true;
         await getCurrentWindow().close();
       }
