@@ -551,11 +551,12 @@ pub fn default_git_authenticator() -> Arc<dyn GitAuthenticator> {
     Arc::new(NativeGitAuthenticator)
 }
 
-static REPOSITORY_OPERATION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
-    OnceLock::new();
+type RepositoryLocks = OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>>;
+static REPOSITORY_OPERATION_LOCKS: RepositoryLocks = OnceLock::new();
+static REPOSITORY_INITIALIZATION_LOCKS: RepositoryLocks = OnceLock::new();
 
-fn repository_operation_lock(root: &Path) -> Arc<Mutex<()>> {
-    let locks = REPOSITORY_OPERATION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+fn repository_lock(root: &Path, locks: &RepositoryLocks) -> Arc<Mutex<()>> {
+    let locks = locks.get_or_init(|| Mutex::new(HashMap::new()));
     let mut locks = locks
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1080,10 +1081,9 @@ impl BackupRepository {
         let root = path.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
         let root = fs::canonicalize(root)?;
-        let operation_lock = repository_operation_lock(&root);
-        // Initialization and device ID creation must be serialized with other
-        // opens in this process, before testing whether the repository exists.
-        let initialization = operation_lock
+        // 首次打开及设备标识创建需要串行，但查看历史不能等待联网同步结束。
+        let initialization_lock = repository_lock(&root, &REPOSITORY_INITIALIZATION_LOCKS);
+        let initialization = initialization_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let git_path = root.join(".git");
@@ -1185,6 +1185,7 @@ impl BackupRepository {
         }
         migrate_initialization_exclude(&repo)?;
         drop(initialization);
+        let operation_lock = repository_lock(&root, &REPOSITORY_OPERATION_LOCKS);
         Ok(Self {
             repo,
             root,
@@ -2795,6 +2796,24 @@ mod concurrent_open_tests {
             fs::read_to_string(path.join(".git/wowtype-device-id")).unwrap(),
             ids[0]
         );
+    }
+
+    #[test]
+    fn existing_repository_history_can_open_during_an_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo");
+        let repo = BackupRepository::open(&path).unwrap();
+        let snapshot = repo.snapshot(SyncDocument::empty(), "initial").unwrap();
+        let operation = repo.operation_lock.lock().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let history = BackupRepository::open(path).and_then(|repo| repo.history(1));
+            send.send(history).unwrap();
+        });
+        let history = receive.recv_timeout(std::time::Duration::from_secs(5));
+        drop(operation);
+        reader.join().unwrap();
+        assert_eq!(history.unwrap().unwrap()[0].id, snapshot.to_string());
     }
 
     #[test]
