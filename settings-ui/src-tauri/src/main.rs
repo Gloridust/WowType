@@ -561,6 +561,14 @@ fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
 const MAX_CUSTOM_WORDS: usize = 100_000;
 const CUSTOM_WORD_BACKUP_HEADER: &str = "# WowType custom words: code<TAB>word[<TAB>frequency]";
 
+fn check_backup_word_code(code: &str, line: usize) -> Result<(), String> {
+    // The backup reader trims codes before writing. A code cannot become a comment.
+    if code.starts_with('#') {
+        return Err(format!("invalid-backup-code:{line}"));
+    }
+    Ok(())
+}
+
 fn parse_custom_word_import(raw: &str) -> Result<Vec<CustomWord>, String> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let exported_backup = raw.lines().next() == Some(CUSTOM_WORD_BACKUP_HEADER);
@@ -573,9 +581,8 @@ fn parse_custom_word_import(raw: &str) -> Result<Vec<CustomWord>, String> {
         let code = code.trim();
         let word = word.trim();
         if code.is_empty() || word.is_empty() { continue; }
-        // Trimming a legacy code must not turn a replacement into a comment on disk.
-        if exported_backup && code.starts_with('#') {
-            return Err(format!("invalid-backup-code:{}", index + 1));
+        if exported_backup {
+            check_backup_word_code(code, index + 1)?;
         }
         let frequency = fields.next().map(str::to_owned);
         if !exported_backup && frequency.as_ref().is_some_and(|value| value.len() > 128) {
@@ -625,7 +632,9 @@ fn export_custom_words_at(path: &Path, directory: &Path) -> io::Result<String> {
             for (index, line) in BufReader::new(source).lines().enumerate() {
                 let line = line?;
                 let content = if index == 0 { line.strip_prefix('\u{feff}').unwrap_or(&line) } else { &line };
-                if custom_word_fields(content).is_some() {
+                if let Some((code, _, _)) = custom_word_fields(content) {
+                    check_backup_word_code(code, index + 1)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                     // Keep the complete TSV row, including legacy codes and extra columns.
                     if content.ends_with('\r') {
                         writeln!(output, "{content}\r")?;
@@ -1409,6 +1418,20 @@ mod tests {
         assert_eq!(parse_custom_words(&latest), read_custom_words(&path).unwrap());
         assert_eq!(parse_custom_word_import(&latest).unwrap().len(), 2);
         assert!(!latest.contains("# note"));
+    }
+
+    #[test]
+    fn custom_word_export_reports_an_unrestorable_legacy_row_before_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.tsv");
+        let downloads = dir.path().join("Downloads");
+        let original = "# Notes\nni\tvalid\n  #legacy\tinvalid\n";
+        fs::write(&path, original).unwrap();
+        let error = export_custom_words_at(&path, &downloads).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "invalid-backup-code:3");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(&downloads).unwrap().count(), 0);
     }
 
     #[test]

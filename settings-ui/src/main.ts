@@ -1662,12 +1662,27 @@ function bind() {
   });
   root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => void exportWords());
   root.querySelector<HTMLButtonElement>("#cancel-word-import")?.addEventListener("click", () => {
-    if (pending.has("CustomWords") || !retryableWordImportError(saveFailures.get("CustomWords")?.reason)) return;
+    const reason = saveFailures.get("CustomWords")?.reason;
+    if (pending.has("CustomWords") || !retryableWordImportError(reason)) return;
+    const version = wordImportVersion;
     retryWordEdit = undefined;
     saveFailures.delete("CustomWords");
-    wordImportStatus("", wordImportVersion);
-    renderStatus();
-    root.querySelector<HTMLButtonElement>("#import-words")?.focus();
+    wordImportStatus("", version);
+    if (reason !== "custom-word-import-conflict") {
+      renderStatus();
+      root.querySelector<HTMLButtonElement>("#import-words")?.focus();
+      return;
+    }
+    void queueWordOperation(async () => {
+      try {
+        customWords = await invoke<CustomWord[]>("load_custom_words");
+        refreshWordList();
+      } catch {
+        wordImportStatus(t("status.reloadWordsFailed"), version);
+      }
+    }).then(() => {
+      if (document.activeElement === document.body) root.querySelector<HTMLButtonElement>("#import-words")?.focus();
+    });
   });
 }
 
@@ -1681,9 +1696,12 @@ function exportWords() {
   setMessage(t("status.exporting"));
   wordExportJob = invoke<string>("export_custom_words").then(name => {
     setMessage(t("status.exportSaved").replace("{file}", name));
-  }).catch(() => {
+  }).catch(error => {
     wordExportFailureVersion += 1;
-    setMessage(t("status.exportFailed"));
+    const invalidCode = /^invalid-backup-code:(\d+)$/.exec(String(error));
+    setMessage(invalidCode
+      ? t("status.exportInvalidCode").replace("{line}", invalidCode[1]!)
+      : t("status.exportFailed"));
   }).finally(() => {
     wordExportJob = undefined;
     renderStatus();

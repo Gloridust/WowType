@@ -257,6 +257,8 @@
   "status.exportSaved": "已将「{file}」保存到下载文件夹。",
   "status.exportFailed": "无法导出词库。请检查个人词库的读取权限和下载文件夹的写入权限后重试。",
   "confirm.closeAfterExportError": "词库导出失败。仍要关闭设置中心吗？",
+  "status.exportInvalidCode": "个人词库第 {line} 行的编码会被当作注释。请修正该行后重新导出。",
+  "status.reloadWordsFailed": "已取消导入，但无法重新读取个人词库。请检查文件读取权限和 UTF-8 编码。",
   "status.importConflict": "导入期间个人词库发生修改。重试时会将已选文件合并到最新词库。",
   "status.importInvalidBackupCode": "第 {line} 行的编码会被当作注释。请修正备份文件中的编码后重新导入。",
   "action.exportWords": "导出词库",

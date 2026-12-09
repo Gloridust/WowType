@@ -257,6 +257,8 @@
   "status.exportSaved": "Saved {file} to your Downloads folder.",
   "status.exportFailed": "Could not export the dictionary. Check access to your personal dictionary and Downloads folder, then retry.",
   "confirm.closeAfterExportError": "The dictionary export failed. Close settings anyway?",
+  "status.exportInvalidCode": "The code on line {line} of your personal dictionary would be read as a comment. Correct that line and export again.",
+  "status.reloadWordsFailed": "Import canceled. Could not reload your personal dictionary. Check that the file is readable and uses UTF-8.",
   "status.importConflict": "Your personal dictionary changed during import. Retry to merge the selected file with the latest version.",
   "status.importInvalidBackupCode": "The code on line {line} would be read as a comment. Correct the code in the backup and import again.",
   "action.exportWords": "Export dictionary",

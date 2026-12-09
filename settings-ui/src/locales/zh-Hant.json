@@ -257,6 +257,8 @@
   "status.exportSaved": "已將「{file}」儲存至下載資料夾。",
   "status.exportFailed": "無法匯出詞庫。請確認個人詞庫的讀取權限及下載資料夾的寫入權限後重試。",
   "confirm.closeAfterExportError": "詞庫匯出失敗。仍要關閉設定中心嗎？",
+  "status.exportInvalidCode": "個人詞庫第 {line} 行的編碼會被視為註解。請修正該行後重新匯出。",
+  "status.reloadWordsFailed": "已取消匯入，但無法重新讀取個人詞庫。請檢查檔案讀取權限和 UTF-8 編碼。",
   "status.importConflict": "匯入期間個人詞庫已變更。重試時會將所選檔案合併至最新詞庫。",
   "status.importInvalidBackupCode": "第 {line} 行的編碼會被視為註解。請修正備份檔案中的編碼後重新匯入。",
   "action.exportWords": "匯出詞庫",
