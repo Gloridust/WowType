@@ -112,9 +112,7 @@ jobs:
       - name: Git 同步测试
         run: |
           git --version
-          cargo test -p wowtype-config-sync --locked
-          cargo test -p wowtype-config-sync --locked retained_initialization_repository_does_not_block_git_add -- --ignored
-          cargo test -p wowtype-config-sync --locked concurrent_processes_support_git_cli -- --ignored
+          cargo test -p wowtype-config-sync --locked -- --include-ignored
       - name: 编核心静态库（带语音，静态 C 运行库）
         env:
           RUSTFLAGS: -C target-feature=+crt-static
