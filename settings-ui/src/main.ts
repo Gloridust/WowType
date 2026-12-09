@@ -414,7 +414,10 @@ function syncSettingControl(key: string) {
   if (stepper) {
     const number = Number(value);
     const input = stepper.querySelector<HTMLInputElement>("[data-number]");
-    if (input) input.value = String(number / numberPresentation(key).scale);
+    if (input) {
+      input.value = String(number / numberPresentation(key).scale);
+      if (input.getAttribute("role") === "spinbutton") input.setAttribute("aria-valuenow", input.value);
+    }
     const { min, max } = numberBounds(key);
     stepper.querySelector<HTMLButtonElement>('[data-step^="-"]')!.disabled = number <= min;
     stepper.querySelector<HTMLButtonElement>('[data-step]:not([data-step^="-"])')!.disabled = number >= max;
@@ -797,10 +800,12 @@ function numberRow(key: string, label: string, help: string, value: number) {
   const { min, max } = numberBounds(key);
   const { scale, increment, unit } = numberPresentation(key);
   const unitId = `unit-${key}`;
+  const inputAttributes = scale === 1 ? `type="number" min="${min}" max="${max}" step="1"`
+    : `type="text" inputmode="decimal" role="spinbutton" aria-describedby="${unitId}" aria-valuemin="${min / scale}" aria-valuemax="${max / scale}" aria-valuenow="${value / scale}"`;
   return `<div class="setting-row number-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span>
     <span class="control-wrap stepper">
       <button type="button" data-step="-${increment}" data-target="${key}" aria-label="${t("action.decrease")}" title="${t("action.decrease")}" ${value <= min ? "disabled" : ""}>${icon("remove")}</button>
-      <input ${scale === 1 ? `type="number" min="${min}" max="${max}" step="1"` : `type="text" inputmode="decimal" aria-describedby="${unitId}"`} id="setting-${key}" data-number="${key}" aria-label="${t(label)}" value="${value / scale}">
+      <input ${inputAttributes} id="setting-${key}" data-number="${key}" aria-label="${t(label)}" value="${value / scale}">
       <button type="button" data-step="${increment}" data-target="${key}" aria-label="${t("action.increase")}" title="${t("action.increase")}" ${value >= max ? "disabled" : ""}>${icon("add")}</button>
       ${unit ? `<span class="number-unit row-help" id="${unitId}">${t(unit)}</span>` : ""}
     </span></div>`;
@@ -1468,6 +1473,17 @@ function bind() {
   root.querySelectorAll<HTMLInputElement>("input[data-number]").forEach(input => {
     const key = input.dataset.number!;
     const { scale, increment } = numberPresentation(key);
+    if (scale !== 1) {
+      const { min, max } = numberBounds(key);
+      input.addEventListener("input", () => {
+        const edited = numberInStorageUnits(input, scale);
+        if (Number.isInteger(edited) && edited >= min && edited <= max) {
+          input.setAttribute("aria-valuenow", String(edited / scale));
+        } else {
+          input.removeAttribute("aria-valuenow");
+        }
+      });
+    }
     input.addEventListener("change", () => {
       const value = numberInStorageUnits(input, scale);
       if (scale !== 1 && !Number.isInteger(value)) {
@@ -1478,11 +1494,13 @@ function bind() {
       commitNumber(key, value);
     });
     input.addEventListener("keydown", event => {
+      if (event.isComposing) return;
       if (event.key === "Enter") input.blur();
       if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
       event.preventDefault();
       const raw = numberInStorageUnits(input, scale);
-      const base = Number.isInteger(raw) ? raw : Number(currentConfigValue(key));
+      const useEdited = scale === 1 ? Number.isFinite(raw) : Number.isInteger(raw);
+      const base = useEdited ? Math.round(raw) : Number(currentConfigValue(key));
       commitNumber(key, base + (event.key === "ArrowUp" ? increment : -increment));
     });
   });
