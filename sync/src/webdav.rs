@@ -104,6 +104,13 @@ pub fn normalize_base(url: &str) -> Result<String, Error> {
     if authority_end == 0 {
         return Err(Error::Url("缺少主机名".into()));
     }
+    // 用户名/密码要放在 `webdav.pass`/设置里，不能内嵌在地址里：否则会被
+    // `webdav-status` 之类回显给设置界面或日志。
+    if after_scheme[..authority_end].contains('@') {
+        return Err(Error::Url(
+            "地址里不能带用户名或密码（用户名在设置里单独填）".into(),
+        ));
+    }
 
     // 根地址的路径里不允许上跳，避免拼出根目录以外的 URL。
     if url.split('/').any(|segment| segment == "..") {
@@ -1006,6 +1013,11 @@ mod tests {
         assert!(normalize_base("   ").is_err());
         assert!(normalize_base("https://").is_err());
         assert!(normalize_base("https://x/a/../b").is_err());
+        // 用户名/密码不能内嵌（会被状态 JSON/日志回显）。
+        assert!(normalize_base("https://user:pass@x/dav").is_err());
+        assert!(normalize_base("https://user@x/dav").is_err());
+        // 邮箱样子的主机名不是 userinfo 之外的歧义写法，同样拒绝。
+        assert!(normalize_base("https://a@b@x/dav").is_err());
 
         // 空格等百分号编码；绝对路径、非 ASCII、控制字符拒绝
         assert_eq!(

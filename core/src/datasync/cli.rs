@@ -194,7 +194,7 @@ fn run_status(options: &Options) -> Result<String, CliError> {
     let configured = cloud_ready(&paths, &state) && state::load_key(&paths).is_some();
     Ok(json!({
         "version": state.version,
-        "url": state.url,
+        "url": public_url(&state.url),
         "username": state.username,
         "device_id": state.device_id,
         "device_name": state.device_name,
@@ -209,6 +209,19 @@ fn run_status(options: &Options) -> Result<String, CliError> {
         "last": load_status(&paths),
     })
     .to_string())
+}
+
+/// 状态 JSON 里展示的地址：去掉 userinfo，避免历史状态里的密码被回显。
+fn public_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    format!("{scheme}://{}{}", &authority[at + 1..], &rest[end..])
 }
 
 fn run_set(options: &Options) -> Result<String, CliError> {
@@ -300,6 +313,11 @@ fn run_test(options: &Options) -> Result<String, CliError> {
 fn run_dict_sync(options: &Options) -> Result<String, CliError> {
     let paths = options.paths(true, true)?;
     let mut state = state::load(&paths)?;
+    // 启动/定时任务在还没配置 WebDAV 时要安静地空转，不能每 30 分钟报一次错。
+    // `--force` 是用户手动点“同步词库”，仍要明确报告缺配置。
+    if (options.periodic || options.startup) && !options.force && !cloud_ready(&paths, &state) {
+        return Ok("ok".to_string());
+    }
     let storage = storage_from(&paths, &state)?;
     let opts = SyncOptions {
         force: options.force,
@@ -523,9 +541,15 @@ fn storage_from(paths: &Paths, state: &SyncState) -> Result<WebDav, String> {
 
 /// 递归删除 `path` 这一棵子树；只用于 `wowtype-sync/v1`。
 fn delete_tree(storage: &dyn Storage, path: &str) -> Result<(), String> {
+    let prefix = format!("{}/", path.trim_end_matches('/'));
     match storage.list(path) {
         Ok(entries) => {
             for entry in entries {
+                // 只删这一棵子树里的东西。服务器可能顺带返回祖先或同级目录，
+                // 不检查前缀会删到 `wowtype-sync/v1` 外面（祖先还能递归回 v1）。
+                if !entry.path.trim_start_matches('/').starts_with(&prefix) {
+                    continue;
+                }
                 if entry.is_dir {
                     delete_tree(storage, &entry.path)?;
                 } else {
@@ -655,7 +679,7 @@ pub fn is_webdav_command(args: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::datasync::storage::MemoryStorage;
+    use crate::datasync::storage::{Entry, MemoryStorage};
     use crate::datasync::test_support::{KEY, NOW};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
@@ -695,6 +719,65 @@ mod tests {
             data_dir: dir.to_path_buf(),
             conf_file: dir.join("wowtype.conf"),
             config_dir: dir.to_path_buf(),
+        }
+    }
+
+    /// 模拟不守规矩的服务器：列 `wowtype-sync/v1` 时顺带返回祖先和同级目录。
+    struct HostileStorage {
+        inner: MemoryStorage,
+    }
+
+    fn entry(path: &str, is_dir: bool) -> Entry {
+        Entry {
+            path: path.to_string(),
+            etag: None,
+            modified: None,
+            size: None,
+            is_dir,
+        }
+    }
+
+    impl Storage for HostileStorage {
+        fn list(&self, dir: &str) -> Result<Vec<Entry>, String> {
+            let mut entries = self.inner.list(dir)?;
+            if dir.trim_matches('/') == RESET_ROOT {
+                entries.push(entry("wowtype-sync", true));
+                entries.push(entry("wowtype-sync/config", true));
+                entries.push(entry("unrelated", true));
+            }
+            Ok(entries)
+        }
+
+        fn get(&self, path: &str) -> Result<Vec<u8>, String> {
+            self.inner.get(path)
+        }
+
+        fn get_if_changed(
+            &self,
+            path: &str,
+            etag: Option<&str>,
+        ) -> Result<Option<Vec<u8>>, String> {
+            self.inner.get_if_changed(path, etag)
+        }
+
+        fn put(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+            self.inner.put(path, bytes)
+        }
+
+        fn put_new(&self, path: &str, bytes: &[u8]) -> Result<bool, String> {
+            self.inner.put_new(path, bytes)
+        }
+
+        fn mkcol(&self, path: &str) -> Result<(), String> {
+            self.inner.mkcol(path)
+        }
+
+        fn delete(&self, path: &str) -> Result<(), String> {
+            self.inner.delete(path)
+        }
+
+        fn mv(&self, from: &str, to: &str) -> Result<bool, String> {
+            self.inner.mv(from, to)
         }
     }
 
@@ -769,6 +852,40 @@ mod tests {
     }
 
     #[test]
+    fn reset_tree_ignores_ancestors_and_siblings() {
+        let storage = HostileStorage {
+            inner: MemoryStorage::new(),
+        };
+        storage
+            .inner
+            .put_raw("wowtype-sync/v1/meta/keycheck.wts", b"k");
+        storage
+            .inner
+            .put_raw("wowtype-sync/v1/dict/devices/aaaaaaaaaaaaaaaa.wts", b"d");
+        storage
+            .inner
+            .put_raw("wowtype-sync/other/keep.txt", b"keep");
+        storage.inner.put_raw("unrelated/keep.txt", b"keep");
+
+        delete_tree(&storage, RESET_ROOT).unwrap();
+
+        assert!(storage
+            .inner
+            .get_raw("wowtype-sync/v1/meta/keycheck.wts")
+            .is_none());
+        assert!(storage
+            .inner
+            .get_raw("wowtype-sync/v1/dict/devices/aaaaaaaaaaaaaaaa.wts")
+            .is_none());
+        // 服务器误报的祖先/同级目录绝不能碰。
+        assert!(storage
+            .inner
+            .get_raw("wowtype-sync/other/keep.txt")
+            .is_some());
+        assert!(storage.inner.get_raw("unrelated/keep.txt").is_some());
+    }
+
+    #[test]
     fn argument_errors_exit_two() {
         let dir = Temp::new();
         let state = dir.join("webdav.json");
@@ -826,6 +943,64 @@ mod tests {
     }
 
     #[test]
+    fn automatic_dict_sync_idles_when_unconfigured() {
+        let dir = Temp::new();
+        let state = dir.join("webdav.json");
+        let state = state.to_str().unwrap();
+        let conf = dir.join("wowtype.conf");
+        let conf = conf.to_str().unwrap();
+        let data = dir.to_str().unwrap();
+
+        // 定时器/启动任务在还没配置时安静退出，不写错误状态。
+        for flag in ["--periodic", "--startup"] {
+            assert_eq!(
+                call(&[
+                    "webdav-dict-sync",
+                    "--state",
+                    state,
+                    "--data-dir",
+                    data,
+                    "--conf",
+                    conf,
+                    flag
+                ]),
+                (0, "ok\n".to_string())
+            );
+        }
+        assert!(!dir.join("webdav-status.json").exists());
+
+        // 手动同步（没有自动标志）仍要明确报告缺配置。
+        let (code, out) = call(&[
+            "webdav-dict-sync",
+            "--state",
+            state,
+            "--data-dir",
+            data,
+            "--conf",
+            conf,
+        ]);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("WebDAV"), "{out}");
+
+        // --force 是用户手动动作，不能因为带了 --periodic 就静默。
+        assert_eq!(
+            call(&[
+                "webdav-dict-sync",
+                "--state",
+                state,
+                "--data-dir",
+                data,
+                "--conf",
+                conf,
+                "--periodic",
+                "--force"
+            ])
+            .0,
+            1
+        );
+    }
+
+    #[test]
     fn status_json_has_required_fields_and_no_secrets() {
         let dir = Temp::new();
         let paths = test_paths(&dir);
@@ -859,6 +1034,48 @@ mod tests {
         );
         assert!(!out.contains("sync_key"), "{out}");
         assert!(!out.contains("pass"), "{out}");
+    }
+
+    #[test]
+    fn userinfo_urls_are_rejected_and_redacted() {
+        // 历史/手改的 webdav.json 里可能有 userinfo：状态 JSON 必须去掉。
+        let dir = Temp::new();
+        let paths = test_paths(&dir);
+        let mut state = SyncState::fresh("0123456789abcdef");
+        state.url = "https://user:secret@dav.example.com/dav/".into();
+        state.username = "me".into();
+        state::save(&paths, &state).unwrap();
+        let (code, out) = call(&[
+            "webdav-status",
+            "--state",
+            paths.state_file.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("secret"), "{out}");
+        assert!(!out.contains("user:"), "{out}");
+        let value: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(value["url"], "https://dav.example.com/dav/");
+
+        // webdav-set 直接拒绝带 userinfo 的地址，且不测试、不落盘。
+        let dir = Temp::new();
+        let state = dir.join("webdav.json");
+        let pass = dir.join("pass.txt");
+        std::fs::write(&pass, "p\n").unwrap();
+        let (code, out) = call(&[
+            "webdav-set",
+            "--state",
+            state.to_str().unwrap(),
+            "--url",
+            "https://user:secret@dav.example.com/dav/",
+            "--user",
+            "u",
+            "--pass-file",
+            pass.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("用户名") || out.contains("密码"), "{out}");
+        assert!(!out.contains("secret"), "{out}");
+        assert!(!state.exists(), "被拒绝的地址不能写状态文件");
     }
 
     #[test]
