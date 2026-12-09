@@ -50,6 +50,7 @@ let wordQuery = "";
 let newWordDraft = "";
 let newCodeDraft = "";
 let wordPage = 0;
+let wordSearchTimer: number | undefined;
 let wordWriteQueue: Promise<void> = Promise.resolve();
 let wordImportsInFlight = 0;
 let wordOperationVersion = 0;
@@ -676,18 +677,17 @@ function visibleWordPage() {
   const matches = ({code, word}: CustomWord) => !query || word.toLocaleLowerCase(locale).includes(query)
     || code.replaceAll(" ", "").toLocaleLowerCase(locale).includes(codeQuery);
   const pageSize = 50;
-  let matchCount = 0;
-  for (const entry of customWords) if (matches(entry)) matchCount++;
+  const matchingIndexes: number[] = [];
+  for (let index = customWords.length - 1; index >= 0; index--) {
+    if (matches(customWords[index])) matchingIndexes.push(index);
+  }
+  const matchCount = matchingIndexes.length;
   const pageCount = Math.max(1, Math.ceil(matchCount / pageSize));
   wordPage = Math.min(wordPage, pageCount - 1);
   const pageWords: Array<{code: string; word: string; index: number}> = [];
-  let matched = 0;
-  for (let index = customWords.length - 1; index >= 0; index--) {
+  for (const index of matchingIndexes.slice(wordPage * pageSize, (wordPage + 1) * pageSize)) {
     const entry = customWords[index];
-    if (!matches(entry)) continue;
-    if (matched >= wordPage * pageSize) pageWords.push({code: entry.code, word: entry.word, index});
-    matched++;
-    if (pageWords.length === pageSize) break;
+    pageWords.push({code: entry.code, word: entry.word, index});
   }
   return {pageWords, pageCount, matchCount};
 }
@@ -1044,7 +1044,12 @@ function bind() {
   root.querySelector<HTMLInputElement>("#word-search")?.addEventListener("input", (event) => {
     wordQuery = (event.currentTarget as HTMLInputElement).value;
     wordPage = 0;
-    refreshWordList();
+    window.clearTimeout(wordSearchTimer);
+    const list = root.querySelector<HTMLElement>("#word-list");
+    if (list) list.replaceChildren();
+    const pagination = root.querySelector<HTMLElement>(".word-pagination");
+    if (pagination) pagination.hidden = true;
+    wordSearchTimer = window.setTimeout(refreshWordList, 150);
   });
   root.querySelectorAll<HTMLButtonElement>("[data-word-page]").forEach((button) => button.addEventListener("click", () => {
     wordPage += Number(button.dataset.wordPage);
