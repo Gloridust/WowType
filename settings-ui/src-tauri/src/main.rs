@@ -560,7 +560,7 @@ fn parse_custom_words(raw: &str) -> Vec<CustomWord> {
 
 const MAX_CUSTOM_WORDS: usize = 100_000;
 
-fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<(Vec<CustomWord>, String), String> {
+fn parse_custom_word_import(raw: &str) -> Result<Vec<CustomWord>, String> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let exported_backup = raw.lines().next() == Some("# WowType custom words: code<TAB>word[<TAB>frequency]");
     let mut incoming = Vec::<CustomWord>::new();
@@ -572,6 +572,10 @@ fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<(Vec
         let code = code.trim();
         let word = word.trim();
         if code.is_empty() || word.is_empty() { continue; }
+        // Trimming a legacy code must not turn a replacement into a comment on disk.
+        if exported_backup && code.starts_with('#') {
+            return Err(format!("invalid-backup-code:{}", index + 1));
+        }
         let frequency = fields.next().map(str::to_owned);
         if !exported_backup && frequency.as_ref().is_some_and(|value| value.len() > 128) {
             return Err(format!("frequency-too-long:{}", index + 1));
@@ -589,24 +593,36 @@ fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<(Vec
         if incoming.len() > MAX_CUSTOM_WORDS { return Err("word-limit".into()); }
     }
     if incoming.is_empty() { return Err("empty-import".into()); }
+    if !exported_backup {
+        for entry in &mut incoming {
+            entry.code = validated_custom_word_code(entry)?;
+        }
+    }
+    Ok(incoming)
+}
+
+fn merge_prepared_custom_word_import(
+    mut existing: Vec<CustomWord>, incoming: Vec<CustomWord>,
+) -> Result<(Vec<CustomWord>, String), String> {
     let imported_words = incoming.iter().map(|entry| entry.word.as_str()).collect::<BTreeSet<_>>();
-    let mut merged = existing.into_iter().filter(|entry| !imported_words.contains(entry.word.as_str())).collect::<Vec<_>>();
-    let retained = merged.len();
-    merged.extend(incoming);
-    if merged.len() > MAX_CUSTOM_WORDS { return Err("word-limit".into()); }
-    // A backup can contain legacy rows that the current editor cannot create.
-    let validate_from = if exported_backup { merged.len() } else { retained };
-    let serialized = serialize_custom_words(&merged, validate_from)?;
-    Ok((merged, serialized))
+    existing.retain(|entry| !imported_words.contains(entry.word.as_str()));
+    if existing.len() + incoming.len() > MAX_CUSTOM_WORDS { return Err("word-limit".into()); }
+    existing.extend(incoming);
+    // Preserve legacy rows already on disk or in a backup.
+    let serialized = serialize_custom_words(&existing, existing.len())?;
+    Ok((existing, serialized))
+}
+
+#[cfg(test)]
+fn merge_custom_word_import(existing: Vec<CustomWord>, raw: &str) -> Result<(Vec<CustomWord>, String), String> {
+    merge_prepared_custom_word_import(existing, parse_custom_word_import(raw)?)
 }
 
 #[tauri::command]
 async fn import_custom_words(contents: String) -> Result<Vec<CustomWord>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = CUSTOM_WORDS_WRITE_LOCK.lock().map_err(|_| "custom-word-import-write")?;
         let path = custom_words_path().map_err(|_| "custom-word-import-read")?;
         let words = import_custom_words_at(&path, &contents)?;
-        drop(guard);
         reload_input_method_config();
         Ok(words)
     }).await.map_err(|_| "custom-word-import-write")?
@@ -769,43 +785,47 @@ fn validate_custom_words(words: &[CustomWord]) -> Result<String, String> {
     serialize_custom_words(words, 0)
 }
 
+fn validated_custom_word_code(item: &CustomWord) -> Result<String, String> {
+    let code = item.code.trim().replace(['\'', '’'], " ");
+    let code = code.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let word = item.word.trim();
+    if code.is_empty() || word.is_empty() || word.contains(['\t', '\n', '\r']) {
+        return Err("Each custom word needs a code and a word without tabs or line breaks".into());
+    }
+    if !code.chars().all(|ch| ch.is_alphabetic() || ch == ' ') {
+        return Err("Use Pinyin letters and spaces, or an alphabetic shortcut for the input code".into());
+    }
+    if code.len() > 128 || word.len() > 512 { return Err("A custom word entry is too long".into()); }
+    if item.frequency.as_ref().is_some_and(|value| value.len() > 128 || value.contains(['\t', '\n', '\r'])) {
+        return Err("Invalid custom word frequency".into());
+    }
+    if item.extra_columns.as_ref().is_some_and(|value| value.ends_with('\r') || value.contains('\n')) {
+        return Err("Invalid custom word column".into());
+    }
+    Ok(code)
+}
+
 fn serialize_custom_words(words: &[CustomWord], validate_from: usize) -> Result<String, String> {
     if words.len() > MAX_CUSTOM_WORDS { return Err("The custom word list is too large".into()); }
     let mut output = String::from("# WowType custom words: code<TAB>word. Use \\\\n to add a line break in a word.\n");
     for (index, item) in words.iter().enumerate() {
-        let validate = index >= validate_from;
-        if validate {
-            let code = item.code.trim().replace('\'', " ").replace('’', " ");
-            let code = code.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-            let word = item.word.trim();
-            if code.is_empty() || word.is_empty() || word.contains(['\t', '\n', '\r']) {
-                return Err("Each custom word needs a code and a word without tabs or line breaks".into());
-            }
-            if !code.chars().all(|ch| ch.is_alphabetic() || ch == ' ') {
-                return Err("Use Pinyin letters and spaces, or an alphabetic shortcut for the input code".into());
-            }
-            if code.len() > 128 || word.len() > 512 { return Err("A custom word entry is too long".into()); }
+        if index >= validate_from {
+            let code = validated_custom_word_code(item)?;
             output.push_str(&code);
             output.push('\t');
-            output.push_str(word);
+            output.push_str(item.word.trim());
         } else {
             output.push_str(&item.code);
             output.push('\t');
             output.push_str(&item.word);
         }
         if let Some(frequency) = &item.frequency {
-            if validate && (frequency.len() > 128 || frequency.contains(['\t', '\n', '\r'])) {
-                return Err("Invalid custom word frequency".into());
-            }
             output.push('\t');
             output.push_str(frequency);
         } else if item.extra_columns.is_some() {
             output.push('\t');
         }
         if let Some(columns) = &item.extra_columns {
-            if validate && (columns.ends_with('\r') || columns.contains('\n')) {
-                return Err("Invalid custom word column".into());
-            }
             output.push('\t');
             output.push_str(columns);
         }
@@ -956,6 +976,8 @@ fn preserve_custom_word_lines(existing: Option<&str>, words: &[CustomWord], vali
 }
 
 fn import_custom_words_at(path: &Path, raw: &str) -> Result<Vec<CustomWord>, String> {
+    let incoming = parse_custom_word_import(raw)?;
+    let _guard = CUSTOM_WORDS_WRITE_LOCK.lock().map_err(|_| "custom-word-import-write")?;
     let parent = path.parent().ok_or("custom-word-import-read")?;
     let existing = match fs::File::open(path) {
         Ok(file) => Some(file),
@@ -964,7 +986,7 @@ fn import_custom_words_at(path: &Path, raw: &str) -> Result<Vec<CustomWord>, Str
     };
     fs::create_dir_all(parent).map_err(|_| "custom-word-import-write")?;
     // Merge and preserve the same input, including rows with legacy codes.
-    let (existing_words, snapshot) = if let Some(mut existing) = existing {
+    let (existing_words, mut snapshot) = if let Some(mut existing) = existing {
         let mut snapshot = tempfile::tempfile_in(parent).map_err(|_| "custom-word-import-write")?;
         io::copy(&mut existing, &mut snapshot).map_err(|_| "custom-word-import-write")?;
         snapshot.rewind().map_err(|_| "custom-word-import-read")?;
@@ -974,9 +996,9 @@ fn import_custom_words_at(path: &Path, raw: &str) -> Result<Vec<CustomWord>, Str
     } else {
         (Vec::new(), None)
     };
-    let (words, serialized) = merge_custom_word_import(existing_words, raw)?;
+    let (words, serialized) = merge_prepared_custom_word_import(existing_words, incoming)?;
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|_| "custom-word-import-write")?;
-    if let Some(snapshot) = snapshot {
+    if let Some(snapshot) = snapshot.as_mut() {
         let mut output = BufWriter::new(&mut staged);
         write_custom_word_lines(BufReader::new(snapshot), &words, &serialized, &mut output)
             .map_err(|_| "custom-word-import-write")?;
@@ -985,8 +1007,36 @@ fn import_custom_words_at(path: &Path, raw: &str) -> Result<Vec<CustomWord>, Str
         staged.write_all(serialized.as_bytes()).map_err(|_| "custom-word-import-write")?;
     }
     staged.as_file().sync_all().map_err(|_| "custom-word-import-write")?;
+    if !custom_word_snapshot_matches(path, snapshot.as_mut()).map_err(|_| "custom-word-import-read")? {
+        return Err("custom-word-import-conflict".into());
+    }
     staged.persist(path).map_err(|_| "custom-word-import-write")?;
     Ok(words)
+}
+
+fn custom_word_snapshot_matches(path: &Path, snapshot: Option<&mut fs::File>) -> io::Result<bool> {
+    let current = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(snapshot.is_none()),
+        Err(error) => return Err(error),
+    };
+    let Some(snapshot) = snapshot else { return Ok(false); };
+    snapshot.rewind()?;
+    let mut current = BufReader::new(current);
+    let mut previous = BufReader::new(snapshot);
+    loop {
+        let on_disk = current.fill_buf()?;
+        let original = previous.fill_buf()?;
+        let length = on_disk.len().min(original.len());
+        if length == 0 {
+            return Ok(on_disk.is_empty() && original.is_empty());
+        }
+        if on_disk[..length] != original[..length] {
+            return Ok(false);
+        }
+        current.consume(length);
+        previous.consume(length);
+    }
 }
 
 fn read_top_level(path: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -1238,8 +1288,10 @@ mod tests {
             CustomWord { code: "jiu".into(), word: "旧词".into(), frequency: None, extra_columns: None },
             CustomWord { code: "ni".into(), word: "你好".into(), frequency: Some("2".into()), extra_columns: None },
         ];
-        let (merged, _) = merge_custom_word_import(existing, "# list\nni hao\t你好\t40\tnote\nshi jie\t世界\t10\n").unwrap();
+        let (merged, saved) = merge_custom_word_import(existing, "# list\nNI'HAO\t你好\t40\tnote\nshi jie\t世界\t10\n").unwrap();
         assert_eq!(merged.iter().map(|entry| entry.word.as_str()).collect::<Vec<_>>(), ["旧词", "你好", "世界"]);
+        assert_eq!(merged[1].code, "ni hao");
+        assert_eq!(merged, parse_custom_words(&saved));
         assert_eq!(merged[1].frequency.as_deref(), Some("40"));
         assert_eq!(merged[1].extra_columns.as_deref(), Some("note"));
     }
@@ -1278,6 +1330,35 @@ mod tests {
         assert_eq!(merged[2].extra_columns.as_deref(), Some("second"));
         assert_eq!(merged[1], merged[3]);
         assert!(saved.contains("ni\t你\t1\tfirst\t\nhello1\t你\t2\tsecond\nni\t你\t1\tfirst\t\n"));
+    }
+
+    #[test]
+    fn custom_word_backup_cannot_replace_an_entry_with_a_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.tsv");
+        let original = "ni hao\t你好\t7\n";
+        fs::write(&path, original).unwrap();
+        let backup = "# WowType custom words: code<TAB>word[<TAB>frequency]\n  #legacy\t你好\n";
+        assert_eq!(import_custom_words_at(&path, backup).unwrap_err(), "invalid-backup-code:2");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(read_custom_words(&path).unwrap()[0].word, "你好");
+    }
+
+    #[test]
+    fn custom_word_import_detects_an_external_save_after_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.tsv");
+        let original = "ni hao\t你好\n";
+        fs::write(&path, original).unwrap();
+        let mut snapshot = tempfile::tempfile_in(dir.path()).unwrap();
+        snapshot.write_all(original.as_bytes()).unwrap();
+        assert!(custom_word_snapshot_matches(&path, Some(&mut snapshot)).unwrap());
+        fs::write(&path, "ni hao\t您好\n").unwrap();
+        assert!(!custom_word_snapshot_matches(&path, Some(&mut snapshot)).unwrap());
+        assert!(!custom_word_snapshot_matches(&path, None).unwrap());
+        fs::remove_file(&path).unwrap();
+        assert!(!custom_word_snapshot_matches(&path, Some(&mut snapshot)).unwrap());
+        assert!(custom_word_snapshot_matches(&path, None).unwrap());
     }
 
     #[test]

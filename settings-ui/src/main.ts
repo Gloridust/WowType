@@ -431,6 +431,10 @@ function focusRetrySetting(key: string) {
   }
 }
 
+function retryableWordImportError(reason?: string) {
+  return reason === "custom-word-import-write" || reason === "custom-word-import-conflict";
+}
+
 function renderStatus() {
   refreshResetControls();
   const wordEditingUnavailable = pending.has("CustomWords") || Boolean(retryWordEdit);
@@ -439,7 +443,7 @@ function renderStatus() {
   const cancelImport = root.querySelector<HTMLButtonElement>("#cancel-word-import");
   if (cancelImport) {
     cancelImport.hidden = pending.has("CustomWords") ||
-      saveFailures.get("CustomWords")?.reason !== "custom-word-import-write";
+      !retryableWordImportError(saveFailures.get("CustomWords")?.reason);
   }
   const exportButton = root.querySelector<HTMLButtonElement>("#export-words");
   if (exportButton) exportButton.disabled = wordExporting || pending.has("CustomWords");
@@ -1551,7 +1555,7 @@ function bind() {
   });
   root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => void exportWords());
   root.querySelector<HTMLButtonElement>("#cancel-word-import")?.addEventListener("click", () => {
-    if (pending.has("CustomWords") || saveFailures.get("CustomWords")?.reason !== "custom-word-import-write") return;
+    if (pending.has("CustomWords") || !retryableWordImportError(saveFailures.get("CustomWords")?.reason)) return;
     retryWordEdit = undefined;
     saveFailures.delete("CustomWords");
     wordImportStatus("", wordImportVersion);
@@ -1608,16 +1612,18 @@ function importWords(file: File) {
       refreshWordList();
     } catch (error) {
       const message = String(error || "");
-      if (message === "custom-word-import-write") {
+      if (retryableWordImportError(message)) {
         // Keep the File, so large imports do not retain another decoded copy.
         retryWordEdit = run;
         saveFailures.set("CustomWords", { value: "", reason: message });
         saveMessage = "";
-        wordImportStatus(t("status.importWriteFailed"), version);
+        wordImportStatus(t(message === "custom-word-import-conflict" ? "status.importConflict" : "status.importWriteFailed"), version);
       } else if (message === "custom-word-import-read") {
         wordImportStatus(t("status.importReadFailed"), version);
       } else if (message.startsWith("frequency-too-long:")) {
         wordImportStatus(t("status.importFrequencyTooLong").replace("{line}", message.slice("frequency-too-long:".length)), version);
+      } else if (message.startsWith("invalid-backup-code:")) {
+        wordImportStatus(t("status.importInvalidBackupCode").replace("{line}", message.slice("invalid-backup-code:".length)), version);
       } else if (message.includes("word-limit") || message.includes("too large")) {
         wordImportStatus(t("status.importWordLimit"), version);
       } else if (message.includes("empty-import")) {

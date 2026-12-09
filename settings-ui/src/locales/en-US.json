@@ -254,6 +254,8 @@
   "action.increase": "Increase value",
   "action.import": "Import",
   "status.exportFailed": "Could not export the dictionary. Check that the personal dictionary file is readable, then retry.",
+  "status.importConflict": "Your personal dictionary changed during import. Retry to merge the selected file with the latest version.",
+  "status.importInvalidBackupCode": "The code on line {line} would be read as a comment. Correct the code in the backup and import again.",
   "action.exportWords": "Export dictionary",
   "status.importEmpty": "No entries to import. Check that each line contains a code and a word separated by a tab.",
   "status.importWriteFailed": "Could not write to your personal dictionary. Check disk space and write access, then retry. Your selected file is kept.",

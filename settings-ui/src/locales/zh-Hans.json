@@ -254,6 +254,8 @@
   "action.increase": "增大数值",
   "action.import": "导入",
   "status.exportFailed": "无法导出词库。请检查个人词库文件是否可读，然后重试。",
+  "status.importConflict": "导入期间个人词库发生修改。重试时会将已选文件合并到最新词库。",
+  "status.importInvalidBackupCode": "第 {line} 行的编码会被当作注释。请修正备份文件中的编码后重新导入。",
   "action.exportWords": "导出词库",
   "status.importEmpty": "没有可导入的词条。请检查文件是否每行包含以制表符分隔的编码和词语。",
   "status.importWriteFailed": "无法写入个人词库。请检查存储空间和写入权限，然后重试。待导入文件已保留。",
