@@ -81,32 +81,32 @@ ButtonNoToAll=全否(&O)
 ButtonFinish=完成(&F)
 ButtonBrowse=浏览(&B)…
 ExitSetupTitle=退出安装
-ExitSetupMessage=安装尚未完成。退出后，可重新运行安装程序。%n%n退出安装？
-AdminPrivilegesRequired=安装 WowType 需要管理员权限。请以管理员身份重新运行安装程序。
+ExitSetupMessage=还没装完。现在退出就不装了。%n%n以后可以再运行这个安装程序。%n%n退出吗？
+AdminPrivilegesRequired=要用管理员身份安装（注册输入法要写系统设置）。
 WizardInstalling=正在安装
-InstallingLabel=正在安装 [name]，请稍候。
-FinishedHeadingLabel=安装完成
-FinishedLabelNoIcons=已安装 [name]。%n%n按 Win + 空格选择 WowType。右键单击任务栏的「中」图标可打开设置。
-FinishedLabel=已安装 [name]，并将其添加到键盘列表。%n%n按 Win + 空格选择 WowType。可从开始菜单打开「WowType 设置」。请重新打开正在运行的应用以使用新版本。
-ClickFinish=选择「完成」关闭安装程序。
-FinishedRestartLabel=重启电脑后才能完成安装。是否立即重启？
-FinishedRestartMessage=重启电脑后才能完成安装。%n%n是否立即重启？
+InstallingLabel=正在把 [name] 装到这台电脑上，请稍等。
+FinishedHeadingLabel=装好了
+FinishedLabelNoIcons=[name] 装好了。%n%n按 Win + 空格 切到 WowType 就能打字；任务栏上的「中」按钮右键能打开设置。
+FinishedLabel=[name] 装好了，已经加进键盘列表。%n%n按 Win + 空格 切到 WowType 就能打字；开始菜单里的「WowType 设置」能改设置。正在用着的应用重新打开以后用新装的版本。
+ClickFinish=点「完成」关掉安装程序。
+FinishedRestartLabel=要重启电脑才能装完。现在重启吗？
+FinishedRestartMessage=要重启电脑才能装完。%n%n现在重启吗？
 YesRadio=现在重启(&Y)
-NoRadio=稍后重启(&N)
+NoRadio=以后再说(&N)
 StatusClosingApplications=正在关闭应用……
-StatusCreateDirs=正在创建文件夹…
+StatusCreateDirs=正在建目录……
 StatusExtractFiles=正在复制文件……
-StatusCreateIcons=正在创建快捷方式…
+StatusCreateIcons=正在建快捷方式……
 StatusRegisterFiles=正在注册输入法……
-StatusSavingUninstall=正在保存卸载信息…
-StatusRunProgram=正在完成安装…
-StatusRollback=正在撤销本次安装的更改…
-ConfirmUninstall=卸载 %1？设置和学习记录会保留。
-OnlyAdminCanUninstall=卸载需要管理员权限。
+StatusSavingUninstall=正在记下卸载信息……
+StatusRunProgram=快装好了……
+StatusRollback=正在撤销已经做了的……
+ConfirmUninstall=要卸载 %1 吗？学到的词和设置（在你自己的数据目录里）会留着。
+OnlyAdminCanUninstall=要用管理员身份卸载。
 UninstallStatusLabel=正在从这台电脑上卸载 %1，请稍等。
-UninstalledAll=已卸载 %1。
-UninstalledMost=已卸载 %1。%n%n重启电脑后将删除仍被应用占用的文件。
-UninstalledAndNeedsRestart=重启电脑后才能完成卸载。%n%n是否立即重启？
+UninstalledAll=%1 卸载好了。
+UninstalledMost=%1 卸载好了。%n%n有几个文件正被应用用着，重启电脑以后会删掉。
+UninstalledAndNeedsRestart=要重启电脑才能卸载干净。%n%n现在重启吗？
 WizardUninstalling=正在卸载
 StatusUninstalling=正在卸载 %1……
 WindowsVersionNotSupported=WowType 要 Windows 10 1803 或更新的版本。
@@ -129,7 +129,7 @@ Name: "{autoprograms}\WowType 设置"; Filename: "{app}\wowtype-settings.exe"
 
 [Run]
 ; 加进当前用户的键盘列表（没有中文就连中文一起加），Win + 空格就能切到；以装的人自己的身份，不是管理员的
-Filename: "{app}\wowtype-settings.exe"; Parameters: "--enable-input"; StatusMsg: "正在将 WowType 添加到键盘列表…"; Flags: runasoriginaluser waituntilterminated
+Filename: "{app}\wowtype-settings.exe"; Parameters: "--enable-input"; StatusMsg: "正在把 WowType 加进键盘列表……"; Flags: runasoriginaluser waituntilterminated
 Filename: "{app}\wowtype-settings.exe"; Description: "打开 WowType 设置"; Flags: postinstall nowait skipifsilent unchecked
 
 [UninstallRun]
