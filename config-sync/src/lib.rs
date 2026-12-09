@@ -637,7 +637,7 @@ fn validate_initialization_path(root: &Path) -> std::io::Result<()> {
             ));
         }
         #[cfg(target_os = "macos")]
-        if !matches!(macos_acl::allows_only_read_access(path), Ok(true)) {
+        if !matches!(macos_acl::has_trusted_writers(path, current_user), Ok(true)) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!("Could not verify that the backup location is private: {}", path.display()),
@@ -3358,6 +3358,14 @@ mod concurrent_open_tests {
         };
 
         chmod(&["+a", "everyone allow list,search"]);
+        let user = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+        assert!(user.status.success());
+        let user = String::from_utf8(user.stdout).unwrap();
+        let own_entry = format!("user:{} allow add_file,delete_child", user.trim());
+        chmod(&["+a", &own_entry]);
+        if user.trim() != "root" {
+            chmod(&["+a", "user:root allow add_file,delete_child"]);
+        }
         migrate_initialization_exclude(&repo.repo).unwrap();
         assert_eq!(fs::read_to_string(&exclude).unwrap(), "/keep\n");
 

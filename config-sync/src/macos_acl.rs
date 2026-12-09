@@ -21,26 +21,40 @@ extern "C" {
     fn acl_get_entry(acl: *mut c_void, position: c_int, entry: *mut *mut c_void) -> c_int;
     fn acl_get_tag_type(entry: *mut c_void, tag: *mut u32) -> c_int;
     fn acl_get_permset_mask_np(entry: *mut c_void, mask: *mut u64) -> c_int;
+    fn acl_get_qualifier(entry: *mut c_void) -> *mut c_void;
     fn acl_free(acl: *mut c_void) -> c_int;
+    fn mbr_uid_to_uuid(uid: u32, uuid: *mut u8) -> c_int;
 }
 
-struct DirectoryAcl(NonNull<c_void>);
+struct AclAllocation(NonNull<c_void>);
 
-impl Drop for DirectoryAcl {
+impl Drop for AclAllocation {
     fn drop(&mut self) {
-        // acl_get_link_np allocates the ACL, including all entry pointers.
+        // ACL 和授权主体均须用 acl_free 释放。条目指针归 ACL 所有。
         unsafe { acl_free(self.0.as_ptr()) };
     }
 }
 
-pub(crate) fn allows_only_read_access(path: &Path) -> io::Result<bool> {
+fn trusts_writer(entry: *mut c_void, user: u32) -> bool {
+    // Darwin 的授权主体是 16 字节 UUID。只匹配已知用户，组授权不能通过。
+    let Some(qualifier) = NonNull::new(unsafe { acl_get_qualifier(entry) }) else { return false; };
+    let qualifier = AclAllocation(qualifier);
+    let principal = unsafe { &*qualifier.0.cast::<[u8; 16]>().as_ptr() };
+    [user, 0].into_iter().any(|uid| {
+        let mut uuid = [0; 16];
+        let status = unsafe { mbr_uid_to_uuid(uid, uuid.as_mut_ptr()) };
+        status == 0 && uuid == *principal
+    })
+}
+
+pub(crate) fn has_trusted_writers(path: &Path, user: u32) -> io::Result<bool> {
     let name = CString::new(path.as_os_str().as_bytes())?;
     // The directory mode and owner are checked by the caller. Do not follow a symlink here.
     let Some(acl) = NonNull::new(unsafe { acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED) }) else {
         let error = io::Error::last_os_error();
         return if error.kind() == io::ErrorKind::NotFound { Ok(true) } else { Err(error) };
     };
-    let acl = DirectoryAcl(acl);
+    let acl = AclAllocation(acl);
     if unsafe { acl_valid(acl.0.as_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -64,7 +78,7 @@ pub(crate) fn allows_only_read_access(path: &Path) -> io::Result<bool> {
                 if unsafe { acl_get_permset_mask_np(entry, &mut mask) } != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if mask & !READ_ONLY_PERMISSIONS != 0 {
+                if mask & !READ_ONLY_PERMISSIONS != 0 && !trusts_writer(entry, user) {
                     return Ok(false);
                 }
             }
