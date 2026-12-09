@@ -411,7 +411,21 @@ fn materialize_defaults(
     text: &str,
     merged: &BTreeMap<String, Option<String>>,
 ) -> BTreeMap<String, Option<String>> {
-    let raw = settings::read_conf(text);
+    // 判断 `whenMissing` 要看「应用合并结果之后」的 conf：触发键本身可能就在
+    // 同一次合并里被写入（例如云端同时给出 TranslateBaseUrl=url 和
+    // TranslateLocal=null）。
+    let mut post_merge = settings::read_conf(text);
+    for (key, value) in merged {
+        match value {
+            Some(value) => {
+                post_merge.insert(key.clone(), value.clone());
+            }
+            None => {
+                post_merge.remove(key);
+            }
+        }
+    }
+
     let mut changes = merged.clone();
     for (key, value) in merged {
         if value.is_some() {
@@ -420,7 +434,7 @@ fn materialize_defaults(
         let Some(def) = defs().iter().find(|def| def.key == *key) else {
             continue;
         };
-        if legacy_when_missing(def, &raw).is_some() {
+        if legacy_when_missing(def, &post_merge).is_some() {
             changes.insert(key.clone(), Some(effective_default(def)));
         }
     }
@@ -1061,36 +1075,48 @@ mod tests {
             "{warnings:?}"
         );
         assert_eq!(conf(&b), text);
+        // TranslateLocal 的同一次合并场景见
+        // `cloud_null_reset_with_url_in_same_merge_materializes_default`。
+    }
 
-        // TranslateLocal：同理要写回显式默认 True。
+    #[test]
+    fn cloud_null_reset_with_url_in_same_merge_materializes_default() {
         let storage = MemoryStorage::new();
-        let mut c = fixture("legacy-reset-c");
+        let mut a = fixture("same-merge-a");
+        let url = "https://api.example.com/v1";
+        // A 先上传 URL（遗留推断出 TranslateLocal=False），再切回本地翻译但保留 URL：
+        // 云端同时出现 TranslateBaseUrl=Some(url) 和 TranslateLocal=null。
+        std::fs::write(&a.paths.conf_file, format!("TranslateBaseUrl={url}\n")).unwrap();
+        upload(&mut a, &storage, NOW);
         std::fs::write(
-            &c.paths.conf_file,
-            "TranslateBaseUrl=https://api.example.com/v1\n",
+            &a.paths.conf_file,
+            format!("TranslateBaseUrl={url}\nTranslateLocal=True\n"),
         )
         .unwrap();
-        upload(&mut c, &storage, NOW);
-        std::fs::write(&c.paths.conf_file, "").unwrap();
-        upload(&mut c, &storage, NOW + 1);
-        assert_eq!(c.state.config_baseline["TranslateLocal"].value, None);
+        upload(&mut a, &storage, NOW + 1);
+        assert_eq!(a.state.config_baseline["TranslateLocal"].value, None);
 
-        let mut d = fixture("legacy-reset-d");
-        std::fs::write(
-            &d.paths.conf_file,
-            "TranslateBaseUrl=https://api.example.com/v1\n",
-        )
-        .unwrap();
-        download(&mut d, &storage, true, NOW);
-        let text = conf(&d);
+        // B 的本地 conf 没有 URL；URL 和 TranslateLocal=null 在同一次合并里到达。
+        let mut b = fixture("same-merge-b");
+        std::fs::write(&b.paths.conf_file, "# fresh\n").unwrap();
+        let warnings = download(&mut b, &storage, true, NOW + 2);
+        assert!(
+            !warnings.iter().any(|warning| warning.contains("校验失败")),
+            "{warnings:?}"
+        );
+        let text = conf(&b);
+        assert!(text.contains(&format!("TranslateBaseUrl={url}")), "{text}");
         assert!(text.contains("TranslateLocal=True"), "{text}");
-        assert_eq!(d.state.config_baseline["TranslateLocal"].value, None);
         assert_eq!(local_values(&text)["TranslateLocal"], None);
-        let warnings = download(&mut d, &storage, false, NOW + 2);
+        assert_eq!(b.state.config_baseline["TranslateLocal"].value, None);
+
+        // 第二次下载不再冲突。
+        let warnings = download(&mut b, &storage, false, NOW + 3);
         assert!(
             !warnings.iter().any(|warning| warning.contains("冲突")),
             "{warnings:?}"
         );
+        assert_eq!(conf(&b), text);
     }
 
     #[test]
