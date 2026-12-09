@@ -1165,8 +1165,11 @@ STDMETHODIMP TextService::OnSetThreadFocus() {
         noteWindow(topLevelWindow(focus.Get()), true);
     }
     if (window_ && page_ && composer_ && composer_->hasPendingText()) {
-        window_->show(*page_, anchor_, EngineHost::instance().config().candidateFontSize(),
-                  EngineHost::instance().config().value("SettingsAccent"));
+        // 设置窗口可能刚保存了外观。读回配置再重画已有候选，保留正在进行的组字。
+        auto &host = EngineHost::instance();
+        host.checkForChanges();
+        const auto &config = host.config();
+        window_->show(*page_, anchor_, config.candidateFontSize(), config.value("SettingsAccent"));
     }
     return S_OK;
 }
