@@ -25,13 +25,13 @@ function Copy-Item {
     Set-Content (Join-Path $package 'wowtype-settings.exe') 'new settings'
     Set-Content (Join-Path $package 'data\lexicon.tsv') 'words'
     Set-Content (Join-Path $package 'data\english.txt') 'words'
-    foreach ($conflict in @('wowtype.dll', 'wowtype-settings.exe', 'data')) {
-        $target = Join-Path $testDir ("conflict-" + $conflict)
+    foreach ($conflict in @('wowtype.dll', 'wowtype-settings.exe', 'data', 'data\lexicon.tsv', 'data\english.txt')) {
+        $target = Join-Path $testDir ("conflict-" + $conflict.Replace('\', '-'))
         New-Item -ItemType Directory -Force -Path $target | Out-Null
         if ($conflict -eq 'data') {
             Set-Content -LiteralPath (Join-Path $target 'data') 'keep data file'
         } else {
-            New-Item -ItemType Directory -Path (Join-Path $target $conflict) | Out-Null
+            New-Item -ItemType Directory -Force -Path (Join-Path $target $conflict) | Out-Null
             Set-Content -LiteralPath (Join-Path $target "$conflict\keep.txt") 'keep directory contents'
         }
         $other = if ($conflict -eq 'wowtype.dll') { 'wowtype-settings.exe' } else { 'wowtype.dll' }

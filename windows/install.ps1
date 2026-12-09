@@ -61,9 +61,9 @@ foreach ($f in @('wowtype.dll', 'wowtype-settings.exe', 'data\lexicon.tsv', 'dat
     if (-not (Test-Path -LiteralPath (Join-Path $source $f) -PathType Leaf)) { throw "安装包里没有 $f" }
 }
 
-# 冲突目录不能作为程序文件覆盖，先检查后再移动任何旧程序。
-foreach ($binary in @('wowtype.dll', 'wowtype-settings.exe')) {
-    $installed = Join-Path $Target $binary
+# 冲突目录不能作为文件覆盖，先检查后再移动任何旧程序。
+foreach ($file in @('wowtype.dll', 'wowtype-settings.exe', 'data\lexicon.tsv', 'data\english.txt')) {
+    $installed = Join-Path $Target $file
     if (Test-Path -LiteralPath $installed -PathType Container) {
         throw "安装位置已有同名目录：$installed。请先处理该目录后重试"
     }
