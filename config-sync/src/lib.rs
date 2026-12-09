@@ -36,6 +36,7 @@ thread_local! {
     static CHECKOUT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static ROLLBACK_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
     static ROLLBACK_BEFORE_LOCK_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static EXCLUDE_MIGRATION_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
 #[cfg(feature = "native-credentials")]
 const KEYRING_SERVICE: &str = "com.wowtype.git-sync";
@@ -911,9 +912,63 @@ fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()
     pending.write_all(&migrated)?;
     pending.as_file().set_permissions(original_metadata.permissions())?;
     pending.as_file().sync_all()?;
-    // 旧版中断可能遗留完整的、尚无提交的嵌套 Git 仓库。先移走它的元数据，
-    // 再取消通配排除，否则 Git 会把整个目录当作子仓库而无法暂存其中的用户文件。
+    let mut moved = Vec::new();
+    let migration = (|| {
+        move_legacy_initialization_metadata(repository, &mut moved)?;
+        #[cfg(test)]
+        EXCLUDE_MIGRATION_TEST_HOOK.with(|hook| {
+            if let Some(change_exclude) = hook.borrow_mut().take() {
+                change_exclude();
+            }
+        });
+        // 编辑器通常不会持有 Git 的锁。临时文件就绪后复核排除规则。
+        let current_metadata = match fs::symlink_metadata(&exclude) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => return Ok(false),
+            Err(error) if is_missing(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (current_metadata.dev(), current_metadata.ino()) != (original_metadata.dev(), original_metadata.ino()) {
+                return Ok(false);
+            }
+        }
+        if current_metadata.modified()? != original_metadata.modified()?
+            || current_metadata.permissions() != original_metadata.permissions()
+            || fs::read(&exclude)? != original
+        {
+            return Ok(false);
+        }
+        pending.persist(&exclude).map_err(|error| error.error)?;
+        Ok(true)
+    })();
+    if !matches!(migration, Ok(true)) {
+        let mut rollback_error = None;
+        for (previous, retained) in moved.iter().rev() {
+            if let Err(error) = publish_repository(retained, previous) {
+                rollback_error.get_or_insert_with(|| std::io::Error::other(format!(
+                    "could not restore {} after deferring legacy repository migration; metadata was retained at {}: {error}",
+                    previous.display(), retained.display()
+                )));
+            }
+        }
+        return rollback_error.map_or_else(|| migration.map(|_| ()), Err);
+    }
+    #[cfg(unix)]
+    File::open(info)?.sync_all()?;
+    Ok(())
+}
+
+// 旧版中断可能遗留没有提交的嵌套仓库。先保留其 Git 元数据，
+// 再取消通配排除，用户文件可以继续由外层 Git 正常暂存。
+fn move_legacy_initialization_metadata(
+    repository: &Repository, moved: &mut Vec<(PathBuf, PathBuf)>,
+) -> std::io::Result<()> {
     if let Some(root) = repository.workdir() {
+        let is_missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+        let retained = repository.path().join("wowtype-retained-initialization");
         for entry in fs::read_dir(root)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -934,50 +989,33 @@ fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()
                 Err(error) if is_missing(&error) => continue,
                 Err(error) => return Err(error),
             }
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+            validate_initialization_path(&source)?;
             let Ok(staged) = Repository::open(&source) else { continue; };
             if !staged.is_empty().map_err(std::io::Error::other)? {
                 continue;
             }
             drop(staged);
-            let retained = repository.path().join("wowtype-retained-initialization");
             match fs::create_dir(&retained) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists
                     && fs::symlink_metadata(&retained)?.is_dir() => {}
                 Err(error) => return Err(error),
             }
-            publish_repository(&source, &retained.join(&name))?;
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+            validate_initialization_path(&retained)?;
+            let destination = retained.join(&name);
+            publish_repository(&source, &destination)?;
+            moved.push((source, destination));
             #[cfg(unix)]
-            {
-                File::open(entry.path())?.sync_all()?;
-                File::open(&retained)?.sync_all()?;
-                File::open(repository.path())?.sync_all()?;
-            }
+            File::open(entry.path())?.sync_all()?;
+        }
+        #[cfg(unix)]
+        if !moved.is_empty() {
+            File::open(&retained)?.sync_all()?;
+            File::open(repository.path())?.sync_all()?;
         }
     }
-    // 编辑器通常不会持有 Git 的锁。临时文件和遗留目录处理完成后再检查一次。
-    let current_metadata = match fs::symlink_metadata(&exclude) {
-        Ok(metadata) if metadata.is_file() => metadata,
-        Ok(_) => return Ok(()),
-        Err(error) if is_missing(&error) => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (current_metadata.dev(), current_metadata.ino()) != (original_metadata.dev(), original_metadata.ino()) {
-            return Ok(());
-        }
-    }
-    if current_metadata.modified()? != original_metadata.modified()?
-        || current_metadata.permissions() != original_metadata.permissions()
-        || fs::read(&exclude)? != original
-    {
-        return Ok(());
-    }
-    pending.persist(exclude).map_err(|error| error.error)?;
-    #[cfg(unix)]
-    File::open(info)?.sync_all()?;
     Ok(())
 }
 
@@ -2795,6 +2833,44 @@ mod concurrent_open_tests {
         }
         assert!(metadata.join("HEAD").is_file());
         assert!(root.join(".git/wowtype-retained-initialization/.wowtype-init-abcdef0123456789/HEAD").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deferring_legacy_exclude_migration_restores_the_staged_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let repo = BackupRepository::open(&root).unwrap();
+        let exclude = repo.repo.path().join("info/exclude");
+        let legacy_rule = format!("/{INITIALIZATION_PREFIX}{}/\n", "[a-zA-Z0-9]".repeat(16));
+        fs::write(&exclude, &legacy_rule).unwrap();
+        let staging_name = ".wowtype-init-0123456789abcdef";
+        let staging = root.join(staging_name);
+        let original = staging.join(".git");
+        let retained = repo.repo.path().join("wowtype-retained-initialization").join(staging_name);
+        fs::create_dir_all(staging.join(INITIALIZATION_MARKER)).unwrap();
+        Repository::init(&staging).unwrap();
+        fs::write(staging.join("personal.txt"), "keep me").unwrap();
+
+        let external_edit = format!("{legacy_rule}/keep-personal\n");
+        let concurrent_exclude = exclude.clone();
+        let edited = external_edit.clone();
+        let moved = retained.clone();
+        EXCLUDE_MIGRATION_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert!(moved.join("HEAD").is_file());
+                fs::write(concurrent_exclude, edited).unwrap();
+            }));
+        });
+        BackupRepository::open(&root).unwrap();
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), external_edit);
+        assert!(original.join("HEAD").is_file());
+        assert!(!retained.exists());
+
+        BackupRepository::open(&root).unwrap();
+        assert_eq!(fs::read_to_string(exclude).unwrap(), "/keep-personal\n");
+        assert!(retained.join("HEAD").is_file());
+        assert_eq!(fs::read_to_string(staging.join("personal.txt")).unwrap(), "keep me");
     }
 
     #[cfg(unix)]
