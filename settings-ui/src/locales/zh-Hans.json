@@ -269,6 +269,8 @@
   "status.importConflict": "导入期间个人词库发生修改。重试时会将已选文件合并到最新词库。",
   "status.importInvalidBackupCode": "第 {line} 行的编码会被当作注释。请修正备份文件中的编码后重新导入。",
   "action.exportWords": "导出词库",
+  "action.openCustomWords": "用文本编辑器打开",
+  "status.openCustomWordsFailed": "无法打开自定义词文件。请检查文件权限和文本编辑器后重试。",
   "status.importEmpty": "没有可导入的词条。请检查文件是否每行包含以制表符分隔的编码和词语。",
   "status.importWriteFailed": "无法写入个人词库。请检查存储空间和写入权限，然后重试。待导入文件已保留。",
   "status.wordSaveFailed": "个人词库未保存。",

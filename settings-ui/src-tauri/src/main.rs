@@ -401,6 +401,47 @@ impl<W: Write> Write for RevisionWriter<'_, W> {
 }
 
 #[tauri::command]
+async fn open_custom_words_in_editor() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let path = custom_words_path()?;
+        let path = if path.is_absolute() {
+            path
+        } else {
+            env::current_dir().map_err(|error| error.to_string())?.join(path)
+        };
+
+        {
+            let _guard = CUSTOM_WORDS_WRITE_LOCK.lock()
+                .map_err(|_| "Custom word writer is unavailable")?;
+            let parent = path.parent().ok_or("Custom word path has no parent")?;
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => file.write_all(CUSTOM_WORD_FILE_HEADER.as_bytes())
+                    .map_err(|error| error.to_string())?,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_file() => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        let mut editor = {
+            let system_root = env::var_os("SystemRoot").ok_or("Windows directory is unavailable")?;
+            std::process::Command::new(PathBuf::from(system_root).join("System32").join("notepad.exe"))
+        };
+        #[cfg(target_os = "macos")]
+        let mut editor = {
+            let mut command = std::process::Command::new("/usr/bin/open");
+            command.arg("-e");
+            command
+        };
+        #[cfg(target_os = "linux")]
+        let mut editor = std::process::Command::new("xdg-open");
+        editor.arg(path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()).spawn().map(|_| ()).map_err(|error| error.to_string())
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn load_custom_words() -> Result<CustomWordsSnapshot, String> {
     tauri::async_runtime::spawn_blocking(|| read_custom_words_snapshot(&custom_words_path()?))
         .await
@@ -2153,6 +2194,7 @@ fn main() {
             save_setting,
             save_shortcut_settings,
             load_custom_words,
+            open_custom_words_in_editor,
             dictionary_sources,
             open_dictionary_homepage,
             import_custom_words,

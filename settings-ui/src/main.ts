@@ -1356,7 +1356,7 @@ function wordsPage() {
     <button id="add-word" type="submit">${icon("add")}<span>${t("action.add")}</span></button></form>
     <p id="word-code-help" class="row-help">${t("help.wordCodeOnAdd")}</p>
     <p id="word-edit-status" class="word-import-status" role="status">${wordEditMessage ? escape(t(wordEditMessage)) : ""}</p></section>
-  <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span id="word-count">${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${platformActionLabel("action.importWords")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.exportWords")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
+  <section class="card" data-setting="CustomWords" tabindex="-1"><div class="card-heading"><h2>${icon("menu_book")}<span id="word-count">${t("group.customWords")} (${customWords.length})</span></h2><div class="word-actions"><button type="button" id="import-words">${icon("file_upload")}<span>${platformActionLabel("action.importWords")}</span></button><button type="button" id="export-words">${icon("file_download")}<span>${t("action.exportWords")}</span></button><button type="button" id="open-custom-words">${icon("open_in_new")}<span>${t("action.openCustomWords")}</span></button><input id="word-file" type="file" accept=".tsv,.txt,text/plain" hidden></div></div>
     <p id="word-import-status" class="word-import-status" role="status" aria-live="polite">${escape(wordImportMessage)}</p>
     <p id="word-export-status" class="word-import-status" role="status">${escape(wordExportMessage)}</p>
     <button type="button" id="cancel-word-import" class="status-retry" hidden>${t("action.cancelImport")}</button>
@@ -1845,6 +1845,17 @@ function bind() {
     if (file) void importWords(file);
   });
   root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => void exportWords());
+  root.querySelector<HTMLButtonElement>("#open-custom-words")?.addEventListener("click", async event => {
+    const button = event.currentTarget as HTMLButtonElement;
+    button.disabled = true;
+    try {
+      await invoke("open_custom_words_in_editor");
+    } catch {
+      status(t("status.openCustomWordsFailed"));
+    } finally {
+      button.disabled = false;
+    }
+  });
   root.querySelector<HTMLButtonElement>("#cancel-word-import")?.addEventListener("click", () => {
     const reason = saveFailures.get("CustomWords")?.reason;
     if (pending.has("CustomWords") || !retryableWordImportError(reason)) return;

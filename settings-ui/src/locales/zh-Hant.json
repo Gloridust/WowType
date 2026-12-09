@@ -269,6 +269,8 @@
   "status.importConflict": "匯入期間個人詞庫已變更。重試時會將所選檔案合併至最新詞庫。",
   "status.importInvalidBackupCode": "第 {line} 行的編碼會被視為註解。請修正備份檔案中的編碼後重新匯入。",
   "action.exportWords": "匯出詞庫",
+  "action.openCustomWords": "用文字編輯器開啟",
+  "status.openCustomWordsFailed": "無法開啟自訂詞檔案。請檢查檔案權限和文字編輯器後重試。",
   "status.importEmpty": "沒有可匯入的詞條。請確認檔案每行包含以定位字元分隔的編碼和詞語。",
   "status.importWriteFailed": "無法寫入個人詞庫。請檢查儲存空間和寫入權限後重試。待匯入的檔案已保留。",
   "status.wordSaveFailed": "個人詞庫未儲存。",

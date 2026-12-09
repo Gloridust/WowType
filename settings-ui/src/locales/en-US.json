@@ -269,6 +269,8 @@
   "status.importConflict": "Your personal dictionary changed during import. Retry to merge the selected file with the latest version.",
   "status.importInvalidBackupCode": "The code on line {line} would be read as a comment. Correct the code in the backup and import again.",
   "action.exportWords": "Export dictionary",
+  "action.openCustomWords": "Open in text editor",
+  "status.openCustomWordsFailed": "Could not open custom entries. Check file access and your text editor, then try again.",
   "status.importEmpty": "No entries to import. Check that each line contains a code and a word separated by a tab.",
   "status.importWriteFailed": "Could not write to your personal dictionary. Check disk space and write access, then retry. Your selected file is kept.",
   "status.wordSaveFailed": "Your personal dictionary was not saved.",
