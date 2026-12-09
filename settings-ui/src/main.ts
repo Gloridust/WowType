@@ -388,7 +388,7 @@ function syncSettingControl(key: string) {
   const stepper = root.querySelector<HTMLElement>(`.stepper [data-target="${CSS.escape(key)}"]`)?.closest<HTMLElement>(".stepper");
   if (stepper) {
     const number = Number(value);
-    const input = stepper.querySelector<HTMLInputElement>("input[type=number]");
+    const input = stepper.querySelector<HTMLInputElement>("[data-number]");
     if (input) input.value = String(number / numberPresentation(key).scale);
     const { min, max } = numberBounds(key);
     stepper.querySelector<HTMLButtonElement>('[data-step^="-"]')!.disabled = number <= min;
@@ -747,7 +747,7 @@ function numberRow(key: string, label: string, help: string, value: number) {
   return `<div class="setting-row number-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span>
     <span class="control-wrap stepper">
       <button type="button" data-step="-${increment}" data-target="${key}" aria-label="${t("action.decrease")}" ${value <= min ? "disabled" : ""}>${icon("remove")}</button>
-      <input type="number" id="setting-${key}" data-number="${key}" aria-label="${t(label)}" ${unit ? `aria-describedby="${unitId}"` : ""} min="${min / scale}" max="${max / scale}" step="${scale === 1 ? "1" : "any"}" value="${value / scale}">
+      <input ${scale === 1 ? `type="number" min="${min}" max="${max}" step="1"` : `type="text" inputmode="decimal" aria-describedby="${unitId}"`} id="setting-${key}" data-number="${key}" aria-label="${t(label)}" value="${value / scale}">
       <button type="button" data-step="${increment}" data-target="${key}" aria-label="${t("action.increase")}" ${value >= max ? "disabled" : ""}>${icon("add")}</button>
       ${unit ? `<span class="number-unit row-help" id="${unitId}">${t(unit)}</span>` : ""}
     </span></div>`;
@@ -1198,10 +1198,10 @@ function confirmAction(message: string): Promise<boolean> {
 }
 
 function numberInStorageUnits(input: HTMLInputElement, scale: number) {
-  if (!Number.isFinite(input.valueAsNumber) || scale === 1) return input.valueAsNumber;
-  // Shift the decimal exponent before parsing, then round in integer storage units.
-  const [coefficient, exponent = "0"] = input.value.toLowerCase().split("e");
-  return Number(`${coefficient}e${Number(exponent) + Math.log10(scale)}`);
+  if (scale === 1) return input.valueAsNumber;
+  const decimal = input.value.trim().replace(",", ".");
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(decimal)) return NaN;
+  return Number(`${decimal}e${Math.log10(scale)}`);
 }
 
 function commitNumber(key: string, raw: number) {
@@ -1314,7 +1314,7 @@ function bind() {
     const { scale, increment } = numberPresentation(key);
     input.addEventListener("change", () => {
       const value = numberInStorageUnits(input, scale);
-      if (scale !== 1 && Number.isFinite(value) && !Number.isInteger(value)) {
+      if (scale !== 1 && !Number.isInteger(value)) {
         syncSettingControl(key);
         status(t("status.numberPrecision"));
         return;

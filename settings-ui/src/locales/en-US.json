@@ -31,7 +31,7 @@
   "page.clipboard.title": "Clipboard",
   "action.resetPage": "Restore default settings on this page",
   "confirm.resetPage": "Restore the editable settings on the {page} page? Dictionaries, statistics, and other personal data are kept.",
-  "help.voiceTimeoutRange": "Tap-to-record ends after this much silence. Set to 0 to end recording manually.",
+  "help.voiceTimeoutRange": "Tap-to-record ends after this much silence. Set to 0 to prevent silence from ending the recording.",
   "app.name": "WowType",
   "shortcut.custom": "Custom shortcut",
   "shortcut.custom.windows": "Custom…",
@@ -291,5 +291,5 @@
   "page.appearance.title": "Appearance",
   "page.appearance.description": "Choose the color mode and accent color for the settings window.",
   "help.translateTarget": "Chinese text is translated into the selected language. Other languages are translated into Chinese.",
-  "status.numberPrecision": "Enter a silence timeout to the nearest millisecond, with up to three decimal places."
+  "status.numberPrecision": "Enter a number in seconds with up to three decimal places."
 }

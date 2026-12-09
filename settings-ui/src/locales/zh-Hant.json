@@ -31,7 +31,7 @@
   "page.clipboard.title": "剪貼簿",
   "action.resetPage": "恢復本頁預設設定",
   "confirm.resetPage": "將「{page}」頁的可修改設定恢復為預設值？詞庫、統計和其他個人資料會保留。",
-  "help.voiceTimeoutRange": "點按錄音時，靜音達到設定時間後會自動結束。設為 0 時須手動結束。",
+  "help.voiceTimeoutRange": "點按錄音時，靜音達到設定時間後會自動結束。設為 0 時，靜音不會觸發自動結束。",
   "app.name": "WowType",
   "shortcut.custom": "自訂快捷鍵",
   "shortcut.custom.windows": "自訂…",
@@ -291,5 +291,5 @@
   "page.appearance.title": "外觀",
   "page.appearance.description": "選擇設定視窗的外觀模式與強調色。",
   "help.translateTarget": "中文譯為所選語言，外文譯為中文。",
-  "status.numberPrecision": "請將靜音逾時時間精確到毫秒，最多輸入三位有效小數。"
+  "status.numberPrecision": "請輸入以秒為單位的數字，最多保留三位小數。"
 }

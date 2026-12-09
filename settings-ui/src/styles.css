@@ -20,7 +20,7 @@
 @media(prefers-color-scheme:dark){[data-theme="system"][data-accent="blue"]{--primary:#a9c7ff;--on-primary:#092f60;--primary-container:#164783}[data-theme="system"][data-accent="purple"]{--primary:#d5baff;--on-primary:#3f1b6c;--primary-container:#593583}[data-theme="system"][data-accent="orange"]{--primary:#ffb95c;--on-primary:#502900;--primary-container:#713d00}[data-theme="system"][data-accent="pink"]{--primary:#ffb0cb;--on-primary:#621b3c;--primary-container:#812c51}}
 .word-search[hidden],#undo-word-delete[hidden]{display:none}
 .confirm-dialog{width:min(420px,calc(100vw - 32px));padding:0;border:1px solid var(--outline);border-radius:18px;background:var(--surface);color:var(--text);box-shadow:0 18px 60px rgba(0,0,0,.28)}.confirm-dialog::backdrop{background:rgba(0,0,0,.36)}.confirm-dialog form{padding:22px}.confirm-dialog p{margin:0 0 22px;line-height:1.5}.confirm-actions{display:flex;justify-content:flex-end;gap:8px}.confirm-actions button{min-height:36px;padding:0 14px;border:1px solid var(--outline);border-radius:9px;background:var(--surface-container);color:var(--text);font:inherit;cursor:pointer}.confirm-actions button:hover{filter:brightness(.97)}.confirm-actions .confirm-primary{border-color:transparent;background:var(--primary);color:var(--on-primary)}
-.stepper input[type=number]{width:56px;height:32px;padding:0 4px;border:1px solid var(--outline);border-radius:8px;background:var(--surface-container);color:var(--text);font:inherit;font-variant-numeric:tabular-nums;text-align:center;appearance:textfield}.stepper input[type=number]::-webkit-inner-spin-button,.stepper input[type=number]::-webkit-outer-spin-button{margin:0;appearance:none}.stepper input[type=number]:focus-visible{outline:3px solid var(--focus);outline-offset:1px}.stepper input[type=number]:disabled{opacity:.5;cursor:not-allowed}
+.stepper input[data-number]{width:56px;height:32px;padding:0 4px;border:1px solid var(--outline);border-radius:8px;background:var(--surface-container);color:var(--text);font:inherit;font-variant-numeric:tabular-nums;text-align:center;appearance:textfield}.stepper input[type=number]::-webkit-inner-spin-button,.stepper input[type=number]::-webkit-outer-spin-button{margin:0;appearance:none}.stepper input[data-number]:focus-visible{outline:3px solid var(--focus);outline-offset:1px}.stepper input[data-number]:disabled{opacity:.5;cursor:not-allowed}
 .word-import-status{margin:0 0 10px;color:var(--text);font-size:12px}.word-import-status:empty{min-height:0;margin:0}
 .checkbox-group{min-width:0;margin:0;padding:6px 0;border:0}.checkbox-group legend{padding:0;font-size:14px;font-weight:650;color:var(--text)}
 .checkbox-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:2px 12px;margin-top:6px}
@@ -54,7 +54,7 @@
 .card h2 .icon{display:none}
 .setting-row{min-height:52px;padding:8px 2px;gap:12px}
 .row-title{font-size:14px}.row-help{font-size:12px;overflow-wrap:anywhere}
-.select-trigger,.stepper input[type=number],.word-form input,.word-form button,.word-search input{min-height:38px}
+.select-trigger,.stepper input[data-number],.word-form input,.word-form button,.word-search input{min-height:38px}
 /* Keep the value shrinkable within the button, with a stable height and an unshrunk arrow. */
 .setting-row .control-wrap{max-inline-size: min(55%, 340px)}
 .select-control{min-inline-size:0;max-inline-size:100%}
@@ -69,7 +69,7 @@
 }
 .number-row .stepper{max-inline-size:100%;flex-wrap:wrap}
 .number-unit{white-space:nowrap}
-.number-row .stepper input[type=number]{width:68px}
+.number-row .stepper input[data-number]{width:68px}
 .control-wrap,.shortcut-controls{min-width:0}
 .shortcut-controls{flex-wrap:wrap;gap:4px}
 .checkbox-options{grid-template-columns:minmax(0,1fr);max-width:520px}
