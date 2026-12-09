@@ -5,4 +5,5 @@
 
 pub mod custom;
 pub mod merge;
+pub mod settings;
 pub mod snapshot;
