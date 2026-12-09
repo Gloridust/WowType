@@ -879,8 +879,8 @@ fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()
         Err(error) if is_missing(&error) => return Ok(()),
         Err(error) => return Err(error),
     }
-    let permissions = match fs::symlink_metadata(&exclude) {
-        Ok(metadata) if metadata.is_file() => metadata.permissions(),
+    let original_metadata = match fs::symlink_metadata(&exclude) {
+        Ok(metadata) if metadata.is_file() => metadata,
         Ok(_) => return Ok(()),
         Err(error) if is_missing(&error) => return Ok(()),
         Err(error) => return Err(error),
@@ -907,6 +907,10 @@ fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()
     if fs::read(&exclude)? != original {
         return Ok(());
     }
+    let mut pending = tempfile::NamedTempFile::new_in(&info)?;
+    pending.write_all(&migrated)?;
+    pending.as_file().set_permissions(original_metadata.permissions())?;
+    pending.as_file().sync_all()?;
     // 旧版中断可能遗留完整的、尚无提交的嵌套 Git 仓库。先移走它的元数据，
     // 再取消通配排除，否则 Git 会把整个目录当作子仓库而无法暂存其中的用户文件。
     if let Some(root) = repository.workdir() {
@@ -951,10 +955,26 @@ fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()
             }
         }
     }
-    let mut pending = tempfile::NamedTempFile::new_in(&info)?;
-    pending.write_all(&migrated)?;
-    pending.as_file().set_permissions(permissions)?;
-    pending.as_file().sync_all()?;
+    // 编辑器通常不会持有 Git 的锁。临时文件和遗留目录处理完成后再检查一次。
+    let current_metadata = match fs::symlink_metadata(&exclude) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Ok(()),
+        Err(error) if is_missing(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (current_metadata.dev(), current_metadata.ino()) != (original_metadata.dev(), original_metadata.ino()) {
+            return Ok(());
+        }
+    }
+    if current_metadata.modified()? != original_metadata.modified()?
+        || current_metadata.permissions() != original_metadata.permissions()
+        || fs::read(&exclude)? != original
+    {
+        return Ok(());
+    }
     pending.persist(exclude).map_err(|error| error.error)?;
     #[cfg(unix)]
     File::open(info)?.sync_all()?;
@@ -1183,7 +1203,12 @@ impl BackupRepository {
             )
             .into());
         }
-        migrate_initialization_exclude(&repo)?;
+        if let Err(error) = migrate_initialization_exclude(&repo) {
+            // 无法写入旧迁移文件时，保留规则并允许用户读取已有备份。下次打开会再尝试。
+            if error.kind() != std::io::ErrorKind::PermissionDenied {
+                return Err(error.into());
+            }
+        }
         drop(initialization);
         let operation_lock = repository_lock(&root, &REPOSITORY_OPERATION_LOCKS);
         Ok(Self {
@@ -2770,6 +2795,34 @@ mod concurrent_open_tests {
         }
         assert!(metadata.join("HEAD").is_file());
         assert!(root.join(".git/wowtype-retained-initialization/.wowtype-init-abcdef0123456789/HEAD").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_legacy_exclude_does_not_prevent_reading_backup_history() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let repo = BackupRepository::open(&root).unwrap();
+        let id = repo.snapshot(SyncDocument::empty(), "initial").unwrap();
+        let info = repo.repo.path().join("info");
+        let exclude = info.join("exclude");
+        let original = format!("/{INITIALIZATION_PREFIX}{}/\n/private\n", "[a-zA-Z0-9]".repeat(16));
+        fs::write(&exclude, &original).unwrap();
+        let permissions = fs::metadata(&info).unwrap().permissions();
+        fs::set_permissions(&info, fs::Permissions::from_mode(0o500)).unwrap();
+        let cannot_write = matches!(
+            RepositoryFileLock::acquire(info.join("probe.lock")),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+        );
+        let result = BackupRepository::open(&root).and_then(|repo| repo.history(1));
+        if cannot_write {
+            assert_eq!(fs::read_to_string(&exclude).unwrap(), original);
+        }
+        fs::set_permissions(&info, permissions).unwrap();
+        assert_eq!(result.unwrap()[0].id, id.to_string());
+        BackupRepository::open(&root).unwrap();
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), "/private\n");
     }
 
     #[test]
