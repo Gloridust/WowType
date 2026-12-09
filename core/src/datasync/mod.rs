@@ -4,6 +4,7 @@
 //! 以及跨设备合并输入习惯、用户词的规则。上传/下载编排在后续任务里。
 
 pub mod apply;
+pub mod cli;
 pub mod compact;
 pub mod config;
 pub mod custom;
