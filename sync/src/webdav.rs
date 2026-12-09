@@ -1,10 +1,18 @@
-//! WebDAV 的 URL 处理与 PROPFIND 响应解析。
+//! WebDAV 客户端：URL 处理、PROPFIND 解析，以及基于系统 `curl` 的 HTTP 动词。
 //!
 //! 云端路径全部是 ASCII：`wowtype-sync/v1/{dict,config}/devices/<16-hex>.wts`、
-//! `master.wts`、`backups/<UTC>/`、`lock`。这里只做纯函数：规范化 WebDAV 根地址、
-//! 拼接相对路径、解析 PROPFIND 的 multistatus 响应。HTTP 动词由后续任务加。
+//! `master.wts`、`backups/<UTC>/`、`lock`。
+//!
+//! 和 [`crate::relay`] 一样走系统的 `curl`（`curl -K -`，配置从标准输入给，密码不出现在
+//! 命令行里）：不用把 TLS 库编进输入法，代理、证书也都跟着系统走。请求正文（可能含二进制）
+//! 写进临时文件，不塞进 curl 配置字符串。
 
 use std::fmt;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// PROPFIND 响应里的一个资源。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,10 +36,20 @@ pub enum Error {
     Url(String),
     /// HTTP 状态码不是 2xx。
     Http(u16),
+    /// 用户名、密码不对，或者没有权限。
+    Unauthorized,
+    /// 地址不对，或者文件不存在。
+    NotFound,
+    /// 服务器不支持这个操作。
+    Unsupported,
+    /// 条件请求不满足（例如 `If-None-Match`）。
+    Precondition,
     /// 服务器返回的不是 WebDAV 的 multistatus 响应。
     Xml,
     /// 读写配置、临时文件或网络 I/O 出错。
     Io(String),
+    /// 客户端设置不合法（用户名里有冒号、凭据里有控制字符等）。
+    Config(String),
 }
 
 impl fmt::Display for Error {
@@ -39,8 +57,13 @@ impl fmt::Display for Error {
         match self {
             Error::Url(message) => write!(f, "WebDAV 地址不合法：{message}"),
             Error::Http(code) => write!(f, "WebDAV 服务器返回 HTTP {code}"),
+            Error::Unauthorized => write!(f, "WebDAV 用户名、密码或应用密码不对，或者没有权限"),
+            Error::NotFound => write!(f, "WebDAV 地址不对，或者文件不存在"),
+            Error::Unsupported => write!(f, "WebDAV 服务器不支持这个操作"),
+            Error::Precondition => write!(f, "WebDAV 条件请求不满足"),
             Error::Xml => write!(f, "WebDAV 返回的不是有效的 PROPFIND 响应"),
             Error::Io(message) => write!(f, "WebDAV 输入输出错误：{message}"),
+            Error::Config(message) => write!(f, "WebDAV 设置错误：{message}"),
         }
     }
 }
@@ -467,6 +490,420 @@ fn decode_entities(text: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// HTTP 动词
+// ---------------------------------------------------------------------------
+
+/// 连接超时。总超时由 [`WebDav::timeout`] 决定。
+const CONNECT_TIMEOUT_SECS: u64 = 10;
+/// 网络错误和 5xx 最多重试几次（总共最多 3 次尝试）。
+const MAX_RETRIES: u32 = 2;
+
+/// 一个 WebDAV 客户端。密码只在给 curl 的配置（标准输入）里出现。
+pub struct WebDav {
+    base: String,
+    user: String,
+    pass: String,
+    insecure: bool,
+    timeout: Duration,
+}
+
+impl WebDav {
+    /// 默认 60 秒总超时、校验 TLS。
+    pub fn new(base: &str, user: &str, pass: &str) -> Result<Self, Error> {
+        Self::with_options(base, user, pass, false, 60)
+    }
+
+    /// `timeout_secs` 是单次请求的总超时；连接超时固定 10 秒。
+    pub fn with_options(
+        base: &str,
+        user: &str,
+        pass: &str,
+        insecure: bool,
+        timeout_secs: u64,
+    ) -> Result<Self, Error> {
+        let base = normalize_base(base)?;
+        if user.contains(':') {
+            return Err(Error::Config("用户名里不能包含冒号".into()));
+        }
+        check_no_control(user, "用户名")?;
+        check_no_control(pass, "密码")?;
+        Ok(Self {
+            base,
+            user: user.to_string(),
+            pass: pass.to_string(),
+            insecure,
+            timeout: Duration::from_secs(timeout_secs.max(1)),
+        })
+    }
+
+    /// 「测试连接」：`PROPFIND` 根地址，状态码 2xx 且响应是有效的 multistatus 才算成功。
+    pub fn test(&self) -> Result<(), Error> {
+        let url = join(&self.base, "")?;
+        let (code, body) = self.propfind(&url, "0")?;
+        expect_success(code)?;
+        let xml = std::str::from_utf8(&body).map_err(|_| Error::Xml)?;
+        parse_propfind(xml, &self.base).map(|_| ())
+    }
+
+    /// 列出目录的直接子项（`PROPFIND` Depth: 1）。
+    pub fn list(&self, path: &str) -> Result<Vec<Entry>, Error> {
+        let url = join(&self.base, path)?;
+        let (code, body) = self.propfind(&url, "1")?;
+        expect_success(code)?;
+        let xml = std::str::from_utf8(&body).map_err(|_| Error::Xml)?;
+        parse_propfind(xml, &self.base)
+    }
+
+    pub fn get(&self, path: &str) -> Result<Vec<u8>, Error> {
+        let url = join(&self.base, path)?;
+        let (code, body) = self.request("GET", &url, None, &[], None)?;
+        expect_success(code)?;
+        Ok(body)
+    }
+
+    /// `etag` 没变时返回 `None`（304）。`etag` 是 `None` 就无条件 GET。
+    pub fn get_if_changed(&self, path: &str, etag: Option<&str>) -> Result<Option<Vec<u8>>, Error> {
+        let url = join(&self.base, path)?;
+        let mut headers = Vec::new();
+        if let Some(etag) = etag {
+            check_no_control(etag, "ETag")?;
+            headers.push(("If-None-Match", etag));
+        }
+        let (code, body) = self.request("GET", &url, None, &headers, None)?;
+        match code {
+            304 => Ok(None),
+            200..=299 => Ok(Some(body)),
+            _ => Err(status_error(code)),
+        }
+    }
+
+    pub fn put(&self, path: &str, bytes: &[u8]) -> Result<(), Error> {
+        let url = join(&self.base, path)?;
+        let headers = [("Content-Type", "application/octet-stream")];
+        let (code, _) = self.request("PUT", &url, None, &headers, Some(bytes))?;
+        expect_success(code)
+    }
+
+    /// 只在文件不存在时创建。服务器返回 412 时返回 `false`。
+    pub fn put_new(&self, path: &str, bytes: &[u8]) -> Result<bool, Error> {
+        let url = join(&self.base, path)?;
+        let headers = [
+            ("If-None-Match", "*"),
+            ("Content-Type", "application/octet-stream"),
+        ];
+        let (code, _) = self.request("PUT", &url, None, &headers, Some(bytes))?;
+        match code {
+            412 => Ok(false),
+            200..=299 => Ok(true),
+            _ => Err(status_error(code)),
+        }
+    }
+
+    /// 建目录；405/409 当作已经存在。
+    pub fn mkcol(&self, path: &str) -> Result<(), Error> {
+        let url = join(&self.base, path)?;
+        let (code, _) = self.request("MKCOL", &url, None, &[], None)?;
+        match code {
+            405 | 409 | 200..=299 => Ok(()),
+            _ => Err(status_error(code)),
+        }
+    }
+
+    /// 删除文件或目录；404 当作成功（幂等）。
+    pub fn delete(&self, path: &str) -> Result<(), Error> {
+        let url = join(&self.base, path)?;
+        let (code, _) = self.request("DELETE", &url, None, &[], None)?;
+        match code {
+            404 | 200..=299 => Ok(()),
+            _ => Err(status_error(code)),
+        }
+    }
+
+    /// `MOVE`；`Destination` 用绝对 URL。服务器不支持（405/501）时返回 `false`，
+    /// 调用方可以退化成 GET + PUT + DELETE。
+    pub fn mv(&self, from: &str, to: &str) -> Result<bool, Error> {
+        let from_url = join(&self.base, from)?;
+        let to_url = join(&self.base, to)?;
+        let headers = [("Destination", to_url.as_str())];
+        let (code, _) = self.request("MOVE", &from_url, None, &headers, None)?;
+        match code {
+            405 | 501 => Ok(false),
+            200..=299 => Ok(true),
+            _ => Err(status_error(code)),
+        }
+    }
+
+    fn propfind(&self, url: &str, depth: &str) -> Result<(u16, Vec<u8>), Error> {
+        const BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:">
+  <d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/><d:getcontentlength/></d:prop>
+</d:propfind>"#;
+        let headers = [("Content-Type", "application/xml; charset=utf-8")];
+        self.request(
+            "PROPFIND",
+            url,
+            Some(depth),
+            &headers,
+            Some(BODY.as_bytes()),
+        )
+    }
+
+    /// 发一个请求，返回（状态码, 正文）。网络错误和 5xx 最多重试两次。
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        depth: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), Error> {
+        // 正文写临时文件：curl 的配置已经占了标准输入，配置字符串里也不放二进制。
+        let body_file = match body {
+            Some(bytes) => Some(TempFile::write(bytes)?),
+            None => None,
+        };
+        let mut last_error = Error::Io("WebDAV 请求失败".into());
+        for attempt in 0..=MAX_RETRIES {
+            match self.curl_once(method, url, depth, headers, body_file.as_ref()) {
+                Ok((code, _)) if code >= 500 && attempt < MAX_RETRIES => {
+                    last_error = status_error(code);
+                    sleep_before_retry(attempt);
+                }
+                Ok((code, body)) => return Ok((code, body)),
+                Err(error) if matches!(error, Error::Io(_)) && attempt < MAX_RETRIES => {
+                    last_error = error;
+                    sleep_before_retry(attempt);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_error)
+    }
+
+    fn curl_once(
+        &self,
+        method: &str,
+        url: &str,
+        depth: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<&TempFile>,
+    ) -> Result<(u16, Vec<u8>), Error> {
+        let config = self.config(method, url, depth, headers, body);
+        let mut command = Command::new("curl");
+        #[cfg(windows)]
+        {
+            // 调用方是窗口程序（设置窗口、后台同步进程）：不加这个会闪一个黑框
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        command
+            .args(["-sS", "-K", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|e| Error::Io(format!("起不来 curl（{e}）")))?;
+        let mut stdin = child.stdin.take().expect("stdin 是管道");
+        let mut stdout = child.stdout.take().expect("stdout 是管道");
+        let mut stderr = child.stderr.take().expect("stderr 是管道");
+        let written = stdin.write_all(config.as_bytes());
+        drop(stdin);
+        let mut output = Vec::new();
+        let read = stdout.read_to_end(&mut output);
+        let mut errors = String::new();
+        let _ = stderr.read_to_string(&mut errors);
+        let status = child.wait();
+        if written.is_err() || read.is_err() {
+            return Err(Error::Io("和 curl 说不上话".into()));
+        }
+        if !status.map(|s| s.success()).unwrap_or(false) {
+            return Err(Error::Io(curl_reason(&errors)));
+        }
+        // write-out 在正文后面追加了 "\n%{http_code}"。
+        let split = output
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .ok_or_else(|| Error::Io("curl 没有返回状态码".into()))?;
+        let code = std::str::from_utf8(&output[split + 1..])
+            .ok()
+            .map(str::trim)
+            .and_then(|text| text.parse::<u16>().ok())
+            .ok_or_else(|| Error::Io("curl 返回的状态码读不懂".into()))?;
+        Ok((code, output[..split].to_vec()))
+    }
+
+    fn config(
+        &self,
+        method: &str,
+        url: &str,
+        depth: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<&TempFile>,
+    ) -> String {
+        let mut config = String::new();
+        push_option(&mut config, "url", url);
+        push_option(&mut config, "request", method);
+        push_option(&mut config, "user", &format!("{}:{}", self.user, self.pass));
+        config.push_str(&format!("connect-timeout = {CONNECT_TIMEOUT_SECS}\n"));
+        config.push_str(&format!("max-time = {}\n", self.timeout.as_secs().max(1)));
+        config.push_str("write-out = \"\\n%{http_code}\"\n");
+        // 大正文时别让 curl 停下来等 100-continue。
+        config.push_str("header = \"Expect:\"\n");
+        if let Some(depth) = depth {
+            push_option(&mut config, "header", &format!("Depth: {depth}"));
+        }
+        for (name, value) in headers {
+            push_option(&mut config, "header", &format!("{name}: {value}"));
+        }
+        if let Some(file) = body {
+            push_option(
+                &mut config,
+                "data-binary",
+                &format!("@{}", file.path.display()),
+            );
+        }
+        if self.insecure {
+            config.push_str("insecure\n");
+        }
+        if is_loopback(&self.base) {
+            // 本机测试别被系统代理接管。
+            config.push_str("noproxy = \"*\"\n");
+        }
+        config
+    }
+}
+
+fn sleep_before_retry(attempt: u32) {
+    std::thread::sleep(Duration::from_millis(100 * u64::from(attempt + 1)));
+}
+
+fn expect_success(code: u16) -> Result<(), Error> {
+    if (200..=299).contains(&code) {
+        Ok(())
+    } else {
+        Err(status_error(code))
+    }
+}
+
+fn status_error(code: u16) -> Error {
+    match code {
+        401 | 403 => Error::Unauthorized,
+        404 => Error::NotFound,
+        405 | 501 => Error::Unsupported,
+        412 => Error::Precondition,
+        _ => Error::Http(code),
+    }
+}
+
+fn check_no_control(value: &str, what: &str) -> Result<(), Error> {
+    if value.chars().any(char::is_control) {
+        Err(Error::Config(format!("{what}里不能有控制字符")))
+    } else {
+        Ok(())
+    }
+}
+
+/// 写进 curl 配置字符串：引号括起来，转义 `\` 和 `"`。
+fn push_option(config: &mut String, name: &str, value: &str) {
+    config.push_str(name);
+    config.push_str(" = \"");
+    for character in value.chars() {
+        match character {
+            '\\' => config.push_str("\\\\"),
+            '"' => config.push_str("\\\""),
+            _ => config.push(character),
+        }
+    }
+    config.push_str("\"\n");
+}
+
+fn is_loopback(url: &str) -> bool {
+    let Some(after_scheme) = url.split("://").nth(1) else {
+        return false;
+    };
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => host,
+            _ => authority,
+        }
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// curl 的报错里挑一句给人看的。
+fn curl_reason(stderr: &str) -> String {
+    let line = stderr
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let line = line.strip_prefix("curl: ").unwrap_or(line);
+    if line.is_empty() {
+        "网络不通".to_string()
+    } else {
+        line.chars().take(120).collect()
+    }
+}
+
+/// 请求正文用的临时文件，离开作用域就删掉。权限尽量收紧。
+struct TempFile {
+    path: PathBuf,
+}
+
+impl TempFile {
+    fn write(bytes: &[u8]) -> Result<Self, Error> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let mut last_error = None;
+        for _ in 0..16 {
+            let name = format!(
+                "wowtype-sync-{}-{}-{nanos}.tmp",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(name);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(mut file) => {
+                    file.write_all(bytes)
+                        .map_err(|e| Error::Io(format!("写临时文件失败：{e}")))?;
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(Error::Io(format!("建临时文件失败：{error}"))),
+            }
+        }
+        Err(Error::Io(format!(
+            "建临时文件失败：{}",
+            last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "文件名冲突".to_string())
+        )))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,5 +1059,419 @@ mod tests {
             entries[1].modified.as_deref(),
             Some("Mon, 08 Dec 2026 10:00:00 GMT")
         );
+    }
+
+    // ---- Task 3：HTTP 动词。用 127.0.0.1 上的最小 HTTP/1.1 服务器。 ----
+
+    use std::collections::{HashMap, HashSet};
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TestMode {
+        /// 强 ETag、需要 Basic 认证。
+        BasicAuth,
+        StrongEtag,
+        WeakEtag,
+        NoEtag,
+        /// 返回一个 200 的 HTML 页面，不是 WebDAV。
+        Html,
+        /// 每个请求都用 301 指到别处。
+        Redirect,
+    }
+
+    struct TestHttp {
+        addr: SocketAddr,
+        url: String,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestHttp {
+        fn start(mode: TestMode) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = Arc::clone(&stop);
+            let state = Arc::new(Mutex::new(ServerState::new()));
+            let thread = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { continue };
+                    handle(&mut stream, mode, &state);
+                }
+            });
+            Self {
+                addr,
+                url: format!("http://{addr}"),
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn url(&self) -> String {
+            self.url.clone()
+        }
+    }
+
+    impl Drop for TestHttp {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // 叫醒卡在 accept 上的线程。
+            let _ = TcpStream::connect(self.addr);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    struct ServerState {
+        files: HashMap<String, Vec<u8>>,
+        dirs: HashSet<String>,
+    }
+
+    impl ServerState {
+        fn new() -> Self {
+            let files = HashMap::from([
+                ("a.wts".to_string(), b"hello".to_vec()),
+                ("b.wts".to_string(), b"world".to_vec()),
+            ]);
+            Self {
+                files,
+                dirs: HashSet::new(),
+            }
+        }
+    }
+
+    struct Request {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+        request
+            .headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn read_request(stream: &mut TcpStream) -> Option<Request> {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") else {
+                if buffer.len() > 128 * 1024 {
+                    return None;
+                }
+                continue;
+            };
+
+            let head = std::str::from_utf8(&buffer[..end]).ok()?;
+            let mut lines = head.split("\r\n");
+            let mut first = lines.next()?.split_whitespace();
+            let method = first.next()?.to_string();
+            let path = first.next()?.split('?').next().unwrap_or("").to_string();
+            let mut headers = Vec::new();
+            for line in lines {
+                if let Some((name, value)) = line.split_once(':') {
+                    headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+                }
+            }
+            let length = headers
+                .iter()
+                .find(|(key, _)| key == "content-length")
+                .and_then(|(_, value)| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            let body_start = end + 4;
+            while buffer.len() < body_start + length {
+                let read = stream.read(&mut chunk).ok()?;
+                if read == 0 {
+                    return None;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            return Some(Request {
+                method,
+                path,
+                headers,
+                body: buffer[body_start..body_start + length].to_vec(),
+            });
+        }
+    }
+
+    fn respond(stream: &mut TcpStream, status: u16, headers: &[(&str, String)], body: &[u8]) {
+        let reason = match status {
+            200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            207 => "Multi-Status",
+            301 => "Moved Permanently",
+            304 => "Not Modified",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            409 => "Conflict",
+            412 => "Precondition Failed",
+            500 => "Internal Server Error",
+            501 => "Not Implemented",
+            507 => "Insufficient Storage",
+            _ => "Status",
+        };
+        let mut head = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body);
+        let _ = stream.flush();
+    }
+
+    fn etag(mode: TestMode) -> Option<&'static str> {
+        match mode {
+            TestMode::BasicAuth | TestMode::StrongEtag => Some("\"v1\""),
+            TestMode::WeakEtag => Some("W/\"v1\""),
+            TestMode::NoEtag | TestMode::Html | TestMode::Redirect => None,
+        }
+    }
+
+    fn multistatus(mode: TestMode) -> String {
+        let mut xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\">",
+        );
+        for name in ["a.wts", "b.wts"] {
+            xml.push_str(&format!(
+                "<d:response><d:href>/{name}</d:href><d:propstat><d:prop><d:resourcetype/>"
+            ));
+            if let Some(tag) = etag(mode) {
+                xml.push_str(&format!("<d:getetag>{tag}</d:getetag>"));
+            }
+            xml.push_str(
+                "<d:getlastmodified>Mon, 08 Dec 2026 10:00:00 GMT</d:getlastmodified>\
+                 <d:getcontentlength>5</d:getcontentlength></d:prop>\
+                 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+            );
+        }
+        xml.push_str("</d:multistatus>");
+        xml
+    }
+
+    fn same_etag(left: &str, right: &str) -> bool {
+        // If-None-Match 用弱比较：忽略 W/ 前缀。
+        left.trim().trim_start_matches("W/") == right.trim().trim_start_matches("W/")
+    }
+
+    /// 从绝对 URL（或路径）里取路径部分，再去掉开头的 `/`。
+    fn destination_path(value: &str) -> Option<String> {
+        if !(value.starts_with("http://") || value.starts_with("https://")) {
+            return None;
+        }
+        let after_scheme = &value[value.find("://")? + 3..];
+        match after_scheme.find('/') {
+            Some(index) => Some(after_scheme[index..].trim_start_matches('/').to_string()),
+            None => None,
+        }
+    }
+
+    fn handle(stream: &mut TcpStream, mode: TestMode, state: &Mutex<ServerState>) {
+        let Some(request) = read_request(stream) else {
+            return;
+        };
+        if header(&request, "authorization") != Some("Basic dTpw") {
+            respond(
+                stream,
+                401,
+                &[(
+                    "WWW-Authenticate",
+                    "Basic realm=\"wowtype-test\"".to_string(),
+                )],
+                b"",
+            );
+            return;
+        }
+        if mode == TestMode::Html {
+            respond(
+                stream,
+                200,
+                &[("Content-Type", "text/html".to_string())],
+                b"<html><body>not a WebDAV server</body></html>",
+            );
+            return;
+        }
+        if mode == TestMode::Redirect {
+            respond(stream, 301, &[("Location", "/moved/".to_string())], b"");
+            return;
+        }
+
+        let path = request.path.trim_start_matches('/').to_string();
+        match request.method.as_str() {
+            "PROPFIND" => {
+                let xml = multistatus(mode);
+                respond(
+                    stream,
+                    207,
+                    &[("Content-Type", "application/xml; charset=utf-8".to_string())],
+                    xml.as_bytes(),
+                );
+            }
+            "GET" => {
+                if let (Some(tag), Some(condition)) =
+                    (etag(mode), header(&request, "if-none-match"))
+                {
+                    if same_etag(tag, condition) {
+                        respond(stream, 304, &[], b"");
+                        return;
+                    }
+                }
+                let state = state.lock().unwrap();
+                match state.files.get(&path).cloned() {
+                    Some(body) => {
+                        let mut headers =
+                            vec![("Content-Type", "application/octet-stream".to_string())];
+                        if let Some(tag) = etag(mode) {
+                            headers.push(("ETag", tag.to_string()));
+                        }
+                        respond(stream, 200, &headers, &body);
+                    }
+                    None => respond(stream, 404, &[], b""),
+                }
+            }
+            "PUT" => {
+                let mut state = state.lock().unwrap();
+                if header(&request, "if-none-match") == Some("*") && state.files.contains_key(&path)
+                {
+                    respond(stream, 412, &[], b"");
+                } else {
+                    state.files.insert(path, request.body);
+                    respond(stream, 201, &[], b"");
+                }
+            }
+            "MKCOL" => {
+                let mut state = state.lock().unwrap();
+                if state.dirs.contains(&path) || state.files.contains_key(&path) {
+                    respond(stream, 405, &[], b"");
+                } else {
+                    state.dirs.insert(path);
+                    respond(stream, 201, &[], b"");
+                }
+            }
+            "DELETE" => {
+                let mut state = state.lock().unwrap();
+                let removed = state.files.remove(&path).is_some() | state.dirs.remove(&path);
+                if removed {
+                    respond(stream, 204, &[], b"");
+                } else {
+                    respond(stream, 404, &[], b"");
+                }
+            }
+            "MOVE" => {
+                let destination = header(&request, "destination").and_then(destination_path);
+                let mut state = state.lock().unwrap();
+                match destination {
+                    Some(destination) if state.files.contains_key(&path) => {
+                        let body = state.files.remove(&path).unwrap();
+                        state.files.insert(destination, body);
+                        respond(stream, 201, &[], b"");
+                    }
+                    _ => respond(stream, 404, &[], b""),
+                }
+            }
+            _ => respond(stream, 405, &[], b""),
+        }
+    }
+
+    #[test]
+    fn auth_list_get_put() {
+        let server = TestHttp::start(TestMode::BasicAuth);
+        let dav = WebDav::new(&server.url(), "u", "p").unwrap();
+        dav.test().unwrap();
+        let entries = dav.list("").unwrap();
+        assert_eq!(entries.len(), 2);
+        dav.put("a.wts", b"hello").unwrap();
+        assert_eq!(dav.get("a.wts").unwrap(), b"hello");
+        assert_eq!(dav.put_new("a.wts", b"x").unwrap(), false); // 412
+    }
+
+    #[test]
+    fn conditional_and_errors() {
+        let server = TestHttp::start(TestMode::NoEtag);
+        let dav = WebDav::new(&server.url(), "u", "p").unwrap();
+        assert!(dav.get_if_changed("a.wts", None).unwrap().is_some());
+        let weak = TestHttp::start(TestMode::WeakEtag);
+        let dav = WebDav::new(&weak.url(), "u", "p").unwrap();
+        assert_eq!(dav.list("").unwrap()[0].etag.as_deref(), Some("W/\"v1\""));
+        let bad = TestHttp::start(TestMode::Html);
+        assert!(WebDav::new(&bad.url(), "u", "p").unwrap().test().is_err());
+    }
+
+    #[test]
+    fn verbs_and_status_mapping() {
+        let server = TestHttp::start(TestMode::StrongEtag);
+        let dav = WebDav::new(&server.url(), "u", "p").unwrap();
+
+        assert_eq!(dav.get("missing.wts").err(), Some(Error::NotFound));
+        // DELETE 把 404 当成功；不存在的文件删两次都不报错。
+        dav.delete("missing.wts").unwrap();
+
+        // MKCOL 幂等：第二次的 405 视为已存在。
+        dav.mkcol("dir").unwrap();
+        dav.mkcol("dir").unwrap();
+
+        dav.put("gone.wts", b"x").unwrap();
+        dav.delete("gone.wts").unwrap();
+        dav.delete("gone.wts").unwrap();
+        assert_eq!(dav.get("gone.wts").err(), Some(Error::NotFound));
+
+        dav.put("old.wts", b"z").unwrap();
+        assert!(dav.mv("old.wts", "new.wts").unwrap());
+        assert_eq!(dav.get("new.wts").unwrap(), b"z");
+        assert_eq!(dav.mv("missing.wts", "x.wts").err(), Some(Error::NotFound));
+
+        assert!(dav.put_new("fresh.wts", b"1").unwrap());
+        assert!(!dav.put_new("fresh.wts", b"2").unwrap());
+
+        // 条件 GET：拿 list 里的强 ETag 再请求，304 -> None。
+        let tag = dav.list("").unwrap()[0].etag.clone().unwrap();
+        assert_eq!(dav.get_if_changed("a.wts", Some(&tag)).unwrap(), None);
+
+        // 认证错映射成 Unauthorized。
+        let wrong = WebDav::new(&server.url(), "u", "bad").unwrap();
+        assert_eq!(wrong.test().err(), Some(Error::Unauthorized));
+    }
+
+    #[test]
+    fn redirect_is_an_error() {
+        let server = TestHttp::start(TestMode::Redirect);
+        let dav = WebDav::new(&server.url(), "u", "p").unwrap();
+        // 不盲目跟随：把 301 原样报出来，让用户改用最终地址。
+        assert_eq!(dav.put("a.wts", b"x").err(), Some(Error::Http(301)));
+    }
+
+    #[test]
+    fn credentials_are_validated() {
+        let server = TestHttp::start(TestMode::BasicAuth);
+        assert!(WebDav::new(&server.url(), "u\n", "p").is_err());
+        assert!(WebDav::new(&server.url(), "u", "p\n").is_err());
+        assert!(WebDav::new("ftp://x", "u", "p").is_err());
+        let dav = WebDav::with_options(&server.url(), "u", "p", false, 30).unwrap();
+        dav.test().unwrap();
     }
 }
