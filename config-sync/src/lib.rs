@@ -849,11 +849,10 @@ impl Drop for HeadLock {
     }
 }
 
-struct IndexLock(PathBuf);
+struct RepositoryFileLock(PathBuf);
 
-impl IndexLock {
-    fn acquire(index_path: &Path) -> Result<Self> {
-        let path = index_path.with_file_name("index.lock");
+impl RepositoryFileLock {
+    fn acquire(path: PathBuf) -> std::io::Result<Self> {
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -862,10 +861,59 @@ impl IndexLock {
     }
 }
 
-impl Drop for IndexLock {
+impl Drop for RepositoryFileLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+// 早期备份仓库会忽略整个初始化暂存目录，包括其中后来写入的用户文件。
+fn migrate_initialization_exclude(repository: &Repository) -> std::io::Result<()> {
+    let info = repository.path().join("info");
+    let exclude = info.join("exclude");
+    let is_missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    match fs::symlink_metadata(&info) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if is_missing(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let permissions = match fs::symlink_metadata(&exclude) {
+        Ok(metadata) if metadata.is_file() => metadata.permissions(),
+        Ok(_) => return Ok(()),
+        Err(error) if is_missing(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let original = fs::read(&exclude)?;
+    let legacy = format!("/{INITIALIZATION_PREFIX}{}/", "[a-zA-Z0-9]".repeat(16));
+    let migrated: Vec<u8> = original
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| {
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            line.strip_suffix(b"\r").unwrap_or(line) != legacy.as_bytes()
+        })
+        .flatten()
+        .copied()
+        .collect();
+    if migrated == original {
+        return Ok(());
+    }
+    let _lock = match RepositoryFileLock::acquire(info.join("exclude.lock")) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if fs::read(&exclude)? != original {
+        return Ok(());
+    }
+    let mut pending = tempfile::NamedTempFile::new_in(&info)?;
+    pending.write_all(&migrated)?;
+    pending.as_file().set_permissions(permissions)?;
+    pending.as_file().sync_all()?;
+    pending.persist(exclude).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    File::open(info)?.sync_all()?;
+    Ok(())
 }
 
 struct SnapshotBackup(Option<tempfile::TempPath>);
@@ -1091,6 +1139,7 @@ impl BackupRepository {
             )
             .into());
         }
+        migrate_initialization_exclude(&repo)?;
         drop(initialization);
         Ok(Self {
             repo,
@@ -1343,7 +1392,7 @@ impl BackupRepository {
             .path()
             .ok_or_else(|| git2::Error::from_str("Git index has no on-disk path"))?
             .to_path_buf();
-        let _lock = IndexLock::acquire(&index_path)?;
+        let _lock = RepositoryFileLock::acquire(index_path.with_file_name("index.lock"))?;
         let parent = index_path
             .parent()
             .ok_or_else(|| git2::Error::from_str("Git index has no parent directory"))?;
@@ -2632,11 +2681,28 @@ mod concurrent_open_tests {
         let metadata = staged_repository_path(&retained);
         fs::create_dir_all(retained.join(".git").join(INITIALIZATION_MARKER)).unwrap();
         Repository::init_bare(&metadata).unwrap();
-        drop(BackupRepository::open(&root).unwrap());
+        let device_id = BackupRepository::open(&root).unwrap().device_id().to_owned();
         fs::write(retained.join("user-data.txt"), "data").unwrap();
         let ordinary = root.join(".wowtype-init-fedcba9876543210");
         fs::create_dir(&ordinary).unwrap();
         fs::write(ordinary.join("user-data.txt"), "ordinary data").unwrap();
+        let info = root.join(".git/info");
+        fs::create_dir_all(&info).unwrap();
+        let exclude = info.join("exclude");
+        let old_rule = format!("/{INITIALIZATION_PREFIX}{}/", "[a-zA-Z0-9]".repeat(16));
+        if let Ok(fresh) = fs::read_to_string(&exclude) {
+            assert!(!fresh.contains(&old_rule));
+        }
+        let user_rules = b"# personal rules\r\n/keep-private\n/other-entry";
+        let mut previous = format!("{old_rule}\n").into_bytes();
+        previous.extend_from_slice(user_rules);
+        fs::write(&exclude, &previous).unwrap();
+        let lock = RepositoryFileLock::acquire(info.join("exclude.lock")).unwrap();
+        assert_eq!(BackupRepository::open(&root).unwrap().device_id(), device_id);
+        assert_eq!(fs::read(&exclude).unwrap(), previous);
+        drop(lock);
+        assert_eq!(BackupRepository::open(&root).unwrap().device_id(), device_id);
+        assert_eq!(fs::read(&exclude).unwrap(), user_rules);
         let status = std::process::Command::new("git")
             .args(["add", "-A"])
             .current_dir(&root)
