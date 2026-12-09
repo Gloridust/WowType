@@ -551,8 +551,7 @@ vim.api.nvim_create_autocmd("InsertEnter", { callback = function() vim.fn.system
 
 主题文件在 `themes/`：`themes/fcitx5/` 是经典界面主题，图片由 `themes/src/*.svg` 经 `themes/render.sh` 生成；`themes/gnome-shell/` 是 GNOME 扩展。
 
-**设置窗口自己也能换主题和颜色**（不影响候选框）：「WowType 设置 → 常规 → 设置窗口」里选「跟随系统 / 浅色 / 深色」和强调色，
-改完马上生效，macOS、Windows 的设置窗口也有。系统是深色、设置窗口却显示成浅色时，固定成深色就好，见 [docs/CONFIG.md](docs/CONFIG.md#设置窗口的主题和强调色)。
+**设置窗口的主题与强调色**可在「WowType 设置 → 常规 → 设置窗口」调整。Windows 和 macOS 的候选窗沿用选定的强调色，Linux 候选窗使用 Fcitx 主题。设置窗口可单独选择「跟随系统 / 浅色 / 深色」。[主题与强调色设置](docs/CONFIG.md#设置窗口的主题和强调色)
 
 ### 更新
 
