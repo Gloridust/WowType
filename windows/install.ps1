@@ -53,7 +53,7 @@ if ($Uninstall) {
     }
     if (-not $inputListError) { try { Remove-Item -Force $Target } catch {} }
     if ($inputListError) { throw "卸载输入法列表失败，重试所需文件保留在 $Target：$inputListError" }
-    Write-Host '卸载好了。用户数据留在' (Join-Path $env:LOCALAPPDATA 'WowType')
+    Write-Host '卸载完成。用户数据保留在' (Join-Path $env:LOCALAPPDATA 'WowType')
     return
 }
 
@@ -148,6 +148,6 @@ if (Test-Path $settings) {
         Write-Warning "开始菜单的快捷方式没放上：$($_.Exception.Message)。设置窗口在 $settings"
     }
 }
-Write-Host "装好了：$Target"
+Write-Host "安装完成：$Target"
 Write-Host '在「设置 → 时间和语言 → 语言和区域」的中文（简体）键盘里能看到 WowType，用 Win + 空格切过去。'
 Write-Host '设置：开始菜单里的「WowType 设置」，或者任务栏上「中」按钮右键。卸载：.\install.ps1 -Uninstall'

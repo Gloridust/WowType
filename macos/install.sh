@@ -21,7 +21,7 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   [[ -x "$dest/Contents/MacOS/WowType" ]] && "$dest/Contents/MacOS/WowType" --disable || true
   stop_running
   rm -rf "$dest"
-  echo "已卸载。用户数据还在 ~/Library/Application Support/WowType，不要了可以手动删掉。"
+  echo "已卸载 WowType。用户数据保留在 ~/Library/Application Support/WowType。"
   exit 0
 fi
 
@@ -57,8 +57,8 @@ for _ in 1 2 3 4 5; do
   sleep 1
 done
 cat <<'MSG'
-已经装到 ~/Library/Input Methods/WowType.app，但没能自动打开。
-请注销重新登录一次，然后在「系统设置 → 键盘 → 输入法 → 编辑 → +」里，
-在「简体中文」下面加上 WowType。（已为你打开「系统设置 → 键盘」）
+WowType 已安装，但未能自动添加到输入法列表。
+请注销后重新登录，在「系统设置 → 键盘 → 输入法 → 编辑」中，
+选择「添加」，然后在「简体中文」中选择 WowType。
 MSG
 open "x-apple.systempreferences:com.apple.Keyboard-Settings.extension" 2>/dev/null || true
