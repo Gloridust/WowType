@@ -213,6 +213,32 @@ case "$name" in
     [[ "${1:-}" != get ]] || printf '%s\n' "${FIXTURE_GSETTINGS:-@as []}"
     ;;
   im-config) [[ "${1:-}" != -m ]] || printf 'fcitx5\nfcitx5\n' ;;
+  installer)
+    printf 'installer' >> "$FIXTURE_LOG"
+    printf ' %q' "$@" >> "$FIXTURE_LOG"
+    printf '\n' >> "$FIXTURE_LOG"
+    if [[ -z "${FIXTURE_MACOS_NO_PAYLOAD:-}" ]]; then
+      app="$HOME/Library/Input Methods/WowType.app/Contents/MacOS"
+      mkdir -p "$app"
+      name=${2##*/}
+      version=${name#WowType-}
+      printf '%s\n' "${FIXTURE_MACOS_VERSION:-${version%-macos.pkg}}" > "$app/version"
+      cat > "$app/WowType" <<'APP'
+#!/usr/bin/env bash
+printf 'app %q\n' "$@" >> "$FIXTURE_LOG"
+case "$1" in
+  --version) cat "${0%/*}/version" ;;
+  --enable) exit "${FIXTURE_MACOS_ENABLE_EXIT:-0}" ;;
+  *) exit 1 ;;
+esac
+APP
+      chmod +x "$app/WowType"
+    fi
+    ;;
+  open)
+    printf 'open %s\n' "$*" >> "$FIXTURE_LOG"
+    exit "${FIXTURE_MACOS_OPEN_EXIT:-0}"
+    ;;
   # openSUSE 源码编译：cargo 要在解开的源码目录里跑，cmake --install 时词库要已经解到 dist/data
   cargo) [[ -f fcitx5-addon/CMakeLists.txt ]] || { echo "cargo 不在源码目录里跑：$PWD" >&2; exit 1; } ;&
   cmake)
@@ -222,7 +248,7 @@ case "$name" in
       printf '/usr/lib/fcitx5/wowtype.so\n/usr/share/wowtype/data/lexicon.tsv\n' > "$2/install_manifest.txt"
     fi
     ;&
-  apt|apt-get|pacman|dnf|zypper|wowtype-config|installer)
+  apt|apt-get|pacman|dnf|zypper|wowtype-config)
     if [[ "$name" == apt-get && "${FIXTURE_REQUIRE_TRANSACTION_CONFIRMATION:-}" == 1 && "$*" == *'remove wowtype'* ]]; then
       if [[ -n "${FIXTURE_TRANSACTION_READY_FILE:-}" ]]; then : > "$FIXTURE_TRANSACTION_READY_FILE"; fi
       IFS= read -r confirmation || { echo 'APT did not receive a transaction confirmation' >&2; exit 1; }
@@ -266,7 +292,7 @@ case "$name" in
 esac
 MOCK
 chmod +x "$work/bin/mock"
-for name in sudo curl apt apt-get pacman dnf zypper cargo cmake pgrep shasum im-config wowtype-config installer gnome-extensions apt-cache gsettings dpkg-query dpkg-deb dpkg rpm stat rm rmdir unshare; do
+for name in sudo curl apt apt-get pacman dnf zypper cargo cmake pgrep shasum im-config wowtype-config installer open gnome-extensions apt-cache gsettings dpkg-query dpkg-deb dpkg rpm stat rm rmdir unshare; do
   ln -s mock "$work/bin/$name"
 done
 
@@ -420,7 +446,8 @@ reset() {
   unset FIXTURE_SUDO_RUNCWD FIXTURE_SUDO_LOG
   unset FIXTURE_INSTALLED FIXTURE_REFUSE_REMOVE FIXTURE_OLD_MANIFEST FIXTURE_CAPTURE_MANIFEST
   rm -f "$work/removed" "$work/transaction-ready" "$work/rpm-queries" "$work/APT本地DEB参数记录.log"
-  rm -rf "$work/vendor-markers"
+  unset FIXTURE_MACOS_NO_PAYLOAD FIXTURE_MACOS_VERSION FIXTURE_MACOS_ENABLE_EXIT FIXTURE_MACOS_OPEN_EXIT
+  rm -rf "$work/vendor-markers" "$work/home/Library/Input Methods/WowType.app"
   mkdir -p "$work/vendor-markers"
   : > "$work/lsb-release"
   printf '%s\n' "$1" > "$work/os-release"
@@ -1237,7 +1264,39 @@ run > "$work/output" 2>&1 || fail "macOS install: $(cat "$work/output")"
 assert_log 'installer -pkg'
 assert_log 'WowType-0.3.8-macos.pkg -target CurrentUserHomeDirectory'
 if grep -Eq '^(apt-get|pacman|dnf|wowtype-config) ' "$work/commands"; then fail 'macOS 跑了 Linux 的命令'; fi
+assert_log 'app --version'
+assert_log 'app --enable'
+grep -Fq '安装完成' "$work/output" || fail 'macOS did not report a verified install'
 pass 'macOS installs the verified pkg for the current user'
+
+reset 'ID=unused'
+test_system=Darwin
+test_no_switch=
+asset WowType-0.3.8-macos.pkg
+if FIXTURE_MACOS_NO_PAYLOAD=1 run > "$work/output" 2>&1; then fail 'macOS accepted a missing payload'; fi
+grep -Fq '未找到新安装的 WowType' "$work/output" || fail 'macOS did not report the missing payload'
+assert_log 'installer -pkg'
+pass 'macOS rejects a successful package command that leaves no app'
+
+reset 'ID=unused'
+test_system=Darwin
+test_no_switch=
+asset WowType-0.3.8-macos.pkg
+if FIXTURE_MACOS_VERSION=0.3.7 run > "$work/output" 2>&1; then fail 'macOS accepted the wrong installed version'; fi
+grep -Fq '当前安装版本为 0.3.7，预期为 0.3.8' "$work/output" || fail 'macOS did not report the installed version'
+if grep -Fq 'app --enable' "$work/commands"; then fail 'macOS enabled the unexpected version'; fi
+pass 'macOS verifies the installed version before enabling it'
+
+reset 'ID=unused'
+test_system=Darwin
+test_no_switch=
+asset WowType-0.3.8-macos.pkg
+FIXTURE_MACOS_ENABLE_EXIT=1 FIXTURE_MACOS_OPEN_EXIT=1 run > "$work/output" 2>&1 || fail 'macOS discarded an installed app'
+assert_log 'open x-apple.systempreferences:com.apple.Keyboard-Settings.extension'
+grep -Fq '请打开「系统设置 → 键盘」' "$work/output" || fail 'macOS did not explain how to finish setup'
+if grep -Fq '已打开「系统设置 → 键盘」' "$work/output"; then fail 'macOS claimed the settings window opened'; fi
+pass 'macOS reports manual setup when the input source and settings window cannot be opened'
+
 
 reset 'ID=unused'
 test_system=Darwin

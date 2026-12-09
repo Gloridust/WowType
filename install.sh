@@ -307,15 +307,26 @@ macos_install() { # <只打印计划：0 / 1>
 
   say "安装到 ~/Library/Input Methods（只装给当前用户）"
   installer -pkg "$tmp/$package" -target CurrentUserHomeDirectory
-  # 安装包的 postinstall 会登记并打开输入法，失败了也不报错：这里再确认一次，没打开就说实话、把面板打开
-  local bin="$HOME/Library/Input Methods/WowType.app/Contents/MacOS/WowType"
-  if [[ -x "$bin" ]] && "$bin" --enable >/dev/null 2>&1; then
+  # 安装回执不能证明目标版本已落盘；先核对实际程序，再确认输入源可用。
+  local bin="$HOME/Library/Input Methods/WowType.app/Contents/MacOS/WowType" installed_version
+  [[ -x "$bin" ]] || die "未找到新安装的 WowType。请检查「~/Library/Input Methods」的安装结果后重试。"
+  installed_version=$("$bin" --version 2>/dev/null) ||
+    die "无法运行新安装的 WowType。请检查 macOS 版本和安装包后重试。"
+  [[ "$installed_version" == "$version" ]] ||
+    die "当前安装版本为 ${installed_version}，预期为 ${version}。请检查软件包安装结果后重试。"
+
+  if "$bin" --enable >/dev/null 2>&1; then
     say "安装完成。请在菜单栏的输入法菜单中选择 WowType。"
-  else
-    warn "安装完成，但未能自动将 WowType 添加到输入法列表。"
-    echo "已为你打开「系统设置 → 键盘」：输入法 → 编辑 → +，在「简体中文」里添加 WowType；列表里没有就注销重新登录一次。"
-    open "x-apple.systempreferences:com.apple.Keyboard-Settings.extension" 2>/dev/null || true
+    return 0
   fi
+
+  warn "WowType ${version} 已安装，但未能自动加入输入法列表。"
+  if open "x-apple.systempreferences:com.apple.Keyboard-Settings.extension" 2>/dev/null; then
+    say "正在打开「系统设置 → 键盘」。"
+  else
+    echo "请打开「系统设置 → 键盘」。"
+  fi
+  echo "在「输入法 → 编辑」中选择添加，在「简体中文」中选择 WowType。若列表中没有 WowType，请注销后重新登录。"
 }
 
 uninstall_source_install() {
