@@ -21,22 +21,29 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
+#include <wchar.h>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "app_update.h"
 #include "config.h"
 #include "custom_words.h"
+#include "data_sync.h"
 #include "json.h"
 #include "look.h"
 #include "stats_view.h"
@@ -57,6 +64,8 @@ int runSyncAgent(HINSTANCE instance);
 namespace {
 
 constexpr wchar_t kClassName[] = L"WowTypeSettingsWindow";
+/// 剪贴板写入定义在文件后面的跨设备复制粘贴里；「同步」页的「复制」密钥也用它。
+bool writeClipboardText(HWND owner, const std::string &text);
 constexpr int kIdTabs = 100;
 constexpr int kIdSave = 101;
 constexpr int kIdClose = 102;
@@ -109,6 +118,24 @@ constexpr int kIdSyncToken = 132;
 constexpr int kIdSyncPing = 133;
 constexpr int kIdDevlogExport = 134;
 constexpr int kIdDevlogClear = 135;
+// WebDAV 数据同步（「同步」页，调同目录的 wowtype-sync.exe）
+constexpr int kIdWebdavUrl = 136;
+constexpr int kIdWebdavUser = 137;
+constexpr int kIdWebdavPass = 138;
+constexpr int kIdWebdavSave = 139;
+constexpr int kIdWebdavTest = 140;
+constexpr int kIdWebdavInsecure = 141;
+constexpr int kIdWebdavKeyShow = 142;
+constexpr int kIdWebdavKeyCopy = 143;
+constexpr int kIdWebdavKeyGenerate = 144;
+constexpr int kIdWebdavKeyImport = 145;
+constexpr int kIdWebdavKeyInput = 146;
+constexpr int kIdWebdavKeyImportConfirm = 147;
+constexpr int kIdWebdavDict = 148;
+constexpr int kIdWebdavCompact = 149;
+constexpr int kIdWebdavConfigUp = 150;
+constexpr int kIdWebdavConfigDown = 151;
+constexpr int kIdWebdavAutoSync = 152;
 /// 勾上「开发者模式」时问一句（三端一样，Linux 是 DEVLOG_WARNING）。
 constexpr wchar_t kDeveloperWarning[] =
     L"打开以后，WowType 会把你打的字明文记在这台电脑上：每次上屏的拼音、光标前的几个字、当时的候选、"
@@ -118,6 +145,11 @@ constexpr wchar_t kDeveloperWarning[] =
     L"点「确定」以后再点「保存」才开始记。";
 constexpr UINT_PTR kTimerSyncPair = 2;
 constexpr UINT kMessageSyncPing = WM_APP + 7;
+/// 数据同步的定时器：只有单例代理 --sync-agent 用（TSF 的每个应用进程不各起一份）。
+constexpr UINT_PTR kTimerDataSync = 3;
+constexpr UINT kDataSyncIntervalMs = 30 * 60 * 1000;
+/// 「同步」页后台跑完一条 wowtype-sync。
+constexpr UINT kMessageWebdavDone = WM_APP + 8;
 constexpr wchar_t kSyncAgentClass[] = L"WowTypeSyncAgent";
 constexpr wchar_t kSyncRunValue[] = L"WowTypeSync";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -373,6 +405,181 @@ bool writeFile(const std::wstring &path, const std::string &text) {
     return MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 }
 
+bool fileExists(const std::wstring &path) {
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::wstring controlText(HWND control) {
+    const int length = GetWindowTextLengthW(control);
+    std::wstring text(static_cast<std::size_t>(length) + 1, L'\0');
+    text.resize(static_cast<std::size_t>(GetWindowTextW(control, text.data(), static_cast<int>(text.size()))));
+    return text;
+}
+
+std::string trimmed(std::string_view text) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' ||
+                             text.front() == '\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' ||
+                             text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    return std::string(text);
+}
+
+/// URL 的 scheme 不区分大小写（和 Linux、macOS 的 lower().startswith 一样）。
+bool startsWithIgnoreCase(std::string_view text, std::string_view prefix) {
+    if (text.size() < prefix.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(text[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// WebDAV 数据同步（和 Linux、macOS 的路径规则一样：webdav.json / webdav.pass / webdav.key 在配置目录，
+/// Windows 的配置目录就是 %LOCALAPPDATA%\WowType\）。wowtype-sync.exe 和设置程序在同一个目录。
+std::wstring webdavStateFile() { return dataDir() + L"\\" + widen(datasync::kStateFile); }
+std::wstring webdavPassFile() { return dataDir() + L"\\" + widen(datasync::kPassFile); }
+std::wstring webdavKeyFile() { return dataDir() + L"\\" + widen(datasync::kKeyFile); }
+std::wstring webdavConfFile() { return dataDir() + L"\\wowtype.conf"; }
+std::wstring webdavHelperFile() { return installDir() + L"\\wowtype-sync.exe"; }
+
+/// 临时目录里放密码/密钥文件，命令跑完就删。和现有的 sync-relay.key 一样只靠用户目录的默认 ACL。
+std::wstring makeTempSecretDir(const wchar_t *prefix) {
+    wchar_t temp[MAX_PATH] = {};
+    if (!GetTempPathW(MAX_PATH, temp)) {
+        return {};
+    }
+    const std::wstring dir = std::wstring(temp) + prefix + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                             std::to_wstring(GetTickCount64());
+    return CreateDirectoryW(dir.c_str(), nullptr) ? dir : std::wstring();
+}
+
+void removeTempDir(const std::wstring &dir) {
+    if (dir.empty()) {
+        return;
+    }
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (std::wcscmp(data.cFileName, L".") != 0 && std::wcscmp(data.cFileName, L"..") != 0) {
+                DeleteFileW((dir + L"\\" + data.cFileName).c_str());
+            }
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+/// CreateProcessW 的命令行：参数里有空格的加引号，引号前的反斜杠按 Windows 的规矩加倍。
+std::wstring quoteArgument(const std::wstring &arg) {
+    if (arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+        return arg;
+    }
+    std::wstring out = L"\"";
+    std::size_t backslashes = 0;
+    for (const wchar_t c : arg) {
+        if (c == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        if (c == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out += c;
+        } else {
+            out.append(backslashes, L'\\');
+            out += c;
+        }
+        backslashes = 0;
+    }
+    out.append(backslashes * 2, L'\\');
+    out += L'"';
+    return out;
+}
+
+std::wstring commandLine(const std::vector<std::string> &args) {
+    std::wstring line;
+    for (const auto &arg : args) {
+        if (!line.empty()) {
+            line += L' ';
+        }
+        line += quoteArgument(widen(arg));
+    }
+    return line;
+}
+
+struct ProcessResult {
+    bool started = false;
+    bool timedOut = false;
+    DWORD exitCode = 1;
+    std::string output;
+};
+
+/// 后台 wowtype-sync 跑到主线程的结果（`kMessageWebdavDone`）。
+struct WebdavDoneResult {
+    bool success = false;
+    bool timedOut = false;
+    std::string output;
+};
+
+/// 跑一条命令，收 stdout+stderr，超时杀掉。不显示窗口。只给 wowtype-sync 用（参数里没有秘密）。
+ProcessResult runProcess(const std::wstring &exe, const std::vector<std::string> &args, DWORD timeoutMs) {
+    ProcessResult result;
+    SECURITY_ATTRIBUTES security{sizeof security, nullptr, TRUE};
+    HANDLE read = nullptr;
+    HANDLE write = nullptr;
+    if (!CreatePipe(&read, &write, &security, 0)) {
+        return result;
+    }
+    SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = nul;
+    startup.hStdOutput = write;
+    startup.hStdError = write;
+    PROCESS_INFORMATION process{};
+    std::wstring line = commandLine(args);
+    const BOOL ok = CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
+                                   &startup, &process);
+    CloseHandle(write);
+    if (nul != INVALID_HANDLE_VALUE) {
+        CloseHandle(nul);
+    }
+    if (!ok) {
+        CloseHandle(read);
+        return result;
+    }
+    result.started = true;
+    std::thread reader([read, &result] {
+        char buffer[4096];
+        DWORD got = 0;
+        while (ReadFile(read, buffer, sizeof buffer, &got, nullptr) && got > 0) {
+            result.output.append(buffer, got);
+        }
+    });
+    if (WaitForSingleObject(process.hProcess, timeoutMs) == WAIT_TIMEOUT) {
+        result.timedOut = true;
+        TerminateProcess(process.hProcess, 1);
+    }
+    WaitForSingleObject(process.hProcess, INFINITE);
+    GetExitCodeProcess(process.hProcess, &result.exitCode);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    reader.join();
+    CloseHandle(read);
+    return result;
+}
+
 // ---------------------------------------------------------------- 统计页的图：最近 30 天的柱子、键盘热力图（和 macOS 的统计页一样）
 
 constexpr wchar_t kChartClass[] = L"WowTypeStatsChart";
@@ -526,6 +733,8 @@ public:
             page = customPage();
         } else if (title == L"统计") {
             page = statsPage();
+        } else if (title == L"同步") {
+            page = syncPage();
         }
         if (page >= 0) {
             TabCtrl_SetCurSel(tabs_, page);
@@ -589,6 +798,32 @@ private:
     void stopSyncPairing();
     void unpairSync();
     void pingSyncRelay();
+    // WebDAV 数据同步（「同步」页）
+    int syncPage() const { return static_cast<int>(pages().size()) + 2; }
+    void refreshWebdav();
+    void refreshWebdavStatus();
+    void refreshWebdavControls();
+    void refreshWebdavKeyRow();
+    void updateWebdavHttpWarning();
+    void saveWebdav();
+    void testWebdav();
+    void showWebdavKey();
+    void copyWebdavKey();
+    void generateWebdavKey();
+    void toggleWebdavKeyInput();
+    void importWebdavKey();
+    void webdavDictSync();
+    void webdavCompact();
+    void webdavConfigUpload();
+    void webdavConfigDownload();
+    void setWebdavAutoSync(bool on);
+    void setWebdavInsecure(bool on);
+    void runWebdav(std::vector<std::string> args, const std::wstring &note,
+                   std::function<void(bool, const std::string &)> done, std::wstring cleanup = {},
+                   DWORD timeoutMs = 30 * 60 * 1000);
+    void setWebdavStatus(const std::wstring &text);
+    std::wstring webdavHelper() const;
+    void updateAgentFromConfig(const Config &config);
     HWND child(const wchar_t *cls, const wchar_t *text, DWORD style, int id);
 
     HINSTANCE instance_ = nullptr;
@@ -657,6 +892,36 @@ private:
     bool syncHosting_ = false;
     bool syncPinging_ = false;
     std::string syncTokenLoaded_;
+    // WebDAV 数据同步：服务器、密钥、词库/配置按钮、自动同步
+    HWND webdavUrlLabel_ = nullptr;
+    HWND webdavUrl_ = nullptr;
+    HWND webdavUserLabel_ = nullptr;
+    HWND webdavUser_ = nullptr;
+    HWND webdavPassLabel_ = nullptr;
+    HWND webdavPass_ = nullptr;
+    HWND webdavHttpWarning_ = nullptr;
+    HWND webdavSave_ = nullptr;
+    HWND webdavTest_ = nullptr;
+    HWND webdavInsecure_ = nullptr;
+    HWND webdavKeyStatus_ = nullptr;
+    HWND webdavKeyShow_ = nullptr;
+    HWND webdavKeyCopy_ = nullptr;
+    HWND webdavKeyGenerate_ = nullptr;
+    HWND webdavKeyImport_ = nullptr;
+    HWND webdavKeyInput_ = nullptr;
+    HWND webdavKeyImportConfirm_ = nullptr;
+    HWND webdavStatus_ = nullptr;
+    HWND webdavDict_ = nullptr;
+    HWND webdavCompact_ = nullptr;
+    HWND webdavConfigUp_ = nullptr;
+    HWND webdavConfigDown_ = nullptr;
+    HWND webdavAuto_ = nullptr;
+    bool webdavBusy_ = false;
+    bool webdavLoaded_ = false;
+    bool webdavKeyInputVisible_ = false;
+    std::string webdavKeyShown_;
+    std::wstring webdavCleanupDir_;
+    std::function<void(bool, const std::string &)> webdavDone_;
     HWND updateCheck_ = nullptr;
     HWND updateInstall_ = nullptr;
     bool downloading_ = false;
@@ -841,6 +1106,38 @@ void SettingsWindow::build() {
     }
     statsRefresh_ = child(L"BUTTON", L"刷新", BS_PUSHBUTTON | WS_TABSTOP, kIdStatsRefresh);
     statsClear_ = child(L"BUTTON", L"清空统计", BS_PUSHBUTTON | WS_TABSTOP, kIdStatsClear);
+    {
+        TCITEMW item{};
+        item.mask = TCIF_TEXT;
+        item.pszText = const_cast<wchar_t *>(L"同步");
+        SendMessageW(tabs_, TCM_INSERTITEMW, pages().size() + 2, reinterpret_cast<LPARAM>(&item));
+    }
+    webdavUrlLabel_ = child(L"STATIC", L"WebDAV 地址（https://…）", SS_LEFT, 0);
+    webdavUrl_ = child(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, kIdWebdavUrl);
+    webdavUserLabel_ = child(L"STATIC", L"用户名", SS_LEFT, 0);
+    webdavUser_ = child(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, kIdWebdavUser);
+    webdavPassLabel_ = child(L"STATIC", L"密码 / 应用密码（留空则不修改）", SS_LEFT, 0);
+    webdavPass_ = child(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP, kIdWebdavPass);
+    webdavHttpWarning_ = child(L"STATIC", L"注意：地址是 HTTP，WebDAV 密码会明文经过网络；同步的内容仍然是加密的",
+                               SS_LEFT, 0);
+    webdavSave_ = child(L"BUTTON", L"保存", BS_PUSHBUTTON | WS_TABSTOP, kIdWebdavSave);
+    webdavTest_ = child(L"BUTTON", L"测试连接", BS_PUSHBUTTON | WS_TABSTOP, kIdWebdavTest);
+    webdavInsecure_ = child(L"BUTTON", L"接受自签名证书（自建 NAS 常用；会跳过 HTTPS 证书校验）",
+                            BS_AUTOCHECKBOX | WS_TABSTOP, kIdWebdavInsecure);
+    webdavKeyStatus_ = child(L"STATIC", L"同步密钥", SS_LEFT, 0);
+    webdavKeyShow_ = child(L"BUTTON", L"显示", BS_PUSHBUTTON | WS_TABSTOP, kIdWebdavKeyShow);
+    webdavKeyCopy_ = child(L"BUTTON", L"复制", BS_PUSHBUTTON | WS_TABSTOP, kIdWebdavKeyCopy);
+    webdavKeyGenerate_ = child(L"BUTTON", L"生成新密钥", BS_PUSHBUTTON | WS_TABSTOP, kIdWebdavKeyGenerate);
+    webdavKeyImport_ = child(L"BUTTON", L"输入密钥", BS_PUSHBUTTON | WS_TABSTOP, kIdWebdavKeyImport);
+    webdavKeyInput_ = child(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP, kIdWebdavKeyInput);
+    webdavKeyImportConfirm_ = child(L"BUTTON", L"导入", BS_PUSHBUTTON | WS_TABSTOP, kIdWebdavKeyImportConfirm);
+    webdavStatus_ = child(L"STATIC", L"", SS_LEFT, 0);
+    webdavDict_ = child(L"BUTTON", L"同步词库", BS_PUSHBUTTON | WS_TABSTOP, kIdWebdavDict);
+    webdavCompact_ = child(L"BUTTON", L"整理云端数据", BS_PUSHBUTTON | WS_TABSTOP, kIdWebdavCompact);
+    webdavConfigUp_ = child(L"BUTTON", L"上传配置", BS_PUSHBUTTON | WS_TABSTOP, kIdWebdavConfigUp);
+    webdavConfigDown_ = child(L"BUTTON", L"下载配置", BS_PUSHBUTTON | WS_TABSTOP, kIdWebdavConfigDown);
+    webdavAuto_ = child(L"BUTTON", L"自动同步词库（启动时补一次，以后每 12 小时；配置仍然只手动上传、下载）",
+                        BS_AUTOCHECKBOX | WS_TABSTOP, kIdWebdavAutoSync);
     updateCheck_ = child(L"BUTTON", L"检查更新", BS_PUSHBUTTON | WS_TABSTOP, kIdUpdateCheck);
     updateInstall_ = child(L"BUTTON", L"下载并安装新版本", BS_PUSHBUTTON | WS_TABSTOP, kIdUpdateInstall);
     diagnostics_ = child(L"BUTTON", L"复制诊断信息（版本、数据文件、打码后的设置、最近的日志）", BS_PUSHBUTTON | WS_TABSTOP,
@@ -1000,6 +1297,47 @@ void SettingsWindow::layout() {
         y[page] = at;
         bottom = std::max(bottom, at);
     }
+    // 「同步」页：WebDAV 服务器、同步密钥、词库/配置按钮、自动同步和状态（和 Linux、macOS 的同步页一样）
+    {
+        const int full = width - margin * 4;
+        const int fieldX = margin * 2 + scale(170);
+        const int fieldWidth = width - margin * 4 - scale(170);
+        int at = top;
+        const auto labeled = [&](HWND label, HWND control, int height) {
+            MoveWindow(label, margin * 2, at + scale(4), scale(162), scale(22), FALSE);
+            MoveWindow(control, fieldX, at, fieldWidth, height, FALSE);
+            at += rowHeight;
+        };
+        const auto buttons = [&](std::initializer_list<std::pair<HWND, int>> items) {
+            int x = margin * 2;
+            for (const auto &[button, dip] : items) {
+                MoveWindow(button, x, at - scale(1), scale(dip), scale(26), FALSE);
+                x += scale(dip) + scale(8);
+            }
+            at += rowHeight + scale(2);
+        };
+        labeled(webdavUrlLabel_, webdavUrl_, scale(24));
+        labeled(webdavUserLabel_, webdavUser_, scale(24));
+        labeled(webdavPassLabel_, webdavPass_, scale(24));
+        MoveWindow(webdavHttpWarning_, margin * 2, at, full, scale(22), FALSE);
+        at += scale(24);
+        buttons({{webdavSave_, 90}, {webdavTest_, 100}});
+        MoveWindow(webdavInsecure_, margin * 2, at, full, scale(24), FALSE);
+        at += rowHeight;
+        MoveWindow(webdavKeyStatus_, margin * 2, at, full, scale(22), FALSE);
+        at += scale(24);
+        buttons({{webdavKeyShow_, 60}, {webdavKeyCopy_, 60}, {webdavKeyGenerate_, 110}, {webdavKeyImport_, 90}});
+        MoveWindow(webdavKeyInput_, margin * 2, at, full - scale(80), scale(24), FALSE);
+        MoveWindow(webdavKeyImportConfirm_, width - margin * 2 - scale(72), at - scale(1), scale(72), scale(26), FALSE);
+        at += rowHeight;
+        MoveWindow(webdavStatus_, margin * 2, at, full, scale(44), FALSE);
+        at += scale(48);
+        buttons({{webdavDict_, 100}, {webdavCompact_, 130}});
+        buttons({{webdavConfigUp_, 110}, {webdavConfigDown_, 110}});
+        MoveWindow(webdavAuto_, margin * 2, at, full, scale(24), FALSE);
+        at += rowHeight;
+        bottom = std::max(bottom, at + scale(6));
+    }
     // 自定义词页：上面是列表，下面是加词的两个框和按钮
     // 1366×768 的屏幕上也要放得下（CI 的截图里 500 太高，下面的按钮被任务栏挡住）
     bottom = std::max(bottom, top + scale(420));
@@ -1070,6 +1408,21 @@ void SettingsWindow::showPage(int page) {
     if (page == pageNamed(L"跨设备")) {
         refreshSync();
     }
+    for (HWND h : {webdavUrlLabel_, webdavUrl_, webdavUserLabel_, webdavUser_, webdavPassLabel_, webdavPass_,
+                   webdavSave_, webdavTest_, webdavInsecure_, webdavKeyStatus_, webdavKeyShow_, webdavKeyCopy_,
+                   webdavKeyGenerate_, webdavKeyImport_, webdavStatus_, webdavDict_, webdavCompact_,
+                   webdavConfigUp_, webdavConfigDown_, webdavAuto_}) {
+        ShowWindow(h, page == syncPage() ? SW_SHOW : SW_HIDE);
+    }
+    ShowWindow(webdavKeyInput_, page == syncPage() && webdavKeyInputVisible_ ? SW_SHOW : SW_HIDE);
+    ShowWindow(webdavKeyImportConfirm_, page == syncPage() && webdavKeyInputVisible_ ? SW_SHOW : SW_HIDE);
+    if (page == syncPage()) {
+        refreshWebdavControls();
+        updateWebdavHttpWarning();
+        refreshWebdavStatus();
+    } else {
+        ShowWindow(webdavHttpWarning_, SW_HIDE);
+    }
     ShowWindow(diagnostics_, page == pageNamed(L"常规") ? SW_SHOW : SW_HIDE);
     ShowWindow(updateCheck_, page == pageNamed(L"常规") ? SW_SHOW : SW_HIDE);
     ShowWindow(updateInstall_, page == pageNamed(L"常规") ? SW_SHOW : SW_HIDE);
@@ -1136,6 +1489,10 @@ void SettingsWindow::load() {
     SetWindowTextW(syncToken_, widen(syncTokenLoaded_).c_str());
     translate_.load(base_);
     syncTranslateControls();
+    if (!webdavLoaded_) {
+        webdavLoaded_ = true;
+        refreshWebdav();
+    }
     if (!lookApplied_.empty()) {
         applyLook(fromControls());  // 文件在别处改了主题、强调色
     }
@@ -1348,8 +1705,9 @@ bool SettingsWindow::save() {
     }
     // 读回来：写进去的就是窗口里的（数字夹到范围里、写错的快捷键保持原样）
     load();
-    // 跨设备复制粘贴开着：后台进程要在（登录时自己起）；关了：不再自己起，开着的那个看到设置变了会退
-    setSyncAgent(base_.flag("ClipboardSync"));
+    // 跨设备复制粘贴或 WebDAV 自动同步开着：后台进程要在（登录时自己起）；都关了就不再自己起，
+    // 开着的那个看到设置变了会退
+    updateAgentFromConfig(base_);
     SetWindowTextW(status_, L"已保存，下一次按键时生效");
     return true;
 }
@@ -1865,6 +2223,558 @@ void SettingsWindow::pingSyncRelay() {
             *result = widen(wowtype_last_error());
         }
         PostMessageW(window, kMessageSyncPing, 0, reinterpret_cast<LPARAM>(result));
+    }).detach();
+}
+
+// ---------------------------------------------------------------- WebDAV 数据同步（「同步」页）
+//
+// 设置窗口只收集地址、用户名和开关，真正同步都在同目录的 wowtype-sync.exe 里跑。密码、同步密钥永远不放命令行：
+// 密码写进临时目录的 webdav.pass 经 --pass-file 传，导入密钥写进临时文件经 --import-file 传，跑完就删。
+
+std::wstring SettingsWindow::webdavHelper() const { return webdavHelperFile(); }
+
+void SettingsWindow::setWebdavStatus(const std::wstring &text) { SetWindowTextW(webdavStatus_, text.c_str()); }
+
+void SettingsWindow::refreshWebdav() {
+    const std::string text = readFile(webdavStateFile()).value_or("");
+    const datasync::WebdavState state = datasync::parseWebdavState(text);
+    SetWindowTextW(webdavUrl_, widen(datasync::webdavPublicUrl(state.url)).c_str());
+    SetWindowTextW(webdavUser_, widen(state.username).c_str());
+    SetWindowTextW(webdavPass_, L"");
+    SendMessageW(webdavInsecure_, BM_SETCHECK, state.insecureTls ? BST_CHECKED : BST_UNCHECKED, 0);
+    // 还没有状态文件时和新装一样默认打开（文件不存在不会因此起代理，dataSyncEnabled 要求文件在）。
+    SendMessageW(webdavAuto_, BM_SETCHECK, (!state.parsed || state.autoSync) ? BST_CHECKED : BST_UNCHECKED, 0);
+    webdavKeyShown_.clear();
+    refreshWebdavKeyRow();
+    updateWebdavHttpWarning();
+    const bool password = datasync::webdavHasPassword(readFile(webdavPassFile()).value_or(""));
+    const bool key = fileExists(webdavKeyFile());
+    setWebdavStatus(widen(datasync::webdavStatusSummary(state, password, key)));
+    refreshWebdavControls();
+}
+
+void SettingsWindow::refreshWebdavStatus() {
+    if (!fileExists(webdavHelper())) {
+        setWebdavStatus(L"这个安装包里没有同步工具（wowtype-sync.exe），更新 WowType 以后再试");
+        refreshWebdavControls();
+        return;
+    }
+    if (webdavBusy_) {
+        return;
+    }
+    const std::string helper = narrow(webdavHelper());
+    const std::string state = narrow(webdavStateFile());
+    const std::string data = narrow(dataDir());
+    const std::string conf = narrow(webdavConfFile());
+    const auto args = datasync::buildWebdavCommand(helper, "webdav-status", state, data, conf);
+    runWebdav(args, L"正在读取同步状态…", [this](bool ok, const std::string &output) {
+        if (!ok) {
+            setWebdavStatus(L"读取同步状态失败：" + widen(datasync::webdavResult(output).second));
+            return;
+        }
+        Json json;
+        if (!parseJson(output, json)) {
+            setWebdavStatus(L"同步工具回的状态读不懂");
+            return;
+        }
+        const datasync::WebdavState state = datasync::parseWebdavState(output);
+        SendMessageW(webdavAuto_, BM_SETCHECK, state.autoSync ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(webdavInsecure_, BM_SETCHECK, state.insecureTls ? BST_CHECKED : BST_UNCHECKED, 0);
+        const bool password = datasync::webdavHasPassword(readFile(webdavPassFile()).value_or(""));
+        const bool key = fileExists(webdavKeyFile());
+        setWebdavStatus(widen(datasync::webdavStatusSummary(state, password, key)));
+        refreshWebdavKeyRow();
+        updateAgentFromConfig(base_);
+    }, {}, 30000);
+}
+
+void SettingsWindow::refreshWebdavControls() {
+    const bool helper = fileExists(webdavHelper());
+    const bool enabled = helper && !webdavBusy_;
+    for (HWND button : {webdavSave_, webdavTest_, webdavKeyShow_, webdavKeyCopy_, webdavKeyGenerate_, webdavKeyImport_,
+                        webdavKeyImportConfirm_, webdavDict_, webdavCompact_, webdavConfigUp_, webdavConfigDown_}) {
+        EnableWindow(button, enabled);
+    }
+    for (HWND edit : {webdavUrl_, webdavUser_, webdavPass_, webdavKeyInput_}) {
+        EnableWindow(edit, enabled);
+    }
+    // 自动同步、自签名两个开关有同步工具时走 webdav-set（命令行拿本机锁），没有工具时直接写状态文件。
+    EnableWindow(webdavAuto_, !webdavBusy_);
+    EnableWindow(webdavInsecure_, !webdavBusy_);
+}
+
+void SettingsWindow::refreshWebdavKeyRow() {
+    std::wstring text;
+    if (!webdavKeyShown_.empty()) {
+        text = widen(webdavKeyShown_);
+        SetWindowTextW(webdavKeyShow_, L"隐藏");
+    } else {
+        text = fileExists(webdavKeyFile()) ? L"已生成（•••• ••••，点「显示」查看，点「复制」复制）" : L"还没有同步密钥";
+        SetWindowTextW(webdavKeyShow_, L"显示");
+    }
+    SetWindowTextW(webdavKeyStatus_, (L"同步密钥：" + text).c_str());
+}
+
+void SettingsWindow::updateWebdavHttpWarning() {
+    const std::wstring url = controlText(webdavUrl_);
+    const bool http = url.size() >= 7 && _wcsnicmp(url.c_str(), L"http://", 7) == 0;
+    ShowWindow(webdavHttpWarning_, page_ == syncPage() && http ? SW_SHOW : SW_HIDE);
+}
+
+void SettingsWindow::updateAgentFromConfig(const Config &config) {
+    const auto state = readFile(webdavStateFile());
+    setSyncAgent(datasync::dataSyncEnabled(config, state.value_or("")));
+}
+
+void SettingsWindow::saveWebdav() {
+    if (webdavBusy_) {
+        return;
+    }
+    if (!fileExists(webdavHelper())) {
+        setWebdavStatus(L"这个安装包里没有同步工具（wowtype-sync.exe），更新 WowType 以后再试");
+        return;
+    }
+    const std::wstring password = controlText(webdavPass_);
+    const std::string cleanUrl = trimmed(narrow(controlText(webdavUrl_)));
+    const std::string cleanUser = trimmed(narrow(controlText(webdavUser_)));
+    const std::string cleanPassword = narrow(password);
+    if (!startsWithIgnoreCase(cleanUrl, "http://") && !startsWithIgnoreCase(cleanUrl, "https://")) {
+        setWebdavStatus(L"WebDAV 地址要以 http:// 或 https:// 开头");
+        return;
+    }
+    if (datasync::webdavPublicUrl(cleanUrl) != cleanUrl) {
+        setWebdavStatus(L"地址里不要写用户名或密码，分开填在下面");
+        return;
+    }
+    if (cleanUser.empty()) {
+        setWebdavStatus(L"先填 WebDAV 用户名");
+        return;
+    }
+    if (cleanPassword.find_first_of("\r\n") != std::string::npos) {
+        setWebdavStatus(L"密码不能含换行");
+        return;
+    }
+    std::vector<std::string> extra;
+    std::wstring cleanup;
+    // 只输空白算没填（和 macOS 一样）；密码本身不 trim，首尾空格是合法的。
+    if (cleanPassword.find_first_not_of(" \t") != std::string::npos) {
+        cleanup = makeTempSecretDir(L"wowtype-webdav-");
+        const std::wstring file = cleanup.empty() ? std::wstring() : cleanup + L"\\webdav.pass";
+        if (file.empty() || !writeFile(file, cleanPassword + "\n")) {
+            removeTempDir(cleanup);
+            setWebdavStatus(L"临时密码文件写不了");
+            return;
+        }
+        extra = {"--pass-file", narrow(file)};
+    } else if (!datasync::webdavHasPassword(readFile(webdavPassFile()).value_or(""))) {
+        setWebdavStatus(L"先填 WebDAV 密码");
+        return;
+    }
+    const bool insecure = SendMessageW(webdavInsecure_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const auto args = datasync::buildWebdavCommand(
+        narrow(webdavHelper()), "webdav-set", narrow(webdavStateFile()), narrow(dataDir()),
+        narrow(webdavConfFile()), cleanUrl, cleanUser, insecure, extra);
+    runWebdav(
+        args, L"正在保存并连接 WebDAV…",
+        [this](bool ok, const std::string &output) {
+            const auto [success, message] = datasync::webdavResult(output);
+            if (!ok || !success) {
+                setWebdavStatus(L"保存失败：" + widen(message.empty() ? "同步工具没有回话" : message));
+                return;
+            }
+            SetWindowTextW(webdavPass_, L"");
+            refreshWebdav();
+            updateAgentFromConfig(base_);
+            setWebdavStatus(L"WebDAV 设置已保存，连接正常");
+        },
+        cleanup, 180000);
+}
+
+void SettingsWindow::testWebdav() {
+    if (webdavBusy_) {
+        return;
+    }
+    if (!fileExists(webdavHelper())) {
+        setWebdavStatus(L"这个安装包里没有同步工具（wowtype-sync.exe），更新 WowType 以后再试");
+        return;
+    }
+    const auto args = datasync::buildWebdavCommand(narrow(webdavHelper()), "webdav-test",
+                                                   narrow(webdavStateFile()), narrow(dataDir()),
+                                                   narrow(webdavConfFile()));
+    runWebdav(args, L"正在测试连接…", [this](bool ok, const std::string &output) {
+        const auto [success, message] = datasync::webdavResult(output);
+        if (ok && success) {
+            setWebdavStatus(L"连接正常，认证也对");
+        } else {
+            setWebdavStatus(L"连接失败：" + widen(message.empty() ? "同步工具没有回话" : message));
+        }
+    }, {}, 180000);
+}
+
+void SettingsWindow::showWebdavKey() {
+    if (webdavBusy_) {
+        return;
+    }
+    if (!webdavKeyShown_.empty()) {
+        webdavKeyShown_.clear();
+        refreshWebdavKeyRow();
+        return;
+    }
+    if (!fileExists(webdavHelper())) {
+        setWebdavStatus(L"这个安装包里没有同步工具（wowtype-sync.exe），更新 WowType 以后再试");
+        return;
+    }
+    const auto args = datasync::buildWebdavCommand(narrow(webdavHelper()), "webdav-key",
+                                                   narrow(webdavStateFile()), narrow(dataDir()),
+                                                   narrow(webdavConfFile()), {}, {}, false, {"--show"});
+    runWebdav(args, L"正在读取同步密钥…", [this](bool ok, const std::string &output) {
+        std::string key = output;
+        while (!key.empty() && (key.back() == '\n' || key.back() == '\r')) {
+            key.pop_back();
+        }
+        if (!ok || key.empty()) {
+            setWebdavStatus(L"读取同步密钥失败：" + widen(datasync::webdavResult(output).second));
+            return;
+        }
+        webdavKeyShown_ = key;
+        refreshWebdavKeyRow();
+        setWebdavStatus(L"已显示同步密钥（只在本机，不会上传）");
+    }, {}, 30000);
+}
+
+void SettingsWindow::copyWebdavKey() {
+    if (webdavBusy_) {
+        return;
+    }
+    if (!webdavKeyShown_.empty()) {
+        setWebdavStatus(writeClipboardText(hwnd_, webdavKeyShown_) ? L"已复制同步密钥" : L"复制失败");
+        return;
+    }
+    if (!fileExists(webdavHelper())) {
+        setWebdavStatus(L"这个安装包里没有同步工具（wowtype-sync.exe），更新 WowType 以后再试");
+        return;
+    }
+    const auto args = datasync::buildWebdavCommand(narrow(webdavHelper()), "webdav-key",
+                                                   narrow(webdavStateFile()), narrow(dataDir()),
+                                                   narrow(webdavConfFile()), {}, {}, false, {"--show"});
+    runWebdav(args, L"正在读取同步密钥…", [this](bool ok, const std::string &output) {
+        std::string key = output;
+        while (!key.empty() && (key.back() == '\n' || key.back() == '\r')) {
+            key.pop_back();
+        }
+        if (!ok || key.empty()) {
+            setWebdavStatus(L"读取同步密钥失败：" + widen(datasync::webdavResult(output).second));
+            return;
+        }
+        setWebdavStatus(writeClipboardText(hwnd_, key) ? L"已复制同步密钥" : L"复制失败");
+    }, {}, 30000);
+}
+
+void SettingsWindow::generateWebdavKey() {
+    if (webdavBusy_) {
+        return;
+    }
+    if (!fileExists(webdavHelper())) {
+        setWebdavStatus(L"这个安装包里没有同步工具（wowtype-sync.exe），更新 WowType 以后再试");
+        return;
+    }
+    if (MessageBoxW(hwnd_,
+                    L"生成以后，这台电脑改用新密钥；其他设备必须输入新密钥才能同步。\n"
+                    L"云端用旧密钥加密的快照可能再也打不开（除非你还留着旧密钥）。",
+                    L"生成新密钥？", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) {
+        return;
+    }
+    const auto args = datasync::buildWebdavCommand(narrow(webdavHelper()), "webdav-key",
+                                                   narrow(webdavStateFile()), narrow(dataDir()),
+                                                   narrow(webdavConfFile()), {}, {}, false, {"--generate"});
+    runWebdav(args, L"正在生成新密钥…", [this](bool ok, const std::string &output) {
+        const auto [success, message] = datasync::webdavResult(output);
+        if (!ok || !success) {
+            setWebdavStatus(L"生成新密钥失败：" + widen(message.empty() ? "同步工具没有回话" : message));
+            return;
+        }
+        webdavKeyShown_.clear();
+        refreshWebdav();
+        updateAgentFromConfig(base_);
+        setWebdavStatus(L"已生成新密钥；其他设备要输入新密钥才能继续同步");
+    }, {}, 180000);
+}
+
+void SettingsWindow::toggleWebdavKeyInput() {
+    webdavKeyInputVisible_ = !webdavKeyInputVisible_;
+    ShowWindow(webdavKeyInput_, webdavKeyInputVisible_ ? SW_SHOW : SW_HIDE);
+    ShowWindow(webdavKeyImportConfirm_, webdavKeyInputVisible_ ? SW_SHOW : SW_HIDE);
+    SetWindowTextW(webdavKeyImport_, webdavKeyInputVisible_ ? L"收起" : L"输入密钥");
+    if (webdavKeyInputVisible_) {
+        SetWindowTextW(webdavKeyInput_, L"");
+        SetFocus(webdavKeyInput_);
+    }
+}
+
+void SettingsWindow::importWebdavKey() {
+    if (webdavBusy_) {
+        return;
+    }
+    if (!fileExists(webdavHelper())) {
+        setWebdavStatus(L"这个安装包里没有同步工具（wowtype-sync.exe），更新 WowType 以后再试");
+        return;
+    }
+    const std::string key = narrow(controlText(webdavKeyInput_));
+    if (key.empty()) {
+        setWebdavStatus(L"先粘贴同步密钥");
+        return;
+    }
+    const std::wstring cleanup = makeTempSecretDir(L"wowtype-key-");
+    const std::wstring file = cleanup.empty() ? std::wstring() : cleanup + L"\\webdav.key";
+    if (file.empty() || !writeFile(file, key + "\n")) {
+        removeTempDir(cleanup);
+        setWebdavStatus(L"临时密钥文件写不了");
+        return;
+    }
+    const auto args = datasync::buildWebdavCommand(
+        narrow(webdavHelper()), "webdav-key", narrow(webdavStateFile()), narrow(dataDir()), narrow(webdavConfFile()),
+        {}, {}, false, {"--import-file", narrow(file)});
+    runWebdav(
+        args, L"正在导入同步密钥…",
+        [this](bool ok, const std::string &output) {
+            const auto [success, message] = datasync::webdavResult(output);
+            if (!ok || !success) {
+                setWebdavStatus(L"输入密钥失败：" + widen(message.empty() ? "同步工具没有回话" : message));
+                return;
+            }
+            webdavKeyShown_.clear();
+            webdavKeyInputVisible_ = false;
+            ShowWindow(webdavKeyInput_, SW_HIDE);
+            ShowWindow(webdavKeyImportConfirm_, SW_HIDE);
+            SetWindowTextW(webdavKeyImport_, L"输入密钥");
+            SetWindowTextW(webdavKeyInput_, L"");
+            refreshWebdav();
+            updateAgentFromConfig(base_);
+            setWebdavStatus(L"已输入同步密钥");
+        },
+        cleanup, 180000);
+}
+
+void SettingsWindow::webdavDictSync() {
+    if (webdavBusy_) {
+        return;
+    }
+    if (!fileExists(webdavHelper())) {
+        setWebdavStatus(L"这个安装包里没有同步工具（wowtype-sync.exe），更新 WowType 以后再试");
+        return;
+    }
+    const auto args = datasync::buildWebdavCommand(narrow(webdavHelper()), "webdav-dict-sync",
+                                                   narrow(webdavStateFile()), narrow(dataDir()),
+                                                   narrow(webdavConfFile()), {}, {}, false, {"--force"});
+    runWebdav(args, L"正在同步词库…", [this](bool ok, const std::string &output) {
+        const auto [success, message] = datasync::webdavResult(output);
+        if (!ok || !success) {
+            setWebdavStatus(L"同步失败：" + widen(message.empty() ? "同步工具没有回话" : message));
+            return;
+        }
+        // 同步可能改了 custom.tsv：自定义词列表跟着重读。
+        loadWords();
+        refreshWebdav();
+        setWebdavStatus(L"词库同步完成，重启输入法后生效");
+    });
+}
+
+void SettingsWindow::webdavCompact() {
+    if (webdavBusy_) {
+        return;
+    }
+    if (!fileExists(webdavHelper())) {
+        setWebdavStatus(L"这个安装包里没有同步工具（wowtype-sync.exe），更新 WowType 以后再试");
+        return;
+    }
+    if (MessageBoxW(hwnd_,
+                    L"把所有设备的快照合并成一份，备份旧快照，并删掉一个月前的备份。\n"
+                    L"不会删除本机数据；整理完重启输入法后生效。",
+                    L"整理云端数据？", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) {
+        return;
+    }
+    const auto args = datasync::buildWebdavCommand(narrow(webdavHelper()), "webdav-compact",
+                                                   narrow(webdavStateFile()), narrow(dataDir()),
+                                                   narrow(webdavConfFile()), {}, {}, false, {"--category", "all"});
+    runWebdav(args, L"正在整理云端数据…", [this](bool ok, const std::string &output) {
+        const auto [success, message] = datasync::webdavResult(output);
+        if (!ok || !success) {
+            setWebdavStatus(L"整理失败：" + widen(message.empty() ? "同步工具没有回话" : message));
+            return;
+        }
+        refreshWebdav();
+        setWebdavStatus(L"云端数据已整理，重启输入法后生效");
+    });
+}
+
+void SettingsWindow::webdavConfigUpload() {
+    if (webdavBusy_) {
+        return;
+    }
+    if (!fileExists(webdavHelper())) {
+        setWebdavStatus(L"这个安装包里没有同步工具（wowtype-sync.exe），更新 WowType 以后再试");
+        return;
+    }
+    const auto args = datasync::buildWebdavCommand(narrow(webdavHelper()), "webdav-config-up",
+                                                   narrow(webdavStateFile()), narrow(dataDir()),
+                                                   narrow(webdavConfFile()));
+    runWebdav(args, L"正在上传配置…", [this](bool ok, const std::string &output) {
+        const auto [success, message] = datasync::webdavResult(output);
+        setWebdavStatus(ok && success ? L"配置已上传"
+                                      : L"上传失败：" + widen(message.empty() ? "同步工具没有回话" : message));
+    });
+}
+
+void SettingsWindow::webdavConfigDownload() {
+    if (webdavBusy_) {
+        return;
+    }
+    if (!fileExists(webdavHelper())) {
+        setWebdavStatus(L"这个安装包里没有同步工具（wowtype-sync.exe），更新 WowType 以后再试");
+        return;
+    }
+    if (MessageBoxW(hwnd_,
+                    L"会把云端所有设备上传的配置合并后写到本机，覆盖同名的本地设置。\n"
+                    L"下载完重启输入法后生效。继续吗？",
+                    L"下载配置？", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) {
+        return;
+    }
+    const auto args = datasync::buildWebdavCommand(narrow(webdavHelper()), "webdav-config-down",
+                                                   narrow(webdavStateFile()), narrow(dataDir()),
+                                                   narrow(webdavConfFile()), {}, {}, false, {"--force"});
+    runWebdav(args, L"正在下载配置…", [this](bool ok, const std::string &output) {
+        const auto [success, message] = datasync::webdavResult(output);
+        if (!ok || !success) {
+            setWebdavStatus(L"下载失败：" + widen(message.empty() ? "同步工具没有回话" : message));
+            return;
+        }
+        // 配置变了：窗口里的控件跟着重读（下载会覆盖同名的本地设置）。
+        load();
+        updateAgentFromConfig(base_);
+        setWebdavStatus(L"配置已下载，重启输入法后生效");
+    });
+}
+
+void SettingsWindow::setWebdavAutoSync(bool on) {
+    if (webdavBusy_) {
+        SendMessageW(webdavAuto_, BM_SETCHECK, on ? BST_UNCHECKED : BST_CHECKED, 0);
+        return;
+    }
+    if (!fileExists(webdavHelper())) {
+        // 没有同步工具就不可能有同步进程在跑，直接写状态文件是安全的（和以前一样能改开关）。
+        const auto existing = readFile(webdavStateFile());
+        const std::string updated =
+            datasync::updateWebdavState(existing.value_or(""), on, std::nullopt);
+        if (updated.empty()) {
+            SendMessageW(webdavAuto_, BM_SETCHECK, on ? BST_UNCHECKED : BST_CHECKED, 0);
+            setWebdavStatus(L"webdav.json 读不懂，先修好或删掉");
+            return;
+        }
+        CreateDirectoryW(dataDir().c_str(), nullptr);
+        if (!writeFile(webdavStateFile(), updated)) {
+            SendMessageW(webdavAuto_, BM_SETCHECK, on ? BST_UNCHECKED : BST_CHECKED, 0);
+            setWebdavStatus(L"保存自动同步开关失败");
+            return;
+        }
+        updateAgentFromConfig(base_);
+        setWebdavStatus(on ? L"已打开自动同步词库：启动时补一次，以后每 12 小时"
+                           : L"已关闭自动同步词库");
+        return;
+    }
+    // 走命令行改开关：它会先拿本机同步锁，避免和正在跑的同步互相覆盖状态（F1）。
+    const auto args = datasync::buildWebdavCommand(
+        narrow(webdavHelper()), "webdav-set", narrow(webdavStateFile()), narrow(dataDir()),
+        narrow(webdavConfFile()), {}, {}, false, {"--auto-sync", on ? "true" : "false"});
+    runWebdav(
+        args, on ? L"正在打开自动同步词库…" : L"正在关闭自动同步词库…",
+        [this, on](bool ok, const std::string &output) {
+            const auto [success, message] = datasync::webdavResult(output);
+            if (!ok || !success) {
+                SendMessageW(webdavAuto_, BM_SETCHECK, on ? BST_UNCHECKED : BST_CHECKED, 0);
+                setWebdavStatus(L"保存自动同步开关失败：" +
+                                widen(message.empty() ? "同步工具没有回话" : message));
+                return;
+            }
+            updateAgentFromConfig(base_);
+            setWebdavStatus(on ? L"已打开自动同步词库：启动时补一次，以后每 12 小时"
+                               : L"已关闭自动同步词库");
+        },
+        {}, 180000);
+}
+
+void SettingsWindow::setWebdavInsecure(bool on) {
+    if (webdavBusy_) {
+        SendMessageW(webdavInsecure_, BM_SETCHECK, on ? BST_UNCHECKED : BST_CHECKED, 0);
+        return;
+    }
+    if (!fileExists(webdavHelper())) {
+        // 没有同步工具就不可能有同步进程在跑，直接写状态文件是安全的。
+        const auto existing = readFile(webdavStateFile());
+        const std::string updated =
+            datasync::updateWebdavState(existing.value_or(""), std::nullopt, on);
+        if (updated.empty()) {
+            SendMessageW(webdavInsecure_, BM_SETCHECK, on ? BST_UNCHECKED : BST_CHECKED, 0);
+            setWebdavStatus(L"webdav.json 读不懂，先修好或删掉");
+            return;
+        }
+        CreateDirectoryW(dataDir().c_str(), nullptr);
+        if (!writeFile(webdavStateFile(), updated)) {
+            SendMessageW(webdavInsecure_, BM_SETCHECK, on ? BST_UNCHECKED : BST_CHECKED, 0);
+            setWebdavStatus(L"保存「接受自签名证书」失败");
+            return;
+        }
+        setWebdavStatus(on ? L"已打开：接受自签名证书（只在信任服务器时用）"
+                           : L"已关闭：接受自签名证书");
+        updateAgentFromConfig(base_);
+        return;
+    }
+    const auto args = datasync::buildWebdavCommand(
+        narrow(webdavHelper()), "webdav-set", narrow(webdavStateFile()), narrow(dataDir()),
+        narrow(webdavConfFile()), {}, {}, false, {"--insecure-tls", on ? "true" : "false"});
+    runWebdav(
+        args, on ? L"正在打开接受自签名证书…" : L"正在关闭接受自签名证书…",
+        [this, on](bool ok, const std::string &output) {
+            const auto [success, message] = datasync::webdavResult(output);
+            if (!ok || !success) {
+                SendMessageW(webdavInsecure_, BM_SETCHECK, on ? BST_UNCHECKED : BST_CHECKED, 0);
+                setWebdavStatus(L"保存「接受自签名证书」失败：" +
+                                widen(message.empty() ? "同步工具没有回话" : message));
+                return;
+            }
+            setWebdavStatus(on ? L"已打开：接受自签名证书（只在信任服务器时用）"
+                               : L"已关闭：接受自签名证书");
+            updateAgentFromConfig(base_);
+        },
+        {}, 180000);
+}
+
+void SettingsWindow::runWebdav(std::vector<std::string> args, const std::wstring &note,
+                               std::function<void(bool, const std::string &)> done, std::wstring cleanup,
+                               DWORD timeoutMs) {
+    if (webdavBusy_) {
+        removeTempDir(cleanup);
+        return;
+    }
+    if (!fileExists(webdavHelper())) {
+        removeTempDir(cleanup);
+        setWebdavStatus(L"这个安装包里没有同步工具（wowtype-sync.exe），更新 WowType 以后再试");
+        return;
+    }
+    webdavBusy_ = true;
+    webdavDone_ = std::move(done);
+    webdavCleanupDir_ = std::move(cleanup);
+    setWebdavStatus(note);
+    refreshWebdavControls();
+    const std::wstring exe = webdavHelper();
+    HWND window = hwnd_;
+    std::thread([window, exe, args = std::move(args), timeoutMs] {
+        const ProcessResult result = runProcess(exe, args, timeoutMs);
+        auto *payload = new WebdavDoneResult{result.started && result.exitCode == 0,
+                                             result.timedOut, std::move(result.output)};
+        // 窗口已经关了：消息没人收，自己把结果放掉（别把密码留在临时目录里由 WM_DESTROY 删）。
+        if (!IsWindow(window) || !PostMessageW(window, kMessageWebdavDone, 0, reinterpret_cast<LPARAM>(payload))) {
+            delete payload;
+        }
     }).detach();
 }
 
@@ -2496,6 +3406,54 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         case kIdSyncPing:
             pingSyncRelay();
             return 0;
+        case kIdWebdavSave:
+            saveWebdav();
+            return 0;
+        case kIdWebdavTest:
+            testWebdav();
+            return 0;
+        case kIdWebdavKeyShow:
+            showWebdavKey();
+            return 0;
+        case kIdWebdavKeyCopy:
+            copyWebdavKey();
+            return 0;
+        case kIdWebdavKeyGenerate:
+            generateWebdavKey();
+            return 0;
+        case kIdWebdavKeyImport:
+            toggleWebdavKeyInput();
+            return 0;
+        case kIdWebdavKeyImportConfirm:
+            importWebdavKey();
+            return 0;
+        case kIdWebdavDict:
+            webdavDictSync();
+            return 0;
+        case kIdWebdavCompact:
+            webdavCompact();
+            return 0;
+        case kIdWebdavConfigUp:
+            webdavConfigUpload();
+            return 0;
+        case kIdWebdavConfigDown:
+            webdavConfigDownload();
+            return 0;
+        case kIdWebdavInsecure:
+            if (HIWORD(wParam) == BN_CLICKED) {
+                setWebdavInsecure(SendMessageW(webdavInsecure_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            }
+            return 0;
+        case kIdWebdavAutoSync:
+            if (HIWORD(wParam) == BN_CLICKED) {
+                setWebdavAutoSync(SendMessageW(webdavAuto_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            }
+            return 0;
+        case kIdWebdavUrl:
+            if (HIWORD(wParam) == EN_CHANGE) {
+                updateWebdavHttpWarning();
+            }
+            return 0;
         case kIdVoiceModel:
             importVoiceModel();
             return 0;
@@ -2570,6 +3528,27 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         refreshSync();
         return 0;
     }
+    case kMessageWebdavDone: {
+        std::unique_ptr<WebdavDoneResult> result(
+            reinterpret_cast<WebdavDoneResult *>(lParam));
+        webdavBusy_ = false;
+        removeTempDir(webdavCleanupDir_);
+        webdavCleanupDir_.clear();
+        // 超时被杀：CLI 可能已经装了一部分（词库/配置），把窗口对齐到磁盘再报错。
+        if (result->timedOut) {
+            load();
+            loadWords();
+            refreshWebdav();
+            updateAgentFromConfig(base_);
+        }
+        auto done = std::move(webdavDone_);
+        webdavDone_ = nullptr;
+        if (done) {
+            done(result->success, result->output);
+        }
+        refreshWebdavControls();
+        return 0;
+    }
     case kMessageProgress: {
         std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring *>(lParam));
         SetWindowTextW(status_, text->c_str());
@@ -2635,6 +3614,8 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY:
         stopTranslateTest();
         stopSyncPairing();
+        removeTempDir(webdavCleanupDir_);
+        webdavCleanupDir_.clear();
         if (backgroundBrush_) {
             DeleteObject(backgroundBrush_);
         }
@@ -2666,9 +3647,15 @@ struct SyncAgent {
     WowtypeSync *sync = nullptr;
     /// 剪贴板上现在的文字。nullopt：现在读不了，或者复制它的程序说了别拿走（密码管理器）
     std::optional<std::string> text;
-    /// 上次看到的 wowtype.conf 原文（变了才重新配置）
+    /// 上次看到的 wowtype.conf、webdav.json 原文（变了才重新配置）
     std::optional<std::string> configText;
+    std::optional<std::string> webdavText;
     bool configured = false;
+    /// 这两样任一开着代理才跑；定时器只看 dataSync。
+    bool clipboard = false;
+    bool dataSync = false;
+    /// 剪贴板监听只在 ClipboardSync 开着时加（关着时不读剪贴板内容，隐私）。
+    bool listening = false;
 };
 
 SyncAgent *syncAgent = nullptr;
@@ -2759,23 +3746,43 @@ bool writeClipboardText(HWND owner, const std::string &text) {
     return placed;
 }
 
-/// 读设置、照着配核心。设置里关掉了返回 false（后台进程该退了）。
+/// 读设置、照着配核心。剪贴板和数据同步都关掉时返回 false（后台进程该退了）。
+void spawnDataSync(bool startup);
+
 bool configureSyncAgent(SyncAgent &agent) {
     const auto text = readFile(dataDir() + L"\\wowtype.conf");
-    if (agent.configured && text == agent.configText) {
-        return true;
+    const auto webdav = readFile(webdavStateFile());
+    if (agent.configured && text == agent.configText && webdav == agent.webdavText) {
+        return agent.clipboard || agent.dataSync;
     }
     agent.configText = text;
+    agent.webdavText = webdav;
     agent.configured = true;
     const Config config = text ? Config::parse(*text) : Config();
-    if (!config.flag("ClipboardSync")) {
-        return false;
+    const bool clipboard = config.flag("ClipboardSync");
+    const bool dataSync = datasync::dataSyncEnabled(config, webdav.value_or(""));
+    const bool wasDataSync = agent.dataSync;
+    agent.dataSync = dataSync;
+    agent.clipboard = clipboard;
+    // 数据同步从关到开：补一次 --startup（登录启动的那次也走这里）。
+    if (dataSync && !wasDataSync) {
+        spawnDataSync(true);
+    }
+    if (!clipboard) {
+        // 剪贴板关了：放掉核心，定时器（如果数据同步开着）接着跑。
+        if (agent.sync) {
+            wowtype_sync_free(agent.sync);
+            agent.sync = nullptr;
+        }
+        agent.text.reset();
+        return dataSync;
     }
     if (!agent.sync) {
         agent.sync = wowtype_sync_new();
     }
     if (!agent.sync) {
-        return false; // 核心没带同步
+        agent.clipboard = false;
+        return dataSync; // 核心没带跨设备复制粘贴，但数据同步还能单独跑
     }
     const std::string state = narrow(syncStateFile());
     const std::string key = narrow(syncRelayKeyFile());
@@ -2793,9 +3800,46 @@ bool configureSyncAgent(SyncAgent &agent) {
     return true;
 }
 
+/// 起一个同目录的 wowtype-sync.exe：启动时 --startup，以后每 30 分钟 --periodic（CLI 没到点会立刻退出）。
+/// 只由单例代理调用，TSF 的每个应用进程不各起一份。
+void spawnDataSync(bool startup) {
+    if (!fileExists(webdavHelperFile())) {
+        return;
+    }
+    const auto args = datasync::buildDataSyncCommand(narrow(webdavHelperFile()), startup,
+                                                      narrow(webdavStateFile()), narrow(dataDir()),
+                                                      narrow(webdavConfFile()));
+    std::wstring command = commandLine(args);
+    STARTUPINFOW startupInfo{};
+    startupInfo.cb = sizeof startupInfo;
+    PROCESS_INFORMATION process{};
+    // 不显示窗口，也不等它；同步逻辑、网络和磁盘都在子进程里。
+    if (CreateProcessW(webdavHelperFile().c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                       nullptr, &startupInfo, &process)) {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+}
+
 void tickSyncAgent(HWND hwnd, SyncAgent &agent) {
     if (!configureSyncAgent(agent)) {
+        // 两样都关了：连登录启动也别留，然后退出。
+        setSyncAgent(false);
         DestroyWindow(hwnd);
+        return;
+    }
+    // 剪贴板同步关着时不加监听、也不读剪贴板内容（只开数据同步的用户不该被读到剪贴板）。
+    if (agent.clipboard && !agent.listening) {
+        AddClipboardFormatListener(hwnd);
+        agent.listening = true;
+        // 刚打开时把剪贴板现在的内容当基准（和以前启动时一样）。
+        agent.text = readClipboardText(hwnd);
+    } else if (!agent.clipboard && agent.listening) {
+        RemoveClipboardFormatListener(hwnd);
+        agent.listening = false;
+        agent.text.reset();
+    }
+    if (!agent.clipboard || !agent.sync) {
         return;
     }
     // 没变也照报同一段（空的也报）：核心重新起来以后（刚配好对、换了设置）靠它认出「没变」，
@@ -2822,11 +3866,18 @@ void tickSyncAgent(HWND hwnd, SyncAgent &agent) {
 LRESULT CALLBACK syncAgentProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_CLIPBOARDUPDATE:
-        if (syncAgent) {
+        // 剪贴板同步关着时连内容都不读（数据同步代理不需要剪贴板）。
+        if (syncAgent && syncAgent->clipboard) {
             syncAgent->text = readClipboardText(hwnd);
         }
         return 0;
     case WM_TIMER:
+        if (wParam == kTimerDataSync) {
+            if (syncAgent && configureSyncAgent(*syncAgent) && syncAgent->dataSync) {
+                spawnDataSync(false);
+            }
+            return 0;
+        }
         if (syncAgent) {
             tickSyncAgent(hwnd, *syncAgent);
         }
@@ -2841,6 +3892,7 @@ LRESULT CALLBACK syncAgentProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lP
     case WM_DESTROY:
         RemoveClipboardFormatListener(hwnd);
         KillTimer(hwnd, 1);
+        KillTimer(hwnd, kTimerDataSync);
         PostQuitMessage(0);
         return 0;
     default:
@@ -2875,9 +3927,11 @@ int runSyncAgent(HINSTANCE instance) {
     syncAgent = &agent;
     // 安装程序换完新版本以后把它再起起来
     RegisterApplicationRestart(L"--sync-agent", 0);
-    agent.text = readClipboardText(hwnd);
-    AddClipboardFormatListener(hwnd);
+    // 剪贴板监听和第一份剪贴板内容由 tickSyncAgent 按 ClipboardSync 开关决定（关着时不读）。
     SetTimer(hwnd, 1, 1000, nullptr);
+    // 30 分钟醒一次，调同目录的 wowtype-sync.exe webdav-dict-sync --periodic；启动时 configureSyncAgent
+    // 已经补跑过一次 --startup。只有这个单例代理有定时器，TSF 的应用进程没有。
+    SetTimer(hwnd, kTimerDataSync, kDataSyncIntervalMs, nullptr);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);

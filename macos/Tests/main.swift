@@ -10,6 +10,7 @@ import Glibc
 #else
 import Darwin
 #endif
+import Foundation
 
 final class FakeClient: TextClient {
     var committed = ""
@@ -3091,6 +3092,210 @@ do {
     check(client.committed == "略号", "没清空接着选号", client.committed)
     check(pairs().contains("p\t略\t号\t"), "没清空时照常学搭配（略 → 号）")
 }
+
+// MARK: WebDAV 数据同步
+
+/// helper 在安装包的 Contents/Helpers 下（path(forAuxiliaryExecutable:) 只找 Contents/MacOS），
+/// 自动同步和设置窗口的命令行参数里都带着状态文件、数据目录和配置文件。
+func checkWebDavHelperAndCommand() {
+    let bundle = URL(fileURLWithPath: "/Applications/WowType.app")
+    let helper = WebDavSync.helperPath(bundleURL: bundle)
+    check(helper == "/Applications/WowType.app/Contents/Helpers/wowtype-sync",
+          "helper 在 Contents/Helpers 下", helper)
+    check(!helper.contains("/Contents/MacOS/"), "helper 不在 Contents/MacOS 下", helper)
+
+    let periodic = WebDavSync.dataSyncCommand(startup: false, helper: helper,
+                                              statePath: "/d/webdav.json", dataDir: "/d",
+                                              configPath: "/d/wowtype.conf")
+    check(periodic == [helper, "webdav-dict-sync", "--periodic", "--state", "/d/webdav.json",
+                       "--data-dir", "/d", "--conf", "/d/wowtype.conf"],
+          "定时同步的命令行参数", "\(periodic)")
+    let startup = WebDavSync.dataSyncCommand(startup: true, helper: helper,
+                                             statePath: "/d/webdav.json", dataDir: "/d",
+                                             configPath: "/d/wowtype.conf")
+    check(startup.count > 2 && startup[1] == "webdav-dict-sync" && startup[2] == "--startup",
+          "启动同步用 --startup", "\(startup)")
+    check(!periodic.contains("--pass-file") && !periodic.contains("--import-file"),
+          "自动同步参数里没有秘密文件")
+
+    let save = WebDavSync.command(action: "webdav-set", helper: helper,
+                                  statePath: "/d/webdav.json", dataDir: "/d", configPath: "/d/wowtype.conf",
+                                  url: " https://user:secret@dav.example/dav/ ", user: " me ",
+                                  insecure: true, extra: ["--pass-file", "/tmp/pass"])
+    check(save.contains("--insecure") && save.contains("--url") && save.contains("--user"),
+          "保存设置带地址、用户名和自签名开关", "\(save)")
+    check(save[save.firstIndex(of: "--url")! + 1] == "https://dav.example/dav/",
+          "地址里的用户名密码不进命令行", "\(save)")
+    check(save[save.firstIndex(of: "--user")! + 1] == "me", "用户名去掉首尾空白", "\(save)")
+    check(!save.joined(separator: " ").contains("secret"), "命令行里没有密码", "\(save)")
+
+    let ok = WebDavSync.result("ok\n")
+    check(ok.ok && ok.message.isEmpty, "ok 行的结果")
+    let bad = WebDavSync.result("error 连不上\n")
+    check(!bad.ok && bad.message == "连不上", "error 行的结果", "\(bad)")
+    check(WebDavSync.result("").message == "同步工具没有回话", "没有回话")
+}
+
+/// 保存前合并：文件时间戳变了就 load 一次（合并语义），没变就不读。
+func checkMergeIfChanged() {
+    let dir = "/tmp/wowtype-macos-merge-\(getpid())"
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    let path = dir + "/user.tsv"
+    writeFile(path, "nihao\t你好\t1\n")
+
+    var stamp = SaveStamp()
+    stamp.recordLoaded(FileStamp(path))
+    var loads = 0
+    let unchanged = SaveMerge.mergeIfChanged(stamp: &stamp, path: path, load: { _ in
+        loads += 1
+        return 1
+    })
+    check(!unchanged && loads == 0, "文件时间没变时保存前不合并")
+
+    // wowtype-sync 刚写好：大小和修改时间都变了
+    writeFile(path, "nihao\t你好\t1\nhaode\t好的\t2\n")
+    try? FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)],
+                                           ofItemAtPath: path)
+    let changed = SaveMerge.mergeIfChanged(stamp: &stamp, path: path, load: { _ in
+        loads += 1
+        return 2
+    })
+    check(changed && loads == 1, "文件改过后保存前合并一次", "\(loads)")
+
+    let again = SaveMerge.mergeIfChanged(stamp: &stamp, path: path, load: { _ in
+        loads += 1
+        return 2
+    })
+    check(!again && loads == 1, "合并后记下新时间，不再重复合并", "\(loads)")
+
+    // 后台存盘还没写完时文件时间不能当成自己写下的
+    stamp.queueSelfSave()
+    check(stamp.pending, "排了后台存盘以后是 pending")
+    stamp.finishSelfSave(FileStamp(path))
+    check(!stamp.pending && !stamp.changed(FileStamp(path)), "写完以后记下自己写下的时间")
+}
+
+#if os(macOS)
+private func runSyncCli(_ args: [String]) -> (code: Int32, output: String) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: args[0])
+    process.arguments = Array(args.dropFirst())
+    process.standardInput = FileHandle.nullDevice
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = pipe
+    do {
+        try process.run()
+    } catch {
+        return (-1, "")
+    }
+    process.waitUntilExit()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+}
+
+private func findSyncBinary() -> String? {
+    if let value = getenv("WOWTYPE_SYNC_BIN"), let path = String(validatingUTF8: value),
+       FileManager.default.isExecutableFile(atPath: path) {
+        return path
+    }
+    for path in ["target/macos-novoice/release/wowtype-sync", "target/macos/release/wowtype-sync"] {
+        if FileManager.default.isExecutableFile(atPath: path) { return path }
+    }
+    return nil
+}
+
+/// 同步密钥经命令行往返：webdav-key --generate → --show → --import-file → --show 还是同一把。
+/// 不打印密钥本身（只在出错时说不一致）。
+func checkSyncKeyDecode() {
+    guard let binary = findSyncBinary() else {
+        print("ok   testSyncKeyDecode（跳过：没有 wowtype-sync）")
+        return
+    }
+    let dir = "/tmp/wowtype-macos-key-\(getpid())"
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    let first = dir + "/one/webdav.json"
+    let second = dir + "/two/webdav.json"
+
+    let generated = runSyncCli([binary, "webdav-key", "--generate", "--state", first])
+    check(generated.code == 0, "生成同步密钥", "\(generated.code) \(generated.output)")
+    let shown = runSyncCli([binary, "webdav-key", "--show", "--state", first])
+    let key = shown.output.trimmingCharacters(in: .whitespacesAndNewlines)
+    check(shown.code == 0 && key.count == 41 && key.filter { $0 == "-" }.count == 8,
+          "同步密钥是可读的 Crockford Base32（41 字符、8 个分隔符）", "\(shown.code) \(key.count)")
+
+    let keyFile = dir + "/webdav.key"
+    writeFile(keyFile, key + "\n")
+    chmod(keyFile, 0o600)
+    let imported = runSyncCli([binary, "webdav-key", "--import-file", keyFile, "--state", second])
+    check(imported.code == 0, "导入同步密钥", "\(imported.code) \(imported.output)")
+    let shownAgain = runSyncCli([binary, "webdav-key", "--show", "--state", second])
+    check(shownAgain.code == 0 && shownAgain.output.trimmingCharacters(in: .whitespacesAndNewlines) == key,
+          "同步密钥经命令行往返一致")
+}
+#else
+func checkSyncKeyDecode() {
+    print("ok   testSyncKeyDecode（跳过：非 macOS 没有 Process 命令行往返）")
+}
+#endif
+
+/// 自动同步的启停闸门：已经排进队列的 spawn 在 stop 以后不能再启动子进程。
+func checkDataSyncGate() {
+    let gate = DataSyncGate()
+    let token = gate.start()
+    var stored = 0
+    check(gate.isAlive(token), "启动以后这一代还活着")
+    gate.stop { stored = 42 }
+    check(stored == 42, "stop 的临界区能取走东西")
+    var launchedAfterStop = false
+    let ran = gate.whileAlive(token) { launchedAfterStop = true }
+    check(!ran && !launchedAfterStop, "stop 以后排队中的 spawn 不再启动")
+    let next = gate.start()
+    check(next != token && gate.isAlive(next), "重新启动是新的一代")
+    var launchedAgain = false
+    check(gate.whileAlive(next) { launchedAgain = true } && launchedAgain,
+          "新的一代能启动")
+}
+
+/// 后台存盘失败时 saveStatus 要把原因带回来（核心的错误只会报一次，别悄悄丢掉）。
+func checkSaveFailureMessage() {
+    let dir = "/tmp/wowtype-macos-savefail-\(getpid())"
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    let path = dir + "/as-directory"
+    try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+    guard engine.saveUserDictAsync(path) else {
+        print("ok   后台存盘失败时带回错误说明（没交给核心，跳过）")
+        return
+    }
+    var failure: String?
+    var finished = false
+    for _ in 0..<400 {
+        switch engine.saveStatus(timeout: 0.05) {
+        case .failed(let message):
+            failure = message
+            finished = true
+        case .done:
+            finished = true
+        case .pending:
+            break
+        }
+        if finished { break }
+    }
+    if let failure {
+        check(!failure.isEmpty, "后台存盘失败时带回错误说明", failure)
+    } else {
+        check(false, "后台存盘失败时带回错误说明", "往目录上存也没报错")
+    }
+}
+
+checkWebDavHelperAndCommand()
+checkMergeIfChanged()
+checkSyncKeyDecode()
+checkDataSyncGate()
+checkSaveFailureMessage()
 
 if failures > 0 {
     print("macOS HARNESS FAILED (\(failures))")

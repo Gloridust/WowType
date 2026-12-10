@@ -8,7 +8,7 @@ import AppKit
 import AVFoundation
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, input, emoji, voice, translate, words, stats
+    case general, input, emoji, voice, translate, words, stats, sync
 
     var id: String { rawValue }
 
@@ -21,6 +21,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .translate: return "翻译"
         case .words: return "自定义词"
         case .stats: return "统计"
+        case .sync: return "同步"
         }
     }
 
@@ -34,6 +35,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .translate: return "character.bubble"
         case .words: return "book.closed"
         case .stats: return "list.bullet.rectangle"
+        case .sync: return "arrow.triangle.2.circlepath"
         }
     }
 }
@@ -97,6 +99,8 @@ final class SettingsModel: ObservableObject {
     /// 「输入」页的整句增强模型、「常规」页的更新（SettingsExtras.swift）
     let nnlm: NnlmModel
     let updater: UpdateModel
+    /// 「同步」页的 WebDAV 数据同步。放在这里而不是页面里：切页、关窗口时命令还在后台跑也不会丢回调。
+    let webdav: WebDavSettings
 
     /// 文件里现在的设置（上次读或写的）：保存时只写 config 和它不一样的键
     private var saved: WowtypeConfig
@@ -122,6 +126,9 @@ final class SettingsModel: ObservableObject {
         wubiTableAvailable = state.resource("wubi86.tsv") != nil
         nnlm = NnlmModel(supportDir: state.supportDir, bundled: state.resource("nnlm.bin"))
         updater = UpdateModel(supportDir: state.supportDir)
+        webdav = WebDavSettings(statePath: state.webDavStatePath, passPath: state.webDavPassPath,
+                                keyPath: state.webDavKeyPath, dataDir: state.supportDir.path,
+                                configPath: state.configPath)
         configStamp = FileStamp(state.configPath)
         let loaded = WowtypeConfig.parse(readText(state.configPath) ?? "")
         saved = loaded

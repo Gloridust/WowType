@@ -13,10 +13,13 @@
 
 pub mod cli;
 pub mod crypto;
+pub mod envelope;
+pub mod keytext;
 pub mod store;
 pub mod pairing;
 pub mod lan;
 pub mod relay;
 pub mod service;
+pub mod webdav;
 
 pub use service::{Config, Received, RelayStatus, Service, Status};

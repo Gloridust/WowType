@@ -303,6 +303,7 @@ if arguments.count > 1 {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         AppState.shared.save(wait: true)
+        AppState.shared.stopDataSync()
         AppState.shared.shutdownTranslator()
     }
 }
@@ -314,6 +315,7 @@ let terminationSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: 
 terminationSource.setEventHandler {
     // exit 不等引擎释放：等后台存盘写完再退
     AppState.shared.save(wait: true)
+    AppState.shared.stopDataSync()
     AppState.shared.shutdownTranslator()
     exit(0)
 }
@@ -343,6 +345,8 @@ AppState.shared.loadEngineInBackground()
 AppState.shared.watchInputSourceChanges()
 // 跨设备复制粘贴只在输入法这个进程里收发（设置窗口是另一个进程，只管配对）
 AppState.shared.startClipboardSync()
+// 词库的 WebDAV 自动同步：启动时补一次 --startup，以后每 30 分钟 --periodic（网络都在子进程里）
+AppState.shared.startDataSync()
 withExtendedLifetime(server) {
     app.run()
 }

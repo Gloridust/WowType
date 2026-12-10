@@ -303,6 +303,66 @@ Lexicon=
 | `WOWTYPE_CLIPBOARD_SYNC=1` | 打开[跨设备复制粘贴](SYNC.md) |
 | `WOWTYPE_SYNC_STATE_FILE`、`WOWTYPE_SYNC_RELAY_KEY_FILE` | 配对文件和中转服务访问口令文件的位置，默认 `~/.config/wowtype/sync.json`、`~/.config/wowtype/sync-relay.key` |
 | `WOWTYPE_SYNC_LAN_PORT`、`WOWTYPE_SYNC_PEERS`、`WOWTYPE_SYNC_BEACON_MS`、`WOWTYPE_SYNC_PAIR_HOST` | 测试、排查用：换局域网端口（默认 39217）；除了广播还往这些 `地址:端口` 发（逗号分开）；广播间隔（毫秒）；设置界面输入配对码时不靠广播找、直接连这个 `地址:端口` |
+| `WOWTYPE_DATASYNC=0` | 不启动 fcitx5 插件的词库 WebDAV 自动同步（默认启动：引擎起来时在后台跑一次 `wowtype-sync webdav-dict-sync --startup`，以后每 30 分钟跑一次 `--periodic`，真正同不同步由命令行看 `webdav.json` 的 `next_due_ms`） |
+| `WOWTYPE_SYNC_BIN` | `wowtype-sync` 的路径。设了就只用它（指了不存在的文件就不再往下找，测试可以据此模拟没装命令行）；不设时先找插件同目录的 `wowtype-sync`，再找 `/usr/bin/wowtype-sync` |
+
+词库自动同步的状态文件默认是 `~/.config/wowtype/webdav.json`，`--data-dir` 是 `user.tsv`/`history.tsv` 所在目录（默认 `~/.local/share/wowtype`），`--conf` 是 `~/.config/fcitx5/conf/wowtype.conf`。v1 在保存前会先读回被外部改过的 `user.tsv`/`history.tsv` 再合并，但这只是把覆盖窗口缩窄：如果同步进程恰好在“读回来”和“插件后台写完”之间落盘，两边没有共用的按文件锁，仍可能被这次存盘盖掉（见设计 §12.3）。
+
+### 词库、输入习惯和设置同步（WebDAV）
+
+设置界面「同步」页把学到的词、输入习惯、自定义词和偏好项通过用户自己的 WebDAV 服务器在多台设备间同步。
+默认关：不填地址、不生成密钥就不联网、不建云目录。用法见 [SYNC.md](SYNC.md#词库输入习惯和设置同步)。
+
+配置目录（Linux `~/.config/wowtype/`，macOS `~/Library/Application Support/WowType/`，Windows `%LOCALAPPDATA%\WowType\`）
+里的文件和秘密：
+
+| 文件 | 内容 | 权限 |
+|---|---|---|
+| `webdav.json` | 地址、用户名、设备号、设备名、自动同步开关、同步周期、上次/下次同步时间、失败次数、ETag 缓存、设置和自定义词的同步基线 | 0600 |
+| `webdav.key` | 同步密钥（一行） | 0600 |
+| `webdav.pass` | WebDAV 密码 / 应用密码（一行） | 0600 |
+| `webdav-status.json` | 最近一次同步/上传/下载/整理的结果摘要，给设置界面显示，不含秘密 | 0600 |
+| `webdav.lock` | 本机同步互斥锁（create-new 锁文件 + 过期接管），同一用户同一时间只跑一个同步进程 | 0600 |
+
+数据目录（Linux `~/.local/share/wowtype/`，macOS、Windows 各自的 WowType 数据目录，默认是 `user.tsv`/`history.tsv` 所在目录）
+下的 `sync_tmp/`（0700）是同步临时工作区，应用不读它，诊断信息也不包含它：
+
+| 路径 | 内容 |
+|---|---|
+| `sync_tmp/<类别>-<pid>-<时间>/downloads/` | 从云端下载的密文快照 |
+| `sync_tmp/<类别>-<pid>-<时间>/merged/` | 合并后的明文文件（成功安装后删除） |
+| `sync_tmp/<类别>-<pid>-<时间>/previous/` | 本次安装前的旧文件副本，只留最近一次成功运行前的一份，可手动恢复 |
+
+每次运行开始时会清理 `sync_tmp/` 下超过一天、且不是本次运行目录的残留。云端路径是 `<用户填的根>/wowtype-sync/v1/`，
+下面是 `meta/keycheck.wts`、`dict/`、`config/`（各含 `devices/`、`master.wts`、`backups/`、`lock`）；普通同步不读 `backups/`。
+
+设置同步范围写在 [`spec/config.json`](../spec/config.json) 每个设置项的 `sync` 里：
+
+| | 设置项 |
+|---|---|
+| 同步（偏好项） | `CandidateLayout`、`ArrowKeys`、`PageSize`、`CandidateFontSize`、`PageKeys*`、`Fuzzy` 和 `Fuzzy*` 各组、`TypoCorrection`、`RareExtChars`、`InputScheme`、`ShuangpinScheme`、`ShuangpinShowKeys`、`ShuangpinAbbrev`、`WubiAutoCommit`、`WubiHint`、`InlineSpaceSeparator`、`ShiftToggle`、`InitialMode`、`WindowMode`、`Traditional`、`PunctuationStyle`、`SelectKeys`、`PickChar`、`AutoPairPunct`、`Association`、`DateTime`、`Calculator`、`Toolbar`、`ClipboardHistory`、`AutoSpace*`、`Voice`、`VoiceSilenceTimeout`、`VoiceCopy`、`EmojiSuggest`、`Translate`、`TranslateTarget`、`TranslateFormal`、`TranslateOneShot`、`TranslateLocal`、`TranslateIdleMinutes`、`TranslateBaseUrl`、`TranslateModel`、`CheckUpdate`、`BetaUpdates`、`SettingsTheme`、`SettingsAccent` |
+| 只在本机（不同步） | 路径：`Lexicon`、`TranslateLocalModel`、`TranslateLlamaServer`；快捷键：`VoiceKey`、`EmojiKey`、`ToggleKey`、`TranslateModeKey`；设备/网络：`ClipboardSync*`；隐私/行为：`TypingStats`、`DeveloperMode`；以及所有密钥、密码、`translate.key` |
+
+某端没有的键（比如 `CandidateFontSize` 只在 macOS/Windows）在那一端忽略，不会因为云端有就写进去。同步规则是
+同一键取 `updated_ms` 最新的，时间相同按 `device_id` 字典序；`value=null` 表示恢复默认/删除这一项。
+
+命令行（设置界面调的就是它；密钥和密码不从命令行参数传）：
+
+```bash
+wowtype-sync webdav-status   --state ~/.config/wowtype/webdav.json
+wowtype-sync webdav-set      --state ~/.config/wowtype/webdav.json --url https://… --user me --pass-file /path/to/pass
+wowtype-sync webdav-key      --state ~/.config/wowtype/webdav.json [--generate | --import-file <文件> | --show]
+wowtype-sync webdav-test     --state ~/.config/wowtype/webdav.json
+wowtype-sync webdav-dict-sync   --state … --data-dir ~/.local/share/wowtype --conf ~/.config/fcitx5/conf/wowtype.conf [--startup|--periodic|--force]
+wowtype-sync webdav-config-up   --state … --conf ~/.config/fcitx5/conf/wowtype.conf
+wowtype-sync webdav-config-down --state … --conf ~/.config/fcitx5/conf/wowtype.conf [--force]
+wowtype-sync webdav-compact     --state … --data-dir … --conf … --category dict|config|all
+wowtype-sync webdav-reset       --state ~/.config/wowtype/webdav.json --yes   # 删除 wowtype-sync/v1/ 下本功能的文件（危险）
+```
+
+macOS 的辅助程序在 `WowType.app/Contents/Helpers/wowtype-sync`，状态文件在 `~/Library/Application Support/WowType/`；
+Windows 的在 `%ProgramFiles%\WowType\wowtype-sync.exe`，状态文件在 `%LOCALAPPDATA%\WowType\`。自动同步的词库每 12 小时
+（带 0–30 分钟随机抖动）一次，启动时距上次成功 ≥ 12 小时会补一次；失败按 30 分钟、1 小时、2 小时……最多 12 小时重试。
 
 临时试一下：`WOWTYPE_FUZZY=1 fcitx5 -r -d`。长期用写进 `~/.config/environment.d/wowtype.conf`，注销重新登录后生效。
 

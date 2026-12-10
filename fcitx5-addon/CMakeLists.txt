@@ -77,6 +77,7 @@ target_link_libraries(wowtype PRIVATE
     Fcitx5::Config
     Fcitx5::Utils
     "${WOWTYPE_CORE_LIB}"
+    ${CMAKE_DL_LIBS}
 )
 
 if(WOWTYPE_CORE_STATIC)
@@ -234,4 +235,10 @@ if(WOWTYPE_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${CMAKE_CURRENT_SOURCE_DIR}/../core/include")
     target_link_libraries(wowtype-config-dump PRIVATE Fcitx5::Core Fcitx5::Config Fcitx5::Utils)
+
+    # 词库 WebDAV 同步定时器（纯标准库，不依赖 fcitx5）：查找命令、带对参数、stop 后不再跑
+    find_package(Threads REQUIRED)
+    add_executable(wowtype-data-sync-test test/data_sync_test.cpp)
+    target_include_directories(wowtype-data-sync-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(wowtype-data-sync-test PRIVATE Threads::Threads)
 endif()

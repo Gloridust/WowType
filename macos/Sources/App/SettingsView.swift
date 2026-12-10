@@ -104,6 +104,7 @@ struct SettingsView: View {
         case .translate: TranslatePage(model: model)
         case .words: WordsPage(model: model)
         case .stats: StatsPage(model: model)
+        case .sync: SyncPage(model: model, webdav: model.webdav)
         }
     }
 }
@@ -2316,5 +2317,198 @@ private struct StatsPage: View {
             .foregroundColor(.secondary)
             .frame(maxWidth: .infinity, alignment: .center)
             .padding(.vertical, 18)
+    }
+}
+
+// MARK: 同步（WebDAV）
+
+/// WebDAV 数据同步：服务器、同步密钥、词库/配置按钮、自动同步和状态。字段和按钮照 Linux 的设置界面
+/// （settings/wowtype-config 的 build_webdav），命令行在子进程里跑，秘密只经过 0600 文件。
+private struct SyncPage: View {
+    @ObservedObject var model: SettingsModel
+    @ObservedObject var webdav: WebDavSettings
+    @State private var confirmGenerate = false
+    @State private var confirmCompact = false
+    @State private var confirmDownload = false
+    @Environment(\.palette) private var palette
+
+    private static let serverInfo = "用你自己的 WebDAV 空间（Nextcloud、群晖、坚果云等都行）在几台电脑之间"
+        + "同步学到的词、输入习惯和自定义词。地址和用户名存在本机；密码或用应用密码单独存在 0600 文件里。"
+        + "都不会写进 wowtype.conf，也不经过 WowType 的服务器。\n\n"
+        + "推荐用应用密码。地址是 http:// 时密码会明文经过网络；同步的内容本身仍然是加密的。"
+    private static let keyInfo = "同步密钥由本机生成，用来加解密云端的数据。把它输入到另一台设备，"
+        + "两台就能读到同一份数据。密钥不会被上传，也不经过 WowType 的服务器。\n\n"
+        + "丢了密钥，云端的数据就再也打不开。不要发给别人；它和「跨设备复制粘贴」的配对密钥不是同一把。"
+    private static let dataInfo = "「同步词库」双向合并：本机学到的词、输入习惯、自定义词和云端其他设备的合并，"
+        + "再传回云端；不会删除另一台设备独有的词。\n\n"
+        + "「整理云端数据」把所有设备的快照合并成一份，清理一个月前的备份，不会动本机数据。"
+    private static let configInfo = "配置只在点按钮时手动上传、下载，不会自动同步。上传的是本机这一份；"
+        + "下载会把云端所有设备的配置合并后写到本机，可能覆盖没上传的本地修改。"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 26) {
+            serverGroup
+            keyGroup
+            dataGroup
+            configGroup
+            PrefGroup("自动同步") {
+                SwitchRow(title: "自动同步词库",
+                          subtitle: "启动时补一次，以后每 12 小时；配置仍然只手动上传、下载",
+                          isOn: Binding(get: { webdav.autoSync }, set: { webdav.setAutoSync($0) }))
+                    .disabled(webdav.busy)
+            }
+        }
+        .onAppear {
+            webdav.toast = { [weak model] text in model?.showToast(text) }
+            webdav.onLocalDataChanged = { [weak model] in model?.reload() }
+            webdav.refreshStatus()
+        }
+        .confirmationDialog("生成新密钥？", isPresented: $confirmGenerate) {
+            Button("生成新密钥", role: .destructive) { webdav.generateKey() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("生成以后，这台电脑改用新密钥；其他设备必须输入新密钥才能同步。"
+                 + "云端用旧密钥加密的快照可能再也打不开（除非你还留着旧密钥）。")
+        }
+        .confirmationDialog("整理云端数据？", isPresented: $confirmCompact) {
+            Button("整理") { webdav.compact() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("把所有设备的快照合并成一份，备份旧快照，并删掉一个月前的备份。"
+                 + "不会删除本机数据；整理完重启输入法后生效。")
+        }
+        .confirmationDialog("下载配置？", isPresented: $confirmDownload) {
+            Button("下载", role: .destructive) {
+                model.save()
+                webdav.downloadConfig()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("会把云端所有设备上传的配置合并后写到本机，覆盖同名的本地设置。下载完重启输入法后生效。")
+        }
+    }
+
+    private var serverGroup: some View {
+        PrefGroup("WebDAV 服务器", info: Self.serverInfo) {
+            HStack(spacing: 12) {
+                RowLabel(title: "WebDAV 地址（https://…）")
+                TextField("https://…", text: $webdav.url)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 280)
+            }
+            .rowPadding()
+            .disabled(webdav.busy)
+            RowDivider()
+            HStack(spacing: 12) {
+                RowLabel(title: "用户名")
+                TextField("用户名", text: $webdav.user)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 280)
+            }
+            .rowPadding()
+            .disabled(webdav.busy)
+            RowDivider()
+            HStack(spacing: 12) {
+                RowLabel(title: "密码 / 应用密码（留空则不修改）",
+                         subtitle: webdav.passwordSet ? "已保存（不显示）" : nil)
+                SecureField(webdav.passwordSet ? "换一个" : "应用密码", text: $webdav.password)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 220)
+                    .onSubmit { webdav.save() }
+            }
+            .rowPadding()
+            .disabled(webdav.busy)
+            if webdav.httpWarning {
+                RowDivider()
+                HStack(spacing: 12) {
+                    RowLabel(title: "注意：地址是 HTTP",
+                             subtitle: "WebDAV 密码会明文经过网络；同步的内容仍然是加密的",
+                             subtitleColor: palette.warning)
+                }
+                .rowPadding()
+            }
+            RowDivider()
+            HStack(spacing: 8) {
+                RowLabel(title: "连接", subtitle: "保存会顺带连一次；也可以只测试已保存的设置")
+                Button("保存") { webdav.save() }
+                    .disabled(!webdav.controlsEnabled)
+                Button("测试连接") { webdav.testConnection() }
+                    .disabled(!webdav.controlsEnabled)
+            }
+            .rowPadding()
+            RowDivider()
+            ExpanderRow(title: "高级选项") {
+                SwitchRow(title: "接受自签名证书",
+                          subtitle: "自建 NAS 常用；会跳过 HTTPS 证书校验，只在信任服务器时打开",
+                          info: "打开后就接受任何证书，中间人也能冒充服务器。只在用自签名证书的自建服务上临时打开。",
+                          isOn: Binding(get: { webdav.insecureTLS }, set: { webdav.setInsecureTLS($0) }))
+                    .disabled(webdav.busy)
+            }
+        }
+    }
+
+    private var keyGroup: some View {
+        PrefGroup("同步密钥", info: Self.keyInfo) {
+            HStack(spacing: 8) {
+                RowLabel(title: "同步密钥", subtitle: webdav.keySubtitle)
+                Button(webdav.keyShown.isEmpty ? "显示" : "隐藏") { webdav.toggleKey() }
+                    .disabled(!webdav.controlsEnabled)
+                Button("复制") { webdav.copyKey() }
+                    .disabled(!webdav.controlsEnabled)
+                Button("生成新密钥", role: .destructive) { confirmGenerate = true }
+                    .disabled(!webdav.controlsEnabled)
+                Button(webdav.keyInputVisible ? "收起" : "输入密钥") { webdav.toggleKeyInput() }
+                    .disabled(webdav.busy)
+            }
+            .rowPadding()
+            if webdav.keyInputVisible {
+                RowDivider()
+                HStack(spacing: 8) {
+                    RowLabel(title: "粘贴另一台设备上的同步密钥")
+                    SecureField("同步密钥", text: $webdav.keyInput)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 280)
+                        .onSubmit { webdav.importKey() }
+                    Button("导入") { webdav.importKey() }
+                        .disabled(!webdav.controlsEnabled
+                                  || webdav.keyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .rowPadding()
+            }
+        }
+    }
+
+    private var dataGroup: some View {
+        PrefGroup("词库与输入习惯", info: Self.dataInfo) {
+            ActionRow(title: "同步状态", subtitle: webdav.status)
+            RowDivider()
+            HStack(spacing: 8) {
+                RowLabel(title: "词库与输入习惯", subtitle: "双向合并，重启输入法后生效")
+                Button("同步词库") {
+                    model.save()
+                    webdav.syncDict()
+                }
+                .disabled(!webdav.controlsEnabled)
+                Button("整理云端数据") { confirmCompact = true }
+                    .disabled(!webdav.controlsEnabled)
+            }
+            .rowPadding()
+        }
+    }
+
+    private var configGroup: some View {
+        PrefGroup("配置", info: Self.configInfo) {
+            HStack(spacing: 8) {
+                RowLabel(title: "设置", subtitle: "手动上传、下载；重启输入法后生效")
+                Button("上传配置") {
+                    model.save()
+                    webdav.uploadConfig()
+                }
+                .disabled(!webdav.controlsEnabled)
+                Button("下载配置") { confirmDownload = true }
+                    .disabled(!webdav.controlsEnabled)
+            }
+            .rowPadding()
+        }
     }
 }

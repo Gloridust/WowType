@@ -148,6 +148,30 @@ SYNC_RELAY_KEY_FILE = os.environ.get("WOWTYPE_SYNC_RELAY_KEY_FILE") or os.path.j
     _xdg("XDG_CONFIG_HOME", "~/.config"), "wowtype", "sync-relay.key")
 SYNC_RELAY_GUIDE = f"{HOMEPAGE}/tree/main/relay/cloudflare"
 SYNC_PORT = 39217
+# 词库、输入习惯和设置的 WebDAV 同步：状态文件和秘密文件都在 ~/.config/wowtype/。
+# wowtype-sync 从 --state 的文件所在目录找 webdav.pass / webdav.key，密码和密钥都不进命令行。
+WEBDAV_STATE_FILE = os.environ.get("WOWTYPE_WEBDAV_STATE_FILE") or os.path.join(
+    _xdg("XDG_CONFIG_HOME", "~/.config"), "wowtype", "webdav.json")
+WEBDAV_DIR = os.path.dirname(WEBDAV_STATE_FILE)
+WEBDAV_PASS_FILE = os.path.join(WEBDAV_DIR, "webdav.pass")
+WEBDAV_KEY_FILE = os.path.join(WEBDAV_DIR, "webdav.key")
+# 一次同步/配置下载给的上限。每次 WebDAV 请求最坏 60 秒、最多重试 3 次，一次同步要下
+# master + 每台设备一份；180 秒会把「慢但能用」的服务器误判成失败并在中途杀掉（I4）。
+WEBDAV_SYNC_TIMEOUT = 1800
+# 保存连接、测试连接、显示/导入密钥这类短命令仍然用短上限，别让一个卡住的进程占 30 分钟。
+WEBDAV_QUICK_TIMEOUT = 180
+# 设置窗口的页面（名字、标题、图标、构建方法）。顺序就是侧栏里的顺序。
+PAGES = (
+    ("general", "常规", "preferences-system-symbolic", "build_general"),
+    ("input", "输入", "input-keyboard-symbolic", "build_input"),
+    ("emoji", "表情", "face-smile-symbolic", "build_emoji"),
+    ("voice", "语音", "audio-input-microphone-symbolic", "build_voice"),
+    ("translate", "翻译", "preferences-desktop-locale-symbolic", "build_translate"),
+    ("words", "自定义词", "accessories-dictionary-symbolic", "build_words"),
+    ("stats", "统计", "wowtype-stats-symbolic", "build_stats"),
+    ("sync", "同步", "emblem-synchronizing-symbolic", "build_webdav"),
+    ("update", "更新", "software-update-available-symbolic", "build_update"),
+)
 ISSUES_URL = f"{HOMEPAGE}/issues/new"
 # 界面上的中文标点要用简体中文字体画，见 SettingsApp.update_font_css；装了哪个用哪个
 CJK_SC_FONTS = ["Noto Sans CJK SC", "Source Han Sans SC", "Source Han Sans CN",
@@ -1373,10 +1397,10 @@ def update_state(**changes):
         pass
 
 
-def read_custom_words():
+def read_custom_words(path=None):
     words = []
     try:
-        with open(CUSTOM_FILE, encoding="utf-8") as f:
+        with open(os.fspath(path or CUSTOM_FILE), encoding="utf-8") as f:
             for line in f:
                 line = line.rstrip("\r\n")
                 if not line.strip() or line.startswith("#"):
@@ -1387,6 +1411,23 @@ def read_custom_words():
     except OSError:
         pass
     return words
+
+
+def custom_word_columns(path=None):
+    """现有文件里 词 → (编码, 第三列原文)。第三列是频次，没有就是 None。"""
+    old = {}
+    try:
+        with open(os.fspath(path or CUSTOM_FILE), encoding="utf-8") as f:
+            for line in f:
+                line = line.rstrip("\r\n")
+                if not line.strip() or line.startswith("#"):
+                    continue
+                cols = line.split("\t")
+                if len(cols) >= 2 and cols[1].strip():
+                    old[cols[1].strip()] = (cols[0].strip(), cols[2] if len(cols) >= 3 else None)
+    except OSError:
+        pass
+    return old
 
 
 def parse_custom_words(text):
@@ -1422,10 +1463,41 @@ def merge_custom_words(words, incoming):
 
 
 def write_custom_words(words, path=None):
+    """写自定义词。编码没变的词原样带出原来的第三列（频次），新词/改了编码的不写第三列。
+
+    第三列是同步用的频次，设置界面不显示也不改它；不保留的话，用户在别的设备上同步来的
+    频次会在下一次在设置里加词/删词时被抹掉（设计 §10.3 的附带修复）。
+    """
+    path = os.fspath(path or CUSTOM_FILE)
+    old = custom_word_columns(path)
     out = ["# WowType 自定义词：编码<TAB>词。编码是拼音（空格分开音节），也可以是 mail 这类字母；",
            "# 词里写 \\n 表示换行。由 WowType 设置维护，也可以手动编辑。"]
-    out += [f"{pinyin}\t{word}" for pinyin, word in words]
-    write_atomic(path or CUSTOM_FILE, "\n".join(out) + "\n")
+    for pinyin, word in words:
+        previous = old.get(word)
+        if previous is not None and previous[0] == pinyin and previous[1] is not None:
+            out.append(f"{pinyin}\t{word}\t{previous[1]}")
+        else:
+            out.append(f"{pinyin}\t{word}")
+    write_atomic(path, "\n".join(out) + "\n")
+
+
+def add_custom_word(words, code, word):
+    """加/改一个词：同一个词只留一条，放在最后（和原来的列表顺序一致）。"""
+    return [(p, w) for p, w in words if w != word] + [(code, word)]
+
+
+def update_custom_words(change, path=None):
+    """读-改-写自定义词：先重新读当前文件，再只应用 change 这一处改动。
+
+    设置窗口打开期间，后台同步或别的程序可能已经往 custom.tsv 里加了词。如果拿窗口
+    内存里的旧列表整份覆盖，就会把那些词抹掉；下一次同步再按「本机删除」生成墓碑，
+    把云端和其他设备上的词也删掉（C1）。所以每次保存都要以当前文件为准。
+    返回变更后的完整列表。
+    """
+    path = os.fspath(path or CUSTOM_FILE)
+    words = change(read_custom_words(path))
+    write_custom_words(words, path)
+    return words
 
 
 # ---------------------------------------------------------------- 拼音
@@ -3629,6 +3701,407 @@ def sync_self_test():
     print("sync self-test ok")
 
 
+def write_private_file(path, text):
+    """临时秘密文件：目录 0700、文件 0600。调用方用完负责删掉。"""
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def webdav_public_url(url):
+    """去掉地址里的 userinfo（user:pass@host）：CLI 会拒绝这种地址，界面也不该显示或传它。"""
+    text = str(url or "")
+    scheme, sep, rest = text.partition("://")
+    if not sep:
+        return text
+    end = len(rest)
+    for char in "/?#":
+        at = rest.find(char)
+        if at >= 0:
+            end = min(end, at)
+    authority, tail = rest[:end], rest[end:]
+    at = authority.rfind("@")
+    if at < 0:
+        return text
+    return f"{scheme}://{authority[at + 1:]}{tail}"
+
+
+def webdav_command(action, values, extra=()):
+    """wowtype-sync 的 WebDAV 子命令：状态文件、数据目录、配置文件都照设置传。
+
+    密码、同步密钥永远不放命令行：密码用 --pass-file 指向 0600 临时文件，
+    导入密钥用 --import-file。这里只拼 URL、用户名这些不是秘密的参数；地址里的
+    userinfo 也先去掉，绝不把密码带进 argv。
+    """
+    values = values or {}
+    args = [sync_tool(), action, "--state", WEBDAV_STATE_FILE,
+            "--data-dir", DATA_DIR, "--conf", CONFIG_FILE]
+    if action == "webdav-set":
+        url = webdav_public_url(str(values.get("WebDavUrl") or "").strip())
+        user = str(values.get("WebDavUser") or "").strip()
+        if url:
+            args += ["--url", url]
+        if user:
+            args += ["--user", user]
+        if values.get("WebDavInsecure"):
+            args.append("--insecure")
+    args += list(extra)
+    return args
+
+
+def webdav_set_switches(changes, timeout=20):
+    """用 `wowtype-sync webdav-set --auto-sync/--insecure-tls` 改两个开关。
+
+    不再直接写 webdav.json：命令行会先拿本机同步锁，避免一次正在跑的同步结束时把
+    开关覆盖回去，也避免这里把同步刚写的 custom_baseline/ETag 覆盖掉（F1）。
+    返回错误说明；成功返回空字符串。
+    """
+    if not sync_tool():
+        # 没有同步工具就不可能有同步进程在跑，直接写状态文件是安全的；保持和新装时一样能改开关。
+        try:
+            update_webdav_state(changes)
+            return ""
+        except (OSError, ValueError) as e:
+            return str(e)
+    args = webdav_command("webdav-set", {})
+    if "auto_sync" in changes:
+        args += ["--auto-sync", "true" if changes["auto_sync"] else "false"]
+    if "insecure_tls" in changes:
+        args += ["--insecure-tls", "true" if changes["insecure_tls"] else "false"]
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                                timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return "等太久了，没有结果"
+    except OSError as e:
+        return f"同步工具起不来：{getattr(e, 'strerror', None) or e}"
+    except Exception as e:  # noqa: BLE001  别让界面卡死
+        return f"同步工具出错：{e}"
+    ok, text = webdav_result(result.stdout)
+    return "" if ok else text
+
+
+def webdav_result(output):
+    """wowtype-sync 的最后一行：ok → (True, 其余)；error 说明 → (False, 说明)。"""
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    last = lines[-1] if lines else ""
+    word, _, rest = last.partition(" ")
+    if word == "ok":
+        return True, rest
+    if word == "error":
+        return False, rest or "同步工具报错"
+    return False, last or "同步工具没有回话"
+
+
+def read_webdav_state(path=None):
+    """读 webdav.json。没有、读不了、内容坏了都返回空字典（设置页照着新装显示）。"""
+    try:
+        with open(os.fspath(path or WEBDAV_STATE_FILE), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def update_webdav_state(changes, path=None):
+    """直接改 webdav.json 里的几个字段（只给自检/工具用；设置界面的开关走
+    webdav_set_switches，命令行会先拿本机同步锁，避免和同步进程互相覆盖）。
+
+    文件里没有秘密（秘密在 webdav.key/.pass），照 core 的默认结构写，权限 0600。
+    已有文件读不懂时拒绝覆盖，免得把 ETag、基线弄丢。
+    """
+    path = os.fspath(path or WEBDAV_STATE_FILE)
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                state = json.load(f)
+            if not isinstance(state, dict):
+                raise ValueError("不是 JSON 对象")
+        except (OSError, ValueError) as e:
+            raise ValueError(f"{os.path.basename(path)} 读不懂，先修好或删掉：{e}") from e
+    else:
+        state = {
+            "version": 1, "url": "", "username": "",
+            "device_id": os.urandom(8).hex(), "device_name": "",
+            "auto_sync": True, "period_hours": 12, "next_due_ms": 0,
+            "last_attempt_ms": 0, "last_success_ms": 0, "failures": 0,
+            "insecure_tls": False, "etags": {}, "config_baseline": {},
+            "custom_baseline": [],
+        }
+    state.update(changes)
+    if not state.get("device_id"):
+        state["device_id"] = os.urandom(8).hex()
+    write_private_file(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    return state
+
+
+def webdav_has_pass(path=None):
+    """webdav.pass 第一行去掉空白后不是空的（和 core 的 load_pass 一样）。"""
+    try:
+        with open(os.fspath(path or WEBDAV_PASS_FILE), encoding="utf-8") as f:
+            return bool(f.readline().strip())
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def webdav_configured(state=None):
+    """地址、用户名、密码文件、同步密钥都齐了（和 webdav-status 的 configured 一样）。"""
+    state = read_webdav_state() if state is None else state
+    return bool(str(state.get("url") or "").strip() and state.get("username")
+                and webdav_has_pass() and os.path.exists(WEBDAV_KEY_FILE))
+
+
+def webdav_time(ms):
+    """毫秒时间戳 → 本地时间；0/空 → 还没有。"""
+    try:
+        seconds = float(ms) / 1000 if ms else 0
+    except (TypeError, ValueError):
+        return "还没有"
+    if seconds <= 0:
+        return "还没有"
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(seconds))
+    except (OverflowError, OSError, ValueError):
+        return "时间不对"
+
+
+def webdav_status_summary(data):
+    """webdav-status 的 JSON（或者直接读的 webdav.json）→ 一行给人看的状态。"""
+    data = data if isinstance(data, dict) else {}
+    configured = data.get("configured")
+    if not isinstance(configured, bool):
+        configured = webdav_configured(data)
+    parts = ["WebDAV 和同步密钥都已配置" if configured
+             else "还没有配置好：检查 WebDAV 地址、用户名、密码和同步密钥"]
+    parts.append("上次同步：" + webdav_time(data.get("last_success_ms")))
+    if data.get("auto_sync", True):
+        due = data.get("next_due_ms")
+        parts.append("下次自动同步：" + (webdav_time(due) if due else "启动时"))
+    else:
+        parts.append("自动同步关着")
+    try:
+        failures = int(data.get("failures") or 0)
+    except (TypeError, ValueError):
+        failures = 0
+    if failures:
+        parts.append(f"连续失败 {failures} 次")
+    last = data.get("last")
+    if isinstance(last, dict) and last:
+        action = {"dict_sync": "同步词库", "config_up": "上传配置",
+                  "config_down": "下载配置", "compact": "整理云端数据"}.get(
+                      last.get("action"), "同步")
+        if last.get("ok") is False and last.get("error"):
+            parts.append(f"最近一次{action}出错：{last['error']}")
+        warnings = last.get("warnings") or []
+        if warnings:
+            parts.append(f"{action}提示：{warnings[0]}")
+    return "；".join(parts)
+
+
+def webdav_self_test():
+    """WebDAV 命令行参数、页面在导航里的位置、状态文件的读写和状态文字。"""
+    global sync_tool
+    real = sync_tool
+    sync_tool = lambda: "wowtype-sync"  # noqa: E731
+    try:
+        args = webdav_command("webdav-dict-sync", {"WebDavUrl": "https://x/"})
+        assert args[:2] == ["wowtype-sync", "webdav-dict-sync"], args
+        assert "--state" in args and "--data-dir" in args and "--conf" in args
+        assert args[args.index("--state") + 1] == WEBDAV_STATE_FILE
+        assert "--pass-file" not in args and "--import-file" not in args, args
+        set_args = webdav_command("webdav-set",
+                                  {"WebDavUrl": " https://dav.example/ ", "WebDavUser": " me ",
+                                   "WebDavInsecure": True})
+        assert set_args[set_args.index("--url") + 1] == "https://dav.example/"
+        assert set_args[set_args.index("--user") + 1] == "me"
+        assert "--insecure" in set_args
+        assert webdav_result("ok\n") == (True, "")
+        assert webdav_result("error 连不上\n") == (False, "连不上")
+        assert webdav_result("") == (False, "同步工具没有回话")
+    finally:
+        sync_tool = real
+    names = [name for name, *_rest in PAGES]
+    assert "sync" in names, names
+    at = names.index("sync")
+    assert names[at - 1] == "stats" and names[at + 1] == "update", names
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "webdav.json")
+        assert read_webdav_state(path) == {}
+        update_webdav_state({"auto_sync": False}, path)
+        data = read_webdav_state(path)
+        assert data["auto_sync"] is False and len(data["device_id"]) == 16, data
+        assert os.stat(path).st_mode & 0o777 == 0o600
+        assert webdav_time(0) == "还没有"
+        text = webdav_status_summary({**data, "configured": False})
+        assert "还没有配置好" in text and "自动同步关着" in text, text
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("坏了")
+        try:
+            update_webdav_state({"auto_sync": True}, path)
+            raise AssertionError("状态文件坏了不能悄悄覆盖")
+        except ValueError:
+            pass
+    # userinfo 不进命令行、也不显示
+    assert webdav_public_url("https://user:secret@dav.example/dav/") == \
+        "https://dav.example/dav/"
+    assert webdav_public_url("https://dav.example/dav/") == "https://dav.example/dav/"
+    real_sync_tool = sync_tool
+    sync_tool = lambda: "wowtype-sync"  # noqa: E731
+    try:
+        userinfo_args = webdav_command("webdav-set", {
+            "WebDavUrl": "https://user:secret@dav.example/dav/", "WebDavUser": "me"})
+    finally:
+        sync_tool = real_sync_tool
+    joined = " ".join(userinfo_args)
+    assert "secret" not in joined and "user:" not in joined, userinfo_args
+
+    # webdav.pass 只有空白算没有（和 core 的 load_pass 一样）
+    with tempfile.TemporaryDirectory() as tmp:
+        pass_file = os.path.join(tmp, "webdav.pass")
+        with open(pass_file, "w", encoding="utf-8") as f:
+            f.write("  \n")
+        assert not webdav_has_pass(pass_file)
+        with open(pass_file, "w", encoding="utf-8") as f:
+            f.write(" p \n")
+        assert webdav_has_pass(pass_file)
+
+    # 没有 wowtype-sync 时，按回车/导入都不能留下临时秘密文件
+    real_sync_tool = sync_tool
+    sync_tool = lambda: None  # noqa: E731
+    real_mkdtemp = tempfile.mkdtemp
+
+    def no_temp(*_args, **_kwargs):
+        raise AssertionError("没有 wowtype-sync 时不该创建临时秘密文件")
+
+    class FakeWindow:
+        def __init__(self):
+            self.toasts = []
+
+        def toast(self, text):
+            self.toasts.append(text)
+
+    fake = FakeWindow()
+    tempfile.mkdtemp = no_temp
+    try:
+        SettingsWindow.on_webdav_save(fake, None)
+        SettingsWindow.import_webdav_key(fake)
+    finally:
+        tempfile.mkdtemp = real_mkdtemp
+        sync_tool = real_sync_tool
+    assert len(fake.toasts) == 2 and all("wowtype-sync" in text for text in fake.toasts), fake.toasts
+
+    # 有工具、地址带 userinfo：拒绝，不建临时文件、不跑命令
+    class Row:
+        def __init__(self, text):
+            self.text = text
+
+        def get_text(self):
+            return self.text
+
+    class UrlWindow(FakeWindow):
+        webdav_url_row = Row("https://user:secret@dav.example/dav/")
+        webdav_user_row = Row("me")
+        webdav_pass_row = Row("p")
+
+    url_fake = UrlWindow()
+    sync_tool = lambda: "wowtype-sync"  # noqa: E731
+    tempfile.mkdtemp = no_temp
+    try:
+        SettingsWindow.on_webdav_save(url_fake, None)
+    finally:
+        tempfile.mkdtemp = real_mkdtemp
+        sync_tool = real_sync_tool
+    assert url_fake.toasts and "用户名或密码" in url_fake.toasts[0], url_fake.toasts
+
+    # 正在跑命令时，第二次调用直接忽略（不再起进程）
+    class BusyWindow:
+        webdav_busy = True
+
+        def toast(self, text):
+            raise AssertionError(f"busy 时不该提示：{text}")
+
+    real_run = subprocess.run
+    called = []
+
+    def no_run(*_args, **_kwargs):
+        raise AssertionError("busy 时不该起进程")
+
+    subprocess.run = no_run
+    try:
+        SettingsWindow.webdav_run(BusyWindow(), ["wowtype-sync", "webdav-status"], None)
+        SettingsWindow.webdav_read_key(BusyWindow(), lambda *args: called.append(args))
+    finally:
+        subprocess.run = real_run
+    assert not called, called
+
+    # 下载配置后哔哩哔哩模型下拉框：列表里没有的模型补进去，别的引擎选第一个
+    ids, index = bili_model_choice({"TranslateBaseUrl": BILIBILI_URL,
+                                    "TranslateModel": "Index-Translate-new"}, [])
+    assert ids == ["Index-Translate-new"] and index == 0, (ids, index)
+    ids, index = bili_model_choice({"TranslateBaseUrl": "https://api.example/v1",
+                                    "TranslateModel": "m"}, ["A", "B"])
+    assert ids == ["A", "B"] and index == 0, (ids, index)
+    widgets = config_download_widgets({"TranslateLocal": "False", "TranslateBaseUrl": BILIBILI_URL,
+                                       "TranslateModel": "Index-Translate-new",
+                                       "AutoSpace": "True"}, [])
+    assert (widgets["engine"], widgets["bili_ids"], widgets["bili_index"],
+            widgets["auto_space"]) == (1, ["Index-Translate-new"], 0, True), widgets
+    widgets = config_download_widgets({"TranslateLocal": "True",
+                                       "TranslateBaseUrl": "https://api.example/v1",
+                                       "TranslateModel": "m", "AutoSpace": "False"}, ["A"])
+    assert (widgets["engine"], widgets["bili_ids"], widgets["bili_index"],
+            widgets["auto_space"]) == (0, ["A"], 0, False), widgets
+    print("webdav self-test ok")
+
+
+def custom_words_self_test():
+    """保存自定义词时保留第三列：编码没变的原样带出，新词、改了编码的不写。"""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "custom.tsv")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("mail\tx\t123\nnihao\ty\t9\n")
+        words = read_custom_words(path)
+        assert ("mail", "x") in words and ("nihao", "y") in words, words
+        write_custom_words(words, path)
+        text = open(path, encoding="utf-8").read()
+        assert "mail\tx\t123" in text and "nihao\ty\t9" in text, text
+        # 改了编码：旧的第三列不能跟着新编码走
+        write_custom_words([("mail", "x"), ("ni hao", "y"), ("ce shi", "z")], path)
+        text = open(path, encoding="utf-8").read()
+        assert "mail\tx\t123" in text, text
+        assert "ni hao\ty\t9" not in text and "ce shi\tz\t" not in text, text
+        # 窗口打开以后、保存之前，后台同步（或手改）往文件里加了词：
+        # 读-改-写只能应用本次操作，不能拿窗口里的旧列表整份覆盖（C1）。
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("mail\tx\t123\n")
+        stale = read_custom_words(path)              # 设置窗口加载时的列表
+        assert ("mail", "x") in stale
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("wai bu\ty\n")                   # 外部在加载之后加的
+        words = update_custom_words(lambda current: add_custom_word(current, "ni hao", "z"), path)
+        assert ("wai bu", "y") in words and ("ni hao", "z") in words, words
+        text = open(path, encoding="utf-8").read()
+        assert "wai bu\ty" in text, text
+        assert "ni hao\tz" in text, text
+        # 删一个词也不能顺手删掉外部刚加的那个。
+        words = update_custom_words(
+            lambda current: [(p, w) for p, w in current if w != "z"], path)
+        assert ("wai bu", "y") in words and all(w != "z" for _p, w in words), words
+        assert "wai bu\ty" in open(path, encoding="utf-8").read()
+    print("custom words self-test ok")
+
+
 def check_nnlm_file(path):
     """用核心的读取代码试着解析模型：读得出来返回字表大小，读不出来抛 ValueError。"""
     if not os.access(CHECK_TOOL, os.X_OK):
@@ -5050,6 +5523,19 @@ def is_index_translate(base, model):
     return is_bilibili_url(base) or model.strip().lower().startswith(BILIBILI_MODEL_PREFIX.lower())
 
 
+def bili_model_choice(values, ids):
+    """哔哩哔哩模型下拉框的（模型列表，选第几个）。
+
+    地址不是哔哩哔哩时选第一个；是的话用配置里的模型，列表里没有就补进去，不悄悄换掉。
+    """
+    ids = list(ids)
+    current = (str(values.get("TranslateModel") or "").strip()
+               if is_bilibili_url(values.get("TranslateBaseUrl", "")) else "")
+    if current and current not in ids:
+        ids.append(current)
+    return ids, ids.index(current) if current else 0
+
+
 def is_mainly_chinese(text):
     """和核心的 translate::is_mainly_chinese 一样：有假名就是日文；否则汉字不少于其他字母数的三分之一。"""
     han = other = 0
@@ -5090,6 +5576,18 @@ def provider_index(base):
         if url and _api_base(url) == base:
             return i
     return len(TRANSLATE_PROVIDERS) - 1
+
+
+def config_download_widgets(values, bili_ids):
+    """下载配置后，翻译和自动空格控件要对齐成的状态。"""
+    ids, bili_index = bili_model_choice(values, bili_ids)
+    return {
+        "engine": translate_engine(values),
+        "provider": provider_index(values.get("TranslateBaseUrl", "")),
+        "bili_ids": ids,
+        "bili_index": bili_index,
+        "auto_space": values.get("AutoSpace", "False") == "True",
+    }
 
 
 def mask_url(url):
@@ -5501,24 +5999,14 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.toasts = Adw.ToastOverlay()
         # 不要用淡入淡出：niri 等合成器下动画时钟可能停在中间，整页会一直半透明。
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.NONE)
-        pages = (
-            ("general", "常规", "preferences-system-symbolic", self.build_general),
-            ("input", "输入", "input-keyboard-symbolic", self.build_input),
-            ("emoji", "表情", "face-smile-symbolic", self.build_emoji),
-            ("voice", "语音", "audio-input-microphone-symbolic", self.build_voice),
-            ("translate", "翻译", "preferences-desktop-locale-symbolic", self.build_translate),
-            ("words", "自定义词", "accessories-dictionary-symbolic", self.build_words),
-            ("stats", "统计", "wowtype-stats-symbolic", self.build_stats),
-            ("update", "更新", "software-update-available-symbolic", self.build_update),
-        )
         self.switches = {}
         self.quiet_switch = False
         self.nav = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.nav.add_css_class("wt-nav")
         self.nav_rows = {}
-        for name, title, icon, build in pages:
+        for name, title, icon, build in PAGES:
             self.building_title = title
-            self.stack.add_titled(build(), name, title)
+            self.stack.add_titled(getattr(self, build)(), name, title)
             box = Gtk.Box(spacing=12)
             box.append(Gtk.Image(icon_name=icon))
             box.append(Gtk.Label(label=title, xalign=0))
@@ -5528,6 +6016,8 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.nav_rows[name] = row
         self.nav.connect("row-selected", self.on_nav_selected)
         self.stack.connect("notify::visible-child-name", self.on_page_changed)
+        # 窗口重新获得焦点时重读自定义词：后台同步可能在此期间改过 custom.tsv。
+        self.connect("notify::is-active", self.on_window_active)
 
         # 左边：顶栏放图标和名字（和右边的窗口按钮在同一行，不单独占一条），下面是导航
         brand = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
@@ -5611,6 +6101,9 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def on_page_changed(self, *_args):
         name = self.stack.get_visible_child_name()
+        # 切到自定义词页：先对齐磁盘，别拿窗口里的旧列表覆盖后台同步的结果。
+        if name == "words":
+            self.reload_custom_words()
         page = self.stack.get_page(self.stack.get_visible_child()) if self.stack.get_visible_child() else None
         if page is not None and hasattr(self, "header_title"):
             self.header_title.set_label(page.get_title() or "")
@@ -5623,6 +6116,13 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.refresh_shift_conflict()
         if name == "stats" and hasattr(self, "stats_box"):
             self.stats_render()
+        if name == "sync" and hasattr(self, "webdav_status_row"):
+            self.refresh_webdav_status()
+
+    def on_window_active(self, window, _param):
+        if not window.get_property("is-active"):
+            return
+        self.reload_custom_words()
 
     # ---------------- 统计
 
@@ -6734,16 +7234,16 @@ class SettingsWindow(Adw.ApplicationWindow):
                                    "按 Tab 进联想行，再用空格、回车或数字上屏，Esc 退出，也可以用鼠标点。"
                                    "五笔、互译和密码框里不出。")
         extras.add(association)
-        auto_space = Adw.ExpanderRow(
+        self.auto_space_row = Adw.ExpanderRow(
             title="中英文之间自动加空格", subtitle="第5章 → 第 5 章", show_enable_switch=True)
-        self.add_info(auto_space, "你好Linux → 你好 Linux。只在程序告诉输入法光标前是什么字时加，"
-                                  "有些程序（比如终端）里不起作用；密码、网址、邮箱输入框不加。")
-        auto_space.set_enable_expansion(self.values["AutoSpace"] == "True")
-        auto_space.connect("notify::enable-expansion", lambda r, _p: self.set_value(
+        self.add_info(self.auto_space_row, "你好Linux → 你好 Linux。只在程序告诉输入法光标前是什么字时加，"
+                                           "有些程序（比如终端）里不起作用；密码、网址、邮箱输入框不加。")
+        self.auto_space_row.set_enable_expansion(self.values["AutoSpace"] == "True")
+        self.auto_space_row.connect("notify::enable-expansion", lambda r, _p: self.set_value(
             "AutoSpace", "True" if r.get_enable_expansion() else "False"))
-        auto_space.add_row(self.make_switch("AutoSpaceLetters", "汉字和英文字母之间", None))
-        auto_space.add_row(self.make_switch("AutoSpaceDigits", "汉字和数字之间", None))
-        extras.add(auto_space)
+        self.auto_space_row.add_row(self.make_switch("AutoSpaceLetters", "汉字和英文字母之间", None))
+        self.auto_space_row.add_row(self.make_switch("AutoSpaceDigits", "汉字和数字之间", None))
+        extras.add(self.auto_space_row)
         page.add(extras)
         page.add(self.build_sync())
         self.show_scheme(self.values["InputScheme"])
@@ -6990,6 +7490,702 @@ class SettingsWindow(Adw.ApplicationWindow):
                 "连得上，访问口令也对" if ok else text))
         self.sync_run([sync_tool(), "ping", "--relay", relay,
                        "--relay-key-file", SYNC_RELAY_KEY_FILE], done)
+
+    # ---------------- 同步（WebDAV）
+
+    def build_webdav(self):
+        """同步页：WebDAV 服务器、同步密钥、词库/配置按钮、自动同步和状态。"""
+        page = self.new_page()
+        state = read_webdav_state()
+        self.webdav_busy = False
+        self.webdav_status_seq = 0
+        self.webdav_key_shown = ""
+        self.webdav_auto_syncing = False
+        self.webdav_insecure_syncing = False
+
+        server = Adw.PreferencesGroup(title="WebDAV 服务器")
+        server.set_header_suffix(self.info_button(
+            "用你自己的 WebDAV 空间（Nextcloud、群晖、坚果云等都行）在几台电脑之间同步学到的词、"
+            "输入习惯和自定义词。地址和用户名存在本机；密码或用应用密码单独存在 0600 文件里。"
+            "都不会写进 wowtype.conf，也不经过 WowType 的服务器。\n\n"
+            "推荐用应用密码。地址是 http:// 时密码会明文经过网络；同步的内容本身仍然是加密的。"))
+        self.webdav_url_row = EntryRow(title="WebDAV 地址（https://…）", show_apply_button=False)
+        self.webdav_url_row.set_input_purpose(Gtk.InputPurpose.URL)
+        self.webdav_url_row.set_text(webdav_public_url(str(state.get("url") or "")))
+        self.webdav_url_row.connect("changed", lambda *_a: self.update_webdav_http_warning())
+        self.webdav_url_row.connect("entry-activated", lambda *_a: self.on_webdav_save(None))
+        server.add(self.webdav_url_row)
+        self.webdav_user_row = EntryRow(title="用户名", show_apply_button=False)
+        self.webdav_user_row.set_text(str(state.get("username") or ""))
+        self.webdav_user_row.connect("entry-activated", lambda *_a: self.on_webdav_save(None))
+        server.add(self.webdav_user_row)
+        # 密码不读出来：框里留空表示沿用已经保存的那个
+        self.webdav_pass_row = PasswordEntryRow(title="密码 / 应用密码（留空则不修改）")
+        self.webdav_pass_row.connect("entry-activated", lambda *_a: self.on_webdav_save(None))
+        server.add(self.webdav_pass_row)
+        self.webdav_http_row = Adw.ActionRow(
+            title="注意：地址是 HTTP", subtitle="WebDAV 密码会明文经过网络；同步的内容仍然是加密的")
+        self.webdav_http_row.add_css_class("wt-warning")
+        server.add(self.webdav_http_row)
+
+        self.webdav_test_row = Adw.ActionRow(title="连接", subtitle="保存会顺带连一次；也可以只测试已保存的设置")
+        self.webdav_save_button = Gtk.Button(label="保存", valign=Gtk.Align.CENTER)
+        self.webdav_save_button.add_css_class("suggested-action")
+        self.webdav_save_button.connect("clicked", self.on_webdav_save)
+        self.webdav_test_row.add_suffix(self.webdav_save_button)
+        self.webdav_test_button = Gtk.Button(label="测试连接", valign=Gtk.Align.CENTER)
+        self.webdav_test_button.connect("clicked", self.on_webdav_test)
+        self.webdav_test_row.add_suffix(self.webdav_test_button)
+        server.add(self.webdav_test_row)
+
+        more = Adw.ExpanderRow(title="高级选项")
+        self.webdav_insecure_row = SwitchRow(
+            title="接受自签名证书",
+            subtitle="自建 NAS 常用；会跳过 HTTPS 证书校验，只在信任服务器时打开")
+        self.webdav_insecure_row.set_active(bool(state.get("insecure_tls", False)))
+        self.webdav_insecure_row.connect("notify::active", self.on_webdav_insecure)
+        self.add_info(self.webdav_insecure_row,
+                      "打开后就接受任何证书，中间人也能冒充服务器。只在用自签名证书的自建服务上临时打开。")
+        more.add_row(self.webdav_insecure_row)
+        server.add(more)
+        page.add(server)
+        self.update_webdav_http_warning()
+
+        key_group = Adw.PreferencesGroup(title="同步密钥")
+        key_group.set_header_suffix(self.info_button(
+            "同步密钥由本机生成，用来加解密云端的数据。把它输入到另一台设备，两台就能读到同一份数据。"
+            "密钥不会被上传，也不经过 WowType 的服务器。\n\n"
+            "丢了密钥，云端的数据就再也打不开。不要发给别人；它和「跨设备复制粘贴」的配对密钥不是同一把。"))
+        self.webdav_key_row = Adw.ActionRow(title="同步密钥")
+        key_buttons = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        self.webdav_key_show_button = Gtk.Button(label="显示", valign=Gtk.Align.CENTER)
+        self.webdav_key_show_button.connect("clicked", self.on_webdav_key_show)
+        key_buttons.append(self.webdav_key_show_button)
+        self.webdav_key_copy_button = Gtk.Button(label="复制", valign=Gtk.Align.CENTER)
+        self.webdav_key_copy_button.connect("clicked", self.on_webdav_key_copy)
+        key_buttons.append(self.webdav_key_copy_button)
+        self.webdav_key_generate_button = Gtk.Button(label="生成新密钥", valign=Gtk.Align.CENTER)
+        self.webdav_key_generate_button.add_css_class("destructive-action")
+        self.webdav_key_generate_button.connect("clicked", self.on_webdav_key_generate)
+        key_buttons.append(self.webdav_key_generate_button)
+        self.webdav_key_import_button = Gtk.Button(label="输入密钥", valign=Gtk.Align.CENTER)
+        self.webdav_key_import_button.connect("clicked", self.on_webdav_key_import)
+        key_buttons.append(self.webdav_key_import_button)
+        self.webdav_key_row.add_suffix(key_buttons)
+        key_group.add(self.webdav_key_row)
+        # 输入密钥：点「输入密钥」才出现，回车导入；不弹对话框，老版 libadwaita 也能用
+        self.webdav_key_entry = PasswordEntryRow(title="粘贴另一台设备上的同步密钥")
+        self.webdav_key_entry.set_visible(False)
+        self.webdav_key_entry.connect("entry-activated", lambda *_a: self.import_webdav_key())
+        key_group.add(self.webdav_key_entry)
+        page.add(key_group)
+
+        data_group = Adw.PreferencesGroup(title="词库与输入习惯")
+        data_group.set_header_suffix(self.info_button(
+            "「同步词库」双向合并：本机学到的词、输入习惯、自定义词和云端其他设备的合并，"
+            "再传回云端；不会删除另一台设备独有的词。\n\n"
+            "「整理云端数据」把所有设备的快照合并成一份，清理一个月前的备份，不会动本机数据。"))
+        self.webdav_status_row = Adw.ActionRow(title="同步状态")
+        if hasattr(self.webdav_status_row, "set_subtitle_lines"):
+            self.webdav_status_row.set_subtitle_lines(0)
+        data_group.add(self.webdav_status_row)
+        self.webdav_data_row = Adw.ActionRow(title="词库与输入习惯", subtitle="双向合并，重启输入法后生效")
+        data_buttons = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        self.webdav_dict_button = Gtk.Button(label="同步词库", valign=Gtk.Align.CENTER)
+        self.webdav_dict_button.connect("clicked", self.on_webdav_dict_sync)
+        data_buttons.append(self.webdav_dict_button)
+        self.webdav_compact_button = Gtk.Button(label="整理云端数据", valign=Gtk.Align.CENTER)
+        self.webdav_compact_button.connect("clicked", self.on_webdav_compact)
+        data_buttons.append(self.webdav_compact_button)
+        self.webdav_data_row.add_suffix(data_buttons)
+        data_group.add(self.webdav_data_row)
+        page.add(data_group)
+
+        config_group = Adw.PreferencesGroup(title="配置")
+        config_group.set_header_suffix(self.info_button(
+            "配置只在点按钮时手动上传、下载，不会自动同步。上传的是本机这一份；"
+            "下载会把云端所有设备的配置合并后写到本机，可能覆盖没上传的本地修改。"))
+        self.webdav_config_row = Adw.ActionRow(title="设置", subtitle="手动上传、下载；重启输入法后生效")
+        config_buttons = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        self.webdav_config_up_button = Gtk.Button(label="上传配置", valign=Gtk.Align.CENTER)
+        self.webdav_config_up_button.connect("clicked", self.on_webdav_config_up)
+        config_buttons.append(self.webdav_config_up_button)
+        self.webdav_config_down_button = Gtk.Button(label="下载配置", valign=Gtk.Align.CENTER)
+        self.webdav_config_down_button.connect("clicked", self.on_webdav_config_down)
+        config_buttons.append(self.webdav_config_down_button)
+        self.webdav_config_row.add_suffix(config_buttons)
+        config_group.add(self.webdav_config_row)
+        page.add(config_group)
+
+        auto_group = Adw.PreferencesGroup(title="自动同步")
+        self.webdav_auto_row = SwitchRow(
+            title="自动同步词库",
+            subtitle="启动时补一次，以后每 12 小时；配置仍然只手动上传、下载")
+        self.webdav_auto_syncing = True
+        self.webdav_auto_row.set_active(bool(state.get("auto_sync", True)))
+        self.webdav_auto_syncing = False
+        self.webdav_auto_row.connect("notify::active", self.on_webdav_auto_sync)
+        auto_group.add(self.webdav_auto_row)
+        page.add(auto_group)
+
+        self.webdav_status_row.set_subtitle(GLib.markup_escape_text(webdav_status_summary(state)))
+        if not sync_tool():
+            self.webdav_status_row.set_subtitle(
+                "这个安装包里没有同步工具（wowtype-sync），更新 WowType 以后再试")
+        self.refresh_webdav_key_row()
+        self.refresh_webdav_controls()
+        return page
+
+    def update_webdav_http_warning(self):
+        if hasattr(self, "webdav_http_row"):
+            self.webdav_http_row.set_visible(
+                self.webdav_url_row.get_text().strip().lower().startswith("http://"))
+
+    def refresh_webdav_controls(self):
+        """没有 wowtype-sync 或正在跑命令时，按钮灰掉（状态行会说清楚为什么）。"""
+        if not hasattr(self, "webdav_save_button"):
+            return
+        enabled = bool(sync_tool()) and not self.webdav_busy
+        for name in ("webdav_save_button", "webdav_test_button", "webdav_dict_button",
+                     "webdav_compact_button", "webdav_config_up_button",
+                     "webdav_config_down_button", "webdav_key_show_button",
+                     "webdav_key_copy_button", "webdav_key_generate_button",
+                     "webdav_key_import_button"):
+            getattr(self, name).set_sensitive(enabled)
+        for name in ("webdav_url_row", "webdav_user_row", "webdav_pass_row",
+                     "webdav_key_entry"):
+            getattr(self, name).set_sensitive(enabled)
+        # 这两个开关有同步工具时走 webdav-set（命令行先拿本机锁），没有工具时直接写状态文件
+        self.webdav_auto_row.set_sensitive(not self.webdav_busy)
+        self.webdav_insecure_row.set_sensitive(not self.webdav_busy)
+
+    def refresh_webdav_key_row(self):
+        if not hasattr(self, "webdav_key_row"):
+            return
+        if self.webdav_key_shown:
+            text = self.webdav_key_shown
+            self.webdav_key_show_button.set_label("隐藏")
+        else:
+            text = ("已生成（•••• ••••，点「显示」查看，点「复制」复制）"
+                    if os.path.exists(WEBDAV_KEY_FILE) else "还没有同步密钥")
+            self.webdav_key_show_button.set_label("显示")
+        self.webdav_key_row.set_subtitle(GLib.markup_escape_text(text))
+
+    def refresh_webdav_status(self, note=None):
+        """后台跑 webdav-status，刷新自动同步开关和状态行。"""
+        if not hasattr(self, "webdav_status_row") or self.webdav_busy:
+            return
+        if not sync_tool():
+            self.webdav_status_row.set_subtitle(
+                "这个安装包里没有同步工具（wowtype-sync），更新 WowType 以后再试")
+            self.refresh_webdav_controls()
+            return
+        self.webdav_status_seq += 1
+        seq = self.webdav_status_seq
+        self.webdav_status_row.set_subtitle(GLib.markup_escape_text(note or "正在读取同步状态…"))
+
+        def work():
+            data, error = None, None
+            try:
+                result = subprocess.run(webdav_command("webdav-status", {}),
+                                        capture_output=True, text=True, encoding="utf-8",
+                                        timeout=30, stdin=subprocess.DEVNULL)
+                if result.returncode == 0 and result.stdout.strip():
+                    try:
+                        parsed = json.loads(result.stdout)
+                    except ValueError:
+                        error = "同步工具回的状态读不懂"
+                    else:
+                        if isinstance(parsed, dict):
+                            data = parsed
+                        else:
+                            error = "同步工具回的状态读不懂"
+                else:
+                    _ok, error = webdav_result(result.stdout)
+            except subprocess.TimeoutExpired:
+                error = "读取状态等太久了"
+            except OSError as e:
+                error = f"同步工具起不来：{getattr(e, 'strerror', None) or e}"
+            except Exception as e:  # noqa: BLE001  别让后台线程把按钮永远卡在灰掉状态
+                error = f"读取同步状态出错：{e}"
+            GLib.idle_add(self.webdav_status_done, seq, data, error)
+        threading.Thread(target=work, daemon=True).start()
+
+    def webdav_status_done(self, seq, data, error):
+        if seq != self.webdav_status_seq:
+            return False
+        if error:
+            self.webdav_status_row.set_subtitle(
+                GLib.markup_escape_text(f"读取同步状态失败：{error}"))
+            return False
+        self.webdav_auto_syncing = True
+        try:
+            self.webdav_auto_row.set_active(bool(data.get("auto_sync", True)))
+        finally:
+            self.webdav_auto_syncing = False
+        self.webdav_insecure_syncing = True
+        try:
+            self.webdav_insecure_row.set_active(bool(data.get("insecure_tls", False)))
+        finally:
+            self.webdav_insecure_syncing = False
+        self.webdav_status_row.set_subtitle(GLib.markup_escape_text(webdav_status_summary(data)))
+        self.refresh_webdav_key_row()
+        return False
+
+    def webdav_run(self, args, done=None, note=None, cleanup=(), refresh=True,
+                   timeout=WEBDAV_SYNC_TIMEOUT):
+        """后台跑一条 wowtype-sync webdav-*；跑完在主线程调 done(成没成, 说明)。
+
+        done 返回 False 表示“别刷新状态”（比如保存失败，状态文件里没有这条错误）。
+        已经在跑命令时直接忽略，避免两个同步同时改 webdav.json。
+
+        同步预算按「慢但能用的服务器」给够（每次 WebDAV 请求最坏 60 秒 × 重试，一次同步
+        要下多份快照）；超时/被杀以后本地文件可能已经装了一半，所以完成时必须重读。
+        """
+        action = args[1] if len(args) > 1 else ""
+
+        def remove_temp():
+            for path in cleanup:
+                try:
+                    if os.path.isdir(path):
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        os.remove(path)
+                except OSError:
+                    pass
+
+        if self.webdav_busy:
+            remove_temp()
+            return
+        if not args or not args[0]:
+            remove_temp()
+            self.toast("这个安装包里没有同步工具（wowtype-sync），更新 WowType 以后再试")
+            return
+        self.webdav_busy = True
+        self.refresh_webdav_controls()
+        if note:
+            self.webdav_status_row.set_subtitle(GLib.markup_escape_text(note))
+
+        def work():
+            ok, text = False, "同步工具没有回话"
+            try:
+                result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                                        timeout=timeout, stdin=subprocess.DEVNULL)
+                ok, text = webdav_result(result.stdout)
+            except subprocess.TimeoutExpired:
+                text = "等太久了，没有结果"
+            except OSError as e:
+                text = f"同步工具起不来：{getattr(e, 'strerror', None) or e}"
+            except Exception as e:  # noqa: BLE001  别让后台线程把按钮永远卡在灰掉状态
+                text = f"同步工具出错：{e}"
+            finally:
+                remove_temp()
+
+            def finish():
+                self.webdav_busy = False
+                self.refresh_webdav_controls()
+                # 成功、部分安装、上传失败、超时被杀：本机文件都可能已经变了，重读窗口状态。
+                self.reload_custom_words()
+                if action == "webdav-config-down":
+                    self.reload_config_values()
+                keep = done(ok, text) if done is not None else True
+                if refresh and (ok or keep is not False):
+                    self.refresh_webdav_status()
+                return False
+            GLib.idle_add(finish)
+        threading.Thread(target=work, daemon=True).start()
+
+    def webdav_read_key(self, done):
+        """后台读一次同步密钥交给 done(error, key)。密钥不写日志。"""
+        if self.webdav_busy:
+            return
+        if not sync_tool():
+            done("这个安装包里没有同步工具（wowtype-sync）", "")
+            return
+        self.webdav_busy = True
+        self.refresh_webdav_controls()
+        self.webdav_key_row.set_subtitle("正在读取同步密钥…")
+
+        def work():
+            error, key = "", ""
+            try:
+                result = subprocess.run(webdav_command("webdav-key", {}, ["--show"]),
+                                        capture_output=True, text=True, encoding="utf-8",
+                                        timeout=30, stdin=subprocess.DEVNULL)
+                if result.returncode == 0 and result.stdout.strip():
+                    key = result.stdout.strip()
+                else:
+                    _ok, error = webdav_result(result.stdout)
+            except subprocess.TimeoutExpired:
+                error = "读取同步密钥等太久了"
+            except OSError as e:
+                error = f"同步工具起不来：{getattr(e, 'strerror', None) or e}"
+            except Exception as e:  # noqa: BLE001
+                error = f"读取同步密钥出错：{e}"
+
+            def finish():
+                self.webdav_busy = False
+                self.refresh_webdav_controls()
+                if error:
+                    self.refresh_webdav_key_row()
+                    self.toast(f"读取同步密钥失败：{error}")
+                done(error, key)
+                return False
+            GLib.idle_add(finish)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_webdav_save(self, _button):
+        if getattr(self, "webdav_busy", False):
+            return
+        if not sync_tool():
+            self.toast("这个安装包里没有同步工具（wowtype-sync），更新 WowType 以后再试")
+            return
+        url = self.webdav_url_row.get_text().strip()
+        user = self.webdav_user_row.get_text().strip()
+        if not url.lower().startswith(("http://", "https://")):
+            self.toast("WebDAV 地址要以 http:// 或 https:// 开头")
+            return
+        if webdav_public_url(url) != url:
+            self.toast("地址里不要写用户名或密码，分开填在下面")
+            return
+        if not user:
+            self.toast("先填 WebDAV 用户名")
+            return
+        password = self.webdav_pass_row.get_text()
+        if "\n" in password or "\r" in password:
+            self.toast("密码不能含换行")
+            return
+        tempdir = None
+        extra = []
+        if password:
+            import tempfile
+            tempdir = tempfile.mkdtemp(prefix="wowtype-webdav-")
+            pass_file = os.path.join(tempdir, "webdav.pass")
+            try:
+                write_private_file(pass_file, password + "\n")
+            except OSError as e:
+                shutil.rmtree(tempdir, ignore_errors=True)
+                self.toast(f"临时密码文件写不了：{e}")
+                return
+            extra = ["--pass-file", pass_file]
+        elif not webdav_has_pass():
+            self.toast("先填 WebDAV 密码")
+            return
+        values = {"WebDavUrl": url, "WebDavUser": user,
+                  "WebDavInsecure": self.webdav_insecure_row.get_active()}
+
+        def done(ok, text):
+            if ok:
+                self.webdav_pass_row.set_text("")
+                self.toast("WebDAV 设置已保存，连接正常")
+                return True
+            self.toast(f"保存失败：{text}")
+            self.webdav_status_row.set_subtitle(GLib.markup_escape_text(f"保存失败：{text}"))
+            return False
+
+        self.webdav_run(webdav_command("webdav-set", values, extra), done,
+                        note="正在保存并连接 WebDAV…",
+                        cleanup=(tempdir,) if tempdir else (),
+                        timeout=WEBDAV_QUICK_TIMEOUT)
+
+    def on_webdav_test(self, _button):
+        def done(ok, text):
+            if ok:
+                self.toast("连接正常，认证也对")
+                return True
+            self.toast(f"连接失败：{text}")
+            self.webdav_status_row.set_subtitle(GLib.markup_escape_text(f"连接失败：{text}"))
+            return False
+
+        self.webdav_run(webdav_command("webdav-test", {}), done, note="正在测试连接…",
+                        timeout=WEBDAV_QUICK_TIMEOUT)
+
+    def on_webdav_key_show(self, _button):
+        if self.webdav_key_shown:
+            self.webdav_key_shown = ""
+            self.refresh_webdav_key_row()
+            return
+
+        def done(error, key):
+            if not error:
+                self.webdav_key_shown = key
+                self.refresh_webdav_key_row()
+        self.webdav_read_key(done)
+
+    def on_webdav_key_copy(self, _button):
+        def done(error, key):
+            if error:
+                return  # webdav_read_key 已经提示过
+            display = Gdk.Display.get_default()
+            if display is None:
+                self.toast("没有可用的剪贴板，可以点「显示」自己抄下来")
+                return
+            try:
+                clipboard = display.get_clipboard()
+                if hasattr(clipboard, "set_text"):
+                    clipboard.set_text(key)
+                else:
+                    clipboard.set(key)
+            except Exception:  # noqa: BLE001  剪贴板在不同 GTK 版本上名字不一样，失败就提示手动抄
+                self.toast("剪贴板用不了，可以点「显示」自己抄下来")
+                return
+            self.toast("同步密钥已复制")
+        self.webdav_read_key(done)
+
+    def on_webdav_key_generate(self, _button):
+        def generate():
+            def done(ok, text):
+                if ok:
+                    self.webdav_key_shown = ""
+                    self.toast("已生成新密钥；其他设备要输入新密钥才能继续同步")
+                    self.refresh_webdav_key_row()
+                    return True
+                self.toast(f"生成新密钥失败：{text}")
+                self.webdav_status_row.set_subtitle(
+                    GLib.markup_escape_text(f"生成新密钥失败：{text}"))
+                return False
+            self.webdav_run(webdav_command("webdav-key", {}, ["--generate"]), done,
+                            note="正在生成新密钥…", timeout=WEBDAV_QUICK_TIMEOUT)
+
+        self.confirm("生成新密钥？",
+                     "生成以后，这台电脑改用新密钥；其他设备必须输入新密钥才能同步。"
+                     "云端用旧密钥加密的快照可能再也打不开（除非你还留着旧密钥）。",
+                     "生成新密钥", generate)
+
+    def on_webdav_key_import(self, _button):
+        if not self.webdav_key_entry.get_visible():
+            self.webdav_key_entry.set_visible(True)
+            self.webdav_key_import_button.set_label("导入")
+            self.webdav_key_entry.grab_focus()
+            return
+        if not self.webdav_key_entry.get_text().strip():
+            self.webdav_key_entry.set_visible(False)
+            self.webdav_key_import_button.set_label("输入密钥")
+            return
+        self.import_webdav_key()
+
+    def import_webdav_key(self):
+        if getattr(self, "webdav_busy", False):
+            return
+        if not sync_tool():
+            self.toast("这个安装包里没有同步工具（wowtype-sync），更新 WowType 以后再试")
+            return
+        key = self.webdav_key_entry.get_text().strip()
+        if not key:
+            self.toast("先粘贴同步密钥")
+            return
+        import tempfile
+        tempdir = tempfile.mkdtemp(prefix="wowtype-key-")
+        key_file = os.path.join(tempdir, "webdav.key")
+        try:
+            write_private_file(key_file, key + "\n")
+        except OSError as e:
+            shutil.rmtree(tempdir, ignore_errors=True)
+            self.toast(f"临时密钥文件写不了：{e}")
+            return
+
+        def done(ok, text):
+            if ok:
+                self.webdav_key_entry.set_text("")
+                self.webdav_key_entry.set_visible(False)
+                self.webdav_key_import_button.set_label("输入密钥")
+                self.webdav_key_shown = ""
+                self.toast("已输入同步密钥")
+                self.refresh_webdav_key_row()
+                return True
+            self.toast(f"输入密钥失败：{text}")
+            self.webdav_status_row.set_subtitle(GLib.markup_escape_text(f"输入密钥失败：{text}"))
+            return False
+
+        self.webdav_run(webdav_command("webdav-key", {}, ["--import-file", key_file]), done,
+                        note="正在导入同步密钥…", cleanup=(tempdir,),
+                        timeout=WEBDAV_QUICK_TIMEOUT)
+
+    def on_webdav_auto_sync(self, row, _param):
+        if self.webdav_auto_syncing:
+            return
+        active = bool(row.get_active())
+        error = webdav_set_switches({"auto_sync": active})
+        if error:
+            self.toast(f"保存自动同步开关失败：{error}")
+            self.webdav_auto_syncing = True
+            try:
+                row.set_active(not active)
+            finally:
+                self.webdav_auto_syncing = False
+            return
+        log(f"同步：自动同步{'打开' if active else '关闭'}")
+        self.refresh_webdav_status()
+
+    def on_webdav_insecure(self, row, _param):
+        if self.webdav_insecure_syncing:
+            return
+        active = bool(row.get_active())
+        error = webdav_set_switches({"insecure_tls": active})
+        if error:
+            self.toast(f"保存“接受自签名证书”失败：{error}")
+            self.webdav_insecure_syncing = True
+            try:
+                row.set_active(not active)
+            finally:
+                self.webdav_insecure_syncing = False
+            return
+        log(f"同步：接受自签名证书{'打开' if active else '关闭'}")
+
+    def webdav_prepare(self):
+        """同步前把设置界面里还没落盘的东西存上，免得同步读到旧内容。
+
+        自定义词不用在这里写：加/删/导入/撤销都是立刻读-改-写（见 update_custom_words），
+        这里再拿窗口内存里的列表覆盖一遍，反而会抹掉后台同步刚加的词（C1）。
+        """
+        if self.save_source:
+            GLib.source_remove(self.save_source)
+            self.save_config()
+        return True
+
+    def on_webdav_dict_sync(self, _button):
+        if not self.webdav_prepare():
+            return
+
+        def done(ok, text):
+            # 词库可能改了 custom.tsv：webdav_run 完成时已经重新读过（成功/失败/超时都读）。
+            if ok:
+                self.toast("词库同步完成，重启输入法后生效")
+            else:
+                self.toast(f"同步失败：{text}")
+            return True
+
+        self.webdav_run(webdav_command("webdav-dict-sync", {}, ["--force"]), done,
+                        note="正在同步词库…")
+
+    def on_webdav_compact(self, _button):
+        def compact():
+            def done(ok, text):
+                self.toast("云端数据已整理，重启输入法后生效" if ok else f"整理失败：{text}")
+                return True
+            self.webdav_run(webdav_command("webdav-compact", {},
+                                           ["--category", "all"]), done,
+                            note="正在整理云端数据…")
+
+        self.confirm("整理云端数据？",
+                     "把所有设备的快照合并成一份，备份旧快照，并删掉一个月前的备份。"
+                     "不会删除本机数据；整理完重启输入法后生效。",
+                     "整理", compact)
+
+    def on_webdav_config_up(self, _button):
+        if not self.webdav_prepare():
+            return
+
+        def done(ok, text):
+            self.toast("配置已上传" if ok else f"上传失败：{text}")
+            return True
+
+        self.webdav_run(webdav_command("webdav-config-up", {}), done, note="正在上传配置…")
+
+    def on_webdav_config_down(self, _button):
+        def download():
+            # 下载会覆盖本机：别让窗口里还没落盘的旧值在下载完以后又盖回去
+            if self.save_source:
+                GLib.source_remove(self.save_source)
+                self.save_source = 0
+
+            def done(ok, text):
+                # 成功/失败/超时都由 webdav_run 负责重读本机配置和自定义词。
+                if ok:
+                    self.toast("配置已下载，重启输入法后生效")
+                else:
+                    self.toast(f"下载失败：{text}")
+                return True
+            self.webdav_run(webdav_command("webdav-config-down", {}, ["--force"]), done,
+                            note="正在下载配置…")
+
+        self.confirm("下载配置？",
+                     "会把云端所有设备上传的配置合并后写到本机，覆盖同名的本地设置。"
+                     "没上传的本地修改可能丢失；下载后重启输入法生效。",
+                     "下载", download)
+
+    def reload_config_values(self):
+        """配置下载后，把窗口里的控件对齐到刚读进来的 wowtype.conf。"""
+        self.values, self.extra = read_config()
+        self.quiet_switch = True
+        try:
+            for key, row in self.switches.items():
+                row.set_active(self.values.get(key, DEFAULTS.get(key)) == "True")
+            self.layout_row.set_selected(
+                1 if self.values["CandidateLayout"] == "Vertical" else 0)
+            current = self.values.get("ArrowKeys", DEFAULTS["ArrowKeys"])
+            self.arrow_row.set_selected(
+                self.arrow_names.index(current) if current in self.arrow_names else 0)
+            try:
+                self.page_row.set_value(int(self.values["PageSize"]))
+            except ValueError:
+                self.page_row.set_value(int(DEFAULTS["PageSize"]))
+            current = self.values.get("SelectKeys", "Off")
+            self.select_row.set_selected(
+                self.select_names.index(current) if current in self.select_names else 0)
+            current = self.values.get("ShuangpinScheme", "Ziranma")
+            self.scheme_row.set_selected(
+                self.scheme_names.index(current) if current in self.scheme_names else 0)
+            scheme = self.values.get("InputScheme", "Quanpin")
+            for name, check in self.scheme_checks.items():
+                check.set_active(name == scheme)
+            self.show_scheme(scheme)
+            current = self.values.get("ShiftToggle", "Both")
+            self.shift_row.set_selected(
+                self.shift_names.index(current) if current in self.shift_names else 0)
+            self.fuzzy_row.set_enable_expansion(self.values.get("Fuzzy", "False") == "True")
+            current = self.values.get("VoiceKey", DEFAULTS["VoiceKey"])
+            self.key_row.set_selected(
+                self.voice_keys.index(current) if current in self.voice_keys else 0)
+            current = self.values.get("EmojiKey", DEFAULTS["EmojiKey"])
+            self.emoji_key_row.set_selected(
+                self.emoji_keys.index(current) if current in self.emoji_keys else 0)
+            for key, row in self.key_rows.items():
+                value = self.values.get(key, DEFAULTS.get(key, ""))
+                if value in getattr(row, "key_names", ()):
+                    row.set_selected(row.key_names.index(value))
+            current = self.values.get("InitialMode", "Chinese")
+            self.initial_row.set_selected(
+                self.initial_names.index(current) if current in self.initial_names else 0)
+            current = self.values.get("TranslateTarget", "en")
+            self.target_row.set_selected(
+                self.target_codes.index(current) if current in self.target_codes else 0)
+            if not is_bilibili_url(self.values["TranslateBaseUrl"]):
+                self.url_row.set_text(self.values["TranslateBaseUrl"])
+                self.tmodel_row.set_text(self.values["TranslateModel"])
+            widgets = config_download_widgets(self.values, self.bili_ids)
+            self.provider_syncing = True
+            try:
+                self.provider_row.set_selected(widgets["provider"])
+            finally:
+                self.provider_syncing = False
+            old_bili = len(self.bili_ids)
+            self.bili_ids = widgets["bili_ids"]
+            if len(self.bili_ids) > old_bili:
+                model = self.bili_model_row.get_model()
+                for name in self.bili_ids[old_bili:]:
+                    model.append(name)
+            self.bili_model_syncing = True
+            try:
+                self.bili_model_row.set_selected(widgets["bili_index"])
+            finally:
+                self.bili_model_syncing = False
+            # 引擎下拉框不触发“换引擎”的写入（值已经是从文件读的）
+            self.translate_engine_syncing = True
+            try:
+                self.engine_row.set_selected(widgets["engine"])
+            finally:
+                self.translate_engine_syncing = False
+            self.auto_space_row.set_enable_expansion(widgets["auto_space"])
+            self.refresh_window_look()
+            if hasattr(self, "devmode_row"):
+                self.set_developer_switch(self.values.get("DeveloperMode", "False") == "True")
+                self.quiet_switch = True
+            self.refresh_key_hints()
+            self.refresh_translate_status()
+            self.refresh_local_translate()
+        finally:
+            self.quiet_switch = False
 
     def show_scheme(self, scheme):
         """双拼、五笔各自的设置只在选了它时显示；双拼、五笔时 v 是字母键：计算器换成大写 V，
@@ -7769,6 +8965,9 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def on_translate_engine_changed(self, row, _param):
         """换引擎：写上这个引擎的地址和模型。自定义的地址、模型留在框里，换回来时照原样写回；Key 文件不动。"""
+        if getattr(self, "translate_engine_syncing", False):
+            # 配置下载后对齐控件：值本来就从文件读的，不要再按当前框里的旧内容写一遍
+            return
         engine = row.get_selected()
         self.set_value("TranslateLocal", "True" if engine == 0 else "False")
         if engine == 1:
@@ -7780,6 +8979,8 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.refresh_local_translate()
 
     def on_bili_model_changed(self, row, _param):
+        if getattr(self, "bili_model_syncing", False):
+            return
         if self.translate_engine_selected() == 1:
             self.set_value("TranslateModel", self.bili_ids[row.get_selected()])
 
@@ -8307,9 +9508,9 @@ class SettingsWindow(Adw.ApplicationWindow):
             if word:
                 self.toast("编码不对：拼音用空格隔开音节（zhang san），或者只用字母（mail）")
             return
-        replaced = any(w == word for _, w in self.words)
-        self.words = [(p, w) for p, w in self.words if w != word] + [(pinyin, word)]
-        self.save_words()
+        replaced = any(w == word for _, w in read_custom_words())
+        if not self.mutate_words(lambda words: add_custom_word(words, pinyin, word)):
+            return
         self.word_entry.set_text("")
         self.pinyin_edited = False
         self.pinyin_entry.set_text("")
@@ -8320,26 +9521,44 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.toast(f"已更新「{shown}」" if replaced else f"已添加「{shown}」，打 {pinyin.replace(' ', '')} 试试")
 
     def remove_word(self, word):
-        removed = [(p, w) for p, w in self.words if w == word]
-        self.words = [(p, w) for p, w in self.words if w != word]
-        self.save_words()
+        removed = []
+
+        def change(words):
+            removed.extend((p, w) for p, w in words if w == word)
+            return [(p, w) for p, w in words if w != word]
+
+        if not self.mutate_words(change):
+            return
         shown = word.replace("\\n", "⏎")
         toast = Adw.Toast(title=GLib.markup_escape_text(f"已删除「{shown}」"), button_label="撤销")
 
         def undo(_toast):
-            self.words += removed
-            self.save_words()
+            def restore(words):
+                present = {w for _p, w in words}
+                return words + [(p, w) for p, w in removed if w not in present]
+            self.mutate_words(restore)
         toast.connect("button-clicked", undo)
         self.toasts.add_toast(toast)
 
-    def save_words(self):
+    def reload_custom_words(self):
+        """从磁盘重读自定义词。窗口打开期间后台同步可能改过文件，切页/聚焦/命令结束都重读。"""
+        if not hasattr(self, "word_box"):
+            return
+        words = read_custom_words()
+        if words != self.words:
+            self.words = words
+            self.rebuild_word_list()
+
+    def mutate_words(self, change):
+        """读-改-写自定义词并刷新界面；保存失败时提示并返回 False。"""
         try:
-            write_custom_words(self.words)
+            self.words = update_custom_words(change)
         except OSError as e:
             self.toast(f"保存失败：{e.strerror}")
-            return
+            return False
         self.fcitx.reload()
         self.rebuild_word_list()
+        return True
 
     def rebuild_word_list(self):
         while (child := self.word_box.get_first_child()) is not None:
@@ -8380,8 +9599,14 @@ class SettingsWindow(Adw.ApplicationWindow):
             if not incoming:
                 self.toast("文件里没有能用的词（每行：编码<TAB>词）")
                 return
-            self.words, added, updated = merge_custom_words(self.words, incoming)
-            self.save_words()
+            counts = {"added": 0, "updated": 0}
+
+            def change(words):
+                merged, counts["added"], counts["updated"] = merge_custom_words(words, incoming)
+                return merged
+            if not self.mutate_words(change):
+                return
+            added, updated = counts["added"], counts["updated"]
             self.toast(f"导入了 {added} 个新词" + (f"，更新 {updated} 个" if updated else ""))
         dialog.open(self, None, chosen)
 
@@ -8394,11 +9619,12 @@ class SettingsWindow(Adw.ApplicationWindow):
             except GLib.Error:
                 return
             try:
-                write_custom_words(self.words, path)
+                words = read_custom_words()
+                write_custom_words(words, path)
             except OSError as e:
                 self.toast(f"导出失败：{e.strerror}")
                 return
-            self.toast(f"已导出 {len(self.words)} 个词到 {_home(path)}")
+            self.toast(f"已导出 {len(words)} 个词到 {_home(path)}")
         dialog.save(self, None, chosen)
 
     # ---------------- 更新
@@ -8650,6 +9876,8 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def on_open_custom(self, *_args):
         if not os.path.exists(CUSTOM_FILE):
+            # 文件不在：建一个空文件，不拿窗口内存里的旧列表（可能已经过期）去填。
+            self.words = read_custom_words()
             write_custom_words(self.words)
         launch_file(self, CUSTOM_FILE)
 
@@ -8741,7 +9969,7 @@ class SettingsApp(Adw.Application):
                          flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.page = None
         self.add_main_option("page", 0, GLib.OptionFlags.NONE, GLib.OptionArg.STRING,
-                             "打开时显示的页面：general、input、emoji、voice、translate、words、stats、update", "页面")
+                             "打开时显示的页面：general、input、emoji、voice、translate、words、stats、sync、update", "页面")
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -8878,6 +10106,8 @@ if __name__ == "__main__":
         lexicon_update_self_test()
         voice_model_self_test()
         sync_self_test()
+        webdav_self_test()
+        custom_words_self_test()
         lexicon_self_test()
         stale_copy_self_test()
         stats_self_test()

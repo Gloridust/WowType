@@ -105,10 +105,12 @@ final class SettingsAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        model.webdav.stop()
         model.save()
     }
 
     func windowWillClose(_ notification: Notification) {
+        model.webdav.stop()
         model.save()
     }
 

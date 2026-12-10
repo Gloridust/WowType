@@ -113,6 +113,7 @@ def check_spec(spec, pack):
         key, kind, default = s["key"], s["type"], s["default"]
         if not check(kind in TYPES, f"规格：{key} 的类型 {kind!r} 不认识"):
             continue
+        check(type(s.get("sync")) is bool, f"规格：{key} 的 sync 没写或不是 true/false")
         check(s["platforms"] and set(s["platforms"]) <= set(ENDS), f"规格：{key} 的 platforms 不对", s["platforms"])
         for end, value in s.get("platformDefault", {}).items():
             check(end in s["platforms"], f"规格：{key} 的 platformDefault 写了没有这一项的 {end}")
