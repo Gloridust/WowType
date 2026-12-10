@@ -198,6 +198,9 @@ try {
             $retryCommand = '& "' + $settingsPath + '" --enable-input'
             throw ("Setup installed the files, but could not register the input method. In the intended user session, run {0} without elevation to retry registration." -f $retryCommand)
         }
+        if ($process.ExitCode -eq 101) {
+            throw 'Setup could not install or register the new input method. Close apps using WowType and run Setup again.'
+        }
         if ($process.ExitCode -ne 0) { throw "Installer failed with exit code $($process.ExitCode)." }
         Write-Host 'Setup completed. Verify WowType in the intended user session; older installers may not report registration failures.'
     } finally {

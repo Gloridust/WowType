@@ -161,6 +161,7 @@ type
 var
   InputRegistrationFailed: Boolean;
   NewFilesInstalled: Boolean;
+  InputMethodNotReplaced: Boolean;
   PreviousFiles: array of PreviousFile;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -281,10 +282,18 @@ begin
   end;
   if CurStep = ssPostInstall then
   begin
+    InputMethodNotReplaced := not FileExists(ExpandConstant('{app}\wowtype.dll'));
     FinishReplacingFiles;
 #if !SharedSettings
     DeleteFile(ExpandConstant('{autoprograms}\WowType 统一设置（预览）.lnk'));
 #endif
+    if InputMethodNotReplaced then
+    begin
+      Log('未安装新版输入法，本次安装未完成 TSF 注册。');
+      if not WizardSilent then
+        MsgBox('本次安装未完成。新版输入法文件未能写入，安装程序未重新注册输入法。请关闭正在使用 WowType 的应用，再运行安装程序。', mbError, MB_OK);
+      Exit;
+    end;
     ResultCode := -1;
     try
       InputRegistrationFailed := not ExecAsOriginalUser(
@@ -304,9 +313,20 @@ begin
   end;
 end;
 
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and InputMethodNotReplaced then
+  begin
+    WizardForm.FinishedHeadingLabel.Caption := '安装未完成';
+    WizardForm.FinishedLabel.Caption := '新版输入法文件未能写入。请关闭正在使用 WowType 的应用，再运行安装程序。';
+  end;
+end;
+
 function GetCustomSetupExitCode: Integer;
 begin
-  if InputRegistrationFailed then
+  if InputMethodNotReplaced then
+    Result := 101
+  else if InputRegistrationFailed then
     Result := 100
   else
     Result := 0;
