@@ -150,7 +150,6 @@ pub(crate) async fn check_for_update(beta: bool) -> Result<UpdateCheck, String> 
         let _check = CHECK_IN_PROGRESS
             .try_lock()
             .map_err(|_| "update-in-progress")?;
-        wowtype_platform_policy::ensure_network_allowed().map_err(|_| "update-offline")?;
         let response = read_update_info(&native_updater()?, if beta { "beta" } else { "stable" })?;
         let mut fields = response.splitn(6, '\n');
         let installed = fields.next().unwrap_or_default().trim().to_owned();
@@ -183,7 +182,6 @@ pub(crate) async fn check_for_update(beta: bool) -> Result<UpdateCheck, String> 
 }
 
 fn open_native_update_installer() -> Result<(), String> {
-    wowtype_platform_policy::ensure_network_allowed().map_err(|_| "update-offline")?;
     let updater = native_updater()?;
     #[cfg(target_os = "linux")]
     let mut command = {

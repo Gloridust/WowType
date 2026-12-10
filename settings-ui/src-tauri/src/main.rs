@@ -18,25 +18,6 @@ mod updates;
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static CUSTOM_WORDS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct NetworkPolicyStatus {
-    network_allowed: bool,
-    message: Option<&'static str>,
-}
-
-fn check_network_setting(
-    key: &str,
-    value: &str,
-    policy: wowtype_platform_policy::NetworkPolicy,
-) -> Result<(), String> {
-    let network_setting = matches!(key, "Translate" | "TranslateFormal" | "TranslateOneShot" | "CheckUpdate" | "BetaUpdates");
-    if network_setting && value == "True" && !policy.allows_network() {
-        return Err(wowtype_platform_policy::OFFLINE_MODE_MESSAGE.into());
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CandidateSettings {
@@ -656,7 +637,6 @@ async fn dictionary_sources() -> Result<Vec<DictionarySource>, String> {
 
 #[tauri::command]
 fn open_dictionary_homepage(kind: &str) -> Result<(), String> {
-    wowtype_platform_policy::ensure_network_allowed().map_err(|error| error.to_string())?;
     let url = match kind {
         "rimeIce" => RIME_ICE_URL,
         "wanxiang" => WANXIANG_URL,
@@ -1794,19 +1774,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_policy_rejects_enabling_network_settings_but_preserves_disabling() {
-        let policy = wowtype_platform_policy::NetworkPolicy::OfflineRequired;
-        for key in ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"] {
-            assert!(check_network_setting(key, "True", policy).is_err(), "{key}");
-            assert!(check_network_setting(key, "False", policy).is_ok(), "{key}");
-        }
-        assert!(check_network_setting("TypingStats", "True", policy).is_ok());
-        assert!(check_network_setting("Voice", "True", policy).is_ok());
-    }
-
-    #[test]
     fn check_update_round_trip() {
-        let policy = wowtype_platform_policy::NetworkPolicy::Allowed;
         let dir = tempfile::tempdir().unwrap();
         env::set_var("WOWTYPE_DATA_DIR", dir.path());
         let config = dir.path().join("wowtype.conf");
@@ -1845,16 +1813,16 @@ mod tests {
         env::remove_var("WOWTYPE_CUSTOM");
         assert!(load_settings().unwrap().check_update);
         assert!(!load_settings().unwrap().beta_updates);
-        save_setting_with_policy("BetaUpdates".into(), "True".into(), policy).unwrap();
+        save_setting("BetaUpdates".into(), "True".into()).unwrap();
         assert!(load_settings().unwrap().beta_updates);
-        assert!(save_setting_with_policy("BetaUpdates".into(), "invalid".into(), policy).is_err());
-        save_setting_with_policy("BetaUpdates".into(), "False".into(), policy).unwrap();
+        assert!(save_setting("BetaUpdates".into(), "invalid".into()).is_err());
+        save_setting("BetaUpdates".into(), "False".into()).unwrap();
         assert!(!load_settings().unwrap().beta_updates);
-        save_setting_with_policy("CheckUpdate".into(), "False".into(), policy).unwrap();
+        save_setting("CheckUpdate".into(), "False".into()).unwrap();
         assert!(!load_settings().unwrap().check_update);
-        assert!(save_setting_with_policy("CheckUpdate".into(), "invalid".into(), policy).is_err());
+        assert!(save_setting("CheckUpdate".into(), "invalid".into()).is_err());
         assert!(!load_settings().unwrap().check_update);
-        save_setting_with_policy("CheckUpdate".into(), "True".into(), policy).unwrap();
+        save_setting("CheckUpdate".into(), "True".into()).unwrap();
         assert!(load_settings().unwrap().check_update);
         let defaults = load_settings().unwrap();
         assert!(!defaults.translate && !defaults.translate_formal && !defaults.translate_one_shot);
@@ -1862,12 +1830,12 @@ mod tests {
         assert!(defaults.toolbar && !defaults.clipboard_history);
         assert!(!defaults.auto_pair_punct && defaults.date_time && defaults.calculator);
         assert!(defaults.toggle_key.is_empty() && defaults.translate_mode_key.is_empty());
-        save_setting_with_policy("ToggleKey".into(), "Control+Shift+space".into(), policy).unwrap();
-        save_setting_with_policy("TranslateModeKey".into(), "Control+Shift+Y".into(), policy).unwrap();
+        save_setting("ToggleKey".into(), "Control+Shift+space".into()).unwrap();
+        save_setting("TranslateModeKey".into(), "Control+Shift+Y".into()).unwrap();
         let loaded = load_settings().unwrap();
         assert_eq!(loaded.toggle_key, "Control+Shift+space");
         assert_eq!(loaded.translate_mode_key, "Control+Shift+Y");
-        assert!(save_setting_with_policy("ToggleKey".into(), "bad\nvalue".into(), policy).is_err());
+        assert!(save_setting("ToggleKey".into(), "bad\nvalue".into()).is_err());
         let config = dir.path().join("wowtype.conf");
         let before_reset = fs::read(&config).unwrap();
         let invalid_reset = BTreeMap::from([
@@ -1886,27 +1854,24 @@ mod tests {
         assert_eq!(loaded.translate_mode_key, "Control+Shift+space");
         assert!(loaded.check_update);
 
-        save_setting_with_policy("Toolbar".into(), "False".into(), policy).unwrap();
-        save_setting_with_policy(
-            "ClipboardHistory".into(), "True".into(),
-            wowtype_platform_policy::NetworkPolicy::OfflineRequired,
-        ).unwrap();
+        save_setting("Toolbar".into(), "False".into()).unwrap();
+        save_setting("ClipboardHistory".into(), "True".into()).unwrap();
         let loaded = load_settings().unwrap();
         assert!(!loaded.toolbar && loaded.clipboard_history);
-        assert!(save_setting_with_policy("ClipboardHistory".into(), "invalid".into(), policy).is_err());
+        assert!(save_setting("ClipboardHistory".into(), "invalid".into()).is_err());
         for (key, value) in [("AutoPairPunct", "True"), ("DateTime", "False"), ("Calculator", "False")] {
-            save_setting_with_policy(key.into(), value.into(), policy).unwrap();
+            save_setting(key.into(), value.into()).unwrap();
         }
         let loaded = load_settings().unwrap();
         assert!(loaded.auto_pair_punct && !loaded.date_time && !loaded.calculator);
         for (key, value) in [("Translate", "True"), ("TranslateFormal", "True"), ("TranslateOneShot", "True"), ("TranslateTarget", "ja")] {
-            save_setting_with_policy(key.into(), value.into(), policy).unwrap();
+            save_setting(key.into(), value.into()).unwrap();
         }
         let loaded = load_settings().unwrap();
         assert!(loaded.translate && loaded.translate_formal && loaded.translate_one_shot);
         assert_eq!(loaded.translate_target, "ja");
-        assert!(save_setting_with_policy("TranslateTarget".into(), "EN".into(), policy).is_err());
-        assert!(save_setting_with_policy("TranslateFormal".into(), "invalid".into(), policy).is_err());
+        assert!(save_setting("TranslateTarget".into(), "EN".into()).is_err());
+        assert!(save_setting("TranslateFormal".into(), "invalid".into()).is_err());
         let loaded = load_settings().unwrap();
         assert_eq!(loaded.translate_target, "ja");
         assert!(loaded.translate_formal);
@@ -2054,19 +2019,6 @@ fn default_settings() -> CandidateSettings {
 
 #[tauri::command]
 fn save_setting(key: String, value: String) -> Result<(), String> {
-    save_setting_with_policy(key, value, wowtype_platform_policy::NetworkPolicy::current())
-}
-
-fn save_setting_with_policy(
-    key: String,
-    value: String,
-    policy: wowtype_platform_policy::NetworkPolicy,
-) -> Result<(), String> {
-    check_network_setting(
-        &key,
-        &value,
-        policy,
-    )?;
     let mut allowed = BTreeMap::new();
     allowed.insert("CandidateLayout", BTreeSet::from(["Horizontal", "Vertical"]));
     allowed.insert("ArrowKeys", BTreeSet::from(["Candidates", "Caret"]));
@@ -2231,16 +2183,6 @@ fn platform_name() -> &'static str {
     env::consts::OS
 }
 
-#[tauri::command]
-fn network_policy() -> NetworkPolicyStatus {
-    let policy = wowtype_platform_policy::NetworkPolicy::current();
-    NetworkPolicyStatus {
-        network_allowed: policy.allows_network(),
-        message: (!policy.allows_network())
-            .then_some(wowtype_platform_policy::OFFLINE_MODE_MESSAGE),
-    }
-}
-
 
 fn main() {
     tauri::Builder::default()
@@ -2267,8 +2209,7 @@ fn main() {
             updates::installed_version,
             updates::check_for_update,
             updates::open_update_installer,
-            platform_name,
-            network_policy
+            platform_name
         ])
         .run(tauri::generate_context!())
         .expect("failed to start WowType Settings");

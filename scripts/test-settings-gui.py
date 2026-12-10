@@ -451,9 +451,6 @@ def run(app):
             check(pump_until(native_window.get_mapped), "升级确认框没有实际出现")
             cancel_model_prompt(prompt)
             check(win.local_cancel is None and os.path.isfile(legacy), "取消升级不该动旧模型")
-            if not ns["is_network_available"]():
-                print("skip 翻译模型联网升级（当前系统无法联网）")
-                return
             # 真升级一遍（下载地址换成本机的假服务）：新模型下好、校验过了，旧模型和它的半截都删掉
             import hashlib
             import http.server

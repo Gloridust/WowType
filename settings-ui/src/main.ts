@@ -108,7 +108,6 @@ let locale = manualLanguage === DEFAULT_LANGUAGE ? systemLocale() : manualLangua
 let text = messagesFor(locale);
 let settings: Settings;
 let defaults: Settings | undefined;
-let networkAllowed = false;
 let pending = new Set<string>();
 let currentPage: SettingsPage = "general";
 const pageOffsets = new Map<SettingsPage, number>();
@@ -593,10 +592,6 @@ function renderStatus() {
           if (retryShortcutReset) void saveShortcutReset(retryShortcutReset);
         } else {
           applySettingValue(key, value);
-          if (!networkAllowed && isNetworkSetting(key)) {
-            syncNetworkSettingHint(key);
-            applyNetworkPolicyLocks();
-          }
           void save(key, value);
         }
         if (hadFocus) focusRetrySetting(key);
@@ -611,16 +606,11 @@ function renderStatus() {
   if (focusedKey) focusRetrySetting(focusedKey);
 }
 
-const networkSettingKeys = ["Translate", "TranslateTarget", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"];
-const networkToggleKeys = ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"];
-function isNetworkSetting(key: string) { return networkToggleKeys.includes(key); }
-
 function resetValue(key: string) {
   if (key === "locale") return manualLanguage === DEFAULT_LANGUAGE ? undefined : DEFAULT_LANGUAGE;
   if (!defaults) return undefined;
   const value = currentConfigValue(key, defaults);
   if (value === undefined || value === currentConfigValue(key)) return undefined;
-  if (!networkAllowed && networkSettingKeys.includes(key) && !(isNetworkSetting(key) && value === "False")) return undefined;
   return value;
 }
 
@@ -663,10 +653,6 @@ function addResetControl(anchor: HTMLElement, label: string, keys: string[], pag
       }
       if (Object.hasOwn(shortcutSettingLabels, key)) supersedeShortcutReset(key);
       applySettingValue(key, value);
-      if (isNetworkSetting(key)) {
-        syncNetworkSettingHint(key);
-        applyNetworkPolicyLocks();
-      }
       void save(key, value, previous);
     }
     if (shortcuts.length > 1) await saveShortcutReset(shortcuts);
@@ -707,27 +693,6 @@ function setLanguage(value: string) {
   localStorage.setItem("wowtype.locale", value);
   locale = value === DEFAULT_LANGUAGE ? systemLocale() : value;
   render();
-}
-
-function syncNetworkSettingHint(key: string) {
-  if (!networkToggleKeys.includes(key)) return;
-  const row = root.querySelector<HTMLElement>(`[data-setting="${CSS.escape(key)}"]`);
-  const checkbox = row?.querySelector<HTMLInputElement>("input[type=checkbox]");
-  const copy = row?.querySelector<HTMLElement>(".row-copy");
-  if (!row || !checkbox || !copy) return;
-  const paused = !networkAllowed && checkbox.checked;
-  let hint = row.querySelector<HTMLElement>(".offline-policy");
-  if (paused && !hint) {
-    hint = document.createElement("span");
-    hint.id = `setting-${key}-paused`;
-    hint.className = "row-help offline-policy";
-    hint.textContent = t("network.settingPaused");
-    copy.append(hint);
-  } else if (!paused && hint) {
-    hint.remove();
-  }
-  if (paused && hint) checkbox.setAttribute("aria-describedby", hint.id);
-  else checkbox.removeAttribute("aria-describedby");
 }
 
 const options = (values: Array<[string, string]>, selected: string) => values.map(([value, label]) =>
@@ -973,10 +938,7 @@ function recordShortcut(key: string, trigger: HTMLButtonElement) {
 }
 
 function switchRow(key: string, label: string, checked: boolean, help = "") {
-  const networkSetting = ["Translate", "TranslateFormal", "TranslateOneShot", "CheckUpdate", "BetaUpdates"].includes(key);
-  const paused = networkSetting && !networkAllowed && checked;
-  const pausedId = `setting-${key}-paused`;
-  return `<label class="setting-row switch-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}${paused ? `<span id="${pausedId}" class="row-help offline-policy">${t("network.settingPaused")}</span>` : ""}</span><span class="control-wrap"><input id="setting-${key}" class="switch" type="checkbox" data-key="${key}" aria-label="${escape(t(label, true))}" ${paused ? `aria-describedby="${pausedId}"` : ""} ${checked ? "checked" : ""}><span class="switch-visual" aria-hidden="true"></span></span></label>`;
+  return `<label class="setting-row switch-row" data-setting="${key}" tabindex="-1"><span class="row-copy"><span class="row-title">${t(label)}</span>${help ? `<span class="row-help">${t(help)}</span>` : ""}</span><span class="control-wrap"><input id="setting-${key}" class="switch" type="checkbox" data-key="${key}" aria-label="${escape(t(label, true))}" ${checked ? "checked" : ""}><span class="switch-visual" aria-hidden="true"></span></span></label>`;
 }
 
 function numberBounds(key: string): { min: number; max: number } {
@@ -1138,8 +1100,7 @@ function updatePage() {
   const checking = updateState.kind === "checking";
   const result = updateState.kind === "checked" ? updateState.result : undefined;
   const channel = result && t(result.prerelease ? "update.prerelease" : "update.stable");
-  const feedback = !networkAllowed ? t("update.offline")
-    : checking ? t("update.checking")
+  const feedback = checking ? t("update.checking")
     : updateState.kind === "error" ? t("update.checkFailed")
     : result?.newer ? t("update.available").replace("{version}", result.latest).replace("{channel}", channel ?? "")
     : result && (!result.installed || !/^v?\d+\.\d+/.test(result.installed) || result.installed.includes("~git"))
@@ -1150,12 +1111,12 @@ function updatePage() {
       <span class="row-copy"><span class="row-title">${t("update.installed")}</span>
         <span class="row-help">${escape(installedVersion === undefined ? t("update.readingVersion") : installedVersion || t("update.unknownVersion"))}</span>
       </span>
-      <button type="button" class="md3-update-button" id="manual-update" ${!networkAllowed || checking ? "disabled" : ""}>
+      <button type="button" class="md3-update-button" id="manual-update" ${checking ? "disabled" : ""}>
         ${icon("refresh")}${t(updateState.kind === "error" ? "update.retry" : "update.check")}
       </button>
     </div>
     <p class="row-help update-feedback" role="status" aria-live="polite">${escape(feedback)}</p>
-    ${result?.newer && networkAllowed ? `<div class="update-result">
+    ${result?.newer ? `<div class="update-result">
       <h2>${t("update.notes")}</h2>
       <p class="update-notes">${escape(result.notes || t("update.notesUnavailable"))}</p>
       ${result.canInstall || settings.platform === "linux" ? `<button type="button" class="md3-update-button" id="open-update-installer"
@@ -1175,7 +1136,7 @@ function refreshUpdatePage(focus?: string) {
 }
 
 async function checkForUpdate() {
-  if (!networkAllowed || updateState.kind === "checking") return;
+  if (updateState.kind === "checking") return;
   updateState = { kind: "checking" };
   updateInstallerError = "";
   refreshUpdatePage();
@@ -1198,7 +1159,7 @@ async function checkForUpdate() {
 }
 
 async function openUpdateInstaller() {
-  if (!networkAllowed || updateInstallerOpening || updateState.kind !== "checked" || !updateState.result.newer) return;
+  if (updateInstallerOpening || updateState.kind !== "checked" || !updateState.result.newer) return;
   updateInstallerOpening = true;
   updateInstallerError = "";
   refreshUpdatePage();
@@ -1254,7 +1215,6 @@ function translatePage() {
   const names = new Intl.DisplayNames([locale], { type: "language" });
   const languages: Array<[string, string]> = ["en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "vi", "th", "id", "ar"].map((code) => [code, names.of(code) ?? code]);
   return `<section class="card" aria-label="${t("page.translate.title")}">
-    ${networkAllowed ? "" : `<p class="row-help offline-policy" role="status">${t("network.offlineNotice")}</p>`}
     ${switchRow("Translate", "switch.translate", settings.translate)}
     ${selectRow("TranslateTarget", "field.translateTarget", "help.translateTarget", languages, settings.translateTarget)}
     ${switchRow("TranslateFormal", "switch.translateFormal", settings.translateFormal)}
@@ -1453,7 +1413,7 @@ function dictionarySourceMarkup() {
       <p class="row-help">${[t("dictionary.available"), ...details].map(escape).join(" · ")}</p>
       ${homepage ? `<div class="dictionary-link"><input type="url" aria-label="${t("dictionary.address")}" readonly value="${escape(homepage)}">
         <div class="word-actions"><button type="button" data-copy-source>${icon("content_copy")}${t("dictionary.copy")}</button>
-          ${networkAllowed ? `<button type="button" data-open-source="${kind}">${icon("open_in_new")}${t("dictionary.open")}</button>` : ""}</div>
+          <button type="button" data-open-source="${kind}">${icon("open_in_new")}${t("dictionary.open")}</button></div>
         <span class="row-help" role="status" data-source-status></span></div>` : ""}
       ${licenseText ? `<details><summary>${t("dictionary.localLicense")}</summary><pre>${escape(licenseText)}</pre></details>` : ""}
     </div>`;
@@ -1600,7 +1560,6 @@ function render() {
   root.classList.toggle("mac-shell", isMac);
   mountResetControls();
   bind();
-  applyNetworkPolicyLocks();
   const content = root.querySelector<HTMLElement>(".content");
   if (content) content.scrollTop = pageOffsets.get(currentPage) ?? 0;
   if (locatedSetting) {
@@ -1617,20 +1576,6 @@ function render() {
   }
   void refreshMaximizeButton();
   renderStatus();
-}
-
-function applyNetworkPolicyLocks() {
-  for (const key of networkSettingKeys) {
-    const row = root.querySelector<HTMLElement>(`[data-setting="${key}"]`);
-    if (!row) continue;
-    const checkbox = row.querySelector<HTMLInputElement>('input[type="checkbox"]');
-    const canTurnOff = !networkAllowed && checkbox?.checked === true;
-    row.setAttribute("aria-disabled", String(!networkAllowed && !canTurnOff));
-    row.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>("input, select, button")
-      .forEach((control) => {
-        control.disabled = !networkAllowed && !(control === checkbox && canTurnOff);
-      });
-  }
 }
 
 function save(key: string, value: string, previousValue?: string) {
@@ -1659,10 +1604,6 @@ function save(key: string, value: string, previousValue?: string) {
         const reason = error instanceof Error ? error.message : String(error || "");
         saveFailures.set(key, { value, reason });
         saveMessage = "";
-        if (!networkAllowed && isNetworkSetting(key)) {
-          syncNetworkSettingHint(key);
-          applyNetworkPolicyLocks();
-        }
       }
       return false;
     }
@@ -1789,12 +1730,7 @@ function bind() {
     else if (property) (settings[property] as boolean) = element.checked;
     if (key === "Fuzzy") render();
     if (key === "TypingStats") { statsReport.enabled = element.checked; render(); }
-    const networkSetting = isNetworkSetting(key);
     const nextValue = element.checked ? "True" : "False";
-    if (networkSetting && !networkAllowed) {
-      syncNetworkSettingHint(key);
-      applyNetworkPolicyLocks();
-    }
     void save(key, nextValue, previous);
     if (key === "BetaUpdates" && updateState.kind !== "checking") {
       updateState = { kind: "idle" };
@@ -2171,14 +2107,12 @@ function editWords(edit: CustomWordEdit, onSaved?: () => void) {
 
 async function start() {
   try {
-    const [settingsResult, wordsResult, statsResult, policyResult, defaultsResult] = await Promise.allSettled([
+    const [settingsResult, wordsResult, statsResult, defaultsResult] = await Promise.allSettled([
       invoke<Settings>("load_settings"),
       reloadCustomWords(),
       invoke<StatsReport>("load_stats"),
-      invoke<{ networkAllowed: boolean }>("network_policy"),
       invoke<Settings>("default_settings"),
     ]);
-    networkAllowed = policyResult.status === "fulfilled" && policyResult.value.networkAllowed;
     if (defaultsResult.status === "fulfilled") defaults = defaultsResult.value;
     if (settingsResult.status === "fulfilled") settings = settingsResult.value;
     else if (defaults) settings = structuredClone(defaults);

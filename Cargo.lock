@@ -4698,14 +4698,9 @@ dependencies = [
  "anyhow",
  "libc",
  "serde_json",
- "wowtype-platform-policy",
  "wowtype-sync",
  "wowtype-voice",
 ]
-
-[[package]]
-name = "wowtype-platform-policy"
-version = "0.1.0"
 
 [[package]]
 name = "wowtype-settings-ui"
@@ -4719,7 +4714,6 @@ dependencies = [
  "tauri-build",
  "tempfile",
  "wowtype-core",
- "wowtype-platform-policy",
 ]
 
 [[package]]
