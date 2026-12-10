@@ -77,6 +77,8 @@ pub enum SyncError {
     SnapshotRollback(String),
     #[error("备份分支引用丢失，原有快照仍保留。请先恢复备份引用，再继续保存")]
     MissingSnapshotReference,
+    #[error("备份引用已被锁定：{0}。请关闭 WowType 和使用此仓库的 Git 工具。仅确认没有写入进程后，将残留锁文件移出仓库，再重试恢复")]
+    SnapshotRecoveryLocked(PathBuf),
     #[error("the backup snapshot path must be a regular file")]
     SnapshotPathNotRegular,
     #[error("remote repository must be confirmed private before it can be used")]
@@ -1863,37 +1865,58 @@ impl BackupRepository {
         Ok(entries)
     }
 
-    /// Reconnect a missing branch to the newest snapshot recorded in its
-    /// existing reflog. This leaves the worktree and staged files untouched.
+    /// Reconnect a missing branch to the newest valid snapshot in its existing
+    /// reflog. This leaves the worktree and staged files untouched. If a lock
+    /// remains after an interruption, close all writers before moving it aside.
     pub fn recover_snapshot_reference(&self) -> Result<git2::Oid> {
         let _操作锁 = self
             .operation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _当前分支锁 = HeadLock::acquire(&self.repo)?;
+        let _当前分支锁 = HeadLock::acquire(&self.repo).map_err(|错误| match 错误 {
+            SyncError::ConcurrentHeadChange => {
+                SyncError::SnapshotRecoveryLocked(self.repo.path().join("HEAD.lock"))
+            }
+            其他错误 => 其他错误,
+        })?;
         let 当前引用 = self.repo.find_reference("HEAD")?;
         let 分支 = 当前引用
             .symbolic_target()
             .filter(|目标| 目标.starts_with("refs/heads/"))
             .ok_or(SyncError::MissingSnapshotReference)?;
         let mut 事务 = self.repo.transaction()?;
-        事务.lock_ref(分支)?;
+        事务.lock_ref(分支).map_err(|错误| {
+            if 错误.code() == git2::ErrorCode::Locked {
+                SyncError::SnapshotRecoveryLocked(self.repo.path().join(format!("{分支}.lock")))
+            } else {
+                错误.into()
+            }
+        })?;
         match self.current_head() {
             Err(SyncError::MissingSnapshotReference) => {}
             Err(错误) => return Err(错误),
             Ok(_) => return Err(git2::Error::from_str("No missing backup reference to recover").into()),
         }
         let 引用日志 = self.repo.reflog(分支)?;
-        let 快照提交 = 引用日志
-            .get(0)
-            .ok_or(SyncError::MissingSnapshotReference)?
-            .id_new();
-        if self.latest_at(Some(快照提交))?.is_none() {
-            return Err(SyncError::MissingSnapshotReference);
+        for 条目 in 引用日志.iter() {
+            let 快照提交 = 条目.id_new();
+            match self.latest_at(Some(快照提交)) {
+                Ok(Some(_)) => {
+                    事务.set_target(
+                        分支,
+                        快照提交,
+                        Some(&signature()?),
+                        "Recover WowType backup reference",
+                    )?;
+                    事务.commit()?;
+                    return Ok(快照提交);
+                }
+                Ok(None) | Err(SyncError::Json(_) | SyncError::UnrelatedHistory(_)) => {}
+                Err(SyncError::Git(错误)) if 错误.code() == git2::ErrorCode::NotFound => {}
+                Err(错误) => return Err(错误),
+            }
         }
-        事务.set_target(分支, 快照提交, Some(&signature()?), "Recover WowType backup reference")?;
-        事务.commit()?;
-        Ok(快照提交)
+        Err(SyncError::MissingSnapshotReference)
     }
 
     pub fn restore(&self, commit_id: &str, current: SyncDocument) -> Result<git2::Oid> {
@@ -2555,12 +2578,48 @@ mod concurrent_open_tests {
         assert!(!备份.root.join(SNAPSHOT_PATH).exists());
         assert!(matches!(备份.history(10), Err(SyncError::MissingSnapshotReference)));
 
+        for 相对锁路径 in ["HEAD.lock", "refs/heads/main.lock"] {
+            let 锁路径 = 备份.repo.path().join(相对锁路径);
+            fs::write(&锁路径, b"interrupted writer").unwrap();
+            assert!(matches!(
+                备份.recover_snapshot_reference(),
+                Err(SyncError::SnapshotRecoveryLocked(报告路径)) if 报告路径 == 锁路径
+            ));
+            assert_eq!(fs::read(&锁路径).unwrap(), b"interrupted writer");
+            assert!(!备份.repo.path().join("refs/heads/main").exists());
+            // 夹具无并行写入者，模拟用户将中断进程留下的锁移走。
+            fs::rename(&锁路径, 临时目录.path().join(锁路径.file_name().unwrap())).unwrap();
+        }
         assert_eq!(备份.recover_snapshot_reference().unwrap(), 首次快照);
         assert!(备份.recover_snapshot_reference().is_err());
         let 下一条 = 备份.snapshot(SyncDocument::empty(), "next").unwrap();
         let 提交 = 备份.repo.find_commit(下一条).unwrap();
         assert_eq!(提交.parent_id(0).unwrap(), 首次快照);
         assert_eq!(备份.history(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn 恢复跳过没有快照的较新提交并保留工作区和索引() {
+        let 临时目录 = tempfile::tempdir().unwrap();
+        let 备份 = BackupRepository::open(临时目录.path().join("repo")).unwrap();
+        let 签名 = signature().unwrap();
+        let 快照 = 备份.snapshot(SyncDocument::empty(), "initial").unwrap();
+        let 上一个提交 = 备份.repo.find_commit(快照).unwrap();
+        let 空树 = 备份.repo.treebuilder(None).unwrap().write().unwrap();
+        let 空树 = 备份.repo.find_tree(空树).unwrap();
+        备份.repo
+            .commit(Some("HEAD"), &签名, &签名, "remove snapshot", &空树, &[&上一个提交])
+            .unwrap();
+        fs::remove_file(备份.repo.path().join("refs/heads/main")).unwrap();
+        let 快照路径 = 备份.root.join(SNAPSHOT_PATH);
+        let 索引路径 = 备份.repo.path().join("index");
+        let 快照内容 = fs::read(&快照路径).unwrap();
+        let 索引内容 = fs::read(&索引路径).unwrap();
+
+        assert_eq!(备份.recover_snapshot_reference().unwrap(), 快照);
+        assert_eq!(备份.history(10).unwrap()[0].id, 快照.to_string());
+        assert_eq!(fs::read(快照路径).unwrap(), 快照内容);
+        assert_eq!(fs::read(索引路径).unwrap(), 索引内容);
     }
 
     #[test]
