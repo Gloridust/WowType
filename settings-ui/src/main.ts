@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { canonicalTag, languageEntryLabel, languageOptionNames, messagesFor, systemLocale } from "./locale";
 import configSpec from "../../spec/config.json";
 import { formatShortcut } from "./key-display";
+import { 输入法按键 } from "./input-method";
 import "./styles.css";
 
 type Settings = {
@@ -40,6 +41,47 @@ type StatsReport = { enabled: boolean; days: Array<{date:string;chars:number;act
 type SettingsPage = "general" | "candidates" | "input" | "appearance" | "shortcuts" | "tools" | "words" | "personalData" | "update";
 
 const root = document.querySelector<HTMLElement>("#app")!;
+let 组字输入框: EventTarget | null = null;
+let 组字后刷新 = false;
+let 候选确认按键 = false;
+
+function 输入法处理(event: KeyboardEvent) {
+  return (组字输入框 !== null && event.target === 组字输入框) || 输入法按键(event);
+}
+
+document.addEventListener("compositionstart", event => {
+  组字输入框 = event.target;
+}, true);
+
+function 结束组字(event: Event) {
+  if (event.target !== 组字输入框) return;
+  组字输入框 = null;
+  if (!组字后刷新) return;
+  组字后刷新 = false;
+  // 等浏览器更新最终输入值及选区后再刷新设置。
+  requestAnimationFrame(render);
+}
+document.addEventListener("compositionend", 结束组字, true);
+document.addEventListener("focusout", event => {
+  候选确认按键 = false;
+  结束组字(event);
+}, true);
+document.addEventListener("keydown", event => {
+  if (event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter") {
+    if (!event.repeat || 输入法处理(event)) 候选确认按键 = 输入法处理(event);
+  }
+}, true);
+document.addEventListener("keyup", event => {
+  if (event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter") 候选确认按键 = false;
+}, true);
+document.addEventListener("pointerdown", () => { 候选确认按键 = false; }, true);
+root.addEventListener("submit", event => {
+  if (组字输入框 !== null || 候选确认按键) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}, true);
+
 const MAX_CUSTOM_WORD_IMPORT_BYTES = 80 * 1024 * 1024;
 const CUSTOM_WORD_BACKUP_HEADER = "# WowType custom words: code<TAB>word[<TAB>frequency]";
 const DEFAULT_LANGUAGE = "system";
@@ -266,6 +308,7 @@ root.addEventListener("click", (event) => {
 });
 
 root.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || 输入法处理(event)) return;
   const result = (event.target as HTMLElement).closest<HTMLButtonElement>(".search-result");
   if (result && ["ArrowDown", "ArrowUp"].includes(event.key)) {
     const results = [...root.querySelectorAll<HTMLButtonElement>(".search-result")];
@@ -323,6 +366,7 @@ document.addEventListener("pointerdown", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || 输入法处理(event)) return;
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
     event.preventDefault();
     root.querySelector<HTMLInputElement>("#settings-search")?.focus();
@@ -882,7 +926,7 @@ function recordShortcut(key: string, trigger: HTMLButtonElement) {
     capture.focus();
   });
   capture.addEventListener("keydown", event => {
-    if (event.key === "Tab" || event.key === "Escape" || event.repeat || event.isComposing) return;
+    if (event.key === "Tab" || event.key === "Escape" || event.repeat || 输入法处理(event)) return;
     event.preventDefault();
     event.stopPropagation();
     if (["Control", "Alt", "Shift", "Meta"].includes(event.key)) return;
@@ -1337,7 +1381,7 @@ function bindWindowsWordList(list: HTMLElement) {
     select(Number(row.dataset.wordIndex));
   });
   list.addEventListener("keydown", event => {
-    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (输入法处理(event) || event.altKey || event.ctrlKey || event.metaKey) return;
     const page = Math.max(1, Math.floor(list.clientHeight / windowsWordRowHeight));
     const selectedIndex = windowsWordSelection;
     const index = Math.max(0, selectedIndex);
@@ -1498,6 +1542,10 @@ function navigate(page: SettingsPage, setting?: string) {
 }
 
 function render() {
+  if (组字输入框 instanceof Node && root.contains(组字输入框)) {
+    组字后刷新 = true;
+    return;
+  }
   const outgoing = root.querySelector<HTMLElement>(".content[data-current-page]");
   if (outgoing) pageOffsets.set(outgoing.dataset.currentPage as SettingsPage, outgoing.scrollTop);
   const oldActive = outgoing?.dataset.currentPage === currentPage && document.activeElement instanceof HTMLInputElement
@@ -1676,6 +1724,7 @@ function bind() {
     search.setAttribute("aria-expanded", String(Boolean(searchQuery.trim())));
   });
   search.addEventListener("keydown", (event) => {
+    if (输入法处理(event)) return;
     if (event.key === "ArrowDown") {
       root.querySelector<HTMLButtonElement>(".search-result")?.focus();
       event.preventDefault();
@@ -1700,7 +1749,7 @@ function bind() {
     if (navigationOpen) root.querySelector<HTMLButtonElement>(".nav-item[aria-current]")?.focus();
   });
   root.querySelector<HTMLElement>("#settings-navigation")?.addEventListener("keydown", event => {
-    if (event.key !== "Escape" || !navigationOpen) return;
+    if (event.key !== "Escape" || !navigationOpen || 输入法处理(event)) return;
     root.querySelector<HTMLButtonElement>("#toggle-navigation")?.click();
     root.querySelector<HTMLButtonElement>("#toggle-navigation")?.focus();
   });
@@ -1774,7 +1823,7 @@ function bind() {
       commitNumber(key, value);
     });
     input.addEventListener("keydown", event => {
-      if (event.isComposing) return;
+      if (输入法处理(event)) return;
       if (event.key === "Enter") input.blur();
       if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
       event.preventDefault();
