@@ -376,7 +376,15 @@ def run(app):
 
     def dialog(name, action, answer=None):
         def go():
-            for w in new_windows(win, action):
+            visible_dialog = getattr(win, "get_visible_dialog", lambda: None)
+            previous = visible_dialog()
+            windows = new_windows(win, action)
+            native = visible_dialog()
+            if native is not None and native != previous:
+                native.close()
+                check(pump_until(lambda: visible_dialog() != native), "原生对话框没有关闭")
+                return
+            for w in windows:
                 if isinstance(w, Gtk.MessageDialog) and answer is not None:
                     w.response(answer)
                 elif isinstance(w, Gtk.Dialog):
@@ -391,6 +399,8 @@ def run(app):
         win.on_local_download(None)
         prompt = win.local_download_prompt
         check(prompt is not None, "没有显示模型下载确认")
+        native_window = getattr(prompt, 'dialog', prompt)
+        check(pump_until(native_window.get_mapped), "确认框没有实际出现")
         win.on_local_download(None)
         check(win.local_download_prompt is prompt, "重复操作创建了第二个确认框")
         prompt.close()
@@ -400,7 +410,6 @@ def run(app):
 
     dialog("清除打字统计（取消）", lambda: win.stats_clear(None))
     dialog("删语音模型（取消）", lambda: win.on_voice_delete(None))
-    dialog("下载离线翻译模型（取消）", lambda: win.on_local_download(None))
 
     def local_upgrade():
         # 升级前下载过上一代翻译模型：照旧算下载好了，按钮变成「升级」，确认框能取消
@@ -417,9 +426,17 @@ def run(app):
             check(win.local_download.get_visible() and win.local_download.get_label() == "升级",
                   f"上一代模型没给「升级」：{win.local_download.get_label()}")
             check("上一代" in win.local_model_row.get_subtitle(), win.local_model_row.get_subtitle())
-            for w in new_windows(win, lambda: win.on_local_download(None)):
-                w.close()
+            win.on_local_download(None)
+            prompt = win.local_download_prompt
+            check(prompt is not None, "升级没有显示确认框")
+            native_window = getattr(prompt, "dialog", prompt)
+            check(pump_until(native_window.get_mapped), "升级确认框没有实际出现")
+            prompt.close()
+            check(pump_until(lambda: win.local_download_prompt is None), "关闭后未释放升级确认框")
             check(win.local_cancel is None and os.path.isfile(legacy), "取消升级不该动旧模型")
+            if not ns["is_network_available"]():
+                print("skip 翻译模型联网升级（当前系统无法联网）")
+                return
             # 真升级一遍（下载地址换成本机的假服务）：新模型下好、校验过了，旧模型和它的半截都删掉
             import hashlib
             import http.server
