@@ -29,9 +29,6 @@ struct CandidateTheme {
         highlight: .rgb(0x13B57C), highlightText: .rgb(0xFFFFFF), arrow: .rgb(0x3CCB93),
         row: .rgb(0x13B57C, alpha: 0.2))
 
-    static func matching(_ appearance: NSAppearance) -> CandidateTheme {
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
-    }
 }
 
 private extension NSColor {
@@ -282,8 +279,10 @@ struct CandidateLayout {
     }
 }
 
-/// 照 CandidateLayout 画候选框。颜色按自己的外观（跟着系统的浅色 / 深色）挑。
+/// 照 CandidateLayout 和当前主题设置绘制候选框。
 final class CandidateView: NSView {
+    var config = WowtypeConfig()
+    var application = ""
     var layout: CandidateLayout? {
         didSet { needsDisplay = true }
     }
@@ -379,7 +378,9 @@ final class CandidateView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let layout else { return }
-        let theme = CandidateTheme.matching(effectiveAppearance)
+        let systemDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]).map { $0 == .darkAqua }
+        let dark = config.candidateUsesDarkTheme(application: application, systemDark: systemDark)
+        let theme = dark ? CandidateTheme.dark : CandidateTheme.light
 
         let panel = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
                                  xRadius: CandidateLayout.cornerRadius - 0.5,
@@ -501,7 +502,10 @@ final class CandidatePanel {
     }
 
     /// line 是输入框光标所在行的矩形（屏幕坐标，左下角为原点）；拿不到时是空矩形。
-    func show(_ page: CandidatePage, below line: NSRect) {
+    func show(_ page: CandidatePage, below line: NSRect, config: WowtypeConfig = WowtypeConfig(),
+              application: String = "") {
+        view.config = config
+        view.application = application
         let layout = CandidateLayout(page: page, fontSize: fontSize)
         self.layout = layout
         view.layout = layout

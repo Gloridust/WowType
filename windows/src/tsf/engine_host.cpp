@@ -121,6 +121,10 @@ void EngineHost::loadConfig() {
     if (loaded != config_ || configGeneration_ == 0) {
         config_ = loaded;
         ++configGeneration_;
+        const std::string themeMode = config_.value("CandidateTheme");
+        const std::string themeOverrides = config_.value("CandidateThemeApps");
+        candidateThemeNeedsApplicationContext_ =
+            wowtype_theme_needs_application_context(themeMode.c_str(), themeOverrides.c_str()) != 0;
         applyTranslateSettings();
         voice_.configure(config_.flag("Voice"), config_.value("VoiceKey"), config_.flag("VoiceCopy"),
                          narrow(voiceModelDir()), config_.number("VoiceSilenceTimeout"));
@@ -144,11 +148,15 @@ void EngineHost::loadConfig() {
     }
 }
 
-void EngineHost::checkForChanges() {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+void EngineHost::refreshConfig() {
     if (configGeneration_ == 0 || !sameStamp(fileStamp(configPath()), configStamp_)) {
         loadConfig();
     }
+}
+
+void EngineHost::checkForChanges() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    refreshConfig();
     if (WowtypeEngineHandle *engine = engine_.load()) {
         // 别的应用进程刚存过学到的词：合并进来；自己攒着没存的、隔了一会儿了：存
         mergeLearning(engine);

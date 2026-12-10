@@ -54,6 +54,21 @@ public struct WowtypeConfig: Equatable {
         }
     }
 
+    public enum CandidateTheme: String, CaseIterable {
+        case application = "Auto", system = "System", light = "Light", dark = "Dark"
+
+        public static let displayOrder: [CandidateTheme] = [.system, .application, .light, .dark]
+
+        public var name: String {
+            switch self {
+            case .system: return "跟随系统"
+            case .application: return "跟随当前应用"
+            case .light: return "浅色"
+            case .dark: return "深色"
+            }
+        }
+    }
+
     /// 设置窗口的主题（SettingsTheme）：跟随系统，或者固定浅色 / 深色。只管设置窗口，输入法不读；
     /// 名字和 Linux 设置的 SETTINGS_THEMES、Windows 设置窗口的一样（见 spec/config.json）
     public enum SettingsTheme: String, CaseIterable {
@@ -298,6 +313,30 @@ public struct WowtypeConfig: Equatable {
     public var lexicon = ""
     /// 候选字号（磅），只有 macOS 有：Linux 上字号跟着 fcitx5 主题
     public var candidateFontSize = 17
+    public var candidateTheme = CandidateTheme.system
+    public var candidateThemeFallback = SettingsTheme.light
+    public var candidateThemeApps = ""
+
+    public func candidateUsesDarkTheme(application: String, systemDark: Bool?) -> Bool {
+        let systemValue: Int32 = systemDark.map { $0 ? 1 : 0 } ?? -1
+        return wowtype_theme_candidate_dark(candidateTheme.rawValue, candidateThemeFallback.rawValue,
+                                            candidateThemeApps, application, -1, systemValue) != 0
+    }
+
+    public func candidateThemeOverride(for application: String) -> SettingsTheme {
+        switch wowtype_theme_application_override(candidateThemeApps, application) {
+        case 0: return .light
+        case 1: return .dark
+        default: return .system
+        }
+    }
+
+    public mutating func setCandidateThemeOverride(_ theme: SettingsTheme, for application: String) {
+        let dark: Int32 = theme == .dark ? 1 : theme == .light ? 0 : -1
+        if let rules = wowtype_theme_set_application_override(candidateThemeApps, application, dark) {
+            candidateThemeApps = String(cString: rules)
+        }
+    }
     /// 互译（Shift 在 中 → 英 → 译 之间切）
     public var translate = false
     public var translateTarget = "en"
@@ -423,6 +462,7 @@ public struct WowtypeConfig: Equatable {
     /// 认识的键，顺序同模板（文件里没有、又不是默认值的键照这个顺序补在后面）。
     public static let keys = [
         "CandidateLayout", "ArrowKeys", "PageSize", "CandidateFontSize",
+        "CandidateTheme", "CandidateThemeFallback", "CandidateThemeApps",
         "PageKeysMinusEqual", "PageKeysBracket", "PageKeysCommaPeriod", "PageKeysTab", "SelectKeys", "PickChar",
         "Association",
         "Fuzzy", "FuzzyZh", "FuzzyCh", "FuzzySh", "FuzzyNL", "FuzzyFH", "FuzzyRL",
@@ -496,6 +536,13 @@ public struct WowtypeConfig: Equatable {
         case "Lexicon": lexicon = value
         case "CandidateFontSize":
             if let n = Int(value) { candidateFontSize = min(max(n, 10), 40) }
+        case "CandidateTheme":
+            if let name = matchName(value, CandidateTheme.allCases.map(\.rawValue)),
+               let theme = CandidateTheme(rawValue: name) { candidateTheme = theme }
+        case "CandidateThemeFallback":
+            if let name = matchName(value, ["Light", "Dark"]),
+               let theme = SettingsTheme(rawValue: name) { candidateThemeFallback = theme }
+        case "CandidateThemeApps": candidateThemeApps = value
         case "VoiceKey": voiceKey = value
         case "VoiceSilenceTimeout":
             if let n = Int(value) { voiceSilenceTimeout = min(max(n, 0), 60000) }
@@ -551,6 +598,9 @@ public struct WowtypeConfig: Equatable {
         case "SelectKeys": return selectKeys.rawValue
         case "Lexicon": return lexicon
         case "CandidateFontSize": return String(candidateFontSize)
+        case "CandidateTheme": return candidateTheme.rawValue
+        case "CandidateThemeFallback": return candidateThemeFallback.rawValue
+        case "CandidateThemeApps": return candidateThemeApps
         case "VoiceKey": return voiceKey
         case "VoiceSilenceTimeout": return String(voiceSilenceTimeout)
         case "EmojiKey": return emojiKey?.name ?? ""
@@ -715,6 +765,9 @@ public struct WowtypeConfig: Equatable {
         PageSize=\(d.pageSize)
         # 候选字号（磅），10–40，只有 macOS 有
         CandidateFontSize=\(d.candidateFontSize)
+        CandidateTheme=\(d.candidateTheme.rawValue)
+        CandidateThemeFallback=\(d.candidateThemeFallback.rawValue)
+        CandidateThemeApps=\(d.candidateThemeApps)
         # 翻页键（PgUp PgDn 一直能用）
         PageKeysMinusEqual=\(b(d.pageKeysMinus))
         PageKeysBracket=\(b(d.pageKeysBracket))

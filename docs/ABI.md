@@ -1,6 +1,6 @@
 # C 接口（`core/include/wowtype_core.h`）
 
-外壳（fcitx5 插件，以后还有 macOS）通过这组 C 函数用 Rust 核心。这里写的是承诺：外壳按这些规则用，核心升级时不会悄悄改掉。
+Linux Fcitx 5、Windows TSF、macOS 输入法及其他原生外壳通过这组 C 函数调用 Rust 核心。这里写的是承诺：外壳按这些规则用，核心升级时不会悄悄改掉。
 
 ## 版本
 
@@ -35,6 +35,7 @@
 | 1.18 | 0.7.7 | 鼠标忘词（#229）：加 `wowtype_session_can_forget`（全部候选里第 index 个是不是学过的词，不改会话，外壳据此决定右键菜单给不给「忘掉这个词」）、`wowtype_session_forget`（忘掉第 index 个，和光标在它上面按 Ctrl+Delete 一样：候选原地重算，页码和光标不动，真忘掉了 `frame->forgot` = 1）。序号和 `_choose` 一样是整个列表的；`WowtypeFrame` 末尾加 `cand_start`（显示的第一个候选在整个列表里的序号，显示的第 i 个是 `cand_start + i`） |
 | 1.19 | 0.7.13 | 跨设备复制粘贴（[SYNC.md](SYNC.md)）：加 `wowtype_sync_new` / `_free` / `_configure`（`WowtypeSyncConfig`，带 `size`）/ `_observe`（本机剪贴板现在是什么）/ `_touch` / `_poll`（取别的设备复制的，同时记进剪贴板历史）/ `_from` / `_status`（一行 JSON）；配对给设置界面用：`wowtype_sync_pair_host` / `_pair_join`（`WowtypeSyncPairConfig`）/ `_pairing_state` / `_pairing_text` / `_pairing_free`、`wowtype_sync_unpair`、`wowtype_sync_paired`、`wowtype_sync_ping`（这一个要连网、会等）。线程都是核心自己的，别的函数都不阻塞。核心不带 `sync` 特性编译时 `_new` 返回 NULL、其余什么也不做 |
 | 1.20 | 0.7.14 | 开发者模式的打字记录（[DEVLOG.md](DEVLOG.md)）：加 `wowtype_devlog_configure`（记录文件的路径、开不开；整个进程一份）/ `_enabled` / `_set_app`（现在在哪个应用里打字）/ `_clear`（设置界面清空）。打开以后会话的每次调用（`wowtype_session_key` / `_select` / `_choose` / `_reset`……）自己把记录写进文件，外壳不用再做别的；关着时（默认）和以前一样，什么都不记 |
+| 1.21 | 0.7.14 | 加 `wowtype_theme_candidate_dark` 和 `wowtype_theme_needs_application_context`：共享 Rust 核心解析候选窗主题模式、按应用覆盖、应用/系统主题优先级与回退，并告知原生层是否需要读取应用路径 |
 
 ## 所有权和生命周期
 

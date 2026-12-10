@@ -951,6 +951,9 @@ do {
     all.arrowKeys = .caret
     all.pageSize = 4
     all.candidateFontSize = 22
+    all.candidateTheme = .application
+    all.candidateThemeFallback = .dark
+    all.setCandidateThemeOverride(.light, for: "com.apple.TextEdit")
     all.inputScheme = .wubi86
     all.shuangpinScheme = "PinyinJiajia"
     all.shiftToggle = .off

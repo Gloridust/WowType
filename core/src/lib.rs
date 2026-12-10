@@ -35,6 +35,8 @@ pub mod stats;
 pub mod stats_ffi;
 pub mod syllable;
 pub mod symbols;
+pub mod theme;
+pub mod theme_ffi;
 #[cfg(feature = "sync")]
 pub mod sync_ffi;
 #[cfg(not(feature = "sync"))]

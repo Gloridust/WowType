@@ -6,6 +6,7 @@
 
 import AppKit
 import AVFoundation
+import UniformTypeIdentifiers
 
 enum SettingsPage: String, CaseIterable, Identifiable {
     case general, input, emoji, voice, translate, words, stats
@@ -47,6 +48,7 @@ struct SettingsToast: Identifiable {
 
 final class SettingsModel: ObservableObject {
     @Published var page: SettingsPage
+    @Published private(set) var candidateThemeApp: (id: String, name: String)?
     @Published var config: WowtypeConfig {
         didSet {
             if config != oldValue && !quiet {
@@ -342,6 +344,23 @@ final class SettingsModel: ObservableObject {
         let freed = LexiconPackInstaller.remove(supportDir: supportDir)
         wanxiangVersion = nil
         showToast("已删除万象拼音，空出 \(LocalModel.sizeText(freed))")
+    }
+
+    func chooseCandidateThemeApplication() {
+        let panel = NSOpenPanel()
+        panel.title = "选择应用"
+        panel.prompt = "选择"
+        panel.directoryURL = FileManager.default.urls(for: .applicationDirectory, in: .localDomainMask).first
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.canChooseDirectories = false
+        present(panel) { [weak self] url in
+            guard let self, let url else { return }
+            guard let id = Bundle(url: url)?.bundleIdentifier, !id.isEmpty else {
+                self.showToast("无法识别该应用。请选择一个已安装的应用。")
+                return
+            }
+            self.candidateThemeApp = (id, FileManager.default.displayName(atPath: url.path))
+        }
     }
 
     func chooseLexicon() {
