@@ -751,12 +751,20 @@ const shortcutSettingLabels: Record<string, string> = {
 };
 
 function shortcutBinding(value: string) {
+  if (settings.platform === "linux") {
+    // Fcitx 按大小写解析键名和修饰键。只归并可确认等价的单字符键名和修饰键顺序。
+    const modifiers = value.split("+");
+    const key = modifiers.pop()!;
+    if (!key || key.trim() !== key || new Set(modifiers).size !== modifiers.length
+        || modifiers.some(part => !["Control", "Alt", "Shift", "Super", "Hyper"].includes(part))) {
+      return value;
+    }
+    return [...modifiers.sort(), key.length === 1 ? shortcutKeyName(key) : key].join("+");
+  }
   const parts = value.trim().toLowerCase().split("+").map(part => part.trim());
   const button = parts.pop()!;
-  const platformAliases: Record<string, string> = settings.platform === "linux"
-    ? { ctrl: "control" }
-    : { ctrl: "control", super: "control", option: "alt" };
-  const modifiers = [...new Set(parts.map(part => platformAliases[part] ?? part))].sort();
+  const aliases: Record<string, string> = { ctrl: "control", super: "control", option: "alt" };
+  const modifiers = [...new Set(parts.map(part => aliases[part] ?? part))].sort();
   return [...modifiers, button.length === 1 ? shortcutKeyName(button) : button].join("+");
 }
 
