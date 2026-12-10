@@ -8,7 +8,6 @@
   Debian/Ubuntu: sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
 """
 
-from functools import lru_cache
 import hashlib
 import json
 import os
@@ -25,39 +24,6 @@ import urllib.parse
 import urllib.request
 
 
-OFFLINE_NOTE = "当前系统强制离线，联网功能不可用"
-
-
-@lru_cache(maxsize=1)
-def network_allowed():
-    """由随安装包安装的 Rust 工具判断，忽略配对工具的环境变量覆盖。"""
-    global OFFLINE_NOTE
-    directory = os.path.dirname(os.path.realpath(__file__))
-    deadline = time.monotonic() + 2
-    for tool in (os.path.join(directory, "wowtype-sync"),
-                 os.path.join(directory, "..", "target", "release", "wowtype-sync")):
-        if os.access(tool, os.X_OK):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                result = subprocess.run([tool, "network-policy"], stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                        timeout=remaining).returncode
-                if result in (0, 1):
-                    OFFLINE_NOTE = "当前系统强制离线，联网功能不可用"
-                    return result == 0
-            except (OSError, subprocess.SubprocessError):
-                continue
-    OFFLINE_NOTE = "网络策略不可用，联网功能已暂停。请重新安装或更新 WowType"
-    return False
-
-
-def require_network():
-    if not network_allowed():
-        raise PermissionError(OFFLINE_NOTE)
-
-
 def missing_gui_libraries(error):
     """PyGObject / GTK 4 / libadwaita 没装全（--no-install-recommends、手动删了包）：告诉用户缺什么、怎么装，
     不要静默退出（从应用菜单点「WowType 设置」会毫无反应）。有终端就打印；没有终端时用 zenity、kdialog、
@@ -72,9 +38,7 @@ def missing_gui_libraries(error):
         except OSError:
             continue
     words = ids.split()
-    if not network_allowed():
-        command = "请通过授权离线介质安装 PyGObject、GTK 4 和 libadwaita"
-    elif any(w in words for w in ("debian", "ubuntu", "deepin")):
+    if any(w in words for w in ("debian", "ubuntu", "deepin")):
         command = "sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1"
     elif any(w in words for w in ("fedora", "rhel")):
         command = "sudo dnf install python3-gobject gtk4 libadwaita gobject-introspection"
@@ -2752,8 +2716,7 @@ def collect_diagnostics():
     values, _extra = read_config()
     values["TranslateBaseUrl"] = mask_url(values["TranslateBaseUrl"])
     add(", ".join(f"{k}={v}" for k, v in values.items()))
-    if network_allowed():
-        add(f"互译 Key：{'已设置' if read_translate_key() else '没设置'}")
+    add(f"互译 Key：{'已设置' if read_translate_key() else '没设置'}")
     add("")
 
     add("## 数据文件")
@@ -2989,7 +2952,6 @@ def install_commands(manager, paths):
 
 
 def http_open(url, timeout=30):
-    require_network()
     request = urllib.request.Request(url, headers={
         "User-Agent": f"WowType-Updater/{current_version()}",
         "Accept": "application/vnd.github+json" if "api.github.com" in url else "*/*",
@@ -3112,7 +3074,6 @@ def fetch_latest(beta=None):
     """GitHub 上最新的正式版；Beta 计划开着时是最新的版本（预发布也算）。beta 不给时按设置。
 
     先走网页（fetch_latest_web，不算接口次数）；网页那条路走不通时（GitHub 改了页面之类）再问接口。"""
-    require_network()
     if beta is None:
         beta = beta_updates()
     try:
@@ -3302,8 +3263,6 @@ def background_check():
 
     最多一小时查一次；有新版本就发一条桌面通知（同一版本只提醒一次），点开进设置的「更新」页。
     """
-    if not network_allowed():
-        return 0
     values, _ = read_config()
     if values.get("CheckUpdate") != "True":
         return 0
@@ -4004,46 +3963,43 @@ def lexicon_self_test():
             pass
         assert remove_lexicon_pack(folder) > 0 and not os.path.exists(folder)
 
-        if network_allowed():
-            # 从发布页下载：本机起一个假的 Release，按 SHA256SUMS 校验后装上
-            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-            name = "wowtype-data-wanxiang-2026.11.12.0.tar.gz"
-            make_pack(pack, {**good, "VERSION": "2026.11.12.0"})
-            with open(pack, "rb") as f:
-                files = {name: f.read()}
-            files["SHA256SUMS"] = f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n".encode()
+        # 从发布页下载：本机起一个假的 Release，按 SHA256SUMS 校验后装上
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        name = "wowtype-data-wanxiang-2026.11.12.0.tar.gz"
+        make_pack(pack, {**good, "VERSION": "2026.11.12.0"})
+        with open(pack, "rb") as f:
+            files = {name: f.read()}
+        files["SHA256SUMS"] = f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n".encode()
 
-            class Release(BaseHTTPRequestHandler):
-                def do_GET(self):
-                    data = files.get(self.path.lstrip("/"))
-                    self.send_response(200 if data is not None else 404)
-                    self.send_header("Content-Length", str(len(data or b"")))
-                    self.end_headers()
-                    self.wfile.write(data or b"")
+        class Release(BaseHTTPRequestHandler):
+            def do_GET(self):
+                data = files.get(self.path.lstrip("/"))
+                self.send_response(200 if data is not None else 404)
+                self.send_header("Content-Length", str(len(data or b"")))
+                self.end_headers()
+                self.wfile.write(data or b"")
 
-                def log_message(self, *_args):
-                    pass
-            server = ThreadingHTTPServer(("127.0.0.1", 0), Release)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            base = f"http://127.0.0.1:{server.server_address[1]}"
-            release = {"tag": "v9.9.9", "assets": {n: f"{base}/{n}" for n in files}}
-            global UPDATE_DIR
-            saved_dir, UPDATE_DIR = UPDATE_DIR, os.path.join(tmp, "updates")
+            def log_message(self, *_args):
+                pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Release)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        release = {"tag": "v9.9.9", "assets": {n: f"{base}/{n}" for n in files}}
+        global UPDATE_DIR
+        saved_dir, UPDATE_DIR = UPDATE_DIR, os.path.join(tmp, "updates")
+        try:
+            asset_name, url, _version = find_lexicon_asset(release)
+            path = download_updates(release, [(asset_name, url)], lambda *_a: None)[0]
+            assert install_lexicon_pack(path, folder) == "2026.11.12.0"
+            files["SHA256SUMS"] = f"{'0' * 64}  {name}\n".encode()  # 校验和对不上：不装
             try:
-                asset_name, url, _version = find_lexicon_asset(release)
-                path = download_updates(release, [(asset_name, url)], lambda *_a: None)[0]
-                assert install_lexicon_pack(path, folder) == "2026.11.12.0"
-                files["SHA256SUMS"] = f"{'0' * 64}  {name}\n".encode()  # 校验和对不上：不装
-                try:
-                    download_updates(release, [(asset_name, url)], lambda *_a: None)
-                    raise AssertionError("校验和不对应该失败")
-                except RuntimeError:
-                    pass
-            finally:
-                UPDATE_DIR = saved_dir
-                server.shutdown()
-        else:
-            print("强制离线：跳过词库联网自检")
+                download_updates(release, [(asset_name, url)], lambda *_a: None)
+                raise AssertionError("校验和不对应该失败")
+            except RuntimeError:
+                pass
+        finally:
+            UPDATE_DIR = saved_dir
+            server.shutdown()
     assert active_lexicon({"Lexicon": ""}) == ("rime-ice", "")
     assert active_lexicon({"Lexicon": "/nonexistent/lexicon.tsv"}) == ("rime-ice", "")
     print("lexicon self-test ok")
@@ -4253,9 +4209,6 @@ def download_model(dest, url=None, sha256=None, progress=None, cancelled=None, t
     progress(已下载, 总大小) 时不时调一下；cancelled() 返回 True 时停下（.part 留着下次续）。
     校验不过就删掉 .part 抛 ValueError；网络出错抛 OSError。"""
     url = url or LOCAL_MODEL_URL
-    source = urllib.parse.urlsplit(url)
-    if source.scheme != "file" or source.netloc not in ("", "localhost"):
-        require_network()
     sha256 = (sha256 or LOCAL_MODEL_SHA256).lower()
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     part = dest + ".part"
@@ -5151,8 +5104,6 @@ class TranslateError(Exception):
 
 def api_request(url, key, body=None, timeout=20):
     """调一次 OpenAI 格式的接口，返回解析好的 JSON；出错抛 TranslateError（给人看的话，抹掉了 Key）。"""
-    if not network_allowed():
-        raise TranslateError(OFFLINE_NOTE)
     headers = {"User-Agent": f"WowType/{current_version()}", "Accept": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -5280,9 +5231,6 @@ def add_suffix(row, widget):
 
 
 def launch_uri(window, uri):
-    if not network_allowed():
-        window.toast(OFFLINE_NOTE)
-        return
     if hasattr(Gtk, "UriLauncher"):  # GTK 4.10
         Gtk.UriLauncher.new(uri).launch(window, None, None)
     else:
@@ -6507,9 +6455,6 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def start_lexicon_install(self, tarball=None):
         """下载（或者从 tarball 文件）装万象词库，装好后切过去。"""
-        if tarball is None and not network_allowed():
-            self.toast(OFFLINE_NOTE)
-            return
         if self.lexicon_busy:
             return
         self.lexicon_busy = True
@@ -6808,9 +6753,6 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def build_sync(self):
         group = Adw.PreferencesGroup(title="跨设备复制粘贴")
-        if not network_allowed():
-            group.add(Adw.ActionRow(title=OFFLINE_NOTE))
-            return group
         group.set_header_suffix(self.info_button(
             "一台电脑上复制的文字，在另一台装了 WowType 的电脑上直接粘贴：按 Ctrl+V，"
             "或者打 v 再按空格，在「剪贴板」里选。只传文字（最多 16 KB），不传图片和文件。\n\n"
@@ -7628,9 +7570,6 @@ class SettingsWindow(Adw.ApplicationWindow):
         if self.voice_cancel is not None:
             self.voice_cancel.set()
             return
-        if not network_allowed():
-            self.toast(OFFLINE_NOTE)
-            return
         cancel = threading.Event()
         self.voice_cancel = cancel
         self.voice_error = None
@@ -7755,8 +7694,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         service.add(self.url_row)
 
         self.key_entry = PasswordEntryRow(title="API Key（本机服务可以不填）")
-        if network_allowed():
-            self.key_entry.set_text(read_translate_key())
+        self.key_entry.set_text(read_translate_key())
         self.key_entry.connect("changed", self.on_key_changed)
         service.add(self.key_entry)
 
@@ -7793,9 +7731,6 @@ class SettingsWindow(Adw.ApplicationWindow):
     def make_test_row(self):
         row = Adw.ActionRow(title="测试连接", subtitle="用「你好」试一下")
         button = Gtk.Button(label="测试", valign=Gtk.Align.CENTER)
-        if not network_allowed():
-            row.set_subtitle(OFFLINE_NOTE)
-            button.set_sensitive(False)
         button.connect("clicked", self.on_test_translate)
         row.add_suffix(button)
         return row, button
@@ -7970,9 +7905,6 @@ class SettingsWindow(Adw.ApplicationWindow):
         if self.local_cancel is not None:
             self.local_cancel.set()
             return
-        if not network_allowed():
-            self.toast(OFFLINE_NOTE)
-            return
         # 模型能用、只差 llama-server 时先把它补上；都齐了、还在用上一代模型，点的就是「升级」
         want_model, want_llama, size = self.local_missing()
         upgrade = not want_model and not want_llama and bool(legacy_model_path(self.values))
@@ -8098,9 +8030,6 @@ class SettingsWindow(Adw.ApplicationWindow):
         return not query or query in row.model_id.lower()
 
     def load_models(self):
-        if not network_allowed():
-            self.fill_models(None, OFFLINE_NOTE)
-            return
         base = self.url_row.get_text().strip()
         key = self.key_entry.get_text().strip()
         self.model_search.set_text("")
@@ -8252,9 +8181,6 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.translate_row.set_subtitle("单按 Shift：中 → 英 → 译 → 中")
 
     def on_test_translate(self, _button):
-        if not network_allowed():
-            self.toast(OFFLINE_NOTE)
-            return
         if self.translate_engine_selected() == 1:
             # 哔哩哔哩：不带 Key（test_translate 也会去掉）
             base, key = BILIBILI_URL, ""
@@ -8544,11 +8470,6 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def on_check_update(self, *_args):
         self.check_button.set_sensitive(False)
-        if not network_allowed():
-            self.latest_row.set_title(OFFLINE_NOTE)
-            self.latest_row.set_subtitle("通过授权离线介质更新")
-            self.install_row.set_visible(False)
-            return
         self.latest_row.set_title("正在检查更新…")
         self.latest_row.set_subtitle("")
 
@@ -8628,9 +8549,6 @@ class SettingsWindow(Adw.ApplicationWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def run_installer(self, paths):
-        if not network_allowed():
-            self.install_failed(OFFLINE_NOTE)
-            return GLib.SOURCE_REMOVE
         self.progress.set_text("等待授权，正在安装…")
         self.progress.pulse()
         try:
@@ -8822,7 +8740,6 @@ class SettingsApp(Adw.Application):
         super().__init__(application_id=APP_ID,
                          flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.page = None
-        self.policy_window = None
         self.add_main_option("page", 0, GLib.OptionFlags.NONE, GLib.OptionArg.STRING,
                              "打开时显示的页面：general、input、emoji、voice、translate、words、stats、update", "页面")
 
@@ -8888,39 +8805,18 @@ class SettingsApp(Adw.Application):
 
     def do_command_line(self, command_line):
         options = command_line.get_options_dict().end().unpack()
-        if "page" in options:
-            self.page = options["page"]
+        self.page = options.get("page")
         self.activate()
         return 0
 
     def do_activate(self):
         Gtk.Window.set_default_icon_name("wowtype")
-        window = self.policy_window if self.policy_window in self.get_windows() else self.props.active_window
+        window = self.props.active_window
         if not window:
-            window = Adw.ApplicationWindow(application=self, title="WowType 设置",
-                                           default_width=520, default_height=300)
-            window.set_content(Adw.StatusPage(title="正在检查联网策略"))
-            self.policy_window = window
-            def 检查联网策略():
-                network_allowed()
-                GLib.idle_add(self.finish_policy_check, window)
-            threading.Thread(target=检查联网策略, daemon=True).start()
-        elif window is not self.policy_window and self.page:
+            window = SettingsWindow(self, self.page)
+        elif self.page:
             window.show_page(self.page)
-            self.page = None
         window.present()
-
-    def finish_policy_check(self, loading):
-        if loading not in self.get_windows():
-            if self.policy_window is loading:
-                self.policy_window = None
-            return GLib.SOURCE_REMOVE
-        window = SettingsWindow(self, self.page)
-        self.page = None
-        self.policy_window = None
-        window.present()
-        loading.close()
-        return GLib.SOURCE_REMOVE
 
 
 if __name__ == "__main__":
@@ -8973,20 +8869,14 @@ if __name__ == "__main__":
         assert font_with_size("Sans 10", 14) == "Sans 14"
         assert font_with_size("Noto Sans CJK SC Bold 12", 16) == "Noto Sans CJK SC Bold 16"
         assert font_with_size("", 13) == "Sans 13"
-        if network_allowed():
-            download_self_test()
-        else:
-            print("强制离线：跳过下载联网自检")
+        download_self_test()
         llama_self_test()
         translate_engine_self_test()
         config_write_self_test()
         restart_self_test()
         setup_self_test()
         lexicon_update_self_test()
-        if network_allowed():
-            voice_model_self_test()
-        else:
-            print("强制离线：跳过语音模型联网自检")
+        voice_model_self_test()
         sync_self_test()
         lexicon_self_test()
         stale_copy_self_test()
@@ -9075,52 +8965,49 @@ if __name__ == "__main__":
             assert os.stat(key_file).st_mode & 0o777 == 0o600
             write_translate_key("", key_file)
             assert not os.path.exists(key_file) and read_translate_key(key_file) == ""
-        if network_allowed():
-            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-            class Mock(BaseHTTPRequestHandler):
-                def reply(self, code, payload):
-                    data = json.dumps(payload).encode()
-                    self.send_response(code)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
+        class Mock(BaseHTTPRequestHandler):
+            def reply(self, code, payload):
+                data = json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
 
-                def do_GET(self):
-                    self.reply(200, {"data": [{"id": "b-model"}, {"id": "A-model"}]})
+            def do_GET(self):
+                self.reply(200, {"data": [{"id": "b-model"}, {"id": "A-model"}]})
 
-                def do_POST(self):
-                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                    if self.headers.get("Authorization") != "Bearer sk-ok":
-                        self.reply(401, {"error": {"message": "bad key sk-wrong"}})
-                        return
-                    text = body["messages"][-1]["content"]
-                    self.reply(200, {"choices": [{"message": {"content": f"<think>x</think>T:{text}"}}]})
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.headers.get("Authorization") != "Bearer sk-ok":
+                    self.reply(401, {"error": {"message": "bad key sk-wrong"}})
+                    return
+                text = body["messages"][-1]["content"]
+                self.reply(200, {"choices": [{"message": {"content": f"<think>x</think>T:{text}"}}]})
 
-                def log_message(self, *_args):
-                    pass
-            server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            base = f"http://127.0.0.1:{server.server_address[1]}/v1"
-            assert fetch_models(base, "sk-ok") == ["A-model", "b-model"]
-            assert test_translate(base, "sk-ok", "m")[0] == "T:你好"
-            # 自己部署的 Index-Translate（看模型名）：只发一条 user 消息，用带约束的提示词
-            assert test_translate(base, "sk-ok", "Index-Translate-2B")[0] == \
-                "T:请将以下中文文本翻译成英语，并且严格遵循所有约束要求。"
-            try:
-                test_translate(base, "sk-wrong", "m")
-                raise AssertionError("应该报 401")
-            except TranslateError as e:
-                assert "401" in str(e) and "Key 不对" in str(e) and "sk-wrong" not in str(e), e
-            server.shutdown()
-            try:
-                test_translate(base, "sk-ok", "m")
-                raise AssertionError("服务关了应该连不上")
-            except TranslateError as e:
-                assert "连不上" in str(e) or "超时" in str(e), e
-        else:
-            print("强制离线：跳过互译联网自检")
+            def log_message(self, *_args):
+                pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_address[1]}/v1"
+        assert fetch_models(base, "sk-ok") == ["A-model", "b-model"]
+        assert test_translate(base, "sk-ok", "m")[0] == "T:你好"
+        # 自己部署的 Index-Translate（看模型名）：只发一条 user 消息，用带约束的提示词
+        assert test_translate(base, "sk-ok", "Index-Translate-2B")[0] == \
+            "T:请将以下中文文本翻译成英语，并且严格遵循所有约束要求。"
+        try:
+            test_translate(base, "sk-wrong", "m")
+            raise AssertionError("应该报 401")
+        except TranslateError as e:
+            assert "401" in str(e) and "Key 不对" in str(e) and "sk-wrong" not in str(e), e
+        server.shutdown()
+        try:
+            test_translate(base, "sk-ok", "m")
+            raise AssertionError("服务关了应该连不上")
+        except TranslateError as e:
+            assert "连不上" in str(e) or "超时" in str(e), e
         print("self-test ok")
         sys.exit(0)
     sys.exit((SettingsApp() if gui_supported() else OldSystemApp()).run(sys.argv))

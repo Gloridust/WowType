@@ -191,11 +191,7 @@ pub struct WowtypeSyncPairing {
 }
 
 /// 读配对的设置。地址、口令有问题时返回给用户看的原因。
-unsafe fn pair_options(
-    config: *const WowtypeSyncPairConfig,
-    policy: wowtype_platform_policy::NetworkPolicy,
-) -> Result<PairOptions, String> {
-    policy.ensure_network().map_err(|e| e.to_string())?;
+unsafe fn pair_options(config: *const WowtypeSyncPairConfig) -> Result<PairOptions, String> {
     let raw = config
         .as_ref()
         .filter(|c| c.size as usize >= std::mem::size_of::<WowtypeSyncPairConfig>())
@@ -206,18 +202,13 @@ unsafe fn pair_options(
     }
     let mut options = PairOptions::new(crate::llama::expand_home(&state_file), &arg(raw.device_name));
     options.lan = raw.lan != 0;
-    options.relay = relay_from(&arg(raw.relay_url), &arg(raw.relay_key_file), policy)?;
+    options.relay = relay_from(&arg(raw.relay_url), &arg(raw.relay_key_file))?;
     test_knobs_for_pairing(&mut options);
     Ok(options)
 }
 
 /// 填了地址才用中转服务；填了地址没有口令、地址不对都说清楚。
-fn relay_from(
-    url: &str,
-    key_file: &str,
-    policy: wowtype_platform_policy::NetworkPolicy,
-) -> Result<Option<Relay>, String> {
-    policy.ensure_network().map_err(|e| e.to_string())?;
+fn relay_from(url: &str, key_file: &str) -> Result<Option<Relay>, String> {
     if url.is_empty() {
         return Ok(None);
     }
@@ -275,8 +266,7 @@ fn pairing(
 pub unsafe extern "C" fn wowtype_sync_pair_host(
     config: *const WowtypeSyncPairConfig,
 ) -> *mut WowtypeSyncPairing {
-    let options = pair_options(config, wowtype_platform_policy::NetworkPolicy::current());
-    pairing(options, |options, cancel, progress| {
+    pairing(pair_options(config), |options, cancel, progress| {
         pair_host(&options, cancel, &mut |code, _address| {
             *progress.lock().unwrap() = (SYNC_PAIR_WAITING, code.to_string());
         })
@@ -290,8 +280,7 @@ pub unsafe extern "C" fn wowtype_sync_pair_join(
     code: *const c_char,
 ) -> *mut WowtypeSyncPairing {
     let code = arg(code);
-    let options = pair_options(config, wowtype_platform_policy::NetworkPolicy::current());
-    pairing(options, move |options, _cancel, _progress| {
+    pairing(pair_options(config), move |options, _cancel, _progress| {
         pair_join(&options, &code).map(|device| device.name)
     })
 }
@@ -363,11 +352,7 @@ pub unsafe extern "C" fn wowtype_sync_ping(
     relay_url: *const c_char,
     relay_key_file: *const c_char,
 ) -> c_int {
-    let outcome = match relay_from(
-        &arg(relay_url),
-        &arg(relay_key_file),
-        wowtype_platform_policy::NetworkPolicy::current(),
-    ) {
+    let outcome = match relay_from(&arg(relay_url), &arg(relay_key_file)) {
         Ok(Some(relay)) => relay.ping().map_err(|e| e.to_string()),
         Ok(None) => Err("还没有填中转服务的地址".to_string()),
         Err(why) => Err(why),
@@ -388,16 +373,6 @@ mod tests {
 
     fn c(text: &str) -> CString {
         CString::new(text).unwrap()
-    }
-
-    #[test]
-    fn offline_policy_rejects_pairing_and_relay_before_credentials() {
-        let policy = wowtype_platform_policy::NetworkPolicy::OfflineRequired;
-        let error = unsafe { pair_options(std::ptr::null(), policy) }.err().unwrap();
-        assert!(error.contains("强制离线"), "{error}");
-        let error = relay_from("https://example.com", "/missing/secret", policy)
-            .err().unwrap();
-        assert!(error.contains("强制离线"), "{error}");
     }
 
     #[test]
@@ -427,10 +402,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn two_handles_sync_and_fill_the_clipboard_history() {
-        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
-            eprintln!("强制离线，跳过局域网同步验证");
-            return;
-        }
         let _clipboard = crate::clipboard::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::clipboard::clear();
         let dir = std::env::temp_dir().join(format!("wowtype-sync-ffi-{}", std::process::id()));
@@ -547,16 +518,6 @@ mod tests {
                 CStr::from_ptr(wowtype_sync_paired(state.as_ptr())).to_str().unwrap().to_string()
             };
             assert!(paired(&a).contains("\"paired\":false"));
-            if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
-                let host = wowtype_sync_pair_host(&config(&a, &name_a));
-                let (state, reason) = settle(host, &[SYNC_PAIR_STARTING]);
-                assert_eq!(state, SYNC_PAIR_FAILED);
-                assert!(reason.contains("强制离线"), "{reason}");
-                wowtype_sync_pairing_free(host);
-                assert!(paired(&a).contains("\"paired\":false"));
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            }
             // 取消：没配成不留下组密钥
             let host = wowtype_sync_pair_host(&config(&a, &name_a));
             let (state, code) = settle(host, &[SYNC_PAIR_STARTING]);

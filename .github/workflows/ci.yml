@@ -573,11 +573,6 @@ jobs:
           name: data
           path: dist/data
       - name: 按键测试（私有 fcitx5 实例 + 真实词库和语言模型）
-        env:
-          # Deepin 按产品策略强制离线；真实局域网同步由共享核心测试验证其拒绝路径。
-          WOWTYPE_HARNESS_SKIP_SYNC: ${{ startsWith(matrix.distro, 'deepin') && '1' || '0' }}
-          # 翻译 harness 使用回环 HTTP mock，Deepin 离线策略同样禁止启动该服务。
-          WOWTYPE_HARNESS_SKIP_TRANSLATE: ${{ startsWith(matrix.distro, 'deepin') && '1' || '0' }}
         run: WOWTYPE_LM="$PWD/dist/data/words.lm" scripts/addon-test.sh "$PWD/dist/data/lexicon.tsv" "$PWD/dist/data/english.txt"
       - uses: actions/download-artifact@v4
         if: matrix.distro == 'ubuntu26.04'
@@ -629,9 +624,6 @@ jobs:
           # 插件清单要求编译时 fcitx5 的「主.次.0」（22.04 是 5.0.0），fcitx5 小版本落后一点的系统也能加载
           grep -qx "0=core:$(pkg-config --modversion Fcitx5Core | cut -d. -f1,2).0" /usr/share/fcitx5/addon/wowtype.conf
       - name: 设置界面：每页、每个对话框点一遍（无头；22.04 的老 libadwaita 用替身控件）
-        env:
-          # Deepin 强制离线，不启动 GUI 配对测试所需的回环同步服务。
-          WOWTYPE_HARNESS_SKIP_SYNC: ${{ startsWith(matrix.distro, 'deepin') && '1' || '0' }}
         run: timeout 300 dbus-run-session -- xvfb-run -a python3 scripts/test-settings-gui.py /usr/bin/wowtype-config
       - uses: actions/upload-artifact@v4
         with:

@@ -65,8 +65,6 @@ pub enum SyncError {
     Provider(String),
     #[error("network synchronization is turned off")]
     NetworkSyncDisabled,
-    #[error("network features are unavailable on this operating system")]
-    PlatformOffline,
     #[error("the local Git branch changed during synchronization; the remote was updated but the local snapshot was left untouched")]
     ConcurrentHeadChange,
     #[error("恢复期间备份仓库发生变化，已保留较新的快照，请检查后重试")]
@@ -1934,29 +1932,13 @@ impl BackupRepository {
             })
     }
 
-    /// Fetch, semantically merge independent settings/words, create a merge
-    /// commit, and push. Push/fetch errors leave the last local snapshot intact.
+    /// Fetch, merge settings and words, and push a backup. The caller supplies
+    /// permission to use the network for this operation.
     pub fn synchronize(
         &self,
         remote_name: &str,
         network_sync_enabled: bool,
     ) -> Result<Option<git2::Oid>> {
-        self.synchronize_with_policy(
-            remote_name,
-            network_sync_enabled,
-            wowtype_platform_policy::NetworkPolicy::current(),
-        )
-    }
-
-    fn synchronize_with_policy(
-        &self,
-        remote_name: &str,
-        network_sync_enabled: bool,
-        policy: wowtype_platform_policy::NetworkPolicy,
-    ) -> Result<Option<git2::Oid>> {
-        if !policy.allows_network() {
-            return Err(SyncError::PlatformOffline);
-        }
         if !network_sync_enabled {
             return Err(SyncError::NetworkSyncDisabled);
         }
@@ -2711,7 +2693,7 @@ mod concurrent_open_tests {
                     assert!(status.success());
                 }));
             });
-            backup.synchronize_with_policy("origin", true, wowtype_platform_policy::NetworkPolicy::Allowed).unwrap();
+            backup.synchronize("origin", true).unwrap();
             CHECKOUT_TEST_HOOK.with(|hook| assert!(hook.borrow().is_none()));
         }
     }
@@ -2804,13 +2786,7 @@ mod concurrent_open_tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = BackupRepository::open(dir.path().join("repo")).unwrap();
         repo.repo.remote("origin", "https://example.com/repo#secret").unwrap();
-        let error = repo
-            .synchronize_with_policy(
-                "origin",
-                true,
-                wowtype_platform_policy::NetworkPolicy::Allowed,
-            )
-            .unwrap_err();
+        let error = repo.synchronize("origin", true).unwrap_err();
         assert!(matches!(error, SyncError::RemoteUrlFragment));
         let message = error.to_string();
         assert!(message.contains("删除 #"));
@@ -3629,7 +3605,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_policy_rejects_before_remote_lookup_or_credentials() {
+    fn disabled_sync_rejects_before_remote_lookup_or_credentials() {
         let dir = TestDir::new();
         let credentials = Arc::new(MemoryCredentials::default());
         let backup = BackupRepository::open_with_adapters(
@@ -3639,12 +3615,8 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            backup.synchronize_with_policy(
-                "missing-remote",
-                true,
-                wowtype_platform_policy::NetworkPolicy::OfflineRequired,
-            ),
-            Err(SyncError::PlatformOffline)
+            backup.synchronize("missing-remote", false),
+            Err(SyncError::NetworkSyncDisabled)
         ));
         assert!(credentials.0.lock().unwrap().is_empty());
     }

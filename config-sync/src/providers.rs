@@ -22,6 +22,7 @@ pub struct RepositoryChoice {
 /// Adapter API for account authentication and repository discovery/creation.
 /// The token parameter is a keyring entry name; secret material never crosses
 /// into this type or gets serialized into [`RemoteProfile`].
+/// Hosts authorize network access before calling a provider operation.
 pub trait ProviderAdapter {
     fn kind(&self) -> ProviderKind;
     fn api_base(&self) -> &str;
@@ -253,9 +254,6 @@ impl ApiProvider {
     }
 
     fn client(&self, credential_entry: &str) -> Result<(Client, String)> {
-        if !wowtype_platform_policy::NetworkPolicy::current().allows_network() {
-            return Err(SyncError::PlatformOffline);
-        }
         let token = self.credentials.get(credential_entry)?;
         let client = Client::builder()
             .user_agent("WowType/0.1 config-sync")

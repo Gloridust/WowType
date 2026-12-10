@@ -2,7 +2,6 @@
 """更新器回归测试：只加载实际脚本中的纯函数，不依赖 GTK 或显示服务器。"""
 
 import ast
-from functools import lru_cache
 import hashlib
 import io
 import json
@@ -12,7 +11,6 @@ import re
 import shlex
 import subprocess
 import tempfile
-import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -29,71 +27,22 @@ functions = {
     "current_version", "development_build", "dpkg_version", "read_os_release", "update_platform",
     "package_version", "install_commands", "plan_update", "download_updates", "http_open",
     "release_info", "pick_release", "fetch_latest", "fetch_latest_api", "fetch_latest_web", "web_release",
-    "release_notes", "parse_version", "release_highlights", "require_network", "network_allowed",
+    "release_notes", "parse_version", "release_highlights",
 }
 constants = {"VERSION", "HOMEPAGE", "INSTALL_GUIDE", "REPO", "ENGINE_PKG", "RELEASE_API", "RELEASES_API",
              "RELEASES_PAGE", "RELEASES_LATEST_PAGE", "RELEASES_ATOM", "RELEASES_DOWNLOAD", "APP_TAG",
-             "RELEASE_NOTES_FILE", "RELEASE_TAG_API", "OFFLINE_NOTE"}
+             "RELEASE_NOTES_FILE", "RELEASE_TAG_API"}
 nodes = [node for node in tree.body if
          isinstance(node, ast.FunctionDef) and node.name in functions or
          isinstance(node, ast.Assign) and any(
              isinstance(target, ast.Name) and target.id in constants for target in node.targets)]
 window = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SettingsWindow")
 nodes.append(next(node for node in window.body if isinstance(node, ast.FunctionDef) and node.name == "run_installer"))
-updater = dict(hashlib=hashlib, json=json, os=os, re=re, shlex=shlex, subprocess=subprocess, time=time, urllib=urllib,
-               lru_cache=lru_cache, __file__=str(SCRIPT))
+updater = dict(hashlib=hashlib, json=json, os=os, re=re, shlex=shlex, subprocess=subprocess, urllib=urllib)
 exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SCRIPT), "exec"), updater)
-policy_check = updater["network_allowed"]
-updater["network_allowed"] = lambda: True
 
 
 class UpdateTests(unittest.TestCase):
-    def test_policy_query_uses_installed_sibling_and_fails_closed(self):
-        self.addCleanup(updater.__setitem__, "OFFLINE_NOTE", updater["OFFLINE_NOTE"])
-        self.addCleanup(policy_check.cache_clear)
-        policy_check.cache_clear()
-        sibling = os.path.join(os.path.dirname(os.path.realpath(SCRIPT)), "wowtype-sync")
-        with patch.object(os, "access", side_effect=lambda path, mode: path == sibling), \
-             patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run, \
-             patch.dict(os.environ, {"WOWTYPE_SYNC_BIN": "/untrusted/tool"}):
-            self.assertTrue(policy_check())
-            self.assertEqual(run.call_args.args[0], [sibling, "network-policy"])
-        policy_check.cache_clear()
-        with patch.object(os, "access", return_value=False), patch.object(subprocess, "run") as run:
-            self.assertFalse(policy_check())
-            self.assertIn("网络策略不可用", updater["OFFLINE_NOTE"])
-            run.assert_not_called()
-        policy_check.cache_clear()
-        with patch.object(os, "access", side_effect=lambda path, mode: path == sibling), \
-             patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=2)):
-            self.assertFalse(policy_check())
-            self.assertIn("网络策略不可用", updater["OFFLINE_NOTE"])
-        policy_check.cache_clear()
-        with patch.object(os, "access", side_effect=lambda path, mode: path == sibling), \
-             patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=1)):
-            self.assertFalse(policy_check())
-            self.assertIn("强制离线", updater["OFFLINE_NOTE"])
-        policy_check.cache_clear()
-
-    def test_policy_query_shares_timeout_across_candidates(self):
-        self.addCleanup(updater.__setitem__, "OFFLINE_NOTE", updater["OFFLINE_NOTE"])
-        self.addCleanup(policy_check.cache_clear)
-        policy_check.cache_clear()
-        with patch.object(os, "access", return_value=True), \
-             patch.object(time, "monotonic", side_effect=[10.0, 10.0, 12.0]), \
-             patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("policy", 2)) as run:
-            self.assertFalse(policy_check())
-            self.assertEqual(run.call_count, 1)
-            self.assertEqual(run.call_args.kwargs["timeout"], 2.0)
-            self.assertIn("网络策略不可用", updater["OFFLINE_NOTE"])
-
-    def test_offline_policy_blocks_update_before_web_access(self):
-        with patch.dict(updater, network_allowed=lambda: False, OFFLINE_NOTE="当前系统强制离线，联网功能不可用"), \
-             patch.object(urllib.request, "urlopen") as opener:
-            with self.assertRaisesRegex(PermissionError, "强制离线"):
-                updater["fetch_latest"](False)
-            opener.assert_not_called()
-
     def platform(self, info, machine="x86_64", immutable=False):
         return updater["update_platform"](info, machine, immutable)
 

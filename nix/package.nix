@@ -48,7 +48,6 @@ stdenv.mkDerivation {
       ../voice-daemon
       ../sync
       ../config-sync
-      ../platform-policy
       ../fcitx5-addon
       ../icons
       ../themes
