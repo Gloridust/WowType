@@ -86,6 +86,8 @@ let newCodeDraft = "";
 let removedWord: { word: string; lines: string[] } | undefined;
 let wordWriteQueue: Promise<void> = Promise.resolve();
 let wordExportJob: Promise<void> | undefined;
+let wordEditorOpened = false;
+let wordEditorRefreshing = false;
 let wordImportsInFlight = 0;
 let wordOperationVersion = 0;
 let saveMessage = "";
@@ -1483,6 +1485,7 @@ function navigate(page: SettingsPage, setting?: string) {
   localStorage.setItem("wowtype.settings.page", currentPage);
   render();
   if (!setting) root.querySelector<HTMLElement>(".page-heading h1")?.focus({ preventScroll: true });
+  if (page === "words") refreshWordsAfterEditor();
 }
 
 function render() {
@@ -1846,14 +1849,16 @@ function bind() {
   });
   root.querySelector<HTMLButtonElement>("#export-words")?.addEventListener("click", () => void exportWords());
   root.querySelector<HTMLButtonElement>("#open-custom-words")?.addEventListener("click", async event => {
-    const button = event.currentTarget as HTMLButtonElement;
-    button.disabled = true;
+    const 打开按钮 = event.currentTarget as HTMLButtonElement;
+    打开按钮.disabled = true;
     try {
       await invoke("open_custom_words_in_editor");
+      wordEditorOpened = true;
+      if (document.hasFocus()) refreshWordsAfterEditor();
     } catch {
       status(t("status.openCustomWordsFailed"));
     } finally {
-      button.disabled = false;
+      打开按钮.disabled = false;
     }
   });
   root.querySelector<HTMLButtonElement>("#cancel-word-import")?.addEventListener("click", () => {
@@ -2002,9 +2007,26 @@ function replaceCustomWords(snapshot: CustomWordsSnapshot) {
   windowsWordSelection = -1;
 }
 
-async function reloadCustomWords() {
-  replaceCustomWords(await invoke<CustomWordsSnapshot>("load_custom_words"));
+async function reloadCustomWords(knownRevision: string | null = null) {
+  const snapshot = await invoke<CustomWordsSnapshot | null>("load_custom_words", { knownRevision });
+  if (!snapshot) return false;
+  replaceCustomWords(snapshot);
+  return true;
 }
+
+function refreshWordsAfterEditor() {
+  if (!wordEditorOpened || wordEditorRefreshing || currentPage !== "words") return;
+  wordEditorRefreshing = true;
+  void queueWordOperation(async () => {
+    try {
+      if (await reloadCustomWords(customWordsRevision)) refreshWordList();
+    } catch {
+      wordEditStatus("status.reloadWordsFailed");
+    }
+  }).finally(() => { wordEditorRefreshing = false; });
+}
+
+window.addEventListener("focus", refreshWordsAfterEditor);
 
 function editWords(edit: CustomWordEdit, onSaved?: () => void) {
   const run = async () => {

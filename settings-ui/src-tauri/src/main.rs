@@ -423,29 +423,46 @@ async fn open_custom_words_in_editor() -> Result<(), String> {
             }
         }
 
-        #[cfg(target_os = "windows")]
-        let mut editor = {
-            let system_root = env::var_os("SystemRoot").ok_or("Windows directory is unavailable")?;
-            std::process::Command::new(PathBuf::from(system_root).join("System32").join("notepad.exe"))
-        };
-        #[cfg(target_os = "macos")]
-        let mut editor = {
-            let mut command = std::process::Command::new("/usr/bin/open");
-            command.arg("-e");
-            command
-        };
-        #[cfg(target_os = "linux")]
-        let mut editor = std::process::Command::new("xdg-open");
-        editor.arg(path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null()).spawn().map(|_| ()).map_err(|error| error.to_string())
+        launch_custom_words_editor(&path)
     }).await.map_err(|error| error.to_string())?
 }
 
+#[cfg(target_os = "windows")]
+fn launch_custom_words_editor(path: &Path) -> Result<(), String> {
+    let system_root = env::var_os("SystemRoot").ok_or("Windows directory is unavailable")?;
+    let editor = PathBuf::from(system_root).join("System32").join("notepad.exe");
+    std::process::Command::new(editor).arg(path)
+        .spawn().map(|_| ()).map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn launch_custom_words_editor(path: &Path) -> Result<(), String> {
+    let status = std::process::Command::new("/usr/bin/open").arg("-e").arg(path)
+        .status().map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err(format!("TextEdit launch failed: {status}"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn launch_custom_words_editor(path: &Path) -> Result<(), String> {
+    use gio::prelude::*;
+    // 按纯文本选择程序，避免 .tsv 的默认文件关联打开电子表格。
+    let editor = gio::AppInfo::default_for_type("text/plain", false)
+        .ok_or("No default text editor is available")?;
+    editor.launch(&[gio::File::for_path(path)], None::<&gio::AppLaunchContext>)
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
-async fn load_custom_words() -> Result<CustomWordsSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(|| read_custom_words_snapshot(&custom_words_path()?))
-        .await
-        .map_err(|error| error.to_string())?
+async fn load_custom_words(known_revision: Option<String>) -> Result<Option<CustomWordsSnapshot>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let snapshot = read_custom_words_snapshot(&custom_words_path()?)?;
+        Ok((known_revision.is_none() || known_revision != snapshot.revision).then_some(snapshot))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn read_custom_words_snapshot(path: &Path) -> Result<CustomWordsSnapshot, String> {

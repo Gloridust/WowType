@@ -4711,6 +4711,7 @@ version = "0.1.0"
 name = "wowtype-settings-ui"
 version = "0.1.0"
 dependencies = [
+ "gio",
  "serde",
  "serde_json",
  "sha2 0.10.9",
