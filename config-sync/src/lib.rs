@@ -1823,8 +1823,8 @@ impl BackupRepository {
     }
 
     pub fn latest(&self) -> Result<Option<SyncDocument>> {
-        let (_, head) = self.current_head()?;
-        self.latest_at(head)
+        let (_, 当前快照提交) = self.current_head()?;
+        self.latest_at(当前快照提交)
     }
 
     fn latest_at(&self, head: Option<git2::Oid>) -> Result<Option<SyncDocument>> {
@@ -2200,7 +2200,17 @@ impl BackupRepository {
         let target = head.symbolic_target().unwrap_or("HEAD").to_owned();
         let oid = match self.repo.head() {
             Ok(reference) => reference.target(),
-            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => {
+                // libgit2 的 reflog 读取会创建缺失的日志。这里只核对现有证据，
+                // 让历史查询保持只读，也允许已显式创建空日志的分支保存首个快照。
+                let 日志路径 = self.repo.path().join("logs").join(&target);
+                match fs::metadata(日志路径) {
+                    Ok(日志) if 日志.is_file() && 日志.len() == 0 => None,
+                    Err(读取错误) if 读取错误.kind() == std::io::ErrorKind::NotFound => None,
+                    Ok(_) => return Err(error.into()),
+                    Err(读取错误) => return Err(读取错误.into()),
+                }
+            }
             Err(error) => return Err(error.into()),
         };
         Ok((target, oid))
@@ -2445,6 +2455,9 @@ mod concurrent_open_tests {
         let 备份 = BackupRepository::open(临时目录.path().join("repo")).unwrap();
         assert!(备份.latest().unwrap().is_none());
         assert!(备份.history(10).unwrap().is_empty());
+        assert!(!备份.repo.reference_has_log("refs/heads/main").unwrap());
+        备份.repo.reference_ensure_log("refs/heads/main").unwrap();
+        assert!(备份.history(10).unwrap().is_empty());
 
         let 快照 = 备份.snapshot(SyncDocument::empty(), "initial").unwrap();
         assert!(备份.latest().unwrap().is_some());
@@ -2461,6 +2474,33 @@ mod concurrent_open_tests {
         fs::write(&引用路径, b"invalid object id\n").unwrap();
         assert!(备份.latest().is_err());
         assert!(备份.history(10).is_err());
+
+        fs::write(&引用路径, 原引用).unwrap();
+        assert_eq!(备份.history(10).unwrap()[0].id, 快照.to_string());
+    }
+
+    #[test]
+    fn 丢失的引用不会覆盖已有备份() {
+        let 临时目录 = tempfile::tempdir().unwrap();
+        let 备份 = BackupRepository::open(临时目录.path().join("repo")).unwrap();
+        备份
+            .repo
+            .config()
+            .unwrap()
+            .set_bool("core.logAllRefUpdates", true)
+            .unwrap();
+        let 快照 = 备份.snapshot(SyncDocument::empty(), "initial").unwrap();
+        let 引用路径 = 备份.repo.path().join("refs/heads/main");
+        let 原引用 = fs::read(&引用路径).unwrap();
+        let 快照路径 = 备份.root.join(SNAPSHOT_PATH);
+        let 原快照 = fs::read(&快照路径).unwrap();
+        fs::remove_file(&引用路径).unwrap();
+
+        assert!(备份.history(10).is_err());
+        assert!(备份.latest().is_err());
+        assert!(备份.snapshot(SyncDocument::empty(), "next").is_err());
+        assert!(!引用路径.exists());
+        assert_eq!(fs::read(快照路径).unwrap(), 原快照);
 
         fs::write(&引用路径, 原引用).unwrap();
         assert_eq!(备份.history(10).unwrap()[0].id, 快照.to_string());
