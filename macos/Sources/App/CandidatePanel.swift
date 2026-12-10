@@ -279,7 +279,7 @@ struct CandidateLayout {
     }
 }
 
-/// 照 CandidateLayout 画候选框。颜色按自己的外观（跟着系统的浅色 / 深色）挑。
+/// 照 CandidateLayout 和当前主题设置绘制候选框。
 final class CandidateView: NSView {
     var config = WowtypeConfig()
     var application = ""

@@ -66,6 +66,7 @@ private:
     bool ensureResources();
     void layout();
     void paint();
+    void refreshTheme(std::optional<bool> system);
     float measure(const std::wstring &text, IDWriteTextFormat *format, float *height = nullptr) const;
     /// 客户区坐标（物理像素）下的候选；不在候选上是 nullptr。
     const Item *itemAt(LPARAM lParam) const;
@@ -93,6 +94,9 @@ private:
     struct ThemeContext {
         uint64_t configGeneration;
         std::string application;
+        std::string mode;
+        std::string fallback;
+        std::string overrides;
         std::optional<bool> systemDark;
     };
     std::optional<ThemeContext> themeContext_;

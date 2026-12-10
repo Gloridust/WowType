@@ -25,50 +25,30 @@ fn entries(input: &str) -> impl Iterator<Item = (&str, bool)> {
             return None;
         }
         let rest = &input[start..];
-        let mut quoted = false;
-        for (offset, ch) in rest.char_indices() {
-            if ch == '"' {
-                quoted = !quoted;
-            } else if ch == ';' && !quoted {
-                let item = &rest[..offset];
-                start += offset + ch.len_utf8();
-                return Some((item, true));
-            }
-        }
-        start = input.len();
-        if quoted {
-            let item = rest.split_once(';').map_or(rest, |(item, _)| item);
-            if let Some((_, tail)) = rest.split_once(';') {
-                start = input.len() - tail.len();
-            }
-            Some((item, false))
-        } else {
-            Some((rest, true))
-        }
+        let (search, valid) = match rest.trim_start_matches([' ', '\t']).strip_prefix('"') {
+            Some(quoted_path) => match quoted_path.split_once('"') {
+                Some((_, tail)) if trim(tail).starts_with('=') => (tail, true),
+                _ => (rest, false),
+            },
+            None => (rest, true),
+        };
+        let end = search
+            .find(';')
+            .map_or(rest.len(), |offset| rest.len() - search.len() + offset);
+        start = (start + end + 1).min(input.len());
+        Some((&rest[..end], valid))
     })
 }
 
 fn split_rule(item: &str) -> Option<(&str, &str)> {
-    let mut quoted = false;
-    let mut separator = None;
-    for (offset, ch) in item.char_indices() {
-        if ch == '"' {
-            quoted = !quoted;
-        } else if ch == '=' && !quoted {
-            separator = Some(offset);
-        }
-    }
-    if quoted {
-        return None;
-    }
-    let separator = separator?;
-    let path = trim(&item[..separator]);
+    let (path, value) = item.rsplit_once('=')?;
+    let path = trim(path);
     let path = if path.len() >= 2 && path.starts_with('"') && path.ends_with('"') {
         &path[1..path.len() - 1]
     } else {
         path
     };
-    Some((path, trim(&item[separator + 1..])))
+    Some((path, trim(value)))
 }
 
 pub(crate) fn application_override(overrides: &str, application: &str) -> Option<bool> {
@@ -252,6 +232,16 @@ mod tests {
             None,
             Some(false)
         ));
+    }
+
+    #[test]
+    fn malformed_rule_preserves_following_quoted_path_with_semicolon() {
+        let overrides = r#""C:\Apps\Broken.exe=Light;"C:\Apps;Beta\Editor.exe"=Dark;other=Light"#;
+        let editor = r"C:\Apps;Beta\Editor.exe";
+        assert_eq!(application_override(overrides, editor), Some(true));
+        let updated = set_application_override(overrides, editor, Some(false)).unwrap();
+        assert_eq!(application_override(&updated, editor), Some(false));
+        assert_eq!(application_override(&updated, "other"), Some(false));
     }
 
     #[test]
