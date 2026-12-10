@@ -5427,19 +5427,6 @@ class _AlertDialog:
             dialog.response(Gtk.ResponseType.DELETE_EVENT)
 
 
-class _AboutDialog:
-    """Adw.AboutDialog（1.5）换成 Gtk.AboutDialog。"""
-
-    def __init__(self, application_name="", application_icon="", developer_name="", version="",
-                 website="", issue_url="", license_type=Gtk.License.UNKNOWN, license="", comments=""):
-        self.props = dict(program_name=application_name, logo_icon_name=application_icon,
-                          authors=[developer_name], version=version, website=website,
-                          license_type=license_type, license=license, comments=comments)
-
-    def present(self, parent):
-        Gtk.AboutDialog(transient_for=parent, modal=True, **self.props).present()
-
-
 _open_choosers = set()  # 原生文件对话框没人引用会被回收，开着的时候留在这里
 
 
@@ -5500,7 +5487,6 @@ PasswordEntryRow = getattr(Adw, "PasswordEntryRow", _PasswordEntryRow)
 # libadwaita 1.2–1.4 有 ResponseAppearance 但没有 AlertDialog：两个要配套
 AlertDialog, ResponseAppearance = ((Adw.AlertDialog, Adw.ResponseAppearance) if hasattr(Adw, "AlertDialog")
                                    else (_AlertDialog, _ResponseAppearance))
-AboutDialog = getattr(Adw, "AboutDialog", _AboutDialog)
 FileDialog = getattr(Gtk, "FileDialog", _FileDialog)
 
 
@@ -7110,6 +7096,11 @@ class SettingsWindow(Adw.ApplicationWindow):
         return page
 
     def open_url(self, url):
+        try:
+            require_update_network()
+        except PermissionError as error:
+            self.toast(str(error))
+            return
         launch_uri(self, url)
 
     def on_export_log(self, *_args):
@@ -8782,19 +8773,24 @@ class SettingsWindow(Adw.ApplicationWindow):
         dialog.present(self)
 
     def on_about(self, *_args):
-        about = AboutDialog(
-            application_name="WowType",
-            application_icon="wowtype",
-            developer_name="Gloridust",
-            version=VERSION if not VERSION.startswith("@") else "dev",
-            website=HOMEPAGE,
-            issue_url=HOMEPAGE + "/issues",
-            license_type=Gtk.License.CUSTOM,
-            license="代码按 MIT 或 Apache-2.0 双许可证发布。\n"
-                    "词库数据来自 rime-ice（GPL-3.0）。\n"
-                    "语音模型属于腾讯微信输入法，在设置的「语音」页从腾讯服务器下载，不随 WowType 分发。",
-            comments="好用的拼音输入法：整句、简拼、按错键纠正、语音输入。")
-        about.present(self)
+        version = VERSION if not VERSION.startswith("@") else "开发版本"
+        dialog = AlertDialog(
+            heading="关于 WowType",
+            body=f"版本 {version}\n开发者 Gloridust\n\n"
+                 "许可证\nWowType 采用 MIT 或 Apache-2.0 许可证。"
+                 "雾凇拼音词库采用 GPL-3.0 许可证。"
+                 "语音模型由腾讯微信输入法提供。")
+        dialog.add_response("close", "关闭")
+        dialog.add_response("website", "项目主页")
+        dialog.add_response("issue", "报告问题")
+
+        def answered(_dialog, response):
+            if response == "website":
+                self.open_url(HOMEPAGE)
+            elif response == "issue":
+                self.open_url(HOMEPAGE + "/issues")
+        dialog.connect("response", answered)
+        dialog.present(self)
 
 
 def gui_supported():
