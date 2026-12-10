@@ -35,8 +35,7 @@ as_user /usr/bin/killall TextInputMenuAgent 2>/dev/null || true
 # 刚登记完系统可能还没列出来，等一下再打开
 for _ in 1 2 3 4 5; do
   if as_user "$bin" --enable >/dev/null 2>&1; then
-    as_user "$bin" --select >/dev/null 2>&1 || true
-    echo "WowType postinstall: 已打开 $app"
+    echo "WowType postinstall: 已登记并加入输入法列表 ${app}；保留当前输入源选择"
     exit 0
   fi
   sleep 1

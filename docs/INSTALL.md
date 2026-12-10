@@ -16,7 +16,9 @@ WowType 是 Fcitx 5 的输入法插件。安装时需要让插件、Fcitx 5 和�
 | Manjaro | 本机 `makepkg` | 使用自己的软件源，脚本不会自动套用 Arch 包 |
 | Ubuntu 22.04 / 24.04 / 26.04 | 对应版本 deb | amd64、arm64；不跨 Ubuntu 版本混装。22.04 上 GNOME 扩展用不了，见[下面](#ubuntu-2204fcitx5-50) |
 | Debian 13 / 13.x | Debian 13 deb | amd64、arm64 |
-| deepin 23 / 25、UOS V25 | 对应版本 deb（UOS V25 用 deepin 25 的） | 只有 amd64；不改输入法框架（deepin 默认就是 fcitx5） |
+| deepin 23 / 25 | 对应版本 deb | 只有 amd64；deepin 桌面预装 Fcitx 5，不改输入法框架 |
+| 统信 UOS V25 | 本地离线包（如已提供匹配发行版的包） | 需先准备目标系统包及依赖，安装器不会套用 deepin 包 |
+| 银河麒麟桌面操作系统 V11 | 本地离线包（如已提供匹配发行版的包） | 包格式和 ABI 以目标系统产物为准，离线安装需要本地备齐依赖 |
 | Mint / Pop!_OS 等衍生版 | 明确声明兼容基线时使用 deb | `jammy → ubuntu22.04`、`noble → ubuntu24.04`、`resolute → ubuntu26.04`、`trixie → debian13` |
 | Fedora 43 / 44 / 45 | 对应 `.fc<版本>` RPM | x86_64、aarch64；一键安装只匹配当前系统版本 |
 | openSUSE Tumbleweed | 一键安装（本机源码编译）或手动源码安装 | 脚本问过后用 zypper 装编译依赖，下载这一版源码和词库包编译安装 |
@@ -30,11 +32,50 @@ openSUSE Leap、RHEL / Rocky / AlmaLinux 也需要先核对 Fcitx 5 和 libadwai
 
 ## 一键安装与升级
 
+在无法联网或希望使用本地软件包时，可为支持该安装事务的 Linux 发行版提供匹配的包、`SHA256SUMS` 和已准备好的依赖。选择该方式时，安装器不会查询版本、下载包或刷新软件源：
+
+```bash
+bash install.sh --version <版本> --offline-dir <离线包目录>
+```
+
+安装器只校验本地清单，并在隔离网络命名空间中调用系统包管理器，阻止包管理器事务及其直接子进程访问网络，也不会替包管理器下载软件包。这个隔离不能阻止安装脚本通过本机 IPC 请求宿主系统服务代为联网，因此不承诺拦截这类间接请求；若环境要求连宿主服务也无法联网，请在断网设备或已关闭网络接口的虚拟机中安装。请确认包与清单来自可信的授权介质；SHA256SUMS 用于完整性校验，不是数字签名。若缺少依赖或系统不支持网络命名空间，安装会失败并保留现状；请先通过授权离线介质准备依赖或由管理员启用适用的隔离能力后重试。没有可匹配目标系统的离线包时，不能用其他发行版的包代替。`--uninstall` 和 `--print-plan` 保持离线运行。
+
+也可以下载仓库根目录的 `install.ps1`，在 PowerShell 7 中运行；Windows PowerShell 5.1 也可运行，
+Windows CMD 可通过同目录的 `install.cmd` 调用。Linux 和 macOS 需要 Bash 及同目录的本地 `install.sh`，
+也可用 `WOWTYPE_INSTALL_SH` 指定可信的本地脚本。离线使用时可从可信介质准备这两个脚本，并用
+`./install.ps1 -Version <版本> -OfflineDir <离线包目录>` 安装或升级。
+Windows 下载并校验 x64 Inno Setup 安装程序，运行时请求管理员权限。
+Windows 直接运行下载的 PowerShell 脚本时可能受执行策略限制；可使用 `install.cmd`，或在策略允许时运行
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Help`。
+
+```powershell
+./install.ps1 -Help
+./install.ps1 -Version v0.3.8 -Yes
+./install.ps1 -Uninstall
+```
+
+`-Version` 选择发布版本，默认最新版；`-Yes` 接受默认选项，Windows 上使用静默安装（仍需授权管理员权限）。
+版本填写已发布的版本号或标签（例如 `0.3.8` 或 `v0.3.8`）；Windows 安装器为启动安装器的用户登记输入法，
+请从要使用 WowType 的用户会话启动。旧版安装器可能不会报告登记失败，安装后请检查输入法列表并实际输入。
+`-Uninstall` / `--uninstall` 调用当前平台的卸载入口，只移除 WowType 程序，不清理个人设置和词库，也不移除共享依赖；
+Windows 使用 Inno Setup 卸载器，macOS 使用当前用户安装的 WowType App，Linux 由系统包管理器移除 WowType。
+Linux 包卸载先确认操作，再由系统包管理器显示完整事务并请求最终确认；若事务包含其他软件包，请拒绝。openSUSE 源码安装卸载则按安装清单预检并移除确认无 RPM 归属的文件。
+`-Yes` / `--yes` 接受安装器默认项，但仍保留包管理器对卸载事务的确认并关闭 APT/DNF 的自动确认配置，避免静默移除依赖 WowType 的其他程序。
+Pacman 若取消卸载，安装器会复查实际状态。openSUSE 源码安装使用受保护的清单精确卸载；若旧版未生成清单，脚本会停止并提示。
+`-NoImConfig` 和 `-NoRestart` 仅适用于 Linux 首次设置；macOS 会明确拒绝这两个选项。上述选项也支持双短横线写法。`WOWTYPE_VERSION`、`WOWTYPE_YES` 和 `WOWTYPE_REPO` 仍可使用；
+Windows 入口不使用 `WOWTYPE_GITHUB_MIRROR` 或 `WOWTYPE_BASE_URL`。
+
 用普通用户运行；脚本会在安装软件包时调用 sudo：
+
+若组织通过 sudoers 按完整命令参数限制权限，离线安装命令调整后，旧的精确匹配规则可能不再适用。请由管理员按当前安装器调用方式更新策略；不要为此放行通用的免密 `sh -c` 或 `unshare` 命令。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Gloridust/WowType/main/install.sh | bash
 ```
+
+安装指定版本：`bash install.sh --version v0.3.8`。卸载：`bash install.sh --uninstall`。
+Linux 的 `--yes` 只跳过安装器自己的确认，包管理器卸载仍会展示完整事务并要求最终确认；源码安装卸载按已确认的清单执行。包卸载没有控制终端时会安全失败。
+卸载只移除 WowType 程序；不会清除个人数据、其他输入法设置或共享软件包。
 
 下载目标来自当前仓库，按系统和 CPU 架构选择 `.deb`、`.pkg.tar.zst` 或 `.rpm`，每个文件都校验 SHA256。
 缺少匹配包、校验记录重复、哈希不符或下载失败时，脚本在安装前停止。
@@ -152,7 +193,10 @@ GTK 和 Qt 前端显式安装各自的版本子包，适用于禁用弱依赖的
 
 #### openSUSE Tumbleweed
 
-一键安装脚本会自动做这一节和第 2、4 节（词库用 Release 里的词库包）；下面是手动构建的步骤。
+一键安装脚本会自动做这一节和第 2、4 节（词库用 Release 里的词库包），并把 CMake 安装清单保存到
+`/var/lib/wowtype/install_manifest.txt`，供 `bash install.sh --uninstall` 精确移除源码安装的文件。
+较早版本的一键源码安装没有保存清单，卸载入口会明确停止；请使用保留的构建目录中的 `build/install_manifest.txt` 手动处理。
+下面是手动构建的步骤。
 
 ```bash
 sudo zypper refresh
@@ -287,6 +331,24 @@ fcitx5 在跑但还没载入 WowType 时问你要不要重启它。）
 
 或打开 `fcitx5-configtool`，取消“仅显示当前语言”，搜索并添加 WowType。
 按 `Ctrl+Space` 切换，输入 `nihao`。重启 Fcitx 5 后，Chromium / Electron 程序可能需要退出后重新打开。
+
+### Fedora KDE Plasma Wayland 参考基线
+
+在 Fedora KDE Plasma Wayland 参考环境（Fedora 45、Plasma 6.8.3、Fcitx 5.1.23）中，KWin 的 `[Wayland] InputMethod`
+指向系统提供的 Fcitx 5 启动项，由 KWin 管理虚拟键盘会话；不要再额外启动第二个 Fcitx 进程。设置为「系统设置 → 键盘 → 虚拟键盘 → Fcitx 5」，然后注销并重新登录。
+
+该参考机装有 Fcitx 5 的 GTK 3/4 与 Qt 5/6 前端。登录环境中存在 `GTK_IM_MODULE=fcitx`、`QT_IM_MODULE=fcitx`、
+`XMODIFIERS=@im=fcitx` 和 `INPUT_METHOD=fcitx`，但这是这台机器的会话状态，不是所有 Wayland 桌面的通用配置；
+尤其不要把这些 X11 兼容变量写进所有 Wayland 会话。GTK、Qt 应用还需安装与当前发行版匹配的 Fcitx 前端；Qt Wayland 应用需有 Qt Wayland 插件。
+
+参考机的 Microsoft Edge 桌面启动项使用 `--ozone-platform=x11`，因此走 XWayland，而不是原生 Wayland。已确认启动后端；
+当前运行进程具体采用的输入法前端协议尚未能从环境信息中单独确认，也不能据此推断其他 Chromium/Electron 版本或启动模式。
+先用发行版提供的默认启动方式试打；只有确认具体应用无法输入时，才按该应用和版本的兼容说明调整，
+不要把旧版 Chromium 参数作为通用修复。Fcitx 5 重启后，彻底退出并重新打开 Chromium/Electron 应用再测试。
+
+该环境的持久化由 KDE 的虚拟键盘设置及 Fcitx 5 配置共同管理：WowType 已在 Fcitx 5 配置文件的 Default 输入组中，
+初次创建输入组时 WowType 作为默认输入法；已有输入组只添加 WowType，不覆盖用户原有默认选择。该用户目录配置不作为安装模板，
+安装时不得读取、复制或上传用户词库、学习数据或其他个人配置。
 
 ## 检查与排错
 
@@ -432,6 +494,7 @@ deb、Arch 和 Fedora 原生安装包可使用设置界面的更新页；它只�
 | Arch / Manjaro | `sudo pacman -R wowtype` |
 | Fedora | `sudo dnf remove wowtype` |
 | Fedora Atomic | `rpm-ostree uninstall wowtype`，然后重启 |
+| openSUSE 一键源码安装 | `bash install.sh --uninstall`（使用 `/var/lib/wowtype/install_manifest.txt`） |
 | NixOS / Home Manager | 从 `fcitx5.addons` 移除 WowType，再重建配置 |
 | 通用源码 | 在原仓库中检查 `build/install_manifest.txt` 后运行下方命令 |
 

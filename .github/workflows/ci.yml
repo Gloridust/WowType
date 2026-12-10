@@ -41,6 +41,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: for script in install.sh scripts/*.sh; do bash -n "$script"; done
       - run: bash scripts/test-install.sh
+      - run: bash scripts/test-macos-script-install.sh
       - run: python3 scripts/test-update.py
       - run: python3 scripts/test-shift-config.py
       # 设置契约：spec/ 自检 + 设置界面对照（fcitx5 插件在「插件」任务的 addon-test.sh 里对照，macOS 在 macos/test.sh 里）
@@ -183,8 +184,27 @@ jobs:
       - name: 用安装脚本装一遍、建一个文本服务对象、再卸载
         shell: pwsh
         run: |
+          ./scripts/test-windows-install-rollback.ps1
           $pkg = (Get-ChildItem dist/windows -Directory | Select-Object -First 1).FullName
           $target = Join-Path $env:RUNNER_TEMP 'WowType'
+          # 损坏的安装包不能在注册或修改安装目录后才暴露缺失的设置程序。
+          $incomplete = Join-Path $env:RUNNER_TEMP 'wowtype-incomplete-package'
+          $preflightTarget = Join-Path $env:RUNNER_TEMP 'wowtype-preflight-target'
+          New-Item -ItemType Directory -Force -Path (Join-Path $incomplete 'data') | Out-Null
+          Copy-Item "$pkg\install.ps1" $incomplete
+          foreach ($file in @('wowtype.dll', 'data\lexicon.tsv', 'data\english.txt')) {
+            New-Item -ItemType File -Path (Join-Path $incomplete $file) | Out-Null
+          }
+          foreach ($case in @('缺失', '同名目录')) {
+            if ($case -eq '同名目录') {
+              New-Item -ItemType Directory -Path (Join-Path $incomplete 'wowtype-settings.exe') | Out-Null
+            }
+            $result = & powershell -NoProfile -ExecutionPolicy Bypass -File "$incomplete\install.ps1" -Target $preflightTarget 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or $result -notmatch '安装包里没有 wowtype-settings.exe') {
+              throw "设置程序${case}时预检未正确失败：$result"
+            }
+            if (Test-Path -LiteralPath $preflightTarget) { throw '预检失败后创建了安装目录' }
+          }
           powershell -NoProfile -ExecutionPolicy Bypass -File "$pkg\install.ps1" -Target $target
           if ($LASTEXITCODE -ne 0) { throw "install.ps1 失败：$LASTEXITCODE" }
           $dll = Join-Path $target 'wowtype.dll'
@@ -200,9 +220,19 @@ jobs:
           $service = [Activator]::CreateInstance([type]::GetTypeFromCLSID([guid]'A895B83F-8F60-4990-A48F-17821E3BC14A'))
           if ($null -eq $service) { throw '建不了文本服务对象' }
           [void][Runtime.InteropServices.Marshal]::ReleaseComObject($service)
-          # 再装一遍（DLL 被这个进程载入着：旧的改名，新的照样装上）
-          powershell -NoProfile -ExecutionPolicy Bypass -File "$pkg\install.ps1" -Target $target
-          if ($LASTEXITCODE -ne 0) { throw "第二次 install.ps1 失败：$LASTEXITCODE" }
+          # 旧 DLL 和设置程序都在使用中时，升级仍应替换成新文件。
+          $settingsProcess = Start-Process -FilePath (Join-Path $target 'wowtype-settings.exe') -WindowStyle Hidden -PassThru
+          try {
+            Start-Sleep -Seconds 1
+            if ($settingsProcess.HasExited) { throw '设置程序未保持运行，无法验证升级' }
+            powershell -NoProfile -ExecutionPolicy Bypass -File "$pkg\install.ps1" -Target $target
+            if ($LASTEXITCODE -ne 0) { throw "第二次 install.ps1 失败：$LASTEXITCODE" }
+            if (-not (Get-ChildItem -Path $target -Filter 'wowtype-settings.exe.old-*')) {
+              throw '运行中的设置程序未保留为旧文件'
+            }
+          } finally {
+            Stop-Process -Id $settingsProcess.Id -Force -ErrorAction SilentlyContinue
+          }
           powershell -NoProfile -ExecutionPolicy Bypass -File "$pkg\install.ps1" -Uninstall -Target $target
           if ($LASTEXITCODE -ne 0) { throw "卸载失败：$LASTEXITCODE" }
           if (Test-Path $clsid) { throw '卸载以后 CLSID 还在' }
@@ -219,8 +249,51 @@ jobs:
           $version = $pkg -replace '.*WowType-(.+)-windows-x64$', '$1'
           & $iscc /Q "/DAppVersion=$version" /DArch=x64 "/DSourceDir=$pkg" "/DOutputDir=$((Resolve-Path dist/windows).Path)" windows/installer/wowtype.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC 失败：$LASTEXITCODE" }
+          $setup = (Get-ChildItem dist/windows/*-x64-setup.exe).FullName
+          foreach ($case in 'rename', 'copy') {
+            $target = Join-Path $env:RUNNER_TEMP "wowtype-inno-rollback-$case"
+            $log = Join-Path $env:RUNNER_TEMP "wowtype-inno-rollback-$case.log"
+            $data = Join-Path $target 'data'
+            New-Item -ItemType Directory -Force -Path $data | Out-Null
+            $oldDll = Join-Path $target 'wowtype.dll'
+            $oldSettings = Join-Path $target 'wowtype-settings.exe'
+            $oldLexicon = Join-Path $data 'lexicon.tsv'
+            Set-Content -LiteralPath $oldDll -Value 'previous DLL'
+            Set-Content -LiteralPath $oldSettings -Value 'previous settings'
+            Set-Content -LiteralPath $oldLexicon -Value 'previous lexicon'
+            $busySettings = $null
+            if ($case -eq 'rename') {
+              # 旧设置程序无法改名时，必须恢复已移走的旧 DLL。
+              $busySettings = [IO.File]::Open($oldSettings, 'Open', 'Read', 'Read')
+            } else {
+              # 复制后续数据文件时失败，已替换的程序与词库都应恢复。
+              New-Item -ItemType Directory -Path (Join-Path $data 'wubi86.tsv') | Out-Null
+            }
+            try {
+              $process = Start-Process -FilePath $setup -ArgumentList @(
+                '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+                "/DIR=`"$target`"", "/LOG=`"$log`""
+              ) -WindowStyle Hidden -PassThru
+              if (-not $process.WaitForExit(60000)) {
+                Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
+                throw "安装器回滚验证超时：$case（$log）"
+              }
+              if ($process.ExitCode -eq 0) { throw "未触发预期安装失败：$case" }
+              if ((Get-Content -LiteralPath $oldDll) -ne 'previous DLL' -or
+                  (Get-Content -LiteralPath $oldSettings) -ne 'previous settings' -or
+                  (Get-Content -LiteralPath $oldLexicon) -ne 'previous lexicon') { throw "旧版程序或词库未原样恢复：$case" }
+              if (Get-ChildItem -LiteralPath $target -Filter '*.backup-*' -Recurse) { throw '恢复后仍残留临时备份' }
+              $output = Get-Content -LiteralPath $log -Raw
+              if ($output -notmatch '已恢复旧版文件' -or
+                  ($case -eq 'copy' -and $output -notmatch '已恢复旧版文件：.*lexicon\.tsv')) {
+                throw "安装程序未进入预期的回滚路径：$case"
+              }
+            } finally {
+              if ($busySettings) { $busySettings.Dispose() }
+            }
+          }
           if ($env:SIGN_PFX_PATH) {
-            & $env:SIGNTOOL sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $env:SIGN_PFX_PATH /p $env:SIGN_PASSWORD (Get-ChildItem dist/windows/*-x64-setup.exe).FullName
+            & $env:SIGNTOOL sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $env:SIGN_PFX_PATH /p $env:SIGN_PASSWORD $setup
             if ($LASTEXITCODE -ne 0) { throw "签名失败：$LASTEXITCODE" }
           }
           Get-ChildItem dist/windows/*-setup.exe
@@ -234,11 +307,33 @@ jobs:
           $tipProfile = 'HKLM:\SOFTWARE\Microsoft\CTF\TIP\{A895B83F-8F60-4990-A48F-17821E3BC14A}\LanguageProfile\0x00000804\{8106DB80-2DC6-4558-B368-86D26F78EC68}'
           $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8AF92801-E722-42A0-A358-07EFD5436DF4}_is1'
           $link = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WowType 设置.lnk'
+          $wowtypeTip = '0804:{A895B83F-8F60-4990-A48F-17821E3BC14A}{8106DB80-2DC6-4558-B368-86D26F78EC68}'
+          function Get-UserKeyboardTips {
+            foreach ($language in (Get-WinUserLanguageList)) {
+              $language.InputMethodTips
+            }
+          }
+          function Assert-UserKeyboardTips([int]$expected, [string]$phase) {
+            $tips = @(Get-UserKeyboardTips)
+            $count = @($tips | Where-Object { $_ -eq $wowtypeTip }).Count
+            if ($count -ne $expected) { throw "${phase}：用户键盘列表中有 $count 个 WowType，预期为 $expected" }
+            foreach ($tip in $originalTips) {
+              if ($tips -notcontains $tip) { throw "${phase}：原有用户键盘被移除：$tip" }
+            }
+          }
+          $originalTips = @(Get-UserKeyboardTips | Where-Object { $_ -ne $wowtypeTip })
+          $originalOverride = [string](Get-WinDefaultInputMethodOverride).InputMethodTip
           function Invoke-Setup([string]$log) {
             $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
             if ($p.ExitCode -ne 0) { Get-Content $log -ErrorAction SilentlyContinue; throw "安装程序失败：$($p.ExitCode)" }
           }
+          Assert-UserKeyboardTips 0 '安装前'
           Invoke-Setup "$env:RUNNER_TEMP\setup1.log"
+          # 在打字测试运行前核实。打字测试会主动启用并切换输入法。
+          Assert-UserKeyboardTips 1 '首次安装'
+          if ([string](Get-WinDefaultInputMethodOverride).InputMethodTip -ne $originalOverride) {
+            throw '首次安装改变了用户的默认输入法覆盖'
+          }
           if ((Get-ItemProperty "$clsid\InprocServer32").'(default)' -ne $dll) { throw 'InprocServer32 不对' }
           if (-not (Test-Path $tipProfile)) { throw '没注册到 TSF' }
           if (-not (Test-Path -LiteralPath $link)) { throw '开始菜单里没有「WowType 设置」' }
@@ -299,6 +394,7 @@ jobs:
           $service = [Activator]::CreateInstance([type]::GetTypeFromCLSID([guid]'A895B83F-8F60-4990-A48F-17821E3BC14A'))
           if ($null -eq $service) { throw '建不了文本服务对象' }
           Invoke-Setup "$env:RUNNER_TEMP\setup2.log"
+          Assert-UserKeyboardTips 1 '升级'
           if (-not (Get-ChildItem $app -Filter 'wowtype.dll.old-*')) { throw '升级时被用着的旧 DLL 没改名换下来' }
           if ((Get-ItemProperty "$clsid\InprocServer32").'(default)' -ne $dll) { throw '升级以后 InprocServer32 不对' }
           [void][Runtime.InteropServices.Marshal]::ReleaseComObject($service)
@@ -308,6 +404,7 @@ jobs:
           if (Test-Path $uninstallKey) { throw '卸载以后卸载项还在' }
           if (Test-Path $clsid) { throw '卸载以后 CLSID 还在' }
           if (Test-Path $tipProfile) { throw '卸载以后 TSF 里还有这个输入法' }
+          Assert-UserKeyboardTips 0 '卸载'
           if (Test-Path -LiteralPath $link) { throw '卸载以后开始菜单里还有快捷方式' }
       - uses: actions/upload-artifact@v4
         if: always()
@@ -530,18 +627,12 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        distro: [ubuntu22.04, ubuntu24.04, ubuntu26.04, debian13, deepin23, deepin25]
+        distro: [ubuntu22.04, ubuntu24.04, ubuntu26.04, debian13]
         include:
           - { distro: ubuntu22.04, image: "ubuntu:22.04" }
           - { distro: ubuntu24.04, image: "ubuntu:24.04" }
           - { distro: ubuntu26.04, image: "ubuntu:26.04" }
           - { distro: debian13, image: "debian:trixie" }
-          - { distro: deepin23, image: "linuxdeepin/deepin:23" }
-          - { distro: deepin25, image: "linuxdeepin/deepin:25" }
-        exclude:
-          # deepin 的容器镜像只有 amd64
-          - { distro: deepin23, arch: arm64 }
-          - { distro: deepin25, arch: arm64 }
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
@@ -623,6 +714,127 @@ jobs:
         with:
           name: pkg-${{ matrix.distro }}-${{ matrix.arch }}
           path: dist/pkg
+
+  deepin-package:
+    name: 深度构建与按键测试 · ${{ matrix.distro }}
+    needs: data
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { distro: deepin23, image: "linuxdeepin/deepin:23" }
+          - { distro: deepin25, image: "linuxdeepin/deepin:25" }
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: 系统依赖
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake extra-cmake-modules \
+            libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev libasound2-dev \
+            fcitx5 fcitx5-modules ca-certificates curl dpkg-dev file python3 \
+            python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 xvfb xauth dbus-x11
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.distro }}-amd64
+      - uses: actions/download-artifact@v4
+        with:
+          name: data
+          path: dist/data
+      - name: 按键测试（私有 fcitx5 实例 + 真实词库和语言模型）
+        run: WOWTYPE_LM="$PWD/dist/data/words.lm" scripts/addon-test.sh "$PWD/dist/data/lexicon.tsv" "$PWD/dist/data/english.txt"
+      - name: 版本号
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            version=${GITHUB_REF_NAME#v}
+          else
+            base=$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)
+            version="${base}~git$(date -u +%Y%m%d).$(echo "$GITHUB_SHA" | cut -c1-7)"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: 打包
+        run: WOWTYPE_DISTRO=${{ matrix.distro }} scripts/package-deb.sh engine "$VERSION" dist/pkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.distro }}-amd64
+          path: dist/pkg
+
+  deepin-offline-install:
+    name: 深度离线安装 · ${{ matrix.distro }}
+    needs: [deepin-package, data]
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+      # 仅离线安装验收需要 unshare --net；构建及按键测试使用默认容器权限。
+      options: --cap-add=SYS_ADMIN
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { distro: deepin23, image: "linuxdeepin/deepin:23" }
+          - { distro: deepin25, image: "linuxdeepin/deepin:25" }
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: 系统依赖
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake extra-cmake-modules \
+            libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev libasound2-dev \
+            fcitx5 fcitx5-modules ca-certificates curl dpkg-dev file python3 \
+            python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 xvfb xauth dbus-x11
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pkg-${{ matrix.distro }}-amd64
+          path: dist/pkg
+      - uses: actions/download-artifact@v4
+        with:
+          name: data
+          path: dist/data
+      - name: 通过一键安装脚本执行离线安装验收
+        run: |
+          inst="$RUNNER_TEMP/inst"
+          mkdir -p "$inst"
+          cp dist/pkg/wowtype_*.deb "$inst/"
+          (cd "$inst" && sha256sum -- *.deb > SHA256SUMS)
+          deb_version=$(dpkg-deb -f dist/pkg/wowtype_*.deb Version)
+          suffix="-1~${{ matrix.distro }}"
+          case "$deb_version" in
+            *"$suffix") version=${deb_version%"$suffix"} ;;
+            *) echo "DEB 版本 $deb_version 不包含预期修订后缀 $suffix"; exit 1 ;;
+          esac
+          test -f "dist/pkg/wowtype_${version}_${{ matrix.distro }}_amd64.deb"
+          WOWTYPE_VERSION="$version" WOWTYPE_YES=1 ./install.sh --offline-dir "$inst"
+          grep -qx 'Name=wowtype' "$HOME/.config/fcitx5/profile"
+          ls /usr/lib/*/fcitx5/libwowtype.so
+          test -s /usr/share/wowtype/words.lm && test -s /usr/share/wowtype/english.txt
+          cmp /usr/share/wowtype/lexicon.tsv dist/data/lexicon.tsv
+          cmp /usr/share/wowtype/wubi86.tsv dist/data/wubi86.tsv
+          if [ -f dist/data/nnlm.bin ]; then cmp /usr/share/wowtype/nnlm.bin dist/data/nnlm.bin; fi
+          if find /usr/share/wowtype | grep -Ei 'nlrgpt2|wtlocal|wetype'; then
+            echo "安装包里有不能分发的模型"; exit 1
+          fi
+          wowtype-check --lexicon /usr/share/wowtype/lexicon.tsv --s2t /usr/share/wowtype/s2t.tsv
+          wowtype-sync status --state "$RUNNER_TEMP/wowtype-sync-smoke.json" | grep -q '"paired":false'
+          wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee "$RUNNER_TEMP/拼音候选词冒烟测试输出.txt"
+          grep -q '1\.你好' "$RUNNER_TEMP/拼音候选词冒烟测试输出.txt"
+          wowtype-config --self-test
+          test -f /usr/share/icons/hicolor/scalable/apps/wowtype.svg
+          test -f /usr/share/icons/hicolor/22x22/apps/wowtype.png
+          grep -qx 'Icon=wowtype' /usr/share/fcitx5/inputmethod/wowtype.conf
+          grep -qx "0=core:$(pkg-config --modversion Fcitx5Core | cut -d. -f1,2).0" /usr/share/fcitx5/addon/wowtype.conf
+      - name: 设置界面：每页、每个对话框点一遍
+        run: timeout 300 dbus-run-session -- xvfb-run -a python3 scripts/test-settings-gui.py /usr/bin/wowtype-config
 
   arch:
     name: 插件 · archlinux
@@ -867,7 +1079,7 @@ jobs:
   release:
     name: 发布
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [installer, core, data, data-wanxiang, addon, arch, fedora, nix, macos-app, windows]
+    needs: [installer, core, data, data-wanxiang, addon, deepin-package, deepin-offline-install, arch, fedora, nix, macos-app, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -933,7 +1145,7 @@ jobs:
 
           ## 安装（macOS 12 以上，Apple 芯片和 Intel）
 
-          在「终端」里运行同一行命令（推荐）：下载 \`WowType-${GITHUB_REF_NAME#v}-macos.pkg\`、校验后只装给当前用户，不要管理员密码，也不用到「隐私与安全性」里放行，装完自动切到 WowType。
+          在「终端」里运行同一行命令（推荐）：下载 \`WowType-${GITHUB_REF_NAME#v}-macos.pkg\`、校验后只装给当前用户，不要管理员密码，也不用到「隐私与安全性」里放行。安装后在菜单栏的输入法菜单中选择 WowType。
 
           \`\`\`bash
           curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | bash
