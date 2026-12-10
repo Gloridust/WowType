@@ -1371,7 +1371,7 @@ function wordsPage() {
       <div class="word-actions windows-word-actions"><span id="windows-word-selection" class="row-help" hidden></span>
         <button type="button" id="delete-selected-word" aria-describedby="windows-word-selection" disabled>
           ${icon("delete")}<span>${t("action.deleteSelectedWord")}</span></button></div>`
-      : `<div class="word-list" id="word-list">${wordListMarkup()}</div>`}
+      : `<div class="word-list" id="word-list" tabindex="-1" role="group" aria-labelledby="word-count">${wordListMarkup()}</div>`}
     </section>
     <section class="card dictionary-sources" data-setting="DictionarySources" tabindex="-1">
       <h2>${t("dictionary.sources")}</h2><div id="dictionary-source-content">${dictionarySourceMarkup()}</div>
@@ -1972,6 +1972,9 @@ function refreshWordList() {
   if (currentPage !== "words") return;
   const list = root.querySelector<HTMLElement>("#word-list");
   if (!list) return;
+  const focused = document.activeElement;
+  const focusedWord = focused instanceof HTMLButtonElement && list.contains(focused)
+    ? focused.dataset.removeWord : undefined;
   const count = root.querySelector<HTMLElement>("#word-count");
   if (count) count.textContent = `${t("group.customWords")} (${customWords.length})`;
   if (settings.platform === "windows") {
@@ -1987,6 +1990,11 @@ function refreshWordList() {
   if (undo) undo.hidden = !removedWord;
   const wordEditingUnavailable = pending.has("CustomWords") || Boolean(retryWordEdit);
   list.querySelectorAll<HTMLButtonElement>("[data-remove-word]").forEach(button => { button.disabled = wordEditingUnavailable; });
+  if (focusedWord !== undefined) {
+    const original = list.querySelector<HTMLButtonElement>(`[data-remove-word="${CSS.escape(focusedWord)}"]:not(:disabled)`);
+    (original ?? root.querySelector<HTMLElement>(".word-search:not([hidden]) input") ?? list)
+      .focus({ preventScroll: true });
+  }
 }
 
 function queueWordOperation(run: () => Promise<void>) {
@@ -2017,7 +2025,8 @@ async function reloadCustomWords(knownRevision: string | null = null) {
 function refreshWordsAfterEditor() {
   if (!wordEditorOpened || wordEditorRefreshing || currentPage !== "words") return;
   wordEditorRefreshing = true;
-  void queueWordOperation(async () => {
+  // 与已有编辑串行，但只读刷新不禁用按钮，以免打断键盘焦点。
+  wordWriteQueue = wordWriteQueue.then(async () => {
     try {
       if (await reloadCustomWords(customWordsRevision)) refreshWordList();
     } catch {

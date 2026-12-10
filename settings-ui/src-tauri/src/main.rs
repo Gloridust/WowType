@@ -458,22 +458,40 @@ fn launch_custom_words_editor(path: &Path) -> Result<(), String> {
 #[tauri::command]
 async fn load_custom_words(known_revision: Option<String>) -> Result<Option<CustomWordsSnapshot>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let snapshot = read_custom_words_snapshot(&custom_words_path()?)?;
-        Ok((known_revision.is_none() || known_revision != snapshot.revision).then_some(snapshot))
+        read_changed_custom_words(&custom_words_path()?, known_revision.as_deref())
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
-fn read_custom_words_snapshot(path: &Path) -> Result<CustomWordsSnapshot, String> {
-    let file = match fs::File::open(path) {
+fn read_changed_custom_words(path: &Path, known_revision: Option<&str>) -> Result<Option<CustomWordsSnapshot>, String> {
+    let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(CustomWordsSnapshot { rows: Vec::new(), revision: Some("missing".into()) });
+            return Ok((known_revision != Some("missing")).then(|| CustomWordsSnapshot {
+                rows: Vec::new(),
+                revision: Some("missing".into()),
+            }));
         }
         Err(error) => return Err(error.to_string()),
     };
-    read_custom_words_from(BufReader::new(file)).map_err(|error| error.to_string())
+
+    if let Some(已知版本) = known_revision {
+        let 当前版本 = custom_words_revision(&mut file).map_err(|error| error.to_string())?;
+        if 当前版本 == 已知版本 {
+            return Ok(None);
+        }
+        // 复用同一文件句柄。外部编辑器原子替换路径时，仍按实际读取的内容生成版本。
+        file.rewind().map_err(|error| error.to_string())?;
+    }
+
+    let 词库快照 = read_custom_words_from(BufReader::new(file)).map_err(|error| error.to_string())?;
+    Ok((known_revision.is_none() || 词库快照.revision.as_deref() != known_revision).then_some(词库快照))
+}
+
+#[cfg(test)]
+fn read_custom_words_snapshot(path: &Path) -> Result<CustomWordsSnapshot, String> {
+    read_changed_custom_words(path, None).map(|snapshot| snapshot.expect("unconditional word snapshot"))
 }
 
 #[cfg(test)]
@@ -1431,6 +1449,25 @@ mod tests {
         assert!(!valid_stats_date("2024-04-31"));
         assert!(!valid_stats_date("2024-13-01"));
         assert!(!valid_stats_date("2024-2-01"));
+    }
+
+    #[test]
+    fn unchanged_word_file_is_not_parsed_and_changes_get_their_own_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("custom.tsv");
+        assert!(read_changed_custom_words(&path, Some("missing")).unwrap().is_none());
+
+        // 无效 UTF-8 会让解析失败。版本一致时，只校验字节而不进入解析。
+        fs::write(&path, [0xff]).unwrap();
+        let previous = custom_words_path_revision(&path).unwrap();
+        assert!(read_changed_custom_words(&path, Some(&previous)).unwrap().is_none());
+
+        fs::write(&path, "ni hao\t你好\n").unwrap();
+        let snapshot = read_changed_custom_words(&path, Some(&previous)).unwrap().unwrap();
+        assert_eq!(snapshot.rows[0].word, "你好");
+        let current = custom_words_path_revision(&path).unwrap();
+        assert_eq!(snapshot.revision.as_deref(), Some(current.as_str()));
+        assert!(read_changed_custom_words(&path, Some(&current)).unwrap().is_none());
     }
 
     #[test]
