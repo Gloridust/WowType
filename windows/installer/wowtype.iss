@@ -136,7 +136,7 @@ Source: "{#SourceDir}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recur
 [Icons]
 Name: "{autoprograms}\WowType 设置"; Filename: "{app}\wowtype-settings.exe"
 #if SharedSettings
-Name: "{autoprograms}\WowType 统一设置（预览）"; Filename: "{app}\wowtype-settings-ui.exe"
+Name: "{autoprograms}\WowType 统一设置（预览）"; Filename: "{app}\wowtype-settings-ui.exe"; WorkingDir: "{app}"
 #endif
 
 [Run]

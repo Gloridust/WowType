@@ -112,11 +112,16 @@ if (Test-Path $settings) {
         $link.Save()
         Move-Item -Force -LiteralPath $ascii -Destination $startMenuLink
         if ($includesPreview) {
-            $ascii = Join-Path $folder 'WowType-shared-settings.lnk'
-            $link = $shell.CreateShortcut($ascii)
-            $link.TargetPath = $preview
-            $link.Save()
-            Move-Item -Force -LiteralPath $ascii -Destination $previewLink
+            $stagedLink = Join-Path $folder ("WowType-shared-settings-" + [guid]::NewGuid().ToString('N') + '.lnk')
+            try {
+                $link = $shell.CreateShortcut($stagedLink)
+                $link.TargetPath = (Get-Item -LiteralPath $preview).FullName
+                $link.WorkingDirectory = (Get-Item -LiteralPath $Target).FullName
+                $link.Save()
+                Move-Item -Force -LiteralPath $stagedLink -Destination $previewLink
+            } finally {
+                Remove-Item -LiteralPath $stagedLink -ErrorAction SilentlyContinue
+            }
         }
     } catch {
         Write-Warning "开始菜单的快捷方式没放上：$($_.Exception.Message)。设置窗口在 $settings"

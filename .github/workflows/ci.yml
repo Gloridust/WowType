@@ -249,9 +249,12 @@ jobs:
           $previewLink = Join-Path (Split-Path $link) 'WowType 统一设置（预览）.lnk'
           $preview = Join-Path $target 'wowtype-settings-ui.exe'
           if (Test-Path -LiteralPath (Join-Path $pkg 'wowtype-settings-ui.exe')) {
+            if (-not (Test-Path -LiteralPath $preview -PathType Leaf)) { throw "没有安装统一设置中心：$preview" }
+            if (-not (Test-Path -LiteralPath $previewLink -PathType Leaf)) { throw "开始菜单没有预览入口：$previewLink" }
             $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($previewLink)
-            if (-not (Test-Path -LiteralPath $preview) -or $shortcut.TargetPath -ne $preview) {
-              throw '统一设置中心预览版或开始菜单入口不正确'
+            $actual = [Environment]::ExpandEnvironmentVariables($shortcut.TargetPath)
+            if (-not $actual -or (Get-Item -LiteralPath $actual -ErrorAction Stop).FullName -ne (Get-Item -LiteralPath $preview).FullName) {
+              throw "预览入口应指向 $preview，实际指向 $actual"
             }
           }
           # 类工厂和 QueryInterface：建一个文本服务对象（不激活）
@@ -306,9 +309,12 @@ jobs:
           if (-not (Test-Path $tipProfile)) { throw '没注册到 TSF' }
           if (-not (Test-Path -LiteralPath $link)) { throw '开始菜单里没有「WowType 设置」' }
           if (Test-Path -LiteralPath 'build/windows/Release/wowtype-settings-ui.exe') {
+            if (-not (Test-Path -LiteralPath $preview -PathType Leaf)) { throw "图形安装器没有安装统一设置中心：$preview" }
+            if (-not (Test-Path -LiteralPath $previewLink -PathType Leaf)) { throw "图形安装器没有创建预览入口：$previewLink" }
             $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($previewLink)
-            if (-not (Test-Path -LiteralPath $preview) -or $shortcut.TargetPath -ne $preview) {
-              throw '图形安装器的统一设置入口不正确'
+            $actual = [Environment]::ExpandEnvironmentVariables($shortcut.TargetPath)
+            if (-not $actual -or (Get-Item -LiteralPath $actual -ErrorAction Stop).FullName -ne (Get-Item -LiteralPath $preview).FullName) {
+              throw "图形安装器的预览入口应指向 $preview，实际指向 $actual"
             }
           }
           if (-not (Test-Path $uninstallKey)) { throw '「设置 → 应用」里没有卸载项' }
