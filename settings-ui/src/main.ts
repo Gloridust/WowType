@@ -44,9 +44,17 @@ const root = document.querySelector<HTMLElement>("#app")!;
 let 组字输入框: EventTarget | null = null;
 let 组字后刷新 = false;
 let 候选确认按键 = false;
+let 待清理词条草稿: (() => boolean) | undefined;
 
 function 输入法处理(event: KeyboardEvent) {
   return (组字输入框 !== null && event.target === 组字输入框) || 输入法按键(event);
+}
+
+function 清理已保存词条草稿() {
+  if (组字输入框 instanceof HTMLInputElement && 组字输入框.form?.matches(".word-form")) return false;
+  const 清理 = 待清理词条草稿;
+  待清理词条草稿 = undefined;
+  return 清理?.() ?? false;
 }
 
 document.addEventListener("compositionstart", event => {
@@ -56,10 +64,14 @@ document.addEventListener("compositionstart", event => {
 function 结束组字(event: Event) {
   if (event.target !== 组字输入框) return;
   组字输入框 = null;
-  if (!组字后刷新) return;
+  const 需要刷新 = 组字后刷新;
   组字后刷新 = false;
-  // 等浏览器更新最终输入值及选区后再刷新设置。
-  requestAnimationFrame(render);
+  if (!需要刷新 && !待清理词条草稿) return;
+  // 等浏览器处理最终的输入值及选区，再清理草稿或刷新设置。
+  requestAnimationFrame(() => {
+    清理已保存词条草稿();
+    if (需要刷新) render();
+  });
 }
 document.addEventListener("compositionend", 结束组字, true);
 document.addEventListener("focusout", event => {
@@ -1865,7 +1877,7 @@ function bind() {
   });
   root.querySelector<HTMLFormElement>(".word-form")?.addEventListener("submit", event => {
     event.preventDefault();
-    if (pending.has("CustomWords") || retryWordEdit) return;
+    if (pending.has("CustomWords") || retryWordEdit || 清理已保存词条草稿()) return;
     const word = newWordDraft.trim();
     const code = newCodeDraft.trim();
     if (!word || /[\t\r\n]/.test(word) || /[\t\r\n]/.test(code)) {
@@ -1874,17 +1886,19 @@ function bind() {
     }
     wordEditStatus("");
     void editWords({ kind: "add", word, code }, () => {
-      // 上一次保存完成时，用户可能已经开始为下一条词组字。
-      if (组字输入框 instanceof HTMLInputElement && 组字输入框.form?.matches(".word-form")) return;
-      if (newWordDraft.trim() !== word || newCodeDraft.trim() !== code) return;
-      newWordDraft = ""; newCodeDraft = "";
-      const wordInput = root.querySelector<HTMLInputElement>("#new-word");
-      const codeInput = root.querySelector<HTMLInputElement>("#new-code");
-      if (wordInput && codeInput) {
-        wordInput.value = "";
-        codeInput.value = "";
-        if (event.target instanceof HTMLElement && event.target.contains(document.activeElement)) wordInput.focus();
-      }
+      待清理词条草稿 = () => {
+        if (newWordDraft.trim() !== word || newCodeDraft.trim() !== code) return false;
+        newWordDraft = ""; newCodeDraft = "";
+        const wordInput = root.querySelector<HTMLInputElement>("#new-word");
+        const codeInput = root.querySelector<HTMLInputElement>("#new-code");
+        if (wordInput && codeInput) {
+          wordInput.value = "";
+          codeInput.value = "";
+          if (event.target instanceof HTMLElement && event.target.contains(document.activeElement)) wordInput.focus();
+        }
+        return true;
+      };
+      清理已保存词条草稿();
     });
   });
   bindDictionarySourceActions();
