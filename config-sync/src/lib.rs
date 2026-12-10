@@ -75,6 +75,8 @@ pub enum SyncError {
     LocalCheckoutUnavailable(String),
     #[error("snapshot publication failed and local state could not be fully rolled back: {0}")]
     SnapshotRollback(String),
+    #[error("备份分支引用丢失，原有快照仍保留。请先恢复备份引用，再继续保存")]
+    MissingSnapshotReference,
     #[error("the backup snapshot path must be a regular file")]
     SnapshotPathNotRegular,
     #[error("remote repository must be confirmed private before it can be used")]
@@ -1861,6 +1863,39 @@ impl BackupRepository {
         Ok(entries)
     }
 
+    /// Reconnect a missing branch to the newest snapshot recorded in its
+    /// existing reflog. This leaves the worktree and staged files untouched.
+    pub fn recover_snapshot_reference(&self) -> Result<git2::Oid> {
+        let _操作锁 = self
+            .operation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _当前分支锁 = HeadLock::acquire(&self.repo)?;
+        let 当前引用 = self.repo.find_reference("HEAD")?;
+        let 分支 = 当前引用
+            .symbolic_target()
+            .filter(|目标| 目标.starts_with("refs/heads/"))
+            .ok_or(SyncError::MissingSnapshotReference)?;
+        let mut 事务 = self.repo.transaction()?;
+        事务.lock_ref(分支)?;
+        match self.current_head() {
+            Err(SyncError::MissingSnapshotReference) => {}
+            Err(错误) => return Err(错误),
+            Ok(_) => return Err(git2::Error::from_str("No missing backup reference to recover").into()),
+        }
+        let 引用日志 = self.repo.reflog(分支)?;
+        let 快照提交 = 引用日志
+            .get(0)
+            .ok_or(SyncError::MissingSnapshotReference)?
+            .id_new();
+        if self.latest_at(Some(快照提交))?.is_none() {
+            return Err(SyncError::MissingSnapshotReference);
+        }
+        事务.set_target(分支, 快照提交, Some(&signature()?), "Recover WowType backup reference")?;
+        事务.commit()?;
+        Ok(快照提交)
+    }
+
     pub fn restore(&self, commit_id: &str, current: SyncDocument) -> Result<git2::Oid> {
         let (initial_target, initial_head) = {
             let _operation = self
@@ -2207,7 +2242,7 @@ impl BackupRepository {
                 match fs::metadata(日志路径) {
                     Ok(日志) if 日志.is_file() && 日志.len() == 0 => None,
                     Err(读取错误) if 读取错误.kind() == std::io::ErrorKind::NotFound => None,
-                    Ok(_) => return Err(error.into()),
+                    Ok(_) => return Err(SyncError::MissingSnapshotReference),
                     Err(读取错误) => return Err(读取错误.into()),
                 }
             }
@@ -2491,7 +2526,6 @@ mod concurrent_open_tests {
             .unwrap();
         let 快照 = 备份.snapshot(SyncDocument::empty(), "initial").unwrap();
         let 引用路径 = 备份.repo.path().join("refs/heads/main");
-        let 原引用 = fs::read(&引用路径).unwrap();
         let 快照路径 = 备份.root.join(SNAPSHOT_PATH);
         let 原快照 = fs::read(&快照路径).unwrap();
         fs::remove_file(&引用路径).unwrap();
@@ -2502,8 +2536,31 @@ mod concurrent_open_tests {
         assert!(!引用路径.exists());
         assert_eq!(fs::read(快照路径).unwrap(), 原快照);
 
-        fs::write(&引用路径, 原引用).unwrap();
+        assert_eq!(备份.recover_snapshot_reference().unwrap(), 快照);
         assert_eq!(备份.history(10).unwrap()[0].id, 快照.to_string());
+    }
+
+    #[test]
+    fn 首次发布在写入日志后中断仍可恢复并保存下一条() {
+        let 临时目录 = tempfile::tempdir().unwrap();
+        let 备份 = BackupRepository::open(临时目录.path().join("repo")).unwrap();
+        let 首次快照 = 备份
+            .snapshot_with_parent(SyncDocument::empty(), "initial", None, None)
+            .unwrap();
+        let mut 日志 = 备份.repo.reflog("refs/heads/main").unwrap();
+        日志
+            .append(首次快照, &signature().unwrap(), Some("Synchronize WowType backup"))
+            .unwrap();
+        日志.write().unwrap();
+        assert!(!备份.root.join(SNAPSHOT_PATH).exists());
+        assert!(matches!(备份.history(10), Err(SyncError::MissingSnapshotReference)));
+
+        assert_eq!(备份.recover_snapshot_reference().unwrap(), 首次快照);
+        assert!(备份.recover_snapshot_reference().is_err());
+        let 下一条 = 备份.snapshot(SyncDocument::empty(), "next").unwrap();
+        let 提交 = 备份.repo.find_commit(下一条).unwrap();
+        assert_eq!(提交.parent_id(0).unwrap(), 首次快照);
+        assert_eq!(备份.history(10).unwrap().len(), 2);
     }
 
     #[test]
