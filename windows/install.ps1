@@ -30,6 +30,10 @@ function Invoke-Regsvr32([string[]]$arguments) {
 
 $dll = Join-Path $Target 'wowtype.dll'
 $startMenuLink = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WowType 设置.lnk'
+$previewLink = Join-Path (Split-Path $startMenuLink) 'WowType 统一设置（预览）.lnk'
+$previewName = 'wowtype-settings-ui.exe'
+$preview = Join-Path $Target $previewName
+$includesPreview = Test-Path -LiteralPath (Join-Path $source $previewName) -PathType Leaf
 
 if ($Uninstall) {
     $settings = Join-Path $Target 'wowtype-settings.exe'
@@ -40,6 +44,7 @@ if ($Uninstall) {
         Invoke-Regsvr32 @('/u', '/s', "`"$dll`"")
     }
     Remove-Item -Force $startMenuLink -ErrorAction SilentlyContinue
+    Remove-Item -Force -LiteralPath $previewLink -ErrorAction SilentlyContinue
     # 正在用着的 DLL 删不掉：留给重启以后
     Get-ChildItem -Path $Target -ErrorAction SilentlyContinue | ForEach-Object {
         try { Remove-Item -Recurse -Force $_.FullName } catch { Write-Warning "$($_.Exception.Message)（重启以后再删）" }
@@ -67,6 +72,24 @@ Copy-Item -Force -Recurse (Join-Path $source 'data\*') (Join-Path $Target 'data'
 foreach ($f in @('wowtype-settings.exe', 'install.ps1', 'LICENSE', 'README.txt')) {
     if (Test-Path (Join-Path $source $f)) { Copy-Item -Force (Join-Path $source $f) $Target }
 }
+if ($includesPreview) {
+    $previous = $null
+    if (Test-Path -LiteralPath $preview -PathType Leaf) {
+        $previous = "$preview.old-$([guid]::NewGuid().ToString('N'))"
+        Move-Item -LiteralPath $preview -Destination $previous
+    }
+    try {
+        Copy-Item -LiteralPath (Join-Path $source $previewName) -Destination $preview
+    } catch {
+        if ($previous) { Move-Item -Force -LiteralPath $previous -Destination $preview }
+        else { Remove-Item -LiteralPath $preview -ErrorAction SilentlyContinue }
+        throw
+    }
+    if ($previous) { Remove-Item -LiteralPath $previous -ErrorAction SilentlyContinue }
+} else {
+    Remove-Item -Force -LiteralPath $previewLink -ErrorAction SilentlyContinue
+    Remove-Item -Force -LiteralPath $preview -ErrorAction SilentlyContinue
+}
 
 Invoke-Regsvr32 @('/s', "`"$dll`"")
 # 加进当前用户的键盘列表（和安装程序一样）
@@ -88,6 +111,13 @@ if (Test-Path $settings) {
         $link.TargetPath = $settings
         $link.Save()
         Move-Item -Force -LiteralPath $ascii -Destination $startMenuLink
+        if ($includesPreview) {
+            $ascii = Join-Path $folder 'WowType-shared-settings.lnk'
+            $link = $shell.CreateShortcut($ascii)
+            $link.TargetPath = $preview
+            $link.Save()
+            Move-Item -Force -LiteralPath $ascii -Destination $previewLink
+        }
     } catch {
         Write-Warning "开始菜单的快捷方式没放上：$($_.Exception.Message)。设置窗口在 $settings"
     }
