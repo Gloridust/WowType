@@ -43,17 +43,22 @@ type SettingsPage = "general" | "candidates" | "input" | "appearance" | "shortcu
 const root = document.querySelector<HTMLElement>("#app")!;
 let 组字输入框: EventTarget | null = null;
 let 组字后刷新 = false;
-let 候选确认按键 = false;
+const 按住的候选确认键 = new Set<string>();
+let 候选提交按键: string | undefined;
 let 待清理词条草稿: (() => boolean) | undefined;
 
-function 是确认键(event: KeyboardEvent) {
-  return event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter";
+function 确认键名(键盘事件: KeyboardEvent) {
+  if (键盘事件.code === "Enter" || 键盘事件.code === "NumpadEnter") return 键盘事件.code;
+  if (键盘事件.key === "Enter") {
+    return 键盘事件.location === KeyboardEvent.DOM_KEY_LOCATION_NUMPAD ? "NumpadEnter" : "Enter";
+  }
 }
 
 function 输入法处理(event: KeyboardEvent) {
   // 候选确认结束组字后，松键前的重复事件仍属于同一次按键。
+  const 键名 = event.repeat ? 确认键名(event) : undefined;
   return (组字输入框 !== null && event.target === 组字输入框) || 输入法按键(event) ||
-    (候选确认按键 && event.repeat && 是确认键(event));
+    (键名 !== undefined && 按住的候选确认键.has(键名));
 }
 
 function 清理已保存词条草稿() {
@@ -81,19 +86,31 @@ function 结束组字(event: Event) {
 }
 document.addEventListener("compositionend", 结束组字, true);
 document.addEventListener("focusout", event => {
-  候选确认按键 = false;
+  按住的候选确认键.clear();
+  候选提交按键 = undefined;
   结束组字(event);
 }, true);
 document.addEventListener("keydown", event => {
-  if (是确认键(event)) 候选确认按键 = 输入法处理(event);
+  const 键名 = 确认键名(event);
+  if (键名 === undefined) return;
+  if (输入法处理(event)) {
+    按住的候选确认键.add(键名);
+    候选提交按键 = 键名;
+  } else {
+    按住的候选确认键.delete(键名);
+    候选提交按键 = undefined;
+  }
 }, true);
 document.addEventListener("keyup", event => {
-  if (是确认键(event)) 候选确认按键 = false;
+  const 键名 = 确认键名(event);
+  if (键名 === undefined) return;
+  按住的候选确认键.delete(键名);
+  if (键名 === 候选提交按键) 候选提交按键 = undefined;
 }, true);
-document.addEventListener("pointerdown", () => { 候选确认按键 = false; }, true);
+document.addEventListener("pointerdown", () => { 候选提交按键 = undefined; }, true);
 // 快捷键录入和确认对话框挂在设置根节点之外，同样拦截候选确认触发的提交。
 document.addEventListener("submit", event => {
-  if (组字输入框 !== null || 候选确认按键) {
+  if (组字输入框 !== null || 候选提交按键 !== undefined) {
     event.preventDefault();
     event.stopPropagation();
   }
@@ -1829,12 +1846,11 @@ function bind() {
       待清理词条草稿 = () => {
         if (newWordDraft.trim() !== word || newCodeDraft.trim() !== code) return false;
         newWordDraft = ""; newCodeDraft = "";
-        const wordInput = root.querySelector<HTMLInputElement>("#new-word");
-        const codeInput = root.querySelector<HTMLInputElement>("#new-code");
-        if (wordInput && codeInput) {
-          wordInput.value = "";
-          codeInput.value = "";
-          if (event.target instanceof HTMLElement && event.target.contains(document.activeElement)) wordInput.focus();
+        const 词语输入框 = root.querySelector<HTMLInputElement>("#new-word");
+        const 编码输入框 = root.querySelector<HTMLInputElement>("#new-code");
+        if (词语输入框 && 编码输入框) {
+          词语输入框.value = "";
+          编码输入框.value = "";
         }
         return true;
       };
