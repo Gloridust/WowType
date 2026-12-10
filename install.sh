@@ -163,9 +163,9 @@ usage() {
   cat <<'EOF'
 用法：bash install.sh [--version <版本>] [--yes] [--no-im-config] [--no-restart] [--print-plan | --uninstall | --help]
 
-普通系统默认下载并校验匹配当前发行版的 WowType 包；国产系统强制使用本地离线包和已准备好的系统依赖。
+默认下载并校验匹配当前发行版的 WowType 包，也可指定本地软件包目录离线安装。
 --print-plan  只显示发行版、包管理器和包名，不联网、不安装、不更改配置。
---offline-dir <目录>  国产系统仅从该目录安装目标发行版包；须包含 SHA256SUMS，缺少必需依赖时先用授权离线介质准备。
+--offline-dir <目录>  在 Linux 上仅从指定目录安装目标发行版的软件包；须包含 SHA256SUMS，缺少依赖时请先通过可信离线介质准备。
                        可选推荐包不会自动安装；彩色表情需要时，请从授权离线介质另行准备并安装 fonts-noto-color-emoji。
 --version     安装指定版本；--yes 接受安装默认项。Linux 卸载仍显示完整包事务并要求确认。
 --uninstall  只卸载 WowType 程序，保留个人数据及共享依赖。
@@ -212,24 +212,6 @@ read_os_release() {
     esac
   done < "$release"
   ID=${ID,,}
-}
-
-has_vendor_marker() {
-  local marker
-  for marker in deepin-version kylin-release .kyinfo uos-release uniontechos-release; do
-    [[ -e "/etc/$marker" || ( -n "${WOWTYPE_VENDOR_MARKERS:-}" && -e "$WOWTYPE_VENDOR_MARKERS/$marker" ) ]] && return 0
-  done
-  return 1
-}
-
-is_offline_distribution() {
-  has_vendor_marker && return 0
-  is_ubuntu_kylin_lsb && return 0
-  case "$ID" in
-    uos|uniontech|uniontechos|deepin|kylin|kylin-desktop|openkylin|ubuntukylin|ubuntu-kylin)
-      return 0 ;;
-    *) is_ubuntu_kylin ;;
-  esac
 }
 
 is_ubuntu_kylin() {
@@ -634,7 +616,7 @@ install_packages() {
   for f in "${files[@]}"; do offline_apt_paths+=("./$f"); done
   [[ -n "${WOWTYPE_YES:-}" ]] && yes=(--noconfirm)
   if ((offline_required)); then
-    command -v unshare >/dev/null || die "国产系统离线安装需要 unshare 提供网络隔离；请先准备该系统组件后重试"
+    command -v unshare >/dev/null || die "离线安装需要 unshare 提供网络隔离；请先准备该系统组件后重试"
     case "$manager" in
       apt-get)
         local -a local_packages=()
@@ -880,36 +862,13 @@ main() {
     die "无效的版本号：$WOWTYPE_VERSION"
   fi
   [[ "$REPO" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || die "WOWTYPE_REPO 必须是 owner/repo"
-  if [[ "$(uname -s)" == Linux && "${WOWTYPE_SYSTEM:-Linux}" != Linux ]] && (
-    ID= NAME= PRETTY_NAME=
-    is_offline_distribution || {
-      unset WOWTYPE_OS_RELEASE
-      read_os_release
-      is_offline_distribution
-    }
-  ); then
-    die "此操作系统强制离线，不能通过测试参数切换安装平台"
-  fi
-  if [[ "${WOWTYPE_SYSTEM:-$(uname -s)}" == Linux ]]; then
-    # Test fixtures can add a match but cannot override the actual system policy.
-    if [[ -n "${WOWTYPE_OS_RELEASE:-}" ]] && (
-      unset WOWTYPE_OS_RELEASE
-      read_os_release
-      is_offline_distribution
-    ); then
-      offline_required=1
+  if ((!uninstall)) && [[ -n "$OFFLINE_DIR" ]]; then
+    [[ "${WOWTYPE_SYSTEM:-$(uname -s)}" == Linux ]] || die "--offline-dir 只适用于 Linux 软件包"
+    if ((!plan)) && [[ -n "$MIRROR" ]]; then
+      die "离线安装不能配置 GitHub 代理"
     fi
-    read_os_release
-    if ((offline_required)) || is_offline_distribution; then
-      offline_required=1
-      if ((!uninstall && !plan)) && [[ -n "$MIRROR" ]]; then
-        die "此操作系统强制离线，不能配置 GitHub 代理或其他联网例外"
-      fi
-      MIRROR=
-    fi
-  fi
-  if ((!offline_required)) && [[ -n "$OFFLINE_DIR" ]]; then
-    die "--offline-dir 只适用于强制离线的国产系统；普通系统继续使用原有安装路径"
+    MIRROR=
+    offline_required=1
   fi
   if ((!uninstall && !offline_required)); then setup_mirror "$plan"; fi
   if [[ "${WOWTYPE_SYSTEM:-$(uname -s)}" == Darwin ]]; then
@@ -923,20 +882,13 @@ main() {
     macos_install "$plan"
     return
   fi
-  if ((!uninstall)) && { has_vendor_marker || is_ubuntu_kylin_lsb; }; then
-    case "$ID" in
-      uos|uniontech|uniontechos|deepin|kylin|kylin-desktop|openkylin|ubuntukylin|ubuntu-kylin) ;;
-      ubuntu) is_ubuntu_kylin || die "系统厂商标识与 os-release 不一致，无法安全选择安装包" ;;
-      *) die "系统厂商标识与 os-release 不一致，无法安全选择安装包" ;;
-    esac
-  fi
   select_platform "$uninstall"
   if ((plan)); then
     local requested=${WOWTYPE_VERSION:-<版本>}
     printf '系统：%s %s\n包基线：%s\n包管理器：%s\n仓库：%s\n包文件：%s\n' \
       "$ID" "$VERSION_ID" "$distro" "$manager" "$REPO" \
       "$(package_filename "${requested#v}")"
-    ((offline_required)) && printf '网络策略：强制离线；安装仅接受 --offline-dir 中的本地包\n'
+    ((offline_required)) && printf '安装方式：离线；仅使用 --offline-dir 中的本地包\n'
     if [[ "$manager" == zypper ]]; then
       zypper_deps
       printf '编译依赖：%s\n' "${ZYPPER_DEPS[*]}"
@@ -949,7 +901,10 @@ main() {
     return
   fi
   if ((offline_required)); then
-    [[ -n "$OFFLINE_DIR" ]] || die "此操作系统强制离线；请准备与本机发行版、架构匹配的包目录并传入 --offline-dir"
+    case "$manager" in
+      apt-get|dnf|pacman) ;;
+      *) die "此安装入口尚未支持 $manager 的离线事务，请使用系统包管理器安装本地软件包" ;;
+    esac
     [[ -d "$OFFLINE_DIR" && -r "$OFFLINE_DIR/SHA256SUMS" ]] || die "离线目录必须包含可读的 SHA256SUMS"
     [[ -n "${WOWTYPE_VERSION:-}" ]] || die "离线安装必须用 --version 指明本地包版本，不能联网查询最新版"
   fi
@@ -1086,7 +1041,7 @@ main() {
     echo "    刚重启了 fcitx5：Chrome、VS Code、微信等 Chromium/Electron 程序要彻底退出再打开才能打中文。"
   echo "    设置在应用菜单「WowType 设置」里。"
   if ((offline_required)); then
-    echo "    当前系统保持离线。升级时请用授权离线介质重新运行安装脚本。"
+    echo "    本次使用了离线软件包。升级时请用授权离线介质重新运行安装脚本。"
   else
     echo "    以后有新版本会自动提醒。"
   fi

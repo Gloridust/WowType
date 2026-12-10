@@ -17,8 +17,8 @@ WowType 是 Fcitx 5 的输入法插件。安装时需要让插件、Fcitx 5 和�
 | Ubuntu 22.04 / 24.04 / 26.04 | 对应版本 deb | amd64、arm64；不跨 Ubuntu 版本混装。22.04 上 GNOME 扩展用不了，见[下面](#ubuntu-2204fcitx5-50) |
 | Debian 13 / 13.x | Debian 13 deb | amd64、arm64 |
 | deepin 23 / 25 | 对应版本 deb | 只有 amd64；deepin 桌面预装 Fcitx 5，不改输入法框架 |
-| 统信 UOS V25 | 本地离线包（如已提供匹配发行版的包） | WowType 强制离线；需先用授权介质准备目标系统包及依赖，安装器不会套用 deepin 包或访问软件源 |
-| 银河麒麟桌面操作系统 V11 | 本地离线包（如已提供匹配发行版的包） | WowType 强制离线；包格式和 ABI 以目标系统产物为准，缺少依赖时先通过授权介质准备 |
+| 统信 UOS V25 | 本地离线包（如已提供匹配发行版的包） | 需先准备目标系统包及依赖，安装器不会套用 deepin 包 |
+| 银河麒麟桌面操作系统 V11 | 本地离线包（如已提供匹配发行版的包） | 包格式和 ABI 以目标系统产物为准，离线安装需要本地备齐依赖 |
 | Mint / Pop!_OS 等衍生版 | 明确声明兼容基线时使用 deb | `jammy → ubuntu22.04`、`noble → ubuntu24.04`、`resolute → ubuntu26.04`、`trixie → debian13` |
 | Fedora 43 / 44 / 45 | 对应 `.fc<版本>` RPM | x86_64、aarch64；一键安装只匹配当前系统版本 |
 | openSUSE Tumbleweed | 一键安装（本机源码编译）或手动源码安装 | 脚本问过后用 zypper 装编译依赖，下载这一版源码和词库包编译安装 |
@@ -32,7 +32,7 @@ openSUSE Leap、RHEL / Rocky / AlmaLinux 也需要先核对 Fcitx 5 和 libadwai
 
 ## 一键安装与升级
 
-统信 UOS、银河麒麟、deepin、openKylin、Ubuntu Kylin 等已识别的国产系统强制关闭 WowType 全部联网功能。安装或升级时，不会查询最新版、下载安装包、刷新软件源或获取依赖；请从授权离线介质准备目标发行版及架构的包、`SHA256SUMS` 和所需依赖，再运行本地安装脚本：
+在无法联网或希望使用本地软件包时，可为支持该安装事务的 Linux 发行版提供匹配的包、`SHA256SUMS` 和已准备好的依赖。选择该方式时，安装器不会查询版本、下载包或刷新软件源：
 
 ```bash
 bash install.sh --version <版本> --offline-dir <离线包目录>
@@ -42,7 +42,7 @@ bash install.sh --version <版本> --offline-dir <离线包目录>
 
 也可以下载仓库根目录的 `install.ps1`，在 PowerShell 7 中运行；Windows PowerShell 5.1 也可运行，
 Windows CMD 可通过同目录的 `install.cmd` 调用。Linux 和 macOS 需要 Bash 及同目录的本地 `install.sh`，
-也可用 `WOWTYPE_INSTALL_SH` 指定可信的本地脚本。国产系统请从授权离线介质准备这两个脚本，并用
+也可用 `WOWTYPE_INSTALL_SH` 指定可信的本地脚本。离线使用时可从可信介质准备这两个脚本，并用
 `./install.ps1 -Version <版本> -OfflineDir <离线包目录>` 安装或升级。
 Windows 下载并校验 x64 Inno Setup 安装程序，运行时请求管理员权限。
 Windows 直接运行下载的 PowerShell 脚本时可能受执行策略限制；可使用 `install.cmd`，或在策略允许时运行
