@@ -2812,7 +2812,7 @@ def require_update_network():
     except (OSError, subprocess.SubprocessError):
         raise PermissionError("无法确认系统联网策略") from None
     if result.returncode != 0:
-        raise PermissionError("当前系统的在线更新不可用")
+        raise PermissionError("当前系统禁止使用 WowType 联网功能")
 
 
 def settings_update_info(action):
@@ -4228,6 +4228,7 @@ def download_model(dest, url=None, sha256=None, progress=None, cancelled=None, t
 
     progress(已下载, 总大小) 时不时调一下；cancelled() 返回 True 时停下（.part 留着下次续）。
     校验不过就删掉 .part 抛 ValueError；网络出错抛 OSError。"""
+    require_update_network()
     url = url or LOCAL_MODEL_URL
     sha256 = (sha256 or LOCAL_MODEL_SHA256).lower()
     os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -7878,6 +7879,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.local_model_row.add_suffix(self.local_delete)
         group.add(self.local_model_row)
         self.local_cancel = None
+        self.local_download_prompt = None
         self.local_stage = "model"
         # 新模型已经在了、上一代的还留着（上次升级到一半关了窗口）：补删，腾出 1 GB 多
         if not self.values["TranslateLocalModel"] and (freed := remove_legacy_model()):
@@ -7977,30 +7979,41 @@ class SettingsWindow(Adw.ApplicationWindow):
         if self.local_cancel is not None:
             self.local_cancel.set()
             return
-        # 模型能用、只差 llama-server 时先把它补上；都齐了、还在用上一代模型，点的就是「升级」
+        if self.local_download_prompt is not None:
+            return
+
         want_model, want_llama, size = self.local_missing()
         upgrade = not want_model and not want_llama and bool(legacy_model_path(self.values))
         if upgrade:
             want_model, want_llama, size = self.local_missing(upgrade=True)
         if not want_model or os.path.exists(local_model_dest(self.values) + ".part"):
-            # 只差 llama-server，或者模型下到一半（开始下时已经确认过）：不用再确认，接着下（和 macOS 一样）
             self.start_local_download(upgrade)
             return
-        extra = ("同时下载运行模型的程序 llama-server（llama.cpp 官方发布，MIT 许可）。"
-                 if want_llama else "")
+
+        details = [
+            "模型：腾讯混元 Hy-MT3 1.8B",
+            "来源：Hugging Face",
+            "许可证：Apache-2.0",
+            f"下载大小：{human_size(size)}",
+            f"请预留至少 {human_size(size)} 的可用空间。",
+        ]
+        if want_llama:
+            details.append("同时从 GitHub 下载 llama-server（MIT 许可证），另需预留解包空间。")
         if upgrade:
-            extra = f"下好以后删掉上一代的 {LEGACY_MODEL_NAME}，下载期间照旧用它翻译。"
+            details.append(f"新模型校验通过后替换 {LEGACY_MODEL_NAME}。")
         dialog = AlertDialog(
-            heading="升级离线翻译模型？" if upgrade else "下载离线翻译模型？",
-            body=f"一共 {human_size(size)}，下载完会校验文件。{extra}\n\n{LOCAL_MODEL_TERMS}")
+            heading="升级翻译模型" if upgrade else "下载翻译模型",
+            body="\n".join(details))
         dialog.add_response("cancel", "取消")
         dialog.add_response("accept", "升级" if upgrade else "下载")
         dialog.set_response_appearance("accept", ResponseAppearance.SUGGESTED)
 
         def answered(_dialog, response):
+            self.local_download_prompt = None
             if response == "accept":
                 self.start_local_download(upgrade)
         dialog.connect("response", answered)
+        self.local_download_prompt = dialog
         dialog.present(self)
 
     def start_local_download(self, upgrade=False):

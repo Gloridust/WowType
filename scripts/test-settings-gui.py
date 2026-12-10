@@ -385,6 +385,19 @@ def run(app):
                     w.close()
         step(name, go)
     dialog("关于", win.on_about)
+
+    def single_model_prompt():
+        win.show_page("translate")
+        win.on_local_download(None)
+        prompt = win.local_download_prompt
+        check(prompt is not None, "没有显示模型下载确认")
+        win.on_local_download(None)
+        check(win.local_download_prompt is prompt, "重复操作创建了第二个确认框")
+        prompt.close()
+        check(pump_until(lambda: win.local_download_prompt is None), "关闭后未释放确认框")
+        check(win.local_cancel is None, "取消确认不应开始下载")
+    step("模型下载确认只打开一次", single_model_prompt)
+
     dialog("清除打字统计（取消）", lambda: win.stats_clear(None))
     dialog("删语音模型（取消）", lambda: win.on_voice_delete(None))
     dialog("下载离线翻译模型（取消）", lambda: win.on_local_download(None))
