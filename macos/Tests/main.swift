@@ -3063,6 +3063,21 @@ func checkDevLogReader() async {
     }
     let reader = DevLog.LogAccess()
     writeFile(path, "one\ntwo\n")
+    let reservedRotation = try? await reader.export(from: path, to: path + ".1")
+    check(reservedRotation == nil && !FileManager.default.fileExists(atPath: path + ".1"),
+          "导出不占用尚未生成的日志轮转文件")
+    unlink(path + ".1")
+    let folderAlias = dir + "-alias"
+    if symlink(dir, folderAlias) == 0 {
+        let aliasPath = folderAlias + "/" + DevLog.fileName.uppercased() + ".1"
+        let aliasExport = try? await reader.export(from: path, to: aliasPath)
+        check(aliasExport == nil && !FileManager.default.fileExists(atPath: aliasPath),
+              "通过目录别名或大小写变体也不能占用日志文件名")
+        unlink(aliasPath)
+        unlink(folderAlias)
+    } else {
+        check(false, "创建日志目录别名回归夹具")
+    }
     let initial = await withTaskGroup(of: DevLog.SummarySnapshot.self) { group in
         for _ in 0..<8 {
             group.addTask { await reader.read(path) }

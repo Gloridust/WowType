@@ -195,23 +195,49 @@ public enum DevLog {
         wowtype_devlog_clear(path) == 0
     }
 
+    private enum ExportError: LocalizedError {
+        case logDestination
+
+        var errorDescription: String? {
+            "请选择其他文件名或保存位置。导出文件不能与打字记录共用位置。"
+        }
+    }
+
     /// 把记录（旧的在前）合成一个文件存到 dest，只有自己能读。返回条数。
     @discardableResult
     public static func export(from path: String, to dest: String) throws -> Int {
         let sources = try existingFiles(path)
+        let destination = URL(fileURLWithPath: dest)
+        let directory = destination.deletingLastPathComponent()
+        let log = URL(fileURLWithPath: path)
+        let logDirectory = log.deletingLastPathComponent()
+        let logName = log.lastPathComponent
+
         func checkDestination() throws {
+            let name = destination.lastPathComponent
+            if name.caseInsensitiveCompare(logName) == .orderedSame
+                || name.caseInsensitiveCompare(logName + ".1") == .orderedSame {
+                // 轮转前 .1 可能不存在，不能仅通过目标文件的 inode 判断。
+                var originalDirectory = stat()
+                var targetDirectory = stat()
+                if stat(logDirectory.path, &originalDirectory) == 0,
+                   stat(directory.path, &targetDirectory) == 0,
+                   originalDirectory.st_dev == targetDirectory.st_dev,
+                   originalDirectory.st_ino == targetDirectory.st_ino {
+                    throw ExportError.logDestination
+                }
+            }
             var targetInfo = stat()
             guard stat(dest, &targetInfo) == 0 else { return }
-            for file in sources {
+            for file in [path, path + ".1"] {
                 var sourceInfo = stat()
                 if stat(file, &sourceInfo) == 0 && sourceInfo.st_dev == targetInfo.st_dev
                     && sourceInfo.st_ino == targetInfo.st_ino {
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL))
+                    throw ExportError.logDestination
                 }
             }
         }
         try checkDestination()
-        let directory = URL(fileURLWithPath: dest).deletingLastPathComponent()
         var template = Array(directory.appendingPathComponent(".wowtype-devlog-XXXXXX").path.utf8CString)
         return try template.withUnsafeMutableBufferPointer { buffer in
             guard let name = buffer.baseAddress else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)) }
