@@ -2190,22 +2190,31 @@ def parse_fcitx_profile(text):
     return sections
 
 
-def missing_profile_inputs(group, layout, items):
-    """D-Bus 过滤了不可用的输入法；写回前检查磁盘里是否还有其他条目。"""
-    try:
-        with open(PROFILE_FILE, encoding="utf-8") as f:
-            sections = parse_fcitx_profile(f.read())
-    except (OSError, UnicodeError):
+def missing_profile_inputs(text, group, layout, items):
+    """Fcitx 保存时重写所有分组；检查磁盘上仍存在的输入法和布局。"""
+    sections = parse_fcitx_profile(text)
+    groups = {section: keys.get("Name") for section, keys in sections.items()
+              if re.fullmatch(r"Groups/\d+", section)}
+    if group not in groups.values() or len(set(groups.values())) != len(groups) or not all(groups.values()):
         return None
-    groups = [name for name, keys in sections.items()
-              if re.fullmatch(r"Groups/\d+", name) and keys.get("Name") == group]
-    if len(groups) != 1 or sections[groups[0]].get("Default Layout") != layout:
-        return None
-    names = {name for name, _ in items}
-    return [keys["Name"] for section, keys in sections.items()
-            if re.fullmatch(rf"{re.escape(groups[0])}/Items/\d+", section)
-            and keys.get("Name") and keys["Name"] != f"keyboard-{layout}"
-            and keys["Name"] not in names]
+    missing = []
+    for section, name in groups.items():
+        live_layout, live_items = layout, items
+        if name != group:
+            info = fcitx_call_sync("InputMethodGroupInfo", GLib.Variant("(s)", (name,)), "(sa(ss))")
+            if info is None:
+                return None
+            live_layout, live_items = info.unpack()
+        if (name != group and not live_items) or sections[section].get("Default Layout", live_layout) != live_layout:
+            return None
+        live_entries = {tuple(item) for item in live_items}
+        if name == group and legacy_invalid_layout(layout):
+            live_entries.add((f"keyboard-{layout}", ""))
+        for item_section, keys in sections.items():
+            if re.fullmatch(rf"{section}/Items/\d+", item_section) and keys.get("Name"):
+                if (keys["Name"], keys.get("Layout", "")) not in live_entries:
+                    missing.append(keys["Name"])
+    return missing
 
 
 def backup_fcitx_profile(path, text):
@@ -2329,24 +2338,30 @@ def add_to_group_cli(restart, say=print):
     layout, items = info.unpack()
     items = list(items)
     repaired = legacy_invalid_layout(layout)
-    if repaired:
-        missing = missing_profile_inputs(group, layout, items)
-        if missing is None or missing:
-            try:
-                with open(PROFILE_FILE, encoding="utf-8") as f:
-                    backup = backup_fcitx_profile(PROFILE_FILE, f.read())
-            except (OSError, UnicodeError):
-                say("键盘布局无效，无法安全读取输入法列表；请在 fcitx5 配置中手动修复")
-            else:
-                say(f"键盘布局无效，无法安全保留输入法列表；已备份为 {backup}，请手动修复")
-            return 1
-        layout = system_keyboard_layout()
-        if not any(name.startswith("keyboard-") for name, _ in items):
-            items.insert(0, (f"keyboard-{layout}", ""))
     already_added = any(name == "wowtype" for name, _ in items)
     if already_added and not repaired:
         say(f"WowType 已经在输入法列表「{group}」里")
         return 0
+    try:
+        with open(PROFILE_FILE, encoding="utf-8", newline="") as f:
+            profile = f.read()
+    except FileNotFoundError:
+        profile = None
+    except (OSError, UnicodeError):
+        say("无法读取 Fcitx 5 输入法列表，已停止自动设置。请检查配置文件后重试")
+        return 1
+    if profile is not None and missing_profile_inputs(profile, group, layout, items) != []:
+        try:
+            backup = backup_fcitx_profile(PROFILE_FILE, profile)
+        except OSError:
+            say("Fcitx 5 输入法列表与当前会话不一致，已保留原配置。请检查输入法插件后重试")
+        else:
+            say(f"Fcitx 5 输入法列表与当前会话不一致，已备份到 {backup}。请检查输入法插件后重试")
+        return 1
+    if repaired:
+        layout = system_keyboard_layout()
+        if not any(name.startswith("keyboard-") for name, _ in items):
+            items.insert(0, (f"keyboard-{layout}", ""))
     if not already_added:
         items.append(("wowtype", ""))
     if fcitx_call_sync("SetInputMethodGroupInfo",
@@ -4636,11 +4651,34 @@ def setup_self_test():
         if method == "InputMethodGroupInfo":
             return GLib.Variant("(sa(ss))", ("(unset)-(unset)", [("wowtype", "")]))
         return GLib.Variant("()", ())
-    with patch.dict(globals(), {"fcitx_first_time": lambda: False, "fcitx_knows_wowtype": lambda: True,
-                                "system_keyboard_layout": lambda: "us", "fcitx_call_sync": fake_fcitx_call,
-                                "missing_profile_inputs": lambda *_args: []}):
-        assert add_to_group_cli(False, lambda _message: None) == 0
-    assert calls[-1] == ("SetInputMethodGroupInfo", ("Default", "us", [("keyboard-us", ""), ("wowtype", "")]))
+    with tempfile.TemporaryDirectory() as tmp:
+        profile = os.path.join(tmp, "profile")
+        with patch.dict(globals(), {"fcitx_first_time": lambda: False, "fcitx_knows_wowtype": lambda: True,
+                                    "system_keyboard_layout": lambda: "us", "fcitx_call_sync": fake_fcitx_call,
+                                    "PROFILE_FILE": profile}):
+            assert add_to_group_cli(False, lambda _message: None) == 0
+            assert calls[-1] == ("SetInputMethodGroupInfo", ("Default", "us", [("keyboard-us", ""), ("wowtype", "")]))
+
+        # 活动分组正常，另一个分组的输入法暂不可用。保存整个 profile 会丢掉该输入法。
+        text = ("[Groups/0]\nName=Default\nDefault Layout=us\n[Groups/0/Items/0]\nName=keyboard-us\n"
+                "[Groups/1]\nName=Second\nDefault Layout=de\n[Groups/1/Items/0]\nName=keyboard-de\n"
+                "[Groups/1/Items/1]\nName=other-im\n")
+        with open(profile, "w", encoding="utf-8") as f:
+            f.write(text)
+        def normal_group_call(method, params=None, reply=None):
+            if method == "InputMethodGroupInfo":
+                name = params.unpack()[0]
+                layout = "us" if name == "Default" else "de"
+                return GLib.Variant("(sa(ss))", (layout, [(f"keyboard-{layout}", "")]))
+            return fake_fcitx_call(method, params, reply)
+        calls.clear()
+        with patch.dict(globals(), {"fcitx_first_time": lambda: False, "fcitx_knows_wowtype": lambda: True,
+                                    "fcitx_call_sync": normal_group_call, "PROFILE_FILE": profile}):
+            assert add_to_group_cli(False, lambda _message: None) == 1
+        assert not any(method == "SetInputMethodGroupInfo" for method, _ in calls)
+        for path in (profile, profile + ".bak-wowtype"):
+            with open(path, encoding="utf-8") as f:
+                assert f.read() == text
     with patch.dict(globals(), {"fcitx_first_time": lambda: False, "fcitx_knows_wowtype": lambda: True,
                                 "fcitx_call_sync": lambda *_args: None}):
         assert add_to_group_cli(False, lambda _message: None) == 1
@@ -9103,11 +9141,9 @@ if __name__ == "__main__":
             assert updated.count("Name=wowtype") == 1
             with open(profile + ".bak-wowtype.2", encoding="utf-8") as f:
                 assert f.read() == invalid
-            with open(profile, "w", encoding="utf-8") as f:
-                f.write(invalid.replace("[GroupOrder]", "[Groups/0/Items/2]\nName=other-im\nLayout=\n\n[GroupOrder]"))
-            with patch(f"{__name__}.PROFILE_FILE", profile):
-                assert missing_profile_inputs("Default", "(unset)-(unset)", [("wowtype", "")]) == ["other-im"]
-                assert missing_profile_inputs("Default", "us", [("wowtype", "")]) is None
+            with_missing = invalid.replace("[GroupOrder]", "[Groups/0/Items/2]\nName=other-im\nLayout=\n\n[GroupOrder]")
+            assert missing_profile_inputs(with_missing, "Default", "(unset)-(unset)", [("wowtype", "")]) == ["other-im"]
+            assert missing_profile_inputs(with_missing, "Default", "us", [("wowtype", "")]) is None
         # 互译：Key 文件、地址、调用 OpenAI 格式接口（本机起一个假服务）
         assert chat_endpoint("https://x/v1/") == "https://x/v1/chat/completions"
         assert chat_endpoint("https://x/v1/chat/completions") == "https://x/v1/chat/completions"
