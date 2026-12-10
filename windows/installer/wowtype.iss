@@ -249,6 +249,16 @@ begin
   for Index := 0 to GetArrayLength(PreviousFiles) - 1 do
   begin
     FileEntry := PreviousFiles[Index];
+    // 跳过复制错误时，Inno 可以继续安装，目标文件仍然缺失。
+    if not FileExists(FileEntry.Path)
+#if !SharedSettings
+      and (CompareText(FileEntry.Path, ExpandConstant('{app}\wowtype-settings-ui.exe')) <> 0)
+#endif
+    then
+    begin
+      RestorePreviousFile(FileEntry);
+      Continue;
+    end;
     if FileEntry.IsBinary then
       Removed := RenameFile(FileEntry.Backup, UnusedPath(FileEntry.Path + '.old-'))
     else
