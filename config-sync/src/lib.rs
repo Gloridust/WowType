@@ -1823,7 +1823,7 @@ impl BackupRepository {
     }
 
     pub fn latest(&self) -> Result<Option<SyncDocument>> {
-        let head = self.repo.head().ok().and_then(|head| head.target());
+        let (_, head) = self.current_head()?;
         self.latest_at(head)
     }
 
@@ -1843,8 +1843,11 @@ impl BackupRepository {
     }
 
     pub fn history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
+        let (_, Some(head)) = self.current_head()? else {
+            return Ok(Vec::new());
+        };
         let mut walk = self.repo.revwalk()?;
-        walk.push_head()?;
+        walk.push(head)?;
         walk.set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL)?;
         let mut entries = Vec::new();
         for oid in walk.take(limit) {
@@ -2435,6 +2438,33 @@ pub fn now_ms() -> Result<u64> {
 #[cfg(test)]
 mod concurrent_open_tests {
     use super::*;
+
+    #[test]
+    fn 空仓库历史与最新快照一致() {
+        let 临时目录 = tempfile::tempdir().unwrap();
+        let 备份 = BackupRepository::open(临时目录.path().join("repo")).unwrap();
+        assert!(备份.latest().unwrap().is_none());
+        assert!(备份.history(10).unwrap().is_empty());
+
+        let 快照 = 备份.snapshot(SyncDocument::empty(), "initial").unwrap();
+        assert!(备份.latest().unwrap().is_some());
+        assert_eq!(备份.history(10).unwrap()[0].id, 快照.to_string());
+    }
+
+    #[test]
+    fn 损坏的引用不会被当作空仓库() {
+        let 临时目录 = tempfile::tempdir().unwrap();
+        let 备份 = BackupRepository::open(临时目录.path().join("repo")).unwrap();
+        let 快照 = 备份.snapshot(SyncDocument::empty(), "initial").unwrap();
+        let 引用路径 = 备份.repo.path().join("refs/heads/main");
+        let 原引用 = fs::read(&引用路径).unwrap();
+        fs::write(&引用路径, b"invalid object id\n").unwrap();
+        assert!(备份.latest().is_err());
+        assert!(备份.history(10).is_err());
+
+        fs::write(&引用路径, 原引用).unwrap();
+        assert_eq!(备份.history(10).unwrap()[0].id, 快照.to_string());
+    }
 
     #[test]
     fn cross_process_reference_update_helper() {
