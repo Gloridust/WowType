@@ -1874,6 +1874,8 @@ function bind() {
     }
     wordEditStatus("");
     void editWords({ kind: "add", word, code }, () => {
+      // 上一次保存完成时，用户可能已经开始为下一条词组字。
+      if (组字输入框 instanceof HTMLInputElement && 组字输入框.form?.matches(".word-form")) return;
       if (newWordDraft.trim() !== word || newCodeDraft.trim() !== code) return;
       newWordDraft = ""; newCodeDraft = "";
       const wordInput = root.querySelector<HTMLInputElement>("#new-word");
