@@ -19,6 +19,7 @@
 #ifndef OutputDir
   #define OutputDir "."
 #endif
+#define SharedSettings FileExists(SourceDir + "\wowtype-settings-ui.exe")
 
 [Setup]
 ; 别改：系统按它认出这是同一个程序（升级、卸载）
@@ -117,16 +118,23 @@ OnlyOnTheseArchitectures=这个安装程序只能装在这些处理器的 Window
 ; 以前升级时换下来的旧文件：现在没人用了就删掉（还被用着的删不掉，留到下一次）
 Type: files; Name: "{app}\wowtype.dll.old-*"
 Type: files; Name: "{app}\wowtype-settings.exe.old-*"
+Type: files; Name: "{app}\wowtype-settings-ui.exe.old-*"
 
 [Files]
 ; regserver：装好后调 DllRegisterServer（COM 类、简体中文的输入法配置、能力类别），卸载时先注销
 Source: "{#SourceDir}\wowtype.dll"; DestDir: "{app}"; Flags: ignoreversion regserver uninsrestartdelete
 Source: "{#SourceDir}\wowtype-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
+#if SharedSettings
+Source: "{#SourceDir}\wowtype-settings-ui.exe"; DestDir: "{app}"; Flags: ignoreversion uninsrestartdelete
+#endif
 Source: "{#SourceDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: SavePreviousPayloadFile
 Source: "{#SourceDir}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs; BeforeInstall: SavePreviousPayloadFile
 
 [Icons]
 Name: "{autoprograms}\WowType 设置"; Filename: "{app}\wowtype-settings.exe"
+#if SharedSettings
+Name: "{autoprograms}\WowType 统一设置（预览）"; Filename: "{app}\wowtype-settings-ui.exe"; WorkingDir: "{app}"
+#endif
 
 [Run]
 ; Windows 不允许安装程序静默替用户选定当前输入法；提供可选入口，由用户在系统设置中完成。
@@ -140,6 +148,7 @@ Filename: "{app}\wowtype-settings.exe"; Parameters: "--disable-input"; RunOnceId
 [UninstallDelete]
 Type: files; Name: "{app}\wowtype.dll.old-*"
 Type: files; Name: "{app}\wowtype-settings.exe.old-*"
+Type: files; Name: "{app}\wowtype-settings-ui.exe.old-*"
 
 [Code]
 type
@@ -161,6 +170,9 @@ begin
     Result := '安装位置的数据目录被同名文件占用。请移开该文件后重试。'
   else if DirExists(ExpandConstant('{app}\wowtype.dll')) or
           DirExists(ExpandConstant('{app}\wowtype-settings.exe')) or
+#if SharedSettings
+          DirExists(ExpandConstant('{app}\wowtype-settings-ui.exe')) or
+#endif
           DirExists(ExpandConstant('{app}\data\lexicon.tsv')) or
           DirExists(ExpandConstant('{app}\data\english.txt')) then
     Result := '安装位置的程序文件或词库文件被同名目录占用。请移开该目录后重试。';
@@ -255,10 +267,14 @@ begin
   begin
     SavePreviousFile(ExpandConstant('{app}\wowtype.dll'), True);
     SavePreviousFile(ExpandConstant('{app}\wowtype-settings.exe'), True);
+    SavePreviousFile(ExpandConstant('{app}\wowtype-settings-ui.exe'), True);
   end;
   if CurStep = ssPostInstall then
   begin
     FinishReplacingFiles;
+#if !SharedSettings
+    DeleteFile(ExpandConstant('{autoprograms}\WowType 统一设置（预览）.lnk'));
+#endif
     ResultCode := -1;
     try
       InputRegistrationFailed := not ExecAsOriginalUser(

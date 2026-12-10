@@ -35,6 +35,9 @@ function Invoke-InputListChange([string]$settings, [string]$argument) {
 
 $dll = Join-Path $Target 'wowtype.dll'
 $startMenuLink = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WowType 设置.lnk'
+$previewName = 'wowtype-settings-ui.exe'
+$previewLink = Join-Path (Split-Path $startMenuLink) 'WowType 统一设置（预览）.lnk'
+$includesPreview = Test-Path -LiteralPath (Join-Path $source $previewName) -PathType Leaf
 
 if ($Uninstall) {
     $settings = Join-Path $Target 'wowtype-settings.exe'
@@ -46,6 +49,7 @@ if ($Uninstall) {
         Invoke-Regsvr32 @('/u', '/s', "`"$dll`"")
     }
     Remove-Item -Force $startMenuLink -ErrorAction SilentlyContinue
+    Remove-Item -Force -LiteralPath $previewLink -ErrorAction SilentlyContinue
     # 正在用着的 DLL 删不掉：留给重启以后
     Get-ChildItem -Path $Target -ErrorAction SilentlyContinue | ForEach-Object {
         if ($inputListError -and $_.Name -in @('wowtype-settings.exe', 'install.ps1')) { return }
@@ -63,6 +67,7 @@ foreach ($f in @('wowtype.dll', 'wowtype-settings.exe', 'data\lexicon.tsv', 'dat
 
 # 只替换安装包携带的程序和数据文件。其他文件留在原位。
 $binaries = @('wowtype.dll', 'wowtype-settings.exe')
+if ($includesPreview) { $binaries += $previewName }
 $sourceData = Join-Path $source 'data'
 $dataFiles = @(Get-ChildItem -LiteralPath $sourceData -File -Recurse -Force | ForEach-Object {
     Join-Path 'data' $_.FullName.Substring($sourceData.Length + 1)
@@ -150,8 +155,27 @@ if (Test-Path $settings) {
         $link.TargetPath = $settings
         $link.Save()
         Move-Item -Force -LiteralPath $ascii -Destination $startMenuLink
+        if ($includesPreview) {
+            $stagedLink = Join-Path $folder ("WowType-shared-settings-" + [guid]::NewGuid().ToString('N') + '.lnk')
+            try {
+                $link = $shell.CreateShortcut($stagedLink)
+                $link.TargetPath = (Get-Item -LiteralPath (Join-Path $Target $previewName)).FullName
+                $link.WorkingDirectory = (Get-Item -LiteralPath $Target).FullName
+                $link.Save()
+                Move-Item -Force -LiteralPath $stagedLink -Destination $previewLink
+            } finally {
+                Remove-Item -LiteralPath $stagedLink -ErrorAction SilentlyContinue
+            }
+        }
     } catch {
         Write-Warning "开始菜单的快捷方式没放上：$($_.Exception.Message)。设置窗口在 $settings"
+    }
+}
+if (-not $includesPreview) {
+    Remove-Item -Force -LiteralPath $previewLink -ErrorAction SilentlyContinue
+    $preview = Join-Path $Target $previewName
+    if (Test-Path -LiteralPath $preview -PathType Leaf) {
+        Remove-Item -Force -LiteralPath $preview -ErrorAction SilentlyContinue
     }
 }
 Write-Host "安装完成：$Target"
