@@ -75,7 +75,8 @@ document.addEventListener("keyup", event => {
   if (event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter") 候选确认按键 = false;
 }, true);
 document.addEventListener("pointerdown", () => { 候选确认按键 = false; }, true);
-root.addEventListener("submit", event => {
+// 快捷键录入和确认对话框挂在设置根节点之外，同样拦截候选确认触发的提交。
+document.addEventListener("submit", event => {
   if (组字输入框 !== null || 候选确认按键) {
     event.preventDefault();
     event.stopPropagation();
