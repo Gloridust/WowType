@@ -46,14 +46,14 @@ public struct VoiceKey: Equatable, Sendable {
 
     /// 设置窗口里能选的（和 spec/config.json 里 VoiceKey 的 presets.macos 一样）
     public static let presets: [(label: String, name: String)] = [
-        ("右 Option", "Alt_R"), ("右 Control", "Control_R"), ("F8", "F8"), ("F9", "F9"), ("F10", "F10"),
+        ("右 \(KeyDisplay.label(.option))", "Alt_R"), ("右 \(KeyDisplay.label(.control))", "Control_R"), ("F8", "F8"), ("F9", "F9"), ("F10", "F10"),
     ]
 }
 
-/// 「停顿多久自动结束」（VoiceSilenceTimeout，毫秒，#285）：名字、选项、说明和 Linux、Windows 的设置一样
+/// 「静音超时时间」（VoiceSilenceTimeout，毫秒，#285）：名字、选项、说明和 Linux、Windows 的设置一样
 /// （spec/config.json，契约测试对照）。
 public enum VoiceSilence {
-    public static let title = "停顿多久自动结束"
+    public static let title = "静音超时时间"
     public static let info = "点按说话时没声音多久就自动结束；选「不自动结束」时再点一下语音键结束。"
         + "一次最长录 2 分钟，到了也会结束。长按说话松开就结束，不受这一项影响。"
     public static let choices: [(label: String, value: Int)] = [

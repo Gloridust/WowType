@@ -134,6 +134,8 @@ DLL 装进每个应用的进程里，载入以后不会卸载：换 DLL 前先�
 
 ## 设置窗口
 
+包含统一设置中心的 Windows x64 安装包会添加「WowType 统一设置（预览）」。它使用系统的 Microsoft Edge WebView2 运行时，与「WowType 设置」读写同一份配置。尚未迁移的功能可在原生设置窗口中继续使用。系统缺少 WebView2 时，仍可通过「WowType 设置」管理输入法。
+
 设置窗口（`wowtype-settings.exe`，`windows/src/settings/`）有常规、候选、输入、模糊音、标点与表情、语音、翻译、自定义词八页，
 按 `spec/config.json` 里 Windows 认的项生成，只写改过的键（和 macOS 一样，别处改的、注释、不认识的键留着），API Key 存 `translate.key`。
 「自定义词」页能加词（照词库自动猜拼音）、删词、导入，规则和 macOS 的 `CustomWords` 一样（`windows/src/common/custom_words.*`）。

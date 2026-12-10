@@ -4,9 +4,9 @@
 // build_voice / build_translate / build_words），名字和顺序两边一样，选项说明对得上 fcitx5-addon/src/wowtype_engine.h。macOS 还没有的功能
 // 不列出来，它们的键在 wowtype.conf 里原样留着。Linux 单独一页的「更新」在 macOS 是「常规」页里的一组。
 // 每行一个标题，副标题最多一行；说明、注意事项、例子、来源、许可放进 ⓘ（InfoButton）或「更多选项」折叠里。
-// 样子也照 Linux：强调色渐变侧栏、强调色选中块、白色圆角卡片。主题（跟随系统 / 浅色 / 深色）和强调色在
-// 「常规 → 设置窗口」里改（SettingsTheme、SettingsAccent，三端一样）：主题由 SettingsAppDelegate 换窗口的外观，
-// 强调色用 WowtypeConfig.accentPresets 里的颜色，不自己算。
+// 配置键和设置内容与 Linux、Windows 共用；导航、字体、语义颜色和窄窗口布局遵循 macOS 的系统控件习惯。
+// 主题（跟随系统 / 浅色 / 深色）和强调色在「常规 → 设置窗口」里改（SettingsTheme、SettingsAccent，三端一样）：
+// 主题由 SettingsAppDelegate 换窗口外观，强调色用 WowtypeConfig.accentPresets 里的颜色。
 
 import AppKit
 import AVFoundation
@@ -26,29 +26,19 @@ private struct Palette {
     let dark: Bool
     var accent = WowtypeConfig.accentPresets[0]
 
-    /// 强调色本身：侧栏的底色、悬停、统计的图
+    /// 强调色本身：统计图与调色预览
     var accentColor: Color { Color(hex: accent.color) }
     /// 上面放白字的底（选中的导航、按钮、开关），和白字的对比度至少 4.7:1
     var accentStrong: Color { Color(hex: accent.strong) }
     /// 强调色当字用：浅色背景上用 strong，深色背景上用 light（对比度至少 4.5:1）
     var accentText: Color { Color(hex: dark ? accent.light : accent.strong) }
 
-    var sidebar: LinearGradient {
-        // 叠在窗口底色（content）上的一层半透明强调色，和 Linux 一样（文字照样是系统的字色，看得清）
-        let stops: [Gradient.Stop] = [
-            .init(color: accentColor.opacity(dark ? 0.22 : 0.16), location: 0),
-            .init(color: accentColor.opacity(dark ? 0.12 : 0.08), location: 0.4),
-            .init(color: accentColor.opacity(0.02), location: 1),
-        ]
-        return LinearGradient(gradient: Gradient(stops: stops), startPoint: .top, endPoint: .bottom)
-    }
-    var content: Color { dark ? Color(hex: 0x1D201F) : Color(hex: 0xF5F7F6) }
-    var card: Color { dark ? Color(hex: 0x282C2A) : .white }
-    var cardBorder: Color { dark ? Color(hex: 0x3B4144) : Color(hex: 0xE6EAE8) }
+    var content: Color { Color(nsColor: .windowBackgroundColor) }
+    var card: Color { Color(nsColor: .controlBackgroundColor) }
+    var cardBorder: Color { Color(nsColor: .separatorColor) }
     var nested: Color { dark ? Color.white.opacity(0.03) : Color.black.opacity(0.025) }
-    // 分组标题：浅色下和底色 #F5F7F6 的对比度 5.2:1（原来的 #6B7570 是 4.4:1）
-    var heading: Color { dark ? Color(hex: 0xA3ACA8) : Color(hex: 0x5F6A65) }
-    var hover: Color { accentColor.opacity(dark ? 0.16 : 0.12) }
+    // 分组标题使用系统次要标签色，跟随窗口浅色 / 深色外观。
+    var heading: Color { Color(nsColor: .secondaryLabelColor) }
     var warning: Color { dark ? Color(hex: 0xF8C66D) : Color(hex: 0xB86E00) }
 }
 
@@ -71,28 +61,54 @@ struct SettingsView: View {
 
     var body: some View {
         let palette = Palette(dark: scheme == .dark, accent: model.config.accent)
-        HStack(spacing: 0) {
-            Sidebar(model: model)
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 26) {
-                    Text(model.page.title)
-                        .font(.system(size: 26, weight: .heavy))
-                    page
+        GeometryReader { geometry in
+            Group {
+                if geometry.size.width < 760 {
+                    VStack(spacing: 0) {
+                        Picker("设置页", selection: $model.page) {
+                            ForEach(SettingsPage.allCases) { page in
+                                Label(page.title, systemImage: page.icon).tag(page)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 78)
+                        .padding(.trailing, 20)
+                        .padding(.top, 30)
+                        .padding(.bottom, 10)
+                        Divider()
+                        detail(palette: palette)
+                    }
+                } else {
+                    HStack(spacing: 0) {
+                        Sidebar(model: model)
+                        Divider()
+                        detail(palette: palette)
+                    }
                 }
-                .padding(.horizontal, 32)
-                .padding(.top, 40)
-                .padding(.bottom, 32)
-                .frame(maxWidth: 700, alignment: .leading)
-                .frame(maxWidth: .infinity)
             }
-            .background(palette.content)
-            .overlay(alignment: .bottom) { ToastView(model: model) }
         }
         .environment(\.palette, palette)
         .accentColor(palette.accentStrong)
         .frame(minWidth: 640, minHeight: 460)
         .ignoresSafeArea()
+    }
+
+    private func detail(palette: Palette) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                Text(model.page.title)
+                    .font(.system(size: 24, weight: .semibold))
+                page
+            }
+            .padding(.horizontal, 28)
+            .padding(.top, 30)
+            .padding(.bottom, 28)
+            .frame(maxWidth: 700, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .background(palette.content)
+        .overlay(alignment: .bottom) { ToastView(model: model) }
     }
 
     @ViewBuilder private var page: some View {
@@ -112,93 +128,35 @@ private struct Sidebar: View {
     @ObservedObject var model: SettingsModel
     @Environment(\.palette) private var palette
 
+    private var selection: Binding<SettingsPage?> {
+        Binding(get: { model.page }, set: { if let page = $0 { model.page = page } })
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable()
-                    .frame(width: 36, height: 36)
+                    .frame(width: 30, height: 30)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("WowType").font(.system(size: 17, weight: .heavy))
+                    Text("WowType").font(.system(size: 15, weight: .semibold))
                     Text("设置").font(.caption).foregroundColor(.secondary)
                 }
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 44)  // 红绿灯按钮下面
-            .padding(.bottom, 18)
-            ForEach(SettingsPage.allCases) { page in
-                NavRow(page: page, selected: model.page == page) { model.page = page }
+            .padding(.horizontal, 16)
+            .padding(.top, 38)  // 红绿灯按钮下面
+            .padding(.bottom, 4)
+            List(selection: selection) {
+                ForEach(SettingsPage.allCases) { page in
+                    Label(page.title, systemImage: page.icon)
+                        .tag(page)
+                }
             }
-            Spacer()
+            .listStyle(.sidebar)
         }
-        .frame(width: 210)
+        .frame(width: 220)
         .frame(maxHeight: .infinity)
-        .background(palette.sidebar)
         .background(palette.content)
-    }
-}
-
-/// 设置侧栏「统计」的图标：Tabler layout（矩形 + 三条左对齐横线），
-/// 和 Linux 的 icons/hicolor/scalable/status/wowtype-stats-symbolic.svg 是同一份形状。
-private struct StatsMenuIcon: View {
-    var color: Color
-
-    var body: some View {
-        Canvas { context, size in
-            let scale = min(size.width, size.height) / 24
-            let line = 2 * scale
-            let frame = CGRect(x: 3 * scale, y: 3 * scale,
-                               width: 18 * scale, height: 18 * scale)
-            context.stroke(Path(roundedRect: frame, cornerRadius: 2 * scale),
-                           with: .color(color), lineWidth: line)
-            // 三条线画成圆角细矩形：macOS 12 的 GraphicsContext.stroke 没有 style 参数，
-            // 用 fill 画也能得到圆头线段。
-            let cap = line / 2
-            let strokes: [(CGFloat, CGFloat, CGFloat)] = [(9, 7, 17), (13, 7, 12), (11, 7, 7)]
-            for (from, to, y) in strokes {
-                let start = min(from, to) * scale
-                let end = max(from, to) * scale
-                let rect = CGRect(x: start, y: y * scale - cap,
-                                  width: end - start, height: line)
-                context.fill(Path(roundedRect: rect, cornerRadius: cap),
-                             with: .color(color))
-            }
-        }
-        .frame(width: 16, height: 16)
-    }
-}
-
-private struct NavRow: View {
-    let page: SettingsPage
-    let selected: Bool
-    let action: () -> Void
-    @State private var hovering = false
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        HStack(spacing: 12) {
-            if page == .stats {
-                StatsMenuIcon(color: selected ? .white : .primary)
-                    .frame(width: 18)
-            } else {
-                Image(systemName: page.icon)
-                    .frame(width: 18)
-            }
-            Text(page.title)
-            Spacer()
-        }
-        .font(.system(size: 13, weight: selected ? .semibold : .regular))
-        .foregroundColor(selected ? .white : .primary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(selected ? palette.accentStrong : (hovering ? palette.hover : .clear))
-        )
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        .onTapGesture(perform: action)
-        .padding(.horizontal, 12)
     }
 }
 
@@ -238,14 +196,14 @@ private let issuesURL = URL(string: "https://github.com/Gloridust/WowType/issues
 private let keyboardSettingsURL = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension")!
 
 /// 两个快捷键行的说明，和 Linux 设置的一样（settings/wowtype-config 的 TOGGLE_KEY_INFO、TRANSLATE_MODE_KEY_INFO）
-private let toggleKeyInfo = "按它在中文、英文之间切（在「译」里按回到中文）。单按 Shift 照常能用。"
+private let toggleKeyInfo = "按它在中文、英文之间切（在「译」里按回到中文）。单按 \(KeyDisplay.label(.shift)) 照常能用。"
 /// 「翻译」页「双击 Shift 单次互译」的说明（和 Linux 设置的一样，#191）
-private let oneShotInfo = "打开后单按 Shift 只在中文、英文之间切；很快连按两下 Shift（或按互译的快捷键）进「译」，只翻这一句："
-    + "译文上屏、Esc、Shift+回车或单按 Shift 放弃以后，回到原来的中文或英文。拼音打到一半时连按两下，打的拼音带进「译」接着打。\n\n"
-    + "关着时和以前一样：单按 Shift 在 中 → 英 → 译 之间切，连按两下 Shift 不切换。"
-private let translateModeKeyInfo = "按它进「译」，在「译」里再按回到原来的模式。设了它，单按 Shift 就只在中文、英文之间切。\n\n"
+private let oneShotInfo = "打开后单按 \(KeyDisplay.label(.shift)) 只在中文、英文之间切；很快连按两下 \(KeyDisplay.label(.shift))（或按互译的快捷键）进「译」，只翻这一句："
+    + "译文上屏、\(KeyDisplay.label(.escape))、\(KeyDisplay.shortcut(.shift, .enter))或单按 \(KeyDisplay.label(.shift)) 放弃以后，回到原来的中文或英文。拼音打到一半时连按两下，打的拼音带进「译」接着打。\n\n"
+    + "关着时和以前一样：单按 \(KeyDisplay.label(.shift)) 在 中 → 英 → 译 之间切，连按两下 \(KeyDisplay.label(.shift)) 不切换。"
+private let translateModeKeyInfo = "按它进「译」，在「译」里再按回到原来的模式。设了它，单按 \(KeyDisplay.label(.shift)) 就只在中文、英文之间切。\n\n"
     + "要先在「翻译」页打开互译；没打开、密码框里这个键交给应用。"
-private let systemKeyNote = "\n\n系统的快捷键（比如 Control+空格）先处理，设成它们 WowType 收不到。"
+private let systemKeyNote = "\n\n系统的快捷键（比如 \(KeyDisplay.shortcut(.control, .space))）先处理，设成它们 WowType 收不到。"
 
 private struct GeneralPage: View {
     @ObservedObject var model: SettingsModel
@@ -257,21 +215,21 @@ private struct GeneralPage: View {
             RowDivider()
             PickerRow(title: "方向键", subtitle: arrowKeysSubtitle,
                       info: "选「左右键移动光标」时，← → 把光标移进打了一半的拼音，打的字母插在光标处，"
-                          + "退格删光标前一个，Home、End、Delete 也管用；↑ ↓ 选词，到了一页的两头接着翻页。"
-                          + "翻页用 Page Up / Page Down 或下面的翻页键。「译」里没有光标。",
+                          + "\(KeyDisplay.label(.backspace))删光标前一个，\(KeyDisplay.label(.home))、\(KeyDisplay.label(.end))、\(KeyDisplay.label(.delete)) 也管用；↑ ↓ 选词，到了一页的两头接着翻页。"
+                          + "翻页用 \(KeyDisplay.label(.pageUp)) / \(KeyDisplay.label(.pageDown)) 或下面的翻页键。「译」里没有光标。",
                       selection: $model.config.arrowKeys,
                       options: [("都用来选词", .candidates), ("左右键移动光标", .caret)])
             RowDivider()
             StepperRow(title: "每页个数", value: $model.config.pageSize, range: 3...9)
             RowDivider()
-            ExpanderRow(title: "翻页键", subtitle: "除了 Page Up / Page Down") {
+            ExpanderRow(title: "翻页键", subtitle: "除了 \(KeyDisplay.label(.pageUp)) / \(KeyDisplay.label(.pageDown))") {
                 SwitchRow(title: "- 和 =", isOn: $model.config.pageKeysMinus)
                 RowDivider()
                 SwitchRow(title: "[ 和 ]", subtitle: "打字途中不再出【】", isOn: $model.config.pageKeysBracket)
                 RowDivider()
                 SwitchRow(title: ", 和 .", subtitle: "打字途中要先选词再打标点", isOn: $model.config.pageKeysComma)
                 RowDivider()
-                SwitchRow(title: "Shift+Tab 和 Tab", isOn: $model.config.pageKeysTab)
+                SwitchRow(title: "\(KeyDisplay.shortcut(.shift, .tab)) 和 \(KeyDisplay.label(.tab))", isOn: $model.config.pageKeysTab)
             }
         }
         PrefGroup("外观") {
@@ -296,11 +254,11 @@ private struct GeneralPage: View {
                 RowDivider()
                 ActionRow(title: "长句分段选", subtitle: "先选开头的词，剩下的接着选")
                 RowDivider()
-                ActionRow(title: "忘掉学错的词", subtitle: "光标移到候选上，按 Control+Delete")
+                ActionRow(title: "忘掉学错的词", subtitle: "光标移到候选上，按 \(KeyDisplay.shortcut(.control, .delete))")
                 RowDivider()
                 ActionRow(title: "搜符号", subtitle: "表情面板里打 gou → ✓、youjiantou → →")
                 RowDivider()
-                ActionRow(title: "互译", subtitle: "单按 Shift 切到「译」，打中文出外文")
+                ActionRow(title: "互译", subtitle: "单按 \(KeyDisplay.label(.shift)) 切到「译」，打中文出外文")
             }
             RowDivider()
             ActionRow(title: "打开数据目录", action: { NSWorkspace.shared.open(model.supportDir) }) {
@@ -448,7 +406,7 @@ private struct InputPage: View {
                      selected: model.lexiconKind == .custom) {
                 if model.lexiconKind != .custom { model.chooseLexicon() }
             } trailing: {
-                Button("选择…") { model.chooseLexicon() }
+                Button("选择词库文件") { model.chooseLexicon() }
             }
             .disabled(model.lexiconBusy)
         }
@@ -503,7 +461,7 @@ private struct InputPage: View {
                       selection: $model.config.halfwidthPunct, options: [("全角 ，。", false), ("半角 , .", true)])
         }
 
-        PrefGroup("中英文切换", info: "单按一下 Shift 切到英文，字母和半角标点直接上屏，再按一下回到中文。"
+        PrefGroup("中英文切换", info: "单按一下 \(KeyDisplay.label(.shift)) 切到英文，字母和半角标点直接上屏，再按一下回到中文。"
                   + "打到一半切英文，已经打的字母原样上屏。") {
             // macOS 自己的切换：不经过输入法，哪个应用里都管用
             ActionRow(title: "中/英 键（大写锁定键）", subtitle: "系统设置里打开后，在 WowType 和 ABC 之间切，所有应用里都管用",
@@ -513,14 +471,14 @@ private struct InputPage: View {
                 Button("打开键盘设置") { NSWorkspace.shared.open(keyboardSettingsURL) }
             }
             RowDivider()
-            PickerRow(title: "单按 Shift",
-                      info: "个别应用（比如一些用 Electron 做的）里单按 Shift 有时不灵，可以用上面的 中/英 键，或者下面另设的快捷键。",
+            PickerRow(title: "单按 \(KeyDisplay.label(.shift))",
+                      info: "个别应用（比如一些用 Electron 做的）里单按 \(KeyDisplay.label(.shift)) 有时不灵，可以用上面的 中/英 键，或者下面另设的快捷键。",
                       selection: $model.config.shiftToggle,
-                      options: [("左右 Shift 都行", .both), ("左 Shift", .left), ("右 Shift", .right), ("不用 Shift 切换", .off)])
+                      options: [("左右 \(KeyDisplay.label(.shift)) 都行", .both), ("左 \(KeyDisplay.label(.shift))", .left), ("右 \(KeyDisplay.label(.shift))", .right), ("不用 \(KeyDisplay.label(.shift)) 切换", .off)])
             RowDivider()
             PickerRow(title: "另设一个切换键", info: toggleKeyInfo + systemKeyNote,
                       selection: shortcutBinding(\.toggleKey),
-                      options: shortcutOptions([("不用（单按 Shift 照常）", "")] + shortcuts(Array(Shortcut.toggleKeyPresets.dropFirst())),
+                      options: shortcutOptions([("不用（单按 \(KeyDisplay.label(.shift)) 照常）", "")] + shortcuts(Array(Shortcut.toggleKeyPresets.dropFirst())),
                                                current: model.config.toggleKey?.name ?? ""))
             RowDivider()
             PickerRow(title: "互译的快捷键",
@@ -532,7 +490,7 @@ private struct InputPage: View {
             RowDivider()
             PickerRow(title: "切到 WowType 时", subtitle: "从别的输入法切过来、开机后第一次用时；换窗口见「默认中/英文」",
                       info: "「和上次切走时一样」：每个应用记着自己切走时是中文还是英文。"
-                          + "关掉了单按 Shift、也没另设切换键时总是中文（切过去就切不回来了）。",
+                          + "关掉了单按 \(KeyDisplay.label(.shift))、也没另设切换键时总是中文（切过去就切不回来了）。",
                       selection: $model.config.initialMode,
                       options: [("中文", .chinese), ("英文", .english), ("和上次切走时一样", .last)])
         }
@@ -560,7 +518,7 @@ private struct InputPage: View {
             SwitchRow(title: "中文标点自动配对", subtitle: "打（【《「“‘ 时自动补上右半边",
                       info: "中文标点下打左括号、左引号，上屏成对的，光标放到中间；"
                           + "在里面打完再按右半边，跳过补好的那个，不会多出一个。"
-                          + "里面空着时按退格，两个一起删。按了方向键、回车，或者点到别处以后照常打字。"
+                          + "里面空着时按\(KeyDisplay.label(.backspace))，两个一起删。按了方向键、\(KeyDisplay.label(.enter))，或者点到别处以后照常打字。"
                           + "数字后面的括号照常是英文的。\n\n"
                           + "要应用告诉输入法光标在哪、旁边是什么字；有些程序（比如终端）里不配对，照常一个一个上屏。",
                       isOn: $model.config.autoPairPunct)
@@ -573,7 +531,7 @@ private struct InputPage: View {
                       isOn: $model.config.calculator)
             RowDivider()
             SwitchRow(title: "工具栏",
-                      subtitle: schemeName.map { "\($0)时不可用" } ?? "打 v 再按空格：剪贴板、常用语、符号、表情",
+                      subtitle: schemeName.map { "\($0)时不可用" } ?? "打 v 再按\(KeyDisplay.label(.space))：剪贴板、常用语、符号、表情",
                       // 双拼、五笔时用不了：显示成关着（不改设置，换回全拼还是原来的）
                       isOn: Binding(get: { schemeName == nil && model.config.toolbar },
                                     set: { model.config.toolbar = $0 }))
@@ -590,9 +548,9 @@ private struct InputPage: View {
             RowDivider()
             SwitchRow(title: "以词定字", subtitle: "按 [ 取第一个字，按 ] 取最后一个字", isOn: $model.config.pickChar)
             RowDivider()
-            SwitchRow(title: "联想", subtitle: "上屏以后给出常跟在后面的词，按 Tab 选",
-                      info: "联想出来以后接着打字、数字、标点、空格、回车都照常，不会选到联想；"
-                          + "按 Tab 进联想行，再用空格、回车或数字上屏，Esc 退出，也可以用鼠标点。五笔、互译和密码框里不出。",
+            SwitchRow(title: "联想", subtitle: "上屏以后给出常跟在后面的词，按 \(KeyDisplay.label(.tab)) 选",
+                      info: "联想出来以后接着打字、数字、标点、\(KeyDisplay.label(.space))、\(KeyDisplay.label(.enter))都照常，不会选到联想；"
+                          + "按 \(KeyDisplay.label(.tab)) 进联想行，再用\(KeyDisplay.label(.space))、\(KeyDisplay.label(.enter))或数字上屏，\(KeyDisplay.label(.escape)) 退出，也可以用鼠标点。五笔、互译和密码框里不出。",
                       isOn: $model.config.association)
             RowDivider()
             ExpanderRow(title: "中英文之间自动加空格", subtitle: "第5章 → 第 5 章",
@@ -690,7 +648,7 @@ private struct DeveloperGroup: View {
                 }
             RowDivider()
             ActionRow(title: "打字记录", subtitle: status) {
-                Button("导出…") { export() }
+                Button("导出输入记录") { export() }
                     .disabled(!hasRecords)
                 Button("清空", role: .destructive) { confirmClear = true }
                     .disabled(!hasFiles)
@@ -745,8 +703,8 @@ private struct SyncGroup: View {
 
     var body: some View {
         PrefGroup("跨设备复制粘贴",
-                  info: "一台电脑上复制的文字，在另一台装了 WowType 的电脑上直接粘贴：按 Command+V，"
-                      + "或者打 v 再按空格，在「剪贴板」里选。只传文字（最多 16 KB），不传图片和文件。\n\n"
+                  info: "一台电脑上复制的文字，在另一台装了 WowType 的电脑上直接粘贴：按 \(KeyDisplay.label(.command))V，"
+                      + "或者打 v 再按\(KeyDisplay.label(.space))，在「剪贴板」里选。只传文字（最多 16 KB），不传图片和文件。\n\n"
                       + "没有账号，也不经过 WowType 的服务器。两台设备用 6 位配对码配一次对，之后的内容都在设备上加密，"
                       + "只有配过对的设备解得开。\n\n"
                       + "同一个局域网里设备之间直接传（防火墙要放行 39217 端口的 UDP 和 TCP）。"
@@ -810,7 +768,7 @@ private struct SyncGroup: View {
                 TextRow(title: "这台设备的名字", placeholder: sync.defaultName,
                         text: trimmed(\.clipboardSyncDeviceName))
                 RowDivider()
-                SwitchRow(title: "收到的放进系统剪贴板", subtitle: "关掉以后只出现在 v + 空格的「剪贴板」里",
+                SwitchRow(title: "收到的放进系统剪贴板", subtitle: "关掉以后只出现在 v + \(KeyDisplay.label(.space))的「剪贴板」里",
                           isOn: $model.config.clipboardSyncPaste)
             }
         }
@@ -844,7 +802,7 @@ private struct NnlmGroup: View {
                   + "安装包自带 WowType 自己训的（nnlm.bin，用 LCCC 和中文维基训练，CC BY-SA 4.0）。\n\n"
                   + "也可以导入微信输入法自带的（\(NnlmInstaller.fileName)，效果相近），导入了就先用它。"
                   + "模型属于腾讯，WowType 不分发它。手上有微信输入法 macOS 版的安装包（.zip）或装好的 WeType.app 时，"
-                  + "点「导入…」选它，也可以直接选模型文件。导入后几秒生效，"
+                  + "通过「导入整句增强模型」选择安装包或模型文件。导入后几秒生效，"
                   + "放在 ~/Library/Application Support/WowType/wetype；删掉以后换回自带的。") {
             HStack(spacing: 10) {
                 RowLabel(title: "整句增强模型", subtitle: nnlm.status,
@@ -853,7 +811,7 @@ private struct NnlmGroup: View {
                     ProgressView()
                         .controlSize(.small)
                 } else {
-                    Button("导入…") { nnlm.choose() }
+                    Button("导入整句增强模型") { nnlm.choose() }
                     if nnlm.imported {
                         IconButton(symbol: "trash", help: "删除导入的模型") { nnlm.remove() }
                     }
@@ -871,12 +829,12 @@ private struct EmojiPage: View {
 
     var body: some View {
         PrefGroup("表情") {
-            SwitchRow(title: "打字时推荐 emoji", subtitle: "打「开心」「点赞」时，候选里有对应的 emoji",
+            SwitchRow(title: "输入时推荐表情", subtitle: "输入「开心」「点赞」等词语时，在候选列表中显示相关表情。",
                       isOn: $model.config.emojiSuggest)
             RowDivider()
             PickerRow(title: "表情面板快捷键",
                       info: "按快捷键打开表情面板，打拼音或英文搜 emoji 和符号（xiao、pizza、youjiantou），"
-                          + "方向键挑，空格或回车上屏，Esc 关闭。打了一半的拼音再按快捷键，直接拿它来搜。\n\n"
+                          + "方向键挑，\(KeyDisplay.label(.space))或\(KeyDisplay.label(.enter))上屏，\(KeyDisplay.label(.escape)) 关闭。打了一半的拼音再按快捷键，直接拿它来搜。\n\n"
                           + "Command 组合键多半被程序的菜单先拿走，所以用 Control。",
                       selection: emojiKey, options: emojiKeyOptions)
         }
@@ -913,7 +871,7 @@ private struct VoicePage: View {
     var body: some View {
         let ready = model.voiceModelReady
         PrefGroup("语音输入", info: "按住语音键说话，松开就上屏；或者点一下语音键开始说，停顿一会儿自动上屏。"
-                  + "说的时候按 Esc 取消。正在打拼音时语音键不起作用。\n\n"
+                  + "说的时候按 \(KeyDisplay.label(.escape)) 取消。正在打拼音时语音键不起作用。\n\n"
                   + "右 Option 按下时就开始听，Option+方向键这类组合会让麦克风亮一下就停；不想这样可以换成别的键。"
                   + "F8–F10 在 Mac 笔记本上默认是媒体键，要在「系统设置 → 键盘」里打开「将 F1、F2 等键用作标准功能键」。") {
             SwitchRow(title: "语音输入", subtitle: ready ? nil : "先在下面下载语音模型",
@@ -978,7 +936,7 @@ private struct MicrophoneRow: View {
         HStack(spacing: 10) {
             RowLabel(title: "麦克风", subtitle: subtitle, subtitleColor: denied ? palette.warning : nil)
             if status == .notDetermined {
-                Button("允许使用…") {
+                Button("授予麦克风权限") {
                     AVCaptureDevice.requestAccess(for: .audio) { _ in
                         DispatchQueue.main.async { refresh() }
                     }
@@ -1003,7 +961,7 @@ private struct MicrophoneRow: View {
     private var subtitle: String {
         switch status {
         case .authorized: return "已允许"
-        case .notDetermined: return "还没问过：第一次说话时系统会问"
+        case .notDetermined: return "首次使用语音输入时，系统会请求麦克风权限。"
         case .restricted: return "被系统限制了（家长控制或描述文件），WowType 用不了麦克风"
         default: return "没允许：在「系统设置 → 隐私与安全性 → 麦克风」里打开 WowType"
         }
@@ -1025,17 +983,17 @@ private struct TranslatePage: View {
     @Environment(\.palette) private var palette
 
     var body: some View {
-        PrefGroup("互译", info: "单按 Shift 切到「译」，照常打中文，停一下就翻成外文。"
-                  + "回车用译文，Shift+回车用原文，Esc 取消。打的是外文就翻成中文。") {
+        PrefGroup("互译", info: "单按 \(KeyDisplay.label(.shift)) 切到「译」，照常打中文，停一下就翻成外文。"
+                  + "\(KeyDisplay.label(.enter))用译文，\(KeyDisplay.shortcut(.shift, .enter))用原文，\(KeyDisplay.label(.escape)) 取消。打的是外文就翻成中文。") {
             SwitchRow(title: "互译", subtitle: translateStatus, isOn: $model.config.translate)
             RowDivider()
-            SwitchRow(title: "双击 Shift 单次互译", subtitle: "单按 Shift 只切中英，翻完一句自动回来",
+            SwitchRow(title: "仅翻译一句", subtitle: "提交一句译文后恢复原输入状态。",
                       info: oneShotInfo, isOn: $model.config.translateOneShot)
             RowDivider()
-            PickerRow(title: "翻译成", info: "中文翻成这种语言；这种语言（和别的外文）翻成中文。",
+            PickerRow(title: "目标语言", info: "中文译为所选语言，外文译为中文。",
                       selection: $model.config.translateTarget, options: translateLanguages)
             RowDivider()
-            SwitchRow(title: "正式语气", subtitle: "默认是聊天的口吻", isOn: $model.config.translateFormal)
+            SwitchRow(title: "使用正式语气", subtitle: "关闭时使用日常语气。", isOn: $model.config.translateFormal)
             RowDivider()
             // 翻译引擎：选哪个下面就出现哪个的设置（和 Linux 设置一样）。选中的是哪个从配置推出来
             PickerRow(title: "翻译引擎", subtitle: model.config.translateEngine.note,
@@ -1059,12 +1017,12 @@ private struct TranslatePage: View {
         }
         let oneShot = model.config.translateOneShot
         if let key = model.config.translateModeKey {
-            return "按 \(key.label) 进出「译」" + (oneShot && model.config.shiftToggle != .off ? "，双击 Shift 也行" : "")
+            return "按 \(key.label) 进出「译」" + (oneShot && model.config.shiftToggle != .off ? "，双击 \(KeyDisplay.label(.shift)) 也行" : "")
         }
         if model.config.shiftToggle == .off {
-            return "「输入」页关掉了 Shift 切换，切不到「译」；可以在那里设一个互译的快捷键"
+            return "「输入」页关掉了 \(KeyDisplay.label(.shift)) 切换，切不到「译」；可以在那里设一个互译的快捷键"
         }
-        return oneShot ? "双击 Shift 翻一句，单按只切中英" : "单按 Shift：中 → 英 → 译 → 中"
+        return oneShot ? "双击 \(KeyDisplay.label(.shift)) 翻一句，单按只切中英" : "单按 \(KeyDisplay.label(.shift))：中 → 英 → 译 → 中"
     }
 
     private var serviceGroup: some View {
@@ -1110,7 +1068,7 @@ private struct TranslatePage: View {
     }
 
     private var testRow: some View {
-        ActionRow(title: "测试连接", subtitle: model.translateTestResult ?? "用「你好」试一下") {
+        ActionRow(title: "测试连接", subtitle: model.translateTestResult ?? "发送「你好」以测试翻译服务。") {
             if model.translateTesting {
                 ProgressView()
                     .controlSize(.small)
@@ -1348,7 +1306,7 @@ private struct WordsPage: View {
         PrefGroup(model.words.isEmpty ? "已添加" : "已添加（\(model.words.count)）") {
             let shown = model.shownWords
             if shown.isEmpty {
-                ActionRow(title: model.words.isEmpty ? "还没有自定义词" : "没找到", dim: true)
+                ActionRow(title: model.words.isEmpty ? "暂无自定义词条" : "没有匹配的词条", dim: true)
             } else {
                 ForEach(shown.indices, id: \.self) { i in
                     if i > 0 { RowDivider() }
@@ -1492,7 +1450,7 @@ private struct PrefGroup<Content: View, Trailing: View>: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center) {
                 Text(title)
-                    .font(.system(size: 13, weight: .bold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(palette.heading)
                 Spacer()
                 trailing
@@ -1965,7 +1923,7 @@ private struct StatsPage: View {
             sectionTitle("按键热力图 · 累计",
                          note: "共 \(total) 次按键，颜色越深按得越多")
             if total == 0 {
-                empty("还没有按键记录。用 WowType 打几个字，再回来看。")
+                empty("暂无按键统计。使用 WowType 输入后将在此显示。")
             } else {
                 VStack(alignment: .center, spacing: 4) {
                     ForEach(keyboardRows.indices, id: \.self) { rowIndex in
@@ -2210,7 +2168,7 @@ private struct StatsPage: View {
                              ? "首选命中 \(Int((Double(totals.selections[0]) / Double(total) * 100).rounded()))% · 共 \(total) 次上屏"
                              : "")
             if total == 0 {
-                empty("还没有候选记录。选几次候选再回来看看。")
+                empty("暂无候选词统计。选择候选词后将在此显示。")
             } else {
                 ForEach(totals.selections.indices, id: \.self) { index in
                     barRow("第 \(index + 1) 个", value: totals.selections[index],
@@ -2243,14 +2201,14 @@ private struct StatsPage: View {
 
     /// 开关是 wowtype.conf 的 TypingStats（默认关），输入法读设置文件生效；清除关着时也能点。
     private var controls: some View {
-        PrefGroup("打字统计", info: Self.privacy) {
-            SwitchRow(title: "记录打字统计", subtitle: "默认关；只在本机记每天的计数，不记打的内容",
+        PrefGroup("输入统计", info: Self.privacy) {
+            SwitchRow(title: "输入统计", subtitle: "每日汇总仅保存在此设备。",
                       isOn: $model.config.typingStats)
             RowDivider()
             ActionRow(title: "清除统计", subtitle: "删掉已经记下的全部计数", action: { showClear = true }) {
                 Button("清除", role: .destructive) { showClear = true }
             }
-            .confirmationDialog("清除打字统计？", isPresented: $showClear) {
+            .confirmationDialog("清除输入统计？", isPresented: $showClear) {
                 Button("清除", role: .destructive) { clear() }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -2262,7 +2220,7 @@ private struct StatsPage: View {
     /// 关着时：说清楚开了以后记什么、不记什么。
     private var offNote: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("打字统计关着")
+            Text("输入统计已关闭")
                 .font(.system(size: 13, weight: .bold))
                 .foregroundColor(palette.heading)
             Text("关着时 WowType 什么都不记：不计数，也不建统计文件。")
@@ -2286,7 +2244,7 @@ private struct StatsPage: View {
     private func clear() {
         do {
             try StatsStore.clear(path: path)
-            model.showToast("已清除打字统计")
+            model.showToast("输入统计已清除")
         } catch {
             model.showToast("清除失败：\(error.localizedDescription)")
         }

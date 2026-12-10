@@ -18,7 +18,15 @@ import traceback
 
 sys.stdout.reconfigure(line_buffering=True)
 errors = []
-sys.excepthook = lambda t, v, tb: errors.append("".join(traceback.format_exception(t, v, tb)))
+
+
+def report_exception(exc_type, value, tb):
+    error = "".join(traceback.format_exception(exc_type, value, tb))
+    errors.append(error)
+    print(error, file=sys.stderr, flush=True)
+
+
+sys.excepthook = report_exception
 
 # 会切主题、改字号、开关 GNOME 扩展、调 fcitx5 的 SetConfig：只许在私有的会话总线上跑
 # （CI：dbus-run-session -- xvfb-run -a python3 scripts/test-settings-gui.py）。在桌面上直接跑会改掉
@@ -116,8 +124,13 @@ def run(app):
         errors.append("设置窗口没打开")
         app.quit()
         return GLib.SOURCE_REMOVE
+    step("启动时打开指定页面", lambda: check(win.stack.get_visible_child_name() == "update", "没有打开更新页"))
+    def open_page(page):
+        win.show_page(page)
+        check(win.stack.get_visible_child_name() == page, f"没有打开 {page} 页")
+
     for page in ("general", "input", "emoji", "voice", "translate", "words", "stats", "update"):
-        step(f"打开「{page}」页", lambda p=page: win.show_page(p))
+        step(f"打开「{page}」页", lambda p=page: open_page(p))
 
     def spin():
         win.page_row.set_value(7)
@@ -126,9 +139,9 @@ def run(app):
     step("数字框", spin)
 
     def voice_silence():
-        # 语音页的「停顿多久自动结束」：默认 1.5 秒，选「不自动结束」存成 0，再选回来
+        # 语音页的「静音超时时间」：默认 1.5 秒，选「不自动结束」存成 0，再选回来
         row = win.silence_row
-        check(row.get_title() == "停顿多久自动结束", "停顿的名字不对")
+        check(row.get_title() == "静音超时时间", "停顿的名字不对")
         check(win.voice_silence_values[row.get_selected()] == "1500", "停顿默认不是 1.5 秒")
         row.set_selected(win.voice_silence_values.index("0"))
         check(win.values["VoiceSilenceTimeout"] == "0", "不自动结束没存成 0")
@@ -136,7 +149,7 @@ def run(app):
         check(win.values["VoiceSilenceTimeout"] == "10000", "10 秒没存成 10000")
         row.set_selected(0)
         check(win.values["VoiceSilenceTimeout"] == "1500", "没改回 1.5 秒")
-    step("停顿多久自动结束", voice_silence)
+    step("静音超时时间", voice_silence)
 
     def arrow_keys():
         # 「方向键」的副标题跟着用法和候选排列走
@@ -262,7 +275,7 @@ def run(app):
         toggle = win.key_rows["ToggleKey"]
         toggle.set_selected(1)
         check(win.values["ToggleKey"] == "Control+Shift+space", "切换键没存上")
-        check("Ctrl+Shift+空格 切换输入法" in toggle.get_subtitle(), f"没提示被 fcitx5 占着：{toggle.get_subtitle()}")
+        check("Ctrl + Shift + Space 切换输入法" in toggle.get_subtitle(), f"没提示被 fcitx5 占着：{toggle.get_subtitle()}")
         toggle.set_selected(0)
         check(toggle.get_subtitle() == "", "不用切换键时还有提示")
         # 互译键：互译没开时提示先去打开；也被 fcitx5 占着时提示占着
@@ -272,7 +285,7 @@ def run(app):
         check(translate.get_subtitle() == "先在「翻译」页打开互译", f"没提示先打开互译：{translate.get_subtitle()}")
         win.fcitx_hotkey = {"TriggerKeys": {"0": "Control+Shift+Y"}}
         win.refresh_translate_status()
-        check("fcitx5 也用 Ctrl+Shift+Y" in translate.get_subtitle(), f"互译键被占着没提示：{translate.get_subtitle()}")
+        check("fcitx5 也用 Ctrl + Shift + Y" in translate.get_subtitle(), f"互译键被占着没提示：{translate.get_subtitle()}")
         win.fcitx_hotkey = {}
         translate.set_selected(0)
         check(translate.get_subtitle() == "", "不用互译键时还有提示")
@@ -363,7 +376,15 @@ def run(app):
 
     def dialog(name, action, answer=None):
         def go():
-            for w in new_windows(win, action):
+            visible_dialog = getattr(win, "get_visible_dialog", lambda: None)
+            previous = visible_dialog()
+            windows = new_windows(win, action)
+            native = visible_dialog()
+            if native is not None and native != previous:
+                native.close()
+                check(pump_until(lambda: visible_dialog() != native), "原生对话框没有关闭")
+                return
+            for w in windows:
                 if isinstance(w, Gtk.MessageDialog) and answer is not None:
                     w.response(answer)
                 elif isinstance(w, Gtk.Dialog):
@@ -372,9 +393,41 @@ def run(app):
                     w.close()
         step(name, go)
     dialog("关于", win.on_about)
+
+    def cancel_model_prompt(prompt):
+        dialog = getattr(prompt, "dialog", prompt)
+
+        def cancel_button(widget):
+            if isinstance(widget, Gtk.Button) and widget.get_label() == "取消":
+                return widget
+            child = widget.get_first_child()
+            while child is not None:
+                if button := cancel_button(child):
+                    return button
+                child = child.get_next_sibling()
+            return None
+
+        check(pump_until(lambda: (button := cancel_button(dialog)) is not None and button.get_mapped()),
+              "取消按钮没有实际出现")
+        cancel_button(dialog).emit("clicked")
+        check(pump_until(lambda: not dialog.get_mapped() and win.local_download_prompt is None),
+              "取消后确认框未关闭或未释放")
+
+    def single_model_prompt():
+        win.show_page("translate")
+        win.on_local_download(None)
+        prompt = win.local_download_prompt
+        check(prompt is not None, "没有显示模型下载确认")
+        native_window = getattr(prompt, 'dialog', prompt)
+        check(pump_until(native_window.get_mapped), "确认框没有实际出现")
+        win.on_local_download(None)
+        check(win.local_download_prompt is prompt, "重复操作创建了第二个确认框")
+        cancel_model_prompt(prompt)
+        check(win.local_cancel is None, "取消确认不应开始下载")
+    step("模型下载确认只打开一次", single_model_prompt)
+
     dialog("清除打字统计（取消）", lambda: win.stats_clear(None))
     dialog("删语音模型（取消）", lambda: win.on_voice_delete(None))
-    dialog("下载离线翻译模型（取消）", lambda: win.on_local_download(None))
 
     def local_upgrade():
         # 升级前下载过上一代翻译模型：照旧算下载好了，按钮变成「升级」，确认框能取消
@@ -391,8 +444,12 @@ def run(app):
             check(win.local_download.get_visible() and win.local_download.get_label() == "升级",
                   f"上一代模型没给「升级」：{win.local_download.get_label()}")
             check("上一代" in win.local_model_row.get_subtitle(), win.local_model_row.get_subtitle())
-            for w in new_windows(win, lambda: win.on_local_download(None)):
-                w.close()
+            win.on_local_download(None)
+            prompt = win.local_download_prompt
+            check(prompt is not None, "升级没有显示确认框")
+            native_window = getattr(prompt, "dialog", prompt)
+            check(pump_until(native_window.get_mapped), "升级确认框没有实际出现")
+            cancel_model_prompt(prompt)
             check(win.local_cancel is None and os.path.isfile(legacy), "取消升级不该动旧模型")
             # 真升级一遍（下载地址换成本机的假服务）：新模型下好、校验过了，旧模型和它的半截都删掉
             import hashlib
@@ -453,7 +510,7 @@ def run(app):
         state_file = ns["SYNC_STATE_FILE"]
         check(state_file.startswith(home), f"配对文件不在临时目录里：{state_file}")
         check(ns["sync_devices"]() == (False, []), "一开始应该没配对")
-        check("还没有配对" in win.sync_pair_row.get_subtitle(), win.sync_pair_row.get_subtitle())
+        check("尚无已配对设备" in win.sync_pair_row.get_subtitle(), win.sync_pair_row.get_subtitle())
         check(not win.sync_unpair_button.get_visible(), "没配对时不该有「取消配对」")
 
         # 前面的步骤把开关都拨过一遍：局域网关着、又没有中转服务时配不了对（会提示至少开一个）
@@ -655,7 +712,7 @@ def run(app):
 
 app = ns["SettingsApp"]()
 app.connect("activate", lambda a: GLib.timeout_add(800, run, a))
-app.run(["wowtype-config"])
+app.run(["wowtype-config", "--page", "update"])
 if not ran:
     errors.append("设置窗口没打开就退出了")
 print(f"\n{len(errors)} 个报错")

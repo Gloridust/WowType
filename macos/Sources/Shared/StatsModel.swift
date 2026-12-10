@@ -267,19 +267,19 @@ public enum StatsKeyboard {
     public static let unit = 36.0
 
     public static let names: [String: String] = [
-        "Escape": "Esc", "Backquote": "`", "Minus": "-", "Equal": "=",
+        "Escape": KeyDisplay.label(.escape), "Backquote": "`", "Minus": "-", "Equal": "=",
         "BracketLeft": "[", "BracketRight": "]", "Backslash": "\\",
         "Semicolon": ";", "Quote": "'", "Comma": ",", "Period": ".", "Slash": "/",
-        "Backspace": "Backspace", "Tab": "Tab", "CapsLock": "Caps Lock", "Enter": "Enter",
-        "ShiftLeft": "Shift", "ShiftRight": "Shift",
-        "ControlLeft": "Ctrl", "ControlRight": "Ctrl",
-        "AltLeft": "Option", "AltRight": "Option",
-        "MetaLeft": "⌘", "MetaRight": "⌘",
-        "ContextMenu": "Menu", "Space": "Space",
+        "Backspace": KeyDisplay.label(.backspace), "Tab": KeyDisplay.label(.tab), "CapsLock": "Caps Lock", "Enter": KeyDisplay.label(.enter),
+        "ShiftLeft": KeyDisplay.label(.shift), "ShiftRight": KeyDisplay.label(.shift),
+        "ControlLeft": KeyDisplay.label(.control), "ControlRight": KeyDisplay.label(.control),
+        "AltLeft": KeyDisplay.label(.option), "AltRight": KeyDisplay.label(.option),
+        "MetaLeft": KeyDisplay.label(.command), "MetaRight": KeyDisplay.label(.command),
+        "ContextMenu": "Menu", "Space": KeyDisplay.label(.space),
         "ArrowLeft": "左箭头", "ArrowRight": "右箭头", "ArrowUp": "上箭头", "ArrowDown": "下箭头",
-        "Home": "Home", "End": "End", "PageUp": "Page Up", "PageDown": "Page Down",
-        "Insert": "Insert", "Delete": "Delete", "NumLock": "Num Lock",
-        "NumpadEnter": "小键盘回车", "NumpadAdd": "小键盘 +", "NumpadSubtract": "小键盘 -",
+        "Home": KeyDisplay.label(.home), "End": KeyDisplay.label(.end), "PageUp": KeyDisplay.label(.pageUp), "PageDown": KeyDisplay.label(.pageDown),
+        "Insert": "Insert", "Delete": KeyDisplay.label(.delete), "NumLock": "Num Lock",
+        "NumpadEnter": "小键盘 \(KeyDisplay.label(.enter))", "NumpadAdd": "小键盘 +", "NumpadSubtract": "小键盘 -",
         "NumpadMultiply": "小键盘 *", "NumpadDivide": "小键盘 /", "NumpadDecimal": "小键盘 .",
         "Fn": "Fn", "IntlBackslash": "ISO \\", "IntlRo": "ろ", "IntlYen": "¥",
     ]
@@ -299,7 +299,7 @@ public enum StatsKeyboard {
         var rows: [[StatsKey]] = []
         // 分几步拼：一长串 + 在 Linux 的 swiftc 上类型推断超时
         let fkeys: (ClosedRange<Int>) -> [StatsKey] = { range in range.map { StatsKey("F\($0)", "F\($0)", 1) } }
-        var top: [StatsKey] = [StatsKey("Escape", "Esc", 1), StatsKey(nil, "", 1)]
+        var top: [StatsKey] = [StatsKey("Escape", name("Escape"), 1), StatsKey(nil, "", 1)]
         top += fkeys(1...4)
         top.append(StatsKey(nil, "", 0.5))
         top += fkeys(5...8)
@@ -309,24 +309,24 @@ public enum StatsKeyboard {
         rows.append([StatsKey("Backquote", "`", 1)]
             + (1...9).map { StatsKey("Digit\($0)", "\($0)", 1) }
             + [StatsKey("Digit0", "0", 1), StatsKey("Minus", "-", 1),
-               StatsKey("Equal", "=", 1), StatsKey("Backspace", "Backspace", 2)])
-        rows.append([StatsKey("Tab", "Tab", 1.5)]
+               StatsKey("Equal", "=", 1), StatsKey("Backspace", name("Backspace"), 2)])
+        rows.append([StatsKey("Tab", name("Tab"), 1.5)]
             + "QWERTYUIOP".map { StatsKey("Key\($0)", String($0), 1) }
             + [StatsKey("BracketLeft", "[", 1), StatsKey("BracketRight", "]", 1),
                StatsKey("Backslash", "\\", 1.5)])
         rows.append([StatsKey("CapsLock", "Caps Lock", 1.75)]
             + "ASDFGHJKL".map { StatsKey("Key\($0)", String($0), 1) }
             + [StatsKey("Semicolon", ";", 1), StatsKey("Quote", "'", 1),
-               StatsKey("Enter", "Enter", 2.25)])
-        rows.append([StatsKey("ShiftLeft", "Shift", 2.25)]
+               StatsKey("Enter", name("Enter"), 2.25)])
+        rows.append([StatsKey("ShiftLeft", name("ShiftLeft"), 2.25)]
             + "ZXCVBNM".map { StatsKey("Key\($0)", String($0), 1) }
             + [StatsKey("Comma", ",", 1), StatsKey("Period", ".", 1),
-               StatsKey("Slash", "/", 1), StatsKey("ShiftRight", "Shift", 2.75)])
-        rows.append([StatsKey("ControlLeft", "Ctrl", 1.25), StatsKey("MetaLeft", "⌘", 1.25),
-                     StatsKey("AltLeft", "Option", 1.25), StatsKey("Space", "Space", 6.25),
-                     StatsKey("AltRight", "Option", 1.25), StatsKey("MetaRight", "⌘", 1.25),
+               StatsKey("Slash", "/", 1), StatsKey("ShiftRight", name("ShiftRight"), 2.75)])
+        rows.append([StatsKey("ControlLeft", name("ControlLeft"), 1.25), StatsKey("MetaLeft", name("MetaLeft"), 1.25),
+                     StatsKey("AltLeft", name("AltLeft"), 1.25), StatsKey("Space", name("Space"), 6.25),
+                     StatsKey("AltRight", name("AltRight"), 1.25), StatsKey("MetaRight", name("MetaRight"), 1.25),
                      StatsKey("ContextMenu", "Menu", 1.25),
-                     StatsKey("ControlRight", "Ctrl", 1.25)])
+                     StatsKey("ControlRight", name("ControlRight"), 1.25)])
         return rows
     }
 

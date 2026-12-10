@@ -203,7 +203,7 @@ const std::map<std::string, std::wstring> &labels() {
         {"ToggleKey", L"另设切换中 / 英的快捷键"},
         {"Traditional", L"输出繁体字"},
         {"Lexicon", L"词库文件（留空用自带的）"},
-        {"TypingStats", L"打字统计（只在本机记计数，不记内容）"},
+        {"TypingStats", L"输入统计（仅记录本机汇总）"},
         {"DeveloperMode", L"开发者模式（把打的字、候选和选了第几个明文记在本机，调试用）"},
         // 主题、强调色两个下拉框排在同一行（layout），强调色那一行不另写名字
         {"SettingsTheme", L"设置窗口的主题、强调色"},
@@ -214,7 +214,7 @@ const std::map<std::string, std::wstring> &labels() {
         {"PageKeysMinusEqual", L"- = 翻页"},
         {"PageKeysBracket", L"[ ] 翻页"},
         {"PageKeysCommaPeriod", L", . 翻页"},
-        {"PageKeysTab", L"Tab、Shift+Tab 翻页"},
+        {"PageKeysTab", L"Tab、" + widen(displayShortcut("Shift+Tab")) + L" 翻页"},
         {"SelectKeys", L"分号、引号选第 2、3 个"},
         {"PickChar", L"以词定字（[ ] 取首字、末字）"},
         {"Association", L"上屏以后的联想"},
@@ -227,7 +227,7 @@ const std::map<std::string, std::wstring> &labels() {
         {"AutoSpaceLetters", L"　汉字和字母之间"},
         {"AutoSpaceDigits", L"　汉字和数字之间"},
         {"EmojiSuggest", L"打字时推荐 emoji"},
-        {"Fuzzy", L"打开模糊音"},
+        {"Fuzzy", L"模糊音"},
         {"FuzzyZh", L"z = zh"},
         {"FuzzyCh", L"c = ch"},
         {"FuzzySh", L"s = sh"},
@@ -247,7 +247,7 @@ const std::map<std::string, std::wstring> &labels() {
         {"PunctuationStyle", L"默认全角/半角"},
         {"AutoPairPunct", L"中文标点自动配对"},
         {"EmojiKey", L"表情面板快捷键"},
-        {"Toolbar", L"v + 空格打开工具栏"},
+        {"Toolbar", L"工具栏（全拼：V 键后按空格打开）"},
         {"ClipboardHistory", L"记剪贴板历史（只在内存里）"},
         {"ClipboardSync", L"跨设备复制粘贴（一台电脑上复制，另一台上直接粘贴）"},
         {"ClipboardSyncLan", L"同一个局域网里直接传"},
@@ -258,13 +258,13 @@ const std::map<std::string, std::wstring> &labels() {
         {"VoiceSilenceTimeout", widen(kVoiceSilenceTitle)},
         {"VoiceCopy", L"识别结果也复制到剪贴板"},
         {"Translate", L"互译（Shift 在中 → 英 → 译之间切）"},
-        {"TranslateOneShot", L"双击 Shift 单次互译（单按 Shift 只切中英，翻完一句自动回来）"},
+        {"TranslateOneShot", L"仅翻译一句（完成后恢复原输入状态）"},
         {"TranslateModeKey", L"进出「译」的快捷键"},
-        {"TranslateTarget", L"译成"},
+        {"TranslateTarget", L"目标语言"},
         {"TranslateLocalModel", L"本地模型文件（留空用数据目录里的）"},
         {"TranslateLlamaServer", L"llama-server（留空自己找）"},
         {"TranslateIdleMinutes", L"本地模型闲置几分钟后释放（0 不释放）"},
-        {"TranslateFormal", L"译文用正式语气"},
+        {"TranslateFormal", L"使用正式语气"},
     };
     return l;
 }
@@ -281,6 +281,10 @@ std::wstring valueName(const std::string &key, const std::string &value) {
     }
     if (key == "SettingsAccent") {
         return widen(look::accent(value).name);
+    }
+    if (key == "EmojiKey" || key == "ToggleKey" || key == "TranslateModeKey") {
+        if (value.empty()) return L"不设置快捷键";
+        if (const auto shortcut = Shortcut::parse(value)) return widen(displayShortcut(shortcut->name()));
     }
     static const std::map<std::string, std::wstring> names = {
         {"InputScheme/Quanpin", L"拼音输入"},     {"InputScheme/Shuangpin", L"双拼输入"},
@@ -788,7 +792,7 @@ void SettingsWindow::build() {
                       (widen(translate::kBilibiliPrivacy) + L"。不用 API Key，也不会带上「自定义翻译服务」里存的 Key。").c_str(),
                       SS_LEFT, 0);
     biliTest_ = child(L"BUTTON", L"测试连接", BS_PUSHBUTTON | WS_TABSTOP, kIdBiliTest);
-    biliTestResult_ = child(L"STATIC", L"用「你好」试一下", SS_LEFT, 0);
+    biliTestResult_ = child(L"STATIC", L"发送「你好」以测试翻译服务。", SS_LEFT, 0);
     // 自定义翻译服务：地址、API Key、模型、测试连接
     customUrlLabel_ = child(L"STATIC", L"翻译服务地址（OpenAI 格式）", SS_LEFT, 0);
     customUrl_ = child(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, kIdCustomUrl);
@@ -797,7 +801,7 @@ void SettingsWindow::build() {
     customModelLabel_ = child(L"STATIC", L"模型", SS_LEFT, 0);
     customModel_ = child(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, kIdCustomModel);
     customTest_ = child(L"BUTTON", L"测试连接", BS_PUSHBUTTON | WS_TABSTOP, kIdCustomTest);
-    customTestResult_ = child(L"STATIC", L"用「你好」试一下", SS_LEFT, 0);
+    customTestResult_ = child(L"STATIC", L"发送「你好」以测试翻译服务。", SS_LEFT, 0);
     {
         TCITEMW item{};
         item.mask = TCIF_TEXT;
@@ -1710,7 +1714,7 @@ void SettingsWindow::refreshSync(const wchar_t *note) {
     } else if (paired) {
         text = names.empty() ? L"已经配对" : L"已经和 " + names + L" 配对";
     } else {
-        text = L"还没有配对：在一台设备上显示配对码，在另一台上输入。";
+        text = L"尚无已配对设备。请在另一台设备上输入配对码。";
     }
     SetWindowTextW(syncStatus_, text.c_str());
     SetWindowTextW(syncHost_, syncHosting_ ? L"取消" : L"显示配对码（在另一台设备上输入）");
@@ -2028,7 +2032,7 @@ void SettingsWindow::refreshStats() {
 }
 
 void SettingsWindow::clearStats() {
-    if (MessageBoxW(hwnd_, L"清空所有打字统计？清空以后找不回来。", L"WowType", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) {
+    if (MessageBoxW(hwnd_, L"清除这台设备上的全部输入统计？清除后无法恢复。", L"WowType", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) {
         return;
     }
     // 和另两端一样由核心清：清除计数加一（开着的输入法丢掉攒着的旧计数），再删掉 stats.json
@@ -2447,8 +2451,8 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
                 const LRESULT i = SendMessageW(engine_, CB_GETCURSEL, 0, 0);
                 if (i >= 0 && static_cast<std::size_t>(i) < translate::engines().size()) {
                     stopTranslateTest();
-                    SetWindowTextW(biliTestResult_, L"用「你好」试一下");
-                    SetWindowTextW(customTestResult_, L"用「你好」试一下");
+                    SetWindowTextW(biliTestResult_, L"发送「你好」以测试翻译服务。");
+                    SetWindowTextW(customTestResult_, L"发送「你好」以测试翻译服务。");
                     translate_.select(translate::engines()[static_cast<std::size_t>(i)].engine);
                     refreshTranslate();
                 }
@@ -2941,7 +2945,45 @@ int changeInputList(bool enable) {
     return ok ? 0 : 1;
 }
 
+// Return update metadata to the shared settings window over a redirected pipe.
+static int settingsUpdateInfo(std::wstring_view action) {
+    if (action != L"version" && action != L"stable" && action != L"beta") return 2;
+    std::string result = WOWTYPE_VERSION;
+    if (action != L"version") {
+        std::string error;
+        const auto release = win::fetchLatest(dataDir(), action == L"beta", WOWTYPE_VERSION, &error);
+        if (!release) return 1;
+        const auto version = update::version(release->tag);
+        if (!version) return 1;
+        const bool newer = update::isNewer(*version, WOWTYPE_VERSION);
+        // Zip/script installs must update using the same installation method.
+        DWORD uninstallSize = 0;
+        const bool managed = RegGetValueW(HKEY_LOCAL_MACHINE,
+            LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8AF92801-E722-42A0-A358-07EFD5436DF4}_is1)",
+            L"UninstallString", RRF_RT_REG_SZ, nullptr, nullptr, &uninstallSize) == ERROR_SUCCESS;
+        const bool available = newer && managed && release->assets.count(update::packageName(*version, win::arch()))
+            && release->assets.count(update::kChecksumFile);
+        result += "\n" + *version + (release->prerelease ? "\n1" : "\n0")
+            + (newer ? "\n1" : "\n0") + (available ? "\n1\n" : "\n0\n");
+        if (newer) result += update::highlights(release->notes).substr(0, 6000);
+    }
+    DWORD written = 0;
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    return WriteFile(output, result.data(), static_cast<DWORD>(result.size()), &written, nullptr)
+        && written == result.size() ? 0 : 1;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    {
+        int argc = 0;
+        LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv && argc == 3 && std::wstring_view(argv[1]) == L"--settings-update-info") {
+            const int code = settingsUpdateInfo(argv[2]);
+            LocalFree(argv);
+            return code;
+        }
+        LocalFree(argv);
+    }
     if (wcsstr(GetCommandLineW(), L"--enable-input")) {
         return changeInputList(true);
     }

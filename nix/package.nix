@@ -47,6 +47,7 @@ stdenv.mkDerivation {
       ../voice
       ../voice-daemon
       ../sync
+      ../settings-ui/src-tauri
       ../fcitx5-addon
       ../icons
       ../themes
@@ -136,6 +137,16 @@ stdenv.mkDerivation {
   dontWrapGApps = true;
   postFixup = ''
     wrapGApp "$out/bin/wowtype-config"
+    # The shared settings UI can identify this binary wrapper without executing legacy launchers.
+    printf 'wowtype-config:1\n' > "$out/bin/.wowtype-config-update-bridge"
+  '';
+
+  doInstallCheck = stdenv.buildPlatform.canExecute stdenv.hostPlatform;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    test -f "$out/bin/.wowtype-config-update-bridge"
+    test "$("$out/bin/wowtype-config" --settings-update-info version)" = "${version}"
+    runHook postInstallCheck
   '';
 
   passthru = {
