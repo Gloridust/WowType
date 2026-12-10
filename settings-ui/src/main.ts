@@ -1835,8 +1835,10 @@ function bind() {
   root.querySelector<HTMLFormElement>(".word-form")?.addEventListener("submit", event => {
     event.preventDefault();
     if (pending.has("CustomWords") || retryWordEdit || 清理已保存词条草稿()) return;
-    const word = newWordDraft.trim();
-    const code = newCodeDraft.trim();
+    const 词语草稿 = newWordDraft;
+    const 编码草稿 = newCodeDraft;
+    const word = 词语草稿.trim();
+    const code = 编码草稿.trim();
     if (!word || /[\t\r\n]/.test(word) || /[\t\r\n]/.test(code)) {
       wordEditStatus("status.wordRequired");
       return;
@@ -1844,7 +1846,7 @@ function bind() {
     wordEditStatus("");
     void editWords({ kind: "add", word, code }, () => {
       待清理词条草稿 = () => {
-        if (newWordDraft.trim() !== word || newCodeDraft.trim() !== code) return false;
+        if (newWordDraft !== 词语草稿 || newCodeDraft !== 编码草稿) return false;
         newWordDraft = ""; newCodeDraft = "";
         const 词语输入框 = root.querySelector<HTMLInputElement>("#new-word");
         const 编码输入框 = root.querySelector<HTMLInputElement>("#new-code");
