@@ -8021,11 +8021,19 @@ class SettingsWindow(Adw.ApplicationWindow):
         dialog.set_close_response("cancel")
         dialog.set_response_appearance("accept", ResponseAppearance.SUGGESTED)
 
-        def answered(_dialog, response):
-            self.local_download_prompt = None
+        def closed(prompt):
+            if self.local_download_prompt is prompt:
+                self.local_download_prompt = None
+
+        def answered(prompt, response):
+            closed(prompt)
             if response == "accept":
                 self.start_local_download(upgrade)
+
         dialog.connect("response", answered)
+        if not isinstance(dialog, _AlertDialog):
+            # libadwaita 1.5 的程序化关闭可能只发 closed 信号。
+            dialog.connect("closed", closed)
         self.local_download_prompt = dialog
         dialog.present(self)
 

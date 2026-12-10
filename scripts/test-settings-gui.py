@@ -394,6 +394,25 @@ def run(app):
         step(name, go)
     dialog("关于", win.on_about)
 
+    def cancel_model_prompt(prompt):
+        dialog = getattr(prompt, "dialog", prompt)
+
+        def cancel_button(widget):
+            if isinstance(widget, Gtk.Button) and widget.get_label() == "取消":
+                return widget
+            child = widget.get_first_child()
+            while child is not None:
+                if button := cancel_button(child):
+                    return button
+                child = child.get_next_sibling()
+            return None
+
+        check(pump_until(lambda: (button := cancel_button(dialog)) is not None and button.get_mapped()),
+              "取消按钮没有实际出现")
+        cancel_button(dialog).emit("clicked")
+        check(pump_until(lambda: not dialog.get_mapped() and win.local_download_prompt is None),
+              "取消后确认框未关闭或未释放")
+
     def single_model_prompt():
         win.show_page("translate")
         win.on_local_download(None)
@@ -403,8 +422,7 @@ def run(app):
         check(pump_until(native_window.get_mapped), "确认框没有实际出现")
         win.on_local_download(None)
         check(win.local_download_prompt is prompt, "重复操作创建了第二个确认框")
-        prompt.close()
-        check(pump_until(lambda: win.local_download_prompt is None), "关闭后未释放确认框")
+        cancel_model_prompt(prompt)
         check(win.local_cancel is None, "取消确认不应开始下载")
     step("模型下载确认只打开一次", single_model_prompt)
 
@@ -431,8 +449,7 @@ def run(app):
             check(prompt is not None, "升级没有显示确认框")
             native_window = getattr(prompt, "dialog", prompt)
             check(pump_until(native_window.get_mapped), "升级确认框没有实际出现")
-            prompt.close()
-            check(pump_until(lambda: win.local_download_prompt is None), "关闭后未释放升级确认框")
+            cancel_model_prompt(prompt)
             check(win.local_cancel is None and os.path.isfile(legacy), "取消升级不该动旧模型")
             if not ns["is_network_available"]():
                 print("skip 翻译模型联网升级（当前系统无法联网）")
