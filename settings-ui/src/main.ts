@@ -46,8 +46,14 @@ let 组字后刷新 = false;
 let 候选确认按键 = false;
 let 待清理词条草稿: (() => boolean) | undefined;
 
+function 是确认键(event: KeyboardEvent) {
+  return event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter";
+}
+
 function 输入法处理(event: KeyboardEvent) {
-  return (组字输入框 !== null && event.target === 组字输入框) || 输入法按键(event);
+  // 候选确认结束组字后，松键前的重复事件仍属于同一次按键。
+  return (组字输入框 !== null && event.target === 组字输入框) || 输入法按键(event) ||
+    (候选确认按键 && event.repeat && 是确认键(event));
 }
 
 function 清理已保存词条草稿() {
@@ -79,12 +85,10 @@ document.addEventListener("focusout", event => {
   结束组字(event);
 }, true);
 document.addEventListener("keydown", event => {
-  if (event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter") {
-    if (!event.repeat || 输入法处理(event)) 候选确认按键 = 输入法处理(event);
-  }
+  if (是确认键(event)) 候选确认按键 = 输入法处理(event);
 }, true);
 document.addEventListener("keyup", event => {
-  if (event.key === "Enter" || event.code === "Enter" || event.code === "NumpadEnter") 候选确认按键 = false;
+  if (是确认键(event)) 候选确认按键 = false;
 }, true);
 document.addEventListener("pointerdown", () => { 候选确认按键 = false; }, true);
 // 快捷键录入和确认对话框挂在设置根节点之外，同样拦截候选确认触发的提交。
