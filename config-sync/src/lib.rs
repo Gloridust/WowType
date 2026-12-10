@@ -514,6 +514,9 @@ impl GitAuthenticator for NativeGitAuthenticator {
                 )
             });
         }
+        if allowed.contains(git2::CredentialType::USERNAME) {
+            return Cred::username(username.unwrap_or("git"));
+        }
         if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT) {
             if !url.to_ascii_lowercase().starts_with("https://") {
                 return Err(git2::Error::from_str(
@@ -552,6 +555,22 @@ impl GitAuthenticator for NativeGitAuthenticator {
 
 pub fn default_git_authenticator() -> Arc<dyn GitAuthenticator> {
     Arc::new(NativeGitAuthenticator)
+}
+
+#[cfg(all(test, feature = "native-credentials"))]
+#[test]
+fn native_ssh_authenticator_supplies_username_before_requesting_key() {
+    let 凭据 = NativeGitAuthenticator
+        .credential(
+            "wowtype-test-ssh",
+            "ssh://example.com/repo",
+            None,
+            git2::CredentialType::USERNAME,
+            &NativeCredentialProvider,
+        )
+        .unwrap();
+    assert!(凭据.has_username());
+    assert_eq!(凭据.credtype() as u32, git2::CredentialType::USERNAME.bits());
 }
 
 type RepositoryLocks = OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>>;
