@@ -1079,8 +1079,10 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
         Ok(())
     }
 
-    let mut wanted = BTreeMap::<&CustomWord, (usize, VecDeque<OriginalWord>)>::new();
-    for word in words { wanted.entry(word).or_default().0 += 1; }
+    let mut wanted = BTreeMap::<&CustomWord, usize>::new();
+    for word in words { *wanted.entry(word).or_default() += 1; }
+    // 只有保留的原始词条才需要队列。新增词条直接在输出阶段生成。
+    let mut retained_rows = BTreeMap::<&CustomWord, VecDeque<OriginalWord>>::new();
     let mut retained_positions = BTreeSet::new();
     let mut orphaned_comment_positions = BTreeSet::new();
     let mut moved_comments = BTreeMap::<u64, u64>::new();
@@ -1103,18 +1105,20 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
             let block = comment_block.get_or_insert((start, end));
             block.1 = end;
         } else if let Some(word) = parse_custom_word_line(content) {
-            if let Some((remaining, originals)) = wanted.get_mut(&word) {
-                if *remaining > 0 {
-                    let comments = comment_block.map(|(begin, end)| {
-                        moved_comments.insert(begin, end);
-                        // The BOM is written once at the start of the file.
-                        (begin + if begin == 0 && has_bom { 3 } else { 0 }, end)
-                    });
-                    originals.push_back(OriginalWord {
-                        line: content.to_owned(), comments,
-                    });
-                    retained_positions.insert(start);
-                    *remaining -= 1;
+            if let Some((&matched, &remaining)) = wanted.get_key_value(&word).filter(|(_, remaining)| **remaining > 0) {
+                let comments = comment_block.map(|(begin, end)| {
+                    moved_comments.insert(begin, end);
+                    // The BOM is written once at the start of the file.
+                    (begin + if begin == 0 && has_bom { 3 } else { 0 }, end)
+                });
+                retained_rows.entry(matched).or_default().push_back(OriginalWord {
+                    line: content.to_owned(), comments,
+                });
+                retained_positions.insert(start);
+                if remaining == 1 {
+                    wanted.remove(matched);
+                } else {
+                    wanted.insert(matched, remaining - 1);
                 }
             }
             if comment_block.is_some() && !retained_positions.contains(&start) {
@@ -1127,9 +1131,10 @@ fn write_custom_word_lines<R: BufRead + Seek, W: Write>(
         first = false;
         line.clear();
     }
+    drop(wanted);
     existing.seek(SeekFrom::Start(0))?;
     let mut ordered = words.iter().enumerate().map(|(index, word)| {
-        wanted.get_mut(word).and_then(|(_, originals)| originals.pop_front()).unwrap_or_else(|| OriginalWord {
+        retained_rows.get_mut(word).and_then(VecDeque::pop_front).unwrap_or_else(|| OriginalWord {
             line: render_row(index, word), comments: None,
         })
     }).peekable();
@@ -1746,8 +1751,11 @@ mod tests {
 
         let backup = export_custom_words_at(&source, dir.path()).unwrap();
         let restored = dir.path().join("restored.tsv");
+        // 恢复到仅有表头的词库，覆盖大量新增词条的写入和摘要校验。
+        fs::write(&restored, CUSTOM_WORD_FILE_HEADER).unwrap();
         let imported = import_custom_words_at(&restored, &fs::read_to_string(dir.path().join(backup)).unwrap()).unwrap();
         assert_eq!(imported.rows, read_custom_words(&source).unwrap());
+        assert_eq!(imported.revision, read_custom_words_snapshot(&restored).unwrap().revision);
 
         edit_custom_words_at(&restored, CustomWordEdit::Add { code: "xin".into(), word: "新词".into() }).unwrap();
         let edited = read_custom_words(&restored).unwrap();
