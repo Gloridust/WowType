@@ -251,8 +251,16 @@ jobs:
           if (Test-Path -LiteralPath (Join-Path $pkg 'wowtype-settings-ui.exe')) {
             if (-not (Test-Path -LiteralPath $preview -PathType Leaf)) { throw "没有安装统一设置中心：$preview" }
             if (-not (Test-Path -LiteralPath $previewLink -PathType Leaf)) { throw "开始菜单没有预览入口：$previewLink" }
-            $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($previewLink)
-            $actual = [Environment]::ExpandEnvironmentVariables($shortcut.TargetPath)
+            # WScript can return an empty target when opening a non-ASCII .lnk path
+            # on runners with a different system code page. Inspect the same link bytes.
+            $asciiLink = Join-Path (Split-Path $previewLink) ("WowType-verify-" + [guid]::NewGuid().ToString('N') + '.lnk')
+            try {
+              Copy-Item -LiteralPath $previewLink -Destination $asciiLink
+              $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($asciiLink)
+              $actual = [Environment]::ExpandEnvironmentVariables($shortcut.TargetPath)
+            } finally {
+              Remove-Item -LiteralPath $asciiLink -ErrorAction SilentlyContinue
+            }
             if (-not $actual -or (Get-Item -LiteralPath $actual -ErrorAction Stop).FullName -ne (Get-Item -LiteralPath $preview).FullName) {
               throw "预览入口应指向 $preview，实际指向 $actual"
             }
@@ -311,8 +319,16 @@ jobs:
           if (Test-Path -LiteralPath 'build/windows/Release/wowtype-settings-ui.exe') {
             if (-not (Test-Path -LiteralPath $preview -PathType Leaf)) { throw "图形安装器没有安装统一设置中心：$preview" }
             if (-not (Test-Path -LiteralPath $previewLink -PathType Leaf)) { throw "图形安装器没有创建预览入口：$previewLink" }
-            $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($previewLink)
-            $actual = [Environment]::ExpandEnvironmentVariables($shortcut.TargetPath)
+            # WScript can return an empty target when opening a non-ASCII .lnk path
+            # on runners with a different system code page. Inspect the same link bytes.
+            $asciiLink = Join-Path (Split-Path $previewLink) ("WowType-verify-" + [guid]::NewGuid().ToString('N') + '.lnk')
+            try {
+              Copy-Item -LiteralPath $previewLink -Destination $asciiLink
+              $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($asciiLink)
+              $actual = [Environment]::ExpandEnvironmentVariables($shortcut.TargetPath)
+            } finally {
+              Remove-Item -LiteralPath $asciiLink -ErrorAction SilentlyContinue
+            }
             if (-not $actual -or (Get-Item -LiteralPath $actual -ErrorAction Stop).FullName -ne (Get-Item -LiteralPath $preview).FullName) {
               throw "图形安装器的预览入口应指向 $preview，实际指向 $actual"
             }
