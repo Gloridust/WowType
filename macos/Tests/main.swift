@@ -10,6 +10,7 @@ import Glibc
 #else
 import Darwin
 #endif
+import Foundation
 
 final class FakeClient: TextClient {
     var committed = ""
@@ -2931,8 +2932,11 @@ checkStats()
 func checkDevLog() {
     check(!WowtypeConfig().developerMode && WowtypeConfig.parse("DeveloperMode=True\n").developerMode,
           "DeveloperMode 默认关、读得出来")
-    let dir = "/tmp/wowtype-devlog-\(getpid())"
-    mkdir(dir, 0o700)
+    let dir = NSTemporaryDirectory() + "wowtype-devlog-\(UUID().uuidString)"
+    guard mkdir(dir, 0o700) == 0 else {
+        check(false, "创建打字记录测试目录")
+        return
+    }
     let path = dir + "/" + DevLog.fileName
     func lines() -> [String] {
         guard let f = fopen(path, "r") else { return [] }
@@ -2963,27 +2967,179 @@ func checkDevLog() {
     got = lines()
     check(got.count == 2 && got[1].contains("\"e\":\"backspace\""), "开发者模式：上屏后紧接着退格记一行")
     check(DevLog.summary(path).count == 2 && DevLog.files(path) == [path], "打字记录有两条")
+    var cache = DevLog.SummaryCache()
+    check(cache.summary(path).count == 2 && cache.summary(path).count == 2, "打字记录统计缓存")
     check(DevLog.statusText(path: path, enabled: true).hasPrefix("2 条，")
           && DevLog.statusText(path: path, enabled: false).hasSuffix("（开发者模式关着，不再记新的）"),
           "打字记录的状态：有记录", DevLog.statusText(path: path, enabled: true))
 
+    let linkTarget = dir + "/linked-target.jsonl"
+    let linkPath = dir + "/linked.jsonl"
+    let retargetPath = dir + "/linked-retarget.jsonl"
+    writeFile(linkTarget, "one\n")
+    let madeLink = (try? FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: linkTarget)) != nil
+    check(madeLink, "创建日志符号链接回归夹具")
+    if madeLink {
+        var linkedCache = DevLog.SummaryCache()
+        check(linkedCache.summary(linkPath).count == 1, "符号链接日志初次统计")
+        writeFile(linkTarget, "one\ntwo\n")
+        check(linkedCache.summary(linkPath).count == 2, "符号链接目标变化后重新统计")
+        // Same size and mtime, but a different line count: the target identity must invalidate the cache.
+        writeFile(retargetPath, "abcdefg\n")
+        let matchingMetadata: Bool = {
+            do {
+                // Use a whole-second timestamp for both fixtures across filesystem resolutions.
+                let modified = Date(timeIntervalSince1970: 1_700_000_000)
+                try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: linkTarget)
+                try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: retargetPath)
+                let source = try FileManager.default.attributesOfItem(atPath: linkTarget)
+                let target = try FileManager.default.attributesOfItem(atPath: retargetPath)
+                guard let sourceSize = source[.size] as? NSNumber,
+                      let targetSize = target[.size] as? NSNumber,
+                      let sourceDate = source[.modificationDate] as? Date,
+                      let targetDate = target[.modificationDate] as? Date,
+                      let sourceInode = source[.systemFileNumber] as? NSNumber,
+                      let targetInode = target[.systemFileNumber] as? NSNumber else { return false }
+                return sourceSize == targetSize && sourceDate == targetDate && sourceInode != targetInode
+            } catch {
+                return false
+            }
+        }()
+        check(matchingMetadata, "符号链接目标大小、修改时间相同且文件身份不同")
+        let removedLink = (try? FileManager.default.removeItem(atPath: linkPath)) != nil
+        let retargeted = removedLink && (try? FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: retargetPath)) != nil
+        check(retargeted, "将日志符号链接改指向另一文件")
+        if retargeted {
+            check(linkedCache.summary(linkPath).count == 1, "符号链接改指向后重新统计")
+        }
+    }
+
     // 导出：旧的（.1）在前合成一个，只有自己能读
     writeFile(path + ".1", "{\"e\":\"commit\",\"text\":\"旧\"}\n")
+    check(cache.summary(path).count == 3, "日志轮转后更新统计缓存")
     let out = dir + "/out.jsonl"
+    writeFile(out, "旧导出")
+    chmod(out, 0o644)
     let exported = (try? DevLog.export(from: path, to: out)) ?? -1
     var info = stat()
     check(exported == 3 && stat(out, &info) == 0 && info.st_mode & 0o777 == 0o600, "导出三条，只有自己能读", "\(exported)")
+    let alias = dir + "/source-link.jsonl"
+    let linked = link(path, alias) == 0
+    let samePathRejected = (try? DevLog.export(from: path, to: path)) == nil
+    let hardLinkRejected = linked && (try? DevLog.export(from: path, to: alias)) == nil
+    let rotatedRejected = (try? DevLog.export(from: path, to: path + ".1")) == nil
+    check(samePathRejected && rotatedRejected && hardLinkRejected && lines().count == 2,
+          "导出拒绝覆盖原日志及其硬链接，保留原记录")
+    unlink(alias)
 
     // 关掉以后不再记；清空删掉两份
     DevLog.apply(enabled: false, path: path)
     type(c, "nihao ")
     check(lines().count == 2, "开发者模式关掉以后不再记")
     check(DevLog.clear(path: path) && DevLog.files(path).isEmpty && DevLog.summary(path).count == 0, "清空打字记录")
+    check(cache.summary(path).count == 0, "清空后更新统计缓存")
     DevLog.setApp("")
     unlink(out)
+    unlink(linkPath)
+    unlink(linkTarget)
+    unlink(retargetPath)
     rmdir(dir)
 }
 checkDevLog()
+
+func checkDevLogReader() async {
+    let dir = NSTemporaryDirectory() + "wowtype-devlog-reader-\(UUID().uuidString)"
+    guard mkdir(dir, 0o700) == 0 else {
+        check(false, "创建日志读取测试目录")
+        return
+    }
+    let path = dir + "/" + DevLog.fileName
+    let exportedPath = dir + "/exported.jsonl"
+    defer {
+        unlink(path)
+        unlink(path + ".1")
+        unlink(exportedPath)
+        rmdir(dir)
+    }
+    let reader = DevLog.LogAccess()
+    writeFile(path, "one\ntwo\n")
+    let reservedRotation = try? await reader.export(from: path, to: path + ".1")
+    check(reservedRotation == nil && !FileManager.default.fileExists(atPath: path + ".1"),
+          "导出不占用尚未生成的日志轮转文件")
+    unlink(path + ".1")
+    let folderAlias = dir + "-alias"
+    if symlink(dir, folderAlias) == 0 {
+        let aliasPath = folderAlias + "/" + DevLog.fileName.uppercased() + ".1"
+        let aliasExport = try? await reader.export(from: path, to: aliasPath)
+        check(aliasExport == nil && !FileManager.default.fileExists(atPath: aliasPath),
+              "通过目录别名或大小写变体也不能占用日志文件名")
+        unlink(aliasPath)
+        unlink(folderAlias)
+    } else {
+        check(false, "创建日志目录别名回归夹具")
+    }
+    let initial = await withTaskGroup(of: DevLog.SummarySnapshot.self) { group in
+        for _ in 0..<8 {
+            group.addTask { await reader.read(path) }
+        }
+        var snapshots: [DevLog.SummarySnapshot] = []
+        for await snapshot in group { snapshots.append(snapshot) }
+        return snapshots
+    }
+    check(initial.count == 8 && initial.allSatisfy { $0.count == 2 && $0.bytes == 8 && $0.hasFiles && $0.complete },
+          "并发读取日志统计一致")
+
+    writeFile(path + ".1", "old\n")
+    writeFile(path, "one\ntwo\nthree\n")
+    let updated = await reader.read(path)
+    check(updated.count == 4 && updated.bytes == 18 && updated.hasFiles, "日志更新后重新读取统计")
+
+    unlink(path + ".1")
+    mkdir(path + ".1", 0o700)
+    let incomplete = await reader.read(path)
+    check(!incomplete.complete, "日志读取失败时报告统计不完整")
+    rmdir(path + ".1")
+    check(symlink("missing-target.jsonl", path + ".1") == 0, "创建悬空日志符号链接")
+    let dangling = await reader.read(path)
+    check(!dangling.complete, "悬空日志符号链接报告读取不完整")
+    writeFile(exportedPath, "原有导出")
+    let incompleteExport = try? await reader.export(from: path, to: exportedPath)
+    let preservedExport = try? String(contentsOfFile: exportedPath, encoding: .utf8)
+    check(incompleteExport == nil && preservedExport == "原有导出", "日志不可读时导出失败并保留已有文件")
+    unlink(path + ".1")
+    writeFile(path + ".1", "old\n")
+    let recovered = await reader.read(path)
+    check(recovered.complete && recovered.count == 4, "日志恢复后重新统计")
+
+    let exported = try? await reader.export(from: path, to: exportedPath)
+    check(exported == 4, "后台导出包含新旧打字记录")
+
+    unlink(path)
+    if mkfifo(path, 0o600) == 0 {
+        let fifo = await reader.read(path)
+        check(!fifo.complete && fifo.count == 1 && fifo.bytes == 4, "遇到 FIFO 时保留可读的旧日志统计")
+        let fifoExport = try? await reader.export(from: path, to: exportedPath)
+        let retained = try? String(contentsOfFile: exportedPath, encoding: .utf8)
+        check(fifoExport == nil && retained == "old\none\ntwo\nthree\n", "FIFO 导出失败时保留已有文件")
+        unlink(path)
+    } else {
+        check(false, "创建 FIFO 日志回归夹具")
+    }
+
+    let large = String(repeating: "hello\n", count: 24_000)
+    writeFile(path, large)
+    let largeSummary = await reader.read(path)
+    let largeExport = try? await reader.export(from: path, to: exportedPath)
+    let largeContents = try? String(contentsOfFile: exportedPath, encoding: .utf8)
+    check(largeSummary.complete && largeSummary.count == 24_001 && largeSummary.bytes == 144_004
+          && largeExport == 24_001 && largeContents == "old\n" + large, "跨读取块统计和导出保留全部记录")
+
+    let didClear = await reader.clear(path)
+    check(didClear, "后台清空打字记录")
+    let cleared = await reader.read(path)
+    check(cleared.count == 0 && cleared.bytes == 0 && !cleared.hasFiles, "清空日志后重新读取统计")
+}
+await checkDevLogReader()
 
 checkConfigContract()
 checkLexiconPackContract()

@@ -660,6 +660,11 @@ private struct DeveloperGroup: View {
     @State private var status = ""
     @State private var hasRecords = false
     @State private var hasFiles = false
+    @State private var logAccess = DevLog.LogAccess()
+    @State private var summaryReadInFlight = false
+    @State private var summaryReloadPending = false
+    @State private var summaryGeneration = 0
+    @State private var logActionInFlight = false
     private let tick = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
 
     private var path: String {
@@ -691,9 +696,9 @@ private struct DeveloperGroup: View {
             RowDivider()
             ActionRow(title: "打字记录", subtitle: status) {
                 Button("导出…") { export() }
-                    .disabled(!hasRecords)
+                    .disabled(!hasRecords || logActionInFlight)
                 Button("清空", role: .destructive) { confirmClear = true }
-                    .disabled(!hasFiles)
+                    .disabled(!hasFiles || logActionInFlight)
             }
             .confirmationDialog("清空打字记录？", isPresented: $confirmClear) {
                 Button("清空", role: .destructive) { clear() }
@@ -707,14 +712,49 @@ private struct DeveloperGroup: View {
     }
 
     private func reload() {
-        status = DevLog.statusText(path: path, enabled: model.config.developerMode)
-        hasRecords = DevLog.summary(path).count > 0
-        hasFiles = !DevLog.files(path).isEmpty
+        guard !summaryReadInFlight, !logActionInFlight else {
+            summaryReloadPending = true
+            return
+        }
+        summaryReadInFlight = true
+        summaryReloadPending = false
+        let path = path
+        let generation = summaryGeneration
+        Task { @MainActor in
+            let summary = await logAccess.read(path)
+            if generation == summaryGeneration {
+                status = summary.complete
+                    ? DevLog.statusText(summary: (count: summary.count, bytes: summary.bytes),
+                                        enabled: model.config.developerMode)
+                    : "日志读取失败，统计可能不完整"
+                hasRecords = summary.count > 0
+                hasFiles = summary.hasFiles
+            }
+            summaryReadInFlight = false
+            if summaryReloadPending {
+                summaryReloadPending = false
+                reload()
+            }
+        }
     }
 
     private func clear() {
-        model.showToast(DevLog.clear(path: path) ? "打字记录已清空" : "清空失败")
-        reload()
+        guard !logActionInFlight else { return }
+        logActionInFlight = true
+        summaryGeneration &+= 1
+        let path = path
+        Task { @MainActor in
+            let cleared = await logAccess.clear(path)
+            if cleared {
+                status = DevLog.statusText(summary: (count: 0, bytes: 0),
+                                           enabled: model.config.developerMode)
+                hasRecords = false
+                hasFiles = false
+            }
+            model.showToast(cleared ? "打字记录已清空" : "清空失败")
+            logActionInFlight = false
+            reload()
+        }
     }
 
     private func export() {
@@ -724,11 +764,18 @@ private struct DeveloperGroup: View {
         panel.nameFieldStringValue = "wowtype-devlog-\(stamp.string(from: Date())).jsonl"
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let count = try DevLog.export(from: path, to: url.path)
-            model.showToast("\(count) 条打字记录已保存（明文，别随手发给别人）")
-        } catch {
-            model.showToast("导出失败：\(error.localizedDescription)")
+        logActionInFlight = true
+        let path = path
+        let destination = url.path
+        Task { @MainActor in
+            do {
+                let count = try await logAccess.export(from: path, to: destination)
+                model.showToast("\(count) 条打字记录已保存（明文，别随手发给别人）")
+            } catch {
+                model.showToast("导出失败：\(error.localizedDescription)")
+            }
+            logActionInFlight = false
+            reload()
         }
     }
 }
