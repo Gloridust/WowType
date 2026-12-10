@@ -49,7 +49,9 @@ if ($Uninstall) {
         Invoke-Regsvr32 @('/u', '/s', "`"$dll`"")
     }
     Remove-Item -Force $startMenuLink -ErrorAction SilentlyContinue
-    Remove-Item -Force -LiteralPath $previewLink -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $previewLink -PathType Leaf) {
+        Remove-Item -Force -LiteralPath $previewLink -ErrorAction SilentlyContinue
+    }
     # 正在用着的 DLL 删不掉：留给重启以后
     Get-ChildItem -Path $Target -ErrorAction SilentlyContinue | ForEach-Object {
         if ($inputListError -and $_.Name -in @('wowtype-settings.exe', 'install.ps1')) { return }
@@ -156,6 +158,9 @@ if (Test-Path $settings) {
         $link.Save()
         Move-Item -Force -LiteralPath $ascii -Destination $startMenuLink
         if ($includesPreview) {
+            if (Test-Path -LiteralPath $previewLink -PathType Container) {
+                throw "预览设置快捷方式被同名目录占用：$previewLink"
+            }
             $stagedLink = Join-Path $folder ("WowType-shared-settings-" + [guid]::NewGuid().ToString('N') + '.lnk')
             try {
                 $link = $shell.CreateShortcut($stagedLink)
@@ -172,7 +177,9 @@ if (Test-Path $settings) {
     }
 }
 if (-not $includesPreview) {
-    Remove-Item -Force -LiteralPath $previewLink -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $previewLink -PathType Leaf) {
+        Remove-Item -Force -LiteralPath $previewLink -ErrorAction SilentlyContinue
+    }
     $preview = Join-Path $Target $previewName
     if (Test-Path -LiteralPath $preview -PathType Leaf) {
         Remove-Item -Force -LiteralPath $preview -ErrorAction SilentlyContinue
