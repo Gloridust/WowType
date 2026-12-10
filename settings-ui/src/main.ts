@@ -229,10 +229,7 @@ root.addEventListener("click", (event) => {
     const key = select.dataset.key;
     if (select.value === nextValue) {
       if (key && Object.hasOwn(shortcutSettingLabels, key)) {
-        supersedeShortcutReset(key);
-        saveFailures.delete(key);
-        saveMessage = "";
-        renderStatus();
+        cancelShortcutRetry(key);
       }
       return;
     }
@@ -508,7 +505,7 @@ function renderStatus() {
     : pending.size ? t("status.saving") : saveMessage;
   if (saveFailures.size) {
     let blockedShortcut: string | undefined;
-    const retryableFailure = [...saveFailures.entries()].find(([key, { value }]) => {
+    const [retryableFailure] = [...saveFailures.entries()].filter(([key, { value }]) => {
       if (key === "CustomWords") return Boolean(retryWordEdit) && !pending.has(key);
       if (key === shortcutResetKey || Object.hasOwn(shortcutSettingLabels, key)) {
         if (shortcutSavePending()) return false;
@@ -521,8 +518,8 @@ function renderStatus() {
       }
       return !pending.has(key) && !writeQueues.has(key);
     });
-    const shortcutMessage = saveMessage || blockedShortcut;
-    if (shortcutMessage) node.append(" ", shortcutMessage);
+    if (saveMessage) node.append(" ", saveMessage);
+    if (blockedShortcut && blockedShortcut !== saveMessage) node.append(" ", blockedShortcut);
     const retry = document.createElement("button");
     retry.className = "status-retry";
     retry.type = "button";
@@ -799,6 +796,12 @@ function supersedeShortcutReset(key: string) {
   if (!retryShortcutReset) saveFailures.delete(shortcutResetKey);
 }
 
+function cancelShortcutRetry(key: string) {
+  supersedeShortcutReset(key);
+  saveFailures.delete(key);
+  renderStatus();
+}
+
 function saveShortcutReset(changes: SettingChange[]) {
   if (shortcutSavePending()) return;
   const conflict = shortcutResetConflict(changes);
@@ -891,15 +894,13 @@ function recordShortcut(key: string, trigger: HTMLButtonElement) {
     const conflict = shortcutConflict(key, value);
     if (conflict) { event.preventDefault(); showConflict(value, conflict); return; }
     const previous = currentConfigValue(key);
-    supersedeShortcutReset(key);
-    if (previous !== value) {
-      applySettingValue(key, value);
-      void save(key, value, previous);
-    } else {
-      saveFailures.delete(key);
-      saveMessage = "";
-      renderStatus();
+    if (previous === value) {
+      cancelShortcutRetry(key);
+      return;
     }
+    supersedeShortcutReset(key);
+    applySettingValue(key, value);
+    void save(key, value, previous);
   });
   dialog.addEventListener("close", () => { dialog.remove(); trigger.focus({ preventScroll: true }); }, { once: true });
   dialog.showModal();
