@@ -98,7 +98,7 @@ target_compile_definitions(wowtype PRIVATE
   "$<$<COMPILE_LANGUAGE:RC>:WOWTYPE_VERSION_STR=\"${WOWTYPE_VERSION}\">")
 
 # 设置窗口：单独的进程，读写 wowtype.conf、custom.tsv、translate.key
-add_executable(wowtype-settings WIN32 src/settings/settings_app.cpp src/win/updater.cpp src/settings/settings.rc)
+add_executable(wowtype-settings WIN32 src/settings/settings_app.cpp src/settings/design.cpp src/win/updater.cpp src/settings/settings.rc)
 # 自定义词页要核心整理编码、猜拼音（wowtype_custom_code、wowtype_guess_pinyin）
 target_compile_definitions(wowtype-settings PRIVATE "WOWTYPE_VERSION=\"${WOWTYPE_VERSION}\"")
 target_link_libraries(wowtype-settings PRIVATE wowtype_common "${WOWTYPE_CORE_LIB}" ${CORE_SYSTEM_LIBS}
