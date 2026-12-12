@@ -45,13 +45,29 @@ cmake --build build\windows --config Release
 `wowtype-windows-config-dump.exe`（设置契约：`python scripts\test-config-contract.py --windows build\windows\Release\wowtype-windows-config-dump.exe`）。
 核心和 DLL 都静态链 C 运行库，DLL 不依赖 VC++ 运行库。不想自己编的话，用 CI 的 `windows-x64` artifact 里的安装包（见下面）。
 
+**32 位输入法（x64 系统里给 32 位程序用）**：TSF 文本服务必须和宿主进程位数一致，x64 系统里仍有很多 32 位程序，
+它们只能载入 32 位 DLL。所以 x64 的安装包里还要带一个 `wowtype-x86.dll`（同一个 CLSID，用 `SysWOW64\regsvr32` 注册进
+Wow6432Node，64 位和 32 位各指向各自的 DLL）。编它：
+
+```bat
+rustup target add i686-pc-windows-msvc
+set RUSTFLAGS=-C target-feature=+crt-static
+cargo build --release -p wowtype-core --target i686-pc-windows-msvc --target-dir target\windows
+cmake -S windows -B build\windows-x86 -A Win32 -DWOWTYPE_WINDOWS_TESTS=OFF ^
+  -DWOWTYPE_CORE_LIB=%CD%\target\windows\i686-pc-windows-msvc\release\wowtype_core.lib
+cmake --build build\windows-x86 --config Release
+```
+
+产物 `build\windows-x86\Release\wowtype.dll` 就是 32 位的。打安装包时把它作为第 4 个参数交给 `windows/package.sh`，
+它会改名成 `wowtype-x86.dll` 放进 x64 的包里（`windows/package.sh` 的用法见文件开头）。
+
 和平台无关的部分（组字、设置、按键翻译）在 Linux 上也能测：`windows/test.sh`（要 `c++` 和 Python 3）。
 
 ## 装上试试
 
 **用安装程序**（推荐）：[Releases](https://github.com/Gloridust/WowType/releases) 里的 `WowType-<版本>-windows-x64-setup.exe`
 （Inno Setup，`windows/installer/wowtype.iss`），双击装，会问一次管理员权限。装到 `%ProgramFiles%\WowType`、用 `DllRegisterServer`
-注册、以装的人自己的身份把 WowType 加进键盘列表（系统 `input.dll` 的 `InstallLayoutOrTip`，没有中文就连中文一起加；
+注册 64 位 `wowtype.dll`，并用 `SysWOW64\regsvr32` 注册 32 位 `wowtype-x86.dll`（这样 64 位和 32 位程序都能用），以装的人自己的身份把 WowType 加进键盘列表（系统 `input.dll` 的 `InstallLayoutOrTip`，没有中文就连中文一起加；
 和 macOS 装完加进输入法、Linux 加进 fcitx5 一样）、开始菜单放「WowType 设置」，「设置 → 应用」里能卸载（学到的词、设置留着）。升级直接装新版：正在用着输入法的应用锁着旧的
 `wowtype.dll`，安装程序把它改名换下来、装上新的，这些应用重开以后用新版；下次安装时删掉换下来的。没有代码签名：第一次运行时
 SmartScreen 会提示「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」。静默安装：`setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`。

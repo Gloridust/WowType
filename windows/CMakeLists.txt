@@ -50,9 +50,11 @@ if(NOT WOWTYPE_CORE_EXTRA_LIBS)
     set(cargo_home "$ENV{USERPROFILE}/.cargo")
   endif()
   file(TO_CMAKE_PATH "${cargo_home}" cargo_home)
-  # x64 和 ARM64（cmake -A ARM64）各有各的导入库
+  # x64、x86（cmake -A Win32）、ARM64（cmake -A ARM64）各有各的导入库
   if(CMAKE_GENERATOR_PLATFORM STREQUAL "ARM64")
     set(windows_crate windows_aarch64_msvc)
+  elseif(CMAKE_GENERATOR_PLATFORM STREQUAL "Win32")
+    set(windows_crate windows_i686_msvc)
   else()
     set(windows_crate windows_x86_64_msvc)
   endif()
