@@ -61,6 +61,16 @@ cmake --build build\windows-x86 --config Release
 产物 `build\windows-x86\Release\wowtype.dll` 就是 32 位的。打安装包时把它作为第 4 个参数交给 `windows/package.sh`，
 它会改名成 `wowtype-x86.dll` 放进 x64 的包里（`windows/package.sh` 的用法见文件开头）。
 
+**用 NSIS 打安装程序（可选）**：CI 和发布用的是 Inno Setup（`windows/installer/wowtype.iss`）。本机装的是 NSIS 就用
+`windows/installer/wowtype.nsi`，功能和 .iss 等价（同样装 64 位 + 32 位两个 DLL、各用对应的 regsvr32 注册、升级换下被占用的 DLL、
+开始菜单、卸载、保留用户数据）。用 `windows/package.sh` 拼好安装包目录后：
+
+```bat
+makensis /DAPP_VERSION=<版本> /DARCH=x64 /DSOURCE_DIR=<安装包目录> /DOUT_DIR=<输出目录> windows\installer\wowtype.nsi
+```
+
+`wowtype.nsi` 要存成带 BOM 的 UTF-8（NSIS 靠 BOM 认中文）。
+
 和平台无关的部分（组字、设置、按键翻译）在 Linux 上也能测：`windows/test.sh`（要 `c++` 和 Python 3）。
 
 ## 装上试试
