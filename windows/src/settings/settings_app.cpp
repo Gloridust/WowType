@@ -8,6 +8,7 @@
 // 和 Linux、macOS 的设置窗口一样；颜色表在 common/look.h。
 
 #include <windows.h>
+#include <windowsx.h>
 
 #include <bcrypt.h>
 
@@ -36,6 +37,7 @@
 
 #include "app_update.h"
 #include "config.h"
+#include "design.h"
 #include "custom_words.h"
 #include "json.h"
 #include "look.h"
@@ -530,6 +532,16 @@ public:
         if (page >= 0) {
             TabCtrl_SetCurSel(tabs_, page);
             showPage(page);
+            InvalidateRect(tabs_, nullptr, FALSE);
+            if (designMode_) {
+                for (std::size_t i = 0; i < designNavPages_.size(); ++i) {
+                    if (designNavPages_[i] == page) {
+                        designPage_ = static_cast<int>(i);
+                        break;
+                    }
+                }
+                InvalidateRect(hwnd_, nullptr, TRUE);
+            }
         }
     }
 
@@ -673,6 +685,48 @@ private:
     int page_ = 0;
     Config base_;
     std::string apiKeyLoaded_;
+
+    // ---- 新版界面（照 Linux / macOS 的 SettingsView：侧栏 + 卡片）
+    design::Palette designPalette_;
+    HFONT designFont_ = nullptr;   // 正文 14px
+    HFONT designBold_ = nullptr;   // 分组标题 13px 粗
+    HFONT designTitle_ = nullptr;  // 页标题 26px 特粗
+    HFONT designSideTitle_ = nullptr; // 侧栏「WowType」19px 特粗
+    int designNativePage_ = -1;    // 上次摆原生控件时是哪页（避免每次重画都 MoveWindow）
+    int designNativeW_ = 0;
+    int designNativeH_ = 0;
+    std::vector<design::Hotspot> designSpots_;
+    std::vector<int> designNavPages_; // 侧栏第 i 项对应的 showPage 页号
+    int designPage_ = 0;            // 侧栏选中的项
+    int designHover_ = -1;          // 悬停的 hotspot 下标
+    int designHoverKind_ = -1;      // 悬停的类型（WidgetKind）
+    int designHoverPage_ = -1;      // 悬停的导航项
+    std::string designHoverKey_;    // 悬停的按钮 key
+    int designWordScroll_ = 0;      // 自定义词表滚动
+    RECT designWordListArea_{};     // 词表区域（滚轮用）
+    RECT designWordField_{};        // 「词」输入框
+    RECT designCodeField_{};        // 「编码」输入框
+    RECT designWordLabel_{};        // 「词」标签
+    RECT designCodeLabel_{};        // 「编码」标签
+    int designNavScroll_ = 0;       // 侧栏导航滚动（窗口矮时）
+    int designNavMax_ = 0;          // 侧栏导航最大滚动量
+    int designScroll_ = 0;          // 内容区滚动（像素，向上为正）
+    int designMaxScroll_ = 0;       // 可滚动的最大偏移（内容比窗口高时 > 0）
+    RECT designTrack_{};            // 滚动条轨道
+    RECT designThumb_{};            // 滚动条滑块
+    bool designScrollDrag_ = false; // 正在拖滑块
+    int designDragGrab_ = 0;        // 拖的时候鼠标在滑块内的偏移
+    bool designMode_ = true;        // 新版界面：原生控件只做数据容器
+    HWND designEditing_ = nullptr;  // 正在行内编辑的隐藏 Edit（新版界面点文字行时临时显示）
+    void designCommit();            // 改完一项后存盘、重画
+    // 复杂页（翻译/跨设备/自定义词/统计）的特殊行：key 前缀 sp: -> 实际控件
+    std::map<std::string, std::pair<int, HWND>> designTargets_;  // kind: 0=文字Edit 1=下拉Combo
+    std::vector<design::Section> designBuildPage(int designPage, int page);
+    void designShowNativePage(int page);  // 自定义词/统计：把原生控件摆进卡片里显示
+    void buildDesign();
+    void paintDesign(HDC dc);
+    void designClick(const design::Hotspot &spot, int x, int y);
+    void designUpdatePalette(const Config &config);
 };
 
 HWND SettingsWindow::child(const wchar_t *cls, const wchar_t *text, DWORD style, int id) {
@@ -693,7 +747,8 @@ bool SettingsWindow::create(HINSTANCE instance) {
     wc.lpszClassName = kClassName;
     wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
     RegisterClassExW(&wc);
-    hwnd_ = CreateWindowExW(0, kClassName, L"WowType 设置", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+    hwnd_ = CreateWindowExW(0, kClassName, L"WowType 设置",
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_MAXIMIZEBOX,
                             CW_USEDEFAULT, CW_USEDEFAULT, 10, 10, nullptr, nullptr, instance, this);
     if (!hwnd_) {
         return false;
@@ -701,13 +756,28 @@ bool SettingsWindow::create(HINSTANCE instance) {
     dpi_ = GetDpiForWindow(hwnd_);
     font_ = CreateFontW(-scale(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    designFont_ = font_;
+    designBold_ = CreateFontW(-scale(13), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    designTitle_ = CreateFontW(-scale(26), 0, 0, 0, FW_HEAVY, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                               CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    designSideTitle_ = CreateFontW(-scale(19), 0, 0, 0, FW_HEAVY, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                                   L"Microsoft YaHei UI");
     build();
     load();
     layout();
     applyLook(fromControls());
+    buildDesign();
+    // 新版界面全自绘：原生控件只做数据容器，不显示
+    for (HWND h = GetWindow(hwnd_, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        ShowWindow(h, SW_HIDE);
+    }
     showPage(0);
     showUpdateState();
     ShowWindow(hwnd_, SW_SHOWNORMAL);
+    UpdateWindow(hwnd_);           // 第一帧马上画出来
+    SetTimer(hwnd_, 99, 60, nullptr);  // 布局定下来后再补一帧（窗口刚显示时客户端尺寸可能还没稳定）
     return true;
 }
 
@@ -804,8 +874,8 @@ void SettingsWindow::build() {
         item.pszText = const_cast<wchar_t *>(L"自定义词");
         SendMessageW(tabs_, TCM_INSERTITEMW, pages().size(), reinterpret_cast<LPARAM>(&item));
     }
-    wordList_ = child(WC_LISTVIEWW, L"", WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP,
-                      kIdWordList);
+    // 列表、输入框不要原生边框：下面由设计系统画圆角框，融为一体
+    wordList_ = child(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP, kIdWordList);
     SendMessageW(wordList_, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT);
     for (int i = 0; i < 2; ++i) {
         LVCOLUMNW column{};
@@ -815,13 +885,14 @@ void SettingsWindow::build() {
         SendMessageW(wordList_, LVM_INSERTCOLUMNW, i, reinterpret_cast<LPARAM>(&column));
     }
     wordLabel_ = child(L"STATIC", L"词（换行写成 \\n）", SS_LEFT, 0);
-    word_ = child(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, kIdWord);
-    codeLabel_ = child(L"STATIC", L"编码（拼音，自动猜；也可以是 mail 这类字母）", SS_LEFT, 0);
-    code_ = child(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, kIdCode);
-    addWord_ = child(L"BUTTON", L"添加", BS_PUSHBUTTON | WS_TABSTOP, kIdWordAdd);
-    removeWord_ = child(L"BUTTON", L"删除选中的", BS_PUSHBUTTON | WS_TABSTOP, kIdWordRemove);
-    importWords_ = child(L"BUTTON", L"导入…", BS_PUSHBUTTON | WS_TABSTOP, kIdWordImport);
-    custom_ = child(L"BUTTON", L"用记事本编辑", BS_PUSHBUTTON | WS_TABSTOP, kIdCustom);
+    word_ = child(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, kIdWord);
+    codeLabel_ = child(L"STATIC", L"编码（拼音，自动猜；也可以 mail 这类字母）", SS_LEFT, 0);
+    code_ = child(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, kIdCode);
+    // 新版界面里显示出来的几个按钮画成胶囊（WM_DRAWITEM），和卡片风格一致
+    addWord_ = child(L"BUTTON", L"添加", BS_OWNERDRAW | WS_TABSTOP, kIdWordAdd);
+    removeWord_ = child(L"BUTTON", L"删除选中的", BS_OWNERDRAW | WS_TABSTOP, kIdWordRemove);
+    importWords_ = child(L"BUTTON", L"导入…", BS_OWNERDRAW | WS_TABSTOP, kIdWordImport);
+    custom_ = child(L"BUTTON", L"用记事本编辑", BS_OWNERDRAW | WS_TABSTOP, kIdCustom);
     {
         TCITEMW item{};
         item.mask = TCIF_TEXT;
@@ -839,8 +910,8 @@ void SettingsWindow::build() {
         RegisterClassExW(&chart);
         statsChart_ = child(kChartClass, L"", 0, 0);
     }
-    statsRefresh_ = child(L"BUTTON", L"刷新", BS_PUSHBUTTON | WS_TABSTOP, kIdStatsRefresh);
-    statsClear_ = child(L"BUTTON", L"清空统计", BS_PUSHBUTTON | WS_TABSTOP, kIdStatsClear);
+    statsRefresh_ = child(L"BUTTON", L"刷新", BS_OWNERDRAW | WS_TABSTOP, kIdStatsRefresh);
+    statsClear_ = child(L"BUTTON", L"清空统计", BS_OWNERDRAW | WS_TABSTOP, kIdStatsClear);
     updateCheck_ = child(L"BUTTON", L"检查更新", BS_PUSHBUTTON | WS_TABSTOP, kIdUpdateCheck);
     updateInstall_ = child(L"BUTTON", L"下载并安装新版本", BS_PUSHBUTTON | WS_TABSTOP, kIdUpdateInstall);
     diagnostics_ = child(L"BUTTON", L"复制诊断信息（版本、数据文件、打码后的设置、最近的日志）", BS_PUSHBUTTON | WS_TABSTOP,
@@ -869,7 +940,8 @@ void SettingsWindow::build() {
 }
 
 void SettingsWindow::layout() {
-    const int width = scale(560);
+    // 新版界面是 210 侧栏 + 卡片内容，窗口要比原来的 560 宽
+    const int width = designMode_ ? scale(780) : scale(560);
     const int margin = scale(12);
     const int rowHeight = scale(30);
     const int tabTop = margin;
@@ -1049,6 +1121,8 @@ void SettingsWindow::layout() {
 
 void SettingsWindow::showPage(int page) {
     page_ = page;
+    // 新版界面里原生控件只做数据容器，一律不显示
+    if (!designMode_) {
     for (const auto &row : rows_) {
         const int show = row.page == page ? SW_SHOW : SW_HIDE;
         ShowWindow(row.control, show);
@@ -1059,7 +1133,13 @@ void SettingsWindow::showPage(int page) {
             ShowWindow(row.note, show);
         }
     }
+    } else {
+        for (HWND h = GetWindow(hwnd_, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+            ShowWindow(h, SW_HIDE);
+        }
+    }
     refreshTranslate();
+    if (!designMode_) {
     ShowWindow(nnlm_, page == pageNamed(L"输入") ? SW_SHOW : SW_HIDE);
     ShowWindow(devlogExport_, page == pageNamed(L"输入") ? SW_SHOW : SW_HIDE);
     ShowWindow(devlogClear_, page == pageNamed(L"输入") ? SW_SHOW : SW_HIDE);
@@ -1067,22 +1147,23 @@ void SettingsWindow::showPage(int page) {
                    syncToken_, syncPing_}) {
         ShowWindow(h, page == pageNamed(L"跨设备") ? SW_SHOW : SW_HIDE);
     }
-    if (page == pageNamed(L"跨设备")) {
-        refreshSync();
-    }
     ShowWindow(diagnostics_, page == pageNamed(L"常规") ? SW_SHOW : SW_HIDE);
     ShowWindow(updateCheck_, page == pageNamed(L"常规") ? SW_SHOW : SW_HIDE);
     ShowWindow(updateInstall_, page == pageNamed(L"常规") ? SW_SHOW : SW_HIDE);
     for (HWND h : {statsText_, statsChart_, statsRefresh_, statsClear_}) {
         ShowWindow(h, page == statsPage() ? SW_SHOW : SW_HIDE);
     }
-    if (page == statsPage()) {
-        refreshStats();
-    }
     ShowWindow(voiceModel_, page == pageNamed(L"语音") ? SW_SHOW : SW_HIDE);
     ShowWindow(voiceDownload_, page == pageNamed(L"语音") ? SW_SHOW : SW_HIDE);
     for (HWND h : {wordList_, wordLabel_, word_, codeLabel_, code_, addWord_, removeWord_, importWords_, custom_}) {
         ShowWindow(h, page == customPage() ? SW_SHOW : SW_HIDE);
+    }
+    }
+    if (page == pageNamed(L"跨设备")) {
+        refreshSync();
+    }
+    if (page == statsPage()) {
+        refreshStats();
     }
     if (page == customPage()) {
         loadWords();
@@ -1192,6 +1273,9 @@ void SettingsWindow::syncTranslateControls() {
 }
 
 void SettingsWindow::refreshTranslate() {
+    if (designMode_) {
+        return;
+    }
     const bool here = page_ == pageNamed(L"翻译");
     const translate::Engine engine = translate_.engine();
     const auto show = [](HWND h, bool visible) { ShowWindow(h, visible ? SW_SHOW : SW_HIDE); };
@@ -2291,8 +2375,738 @@ void SettingsWindow::applyLook(const Config &config) {
     ListView_SetBkColor(wordList_, colorRef(g_look.field));
     ListView_SetTextBkColor(wordList_, colorRef(g_look.field));
     ListView_SetTextColor(wordList_, colorRef(g_look.fg));
+    designUpdatePalette(config);
     RedrawWindow(hwnd_, nullptr, nullptr, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
+
+void SettingsWindow::designUpdatePalette(const Config &config) {
+    const bool dark = look::dark(config.value("SettingsTheme"), systemDark());
+    const auto &a = look::accent(config.value("SettingsAccent"));
+    designPalette_.fromAccent(dark, a.color, a.strong, a.light);
+}
+
+/// 侧栏导航项：参考图的 6 项在最前，其余页接在后面（一页都不丢）。
+namespace {
+struct DesignNav {
+    const wchar_t *label;
+    design::NavIcon icon;
+};
+const std::vector<DesignNav> &designNav() {
+    using NI = design::NavIcon;
+    static const std::vector<DesignNav> n = {
+        {L"常规", NI::Gear},        {L"输入", NI::Keyboard},  {L"表情", NI::Smiley},
+        {L"语音", NI::Mic},         {L"自定义词", NI::Book},  {L"更新", NI::ArrowUp},
+        {L"候选", NI::Circle},      {L"模糊音", NI::Wave},    {L"标点与表情", NI::Punct},
+        {L"跨设备", NI::Swap},      {L"翻译", NI::Translate}, {L"统计", NI::Chart},
+    };
+    return n;
+}
+} // namespace
+
+void SettingsWindow::buildDesign() {
+    designNavPages_.clear();
+    // 把导航项映射到现有页号（标签不一定等于页名：表情→标点与表情，更新→常规）
+    for (const auto &item : designNav()) {
+        const std::wstring label = item.label;
+        int page = pageNamed(item.label);
+        if (label == L"表情") {
+            page = pageNamed(L"标点与表情");
+        } else if (label == L"自定义词") {
+            page = customPage();
+        } else if (label == L"统计") {
+            page = statsPage();
+        } else if (label == L"更新") {
+            page = pageNamed(L"常规"); // 更新在常规页里
+        }
+        designNavPages_.push_back(page);
+    }
+    }
+
+/// 设置项的副标题（照 macOS SettingsView 的 subtitle，没有就不写）。键是 spec 里的键名。
+static const std::map<std::string, std::wstring> &subtitles() {
+    static const std::map<std::string, std::wstring> s = {
+        {"ShuangpinShowKeys", L"不翻成全拼，中英混打时看得出打了什么"},
+        {"ShuangpinAbbrev", L"只打声母也出词，sm 出「什么」；按双拼读得通的排在前面"},
+        {"WubiAutoCommit", L"打满四码、只有一个字词时直接上屏"},
+        {"WubiHint", L"候选后面显示还要打的码"},
+        {"WindowMode", L"换到新窗口、新应用时；和上次一样就不变"},
+        {"PunctuationStyle", L"中文标点还是英文标点"},
+        {"InitialMode", L"每次换回 WowType 时先定成哪种模式"},
+        {"ShiftToggle", L"单按一下 Shift 切到英文"},
+        {"ToggleKey", L"另设一个切换键，单按 Shift 照常能用"},
+        {"Traditional", L"候选词转成繁体"},
+        {"TypingStats", L"只在本机按天记计数，不记打的字"},
+        {"TypoCorrection", L"按成相邻键、两个键按反也能认出来"},
+        {"DateTime", L"打 riqi、shijian 出日期时间"},
+        {"Calculator", L"v1+2*3 直接出 7"},
+        {"AutoSpace", L"中英文之间自动加空格"},
+        {"EmojiSuggest", L"打着字，第三个候选就是对应的 emoji"},
+        {"CandidateLayout", L"横排还是竖排"},
+        {"PageSize", L"一页显示几个候选"},
+        {"CandidateFontSize", L"候选框的字号"},
+        {"Fuzzy", L"打开后选哪几组音不分"},
+        {"AutoPairPunct", L"打左括号自动补右括号"},
+        {"Voice", L"按住语音键说话，松开上屏"},
+        {"VoiceCopy", L"说完把识别结果复制到剪贴板"},
+        {"TranslateTarget", L"互译的目标语言"},
+    };
+    return s;
+}
+
+/// 读原生控件现在的值（和 fromControls 一样），新版界面照着它画，点了马上能看到变化。
+static std::string liveValue(const Row &r) {
+    if (!r.choices.empty()) {
+        const LRESULT i = SendMessageW(r.control, CB_GETCURSEL, 0, 0);
+        if (i >= 0 && static_cast<std::size_t>(i) < r.choices.size()) {
+            return std::to_string(r.choices[static_cast<std::size_t>(i)].value);
+        }
+        return "";
+    }
+    switch (r.def->type) {
+    case SettingType::Bool:
+        return SendMessageW(r.control, BM_GETCHECK, 0, 0) == BST_CHECKED ? "True" : "False";
+    case SettingType::Enum: {
+        const LRESULT i = SendMessageW(r.control, CB_GETCURSEL, 0, 0);
+        if (i >= 0 && static_cast<std::size_t>(i) < r.def->values.size()) {
+            return r.def->values[static_cast<std::size_t>(i)];
+        }
+        return r.def->values.empty() ? "" : r.def->values.front();
+    }
+    default: {
+        wchar_t buffer[2048] = {};
+        GetWindowTextW(r.control, buffer, 2048);
+        return narrow(buffer);
+    }
+    }
+}
+
+/// 把一个配置行按类型转成设计系统的行。
+static design::Row designRowFor(const Row &r) {
+    design::Row out;
+    out.title = labels().count(r.def->key) ? labels().at(r.def->key) : widen(r.def->key);
+    out.key = r.def->key;
+    if (subtitles().count(r.def->key)) {
+        out.subtitle = subtitles().at(r.def->key);
+    }
+    const std::string value = liveValue(r);
+    switch (r.def->type) {
+    case SettingType::Bool:
+        out.type = design::Row::Type::Toggle;
+        out.on = (value == "True");
+        break;
+    case SettingType::Enum: {
+        // 输入方案的三个值画成单选；主题/强调色、名字长的画成下拉
+        if (std::string(r.def->key) == "InputScheme") {
+            out.type = design::Row::Type::Radio;
+            out.valueText = widen(value);
+        } else {
+            out.type = design::Row::Type::Picker;
+            const auto it = std::find(r.def->values.begin(), r.def->values.end(), value);
+            out.valueText = valueName(r.def->key, it == r.def->values.end() ? r.def->values.front() : *it);
+        }
+        break;
+    }
+    case SettingType::Int:
+        out.type = design::Row::Type::Stepper;
+        out.value = std::atoi(value.c_str());
+        out.min = r.def->min;
+        out.max = r.def->max;
+        break;
+    default:
+        out.type = design::Row::Type::Text;
+        out.valueText = widen(value);
+        break;
+    }
+    return out;
+}
+
+/// 读一个控件的文字（宽字符）
+static std::wstring ctlText(HWND h) {
+    if (!h) {
+        return L"";
+    }
+    wchar_t buffer[1024] = {};
+    GetWindowTextW(h, buffer, 1024);
+    return buffer;
+}
+
+void SettingsWindow::designShowNativePage(int page) {
+    // 自定义词、统计：把原生控件摆到内容区里显示（保留列表、图表、输入框的全部功能）
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    const int sideW = scale(210);
+    const int left = sideW + scale(32);
+    const int right = client.right - scale(32);
+    const int top = scale(92);
+    if (page == customPage()) {
+        // 整洁的堆叠表单：标签在上、输入框整行、按钮单独一行右对齐
+        const int bottom = client.bottom - scale(20);
+        const int btnH = scale(26);
+        const int fieldH = scale(26);
+        const int labelH = scale(18);
+        const int gap = scale(8);
+        const int labelFieldGap = scale(8); // 标签和它下面输入框之间留空
+        const int groupGap = scale(20);     // 两组之间留空
+        const int btnRowY = bottom - btnH;
+        int bx = right;
+        int w = scale(112);
+        MoveWindow(custom_, bx - w, btnRowY, w, btnH, TRUE);
+        bx -= w + gap;
+        w = scale(78);
+        MoveWindow(importWords_, bx - w, btnRowY, w, btnH, TRUE);
+        bx -= w + gap;
+        w = scale(100);
+        MoveWindow(removeWord_, bx - w, btnRowY, w, btnH, TRUE);
+        bx -= w + gap;
+        w = scale(66);
+        MoveWindow(addWord_, bx - w, btnRowY, w, btnH, TRUE);
+        bx -= w + gap;
+        const int codeInputY = btnRowY - scale(16) - fieldH;
+        designCodeField_ = RECT{left, codeInputY, right, codeInputY + fieldH};
+        MoveWindow(code_, left, codeInputY, right - left, fieldH, TRUE);
+        const int codeLabelBottom = codeInputY - labelFieldGap;
+        const int codeLabelY = codeLabelBottom - labelH;
+        designCodeLabel_ = RECT{left, codeLabelY, right, codeLabelBottom};
+        const int wordInputY = codeLabelY - groupGap - fieldH;
+        designWordField_ = RECT{left, wordInputY, right, wordInputY + fieldH};
+        MoveWindow(word_, left, wordInputY, right - left, fieldH, TRUE);
+        const int wordLabelBottom = wordInputY - labelFieldGap;
+        const int wordLabelY = wordLabelBottom - labelH;
+        designWordLabel_ = RECT{left, wordLabelY, right, wordLabelBottom};
+        designWordListArea_ = RECT{left, top, right, wordLabelY - gap};
+        // 词表由设计系统自绘；标签也自绘（隐藏原生标签，避免底色不一致）
+        ShowWindow(wordList_, SW_HIDE);
+        ShowWindow(wordLabel_, SW_HIDE);
+        ShowWindow(codeLabel_, SW_HIDE);
+        for (HWND h : {word_, code_, addWord_, removeWord_, importWords_, custom_}) {
+            ShowWindow(h, SW_SHOW);
+        }
+    } else if (page == statsPage()) {
+        MoveWindow(statsText_, left, top, right - left, scale(96), TRUE);
+        MoveWindow(statsChart_, left, top + scale(104), right - left, client.bottom - top - scale(180), TRUE);
+        MoveWindow(statsRefresh_, right - scale(150), client.bottom - scale(60), scale(70), scale(28), TRUE);
+        MoveWindow(statsClear_, right - scale(74), client.bottom - scale(60), scale(70), scale(28), TRUE);
+        for (HWND h : {statsText_, statsChart_, statsRefresh_, statsClear_}) {
+            ShowWindow(h, SW_SHOW);
+        }
+    }
+}
+
+std::vector<design::Section> SettingsWindow::designBuildPage(int designPage, int page) {
+    std::vector<design::Section> sections;
+    designTargets_.clear();
+
+    auto configSection = [&](const wchar_t *title, const std::vector<std::string> &skip, bool onlyLocal) {
+        design::Section s;
+        s.title = title;
+        for (const auto &row : rows_) {
+            if (row.page != page) {
+                continue;
+            }
+            const std::string key = row.def->key;
+            if (std::find(skip.begin(), skip.end(), key) != skip.end()) {
+                continue;
+            }
+            if (onlyLocal && !isLocalTranslateKey(key)) {
+                continue;
+            }
+            if (std::string(key) == "InputScheme") {
+                const std::string cur = liveValue(row);
+                for (std::size_t vi = 0; vi < row.def->values.size(); ++vi) {
+                    const std::string &v = row.def->values[vi];
+                    design::Row rr;
+                    rr.type = design::Row::Type::Radio;
+                    rr.title = valueName("InputScheme", v);
+                    rr.key = "InputScheme";
+                    rr.selected = (cur == v);
+                    rr.value = static_cast<int>(vi);
+                    rr.subtitle = v == "Quanpin" ? L"全拼，也可以只打声母：bjdx → 北京大学"
+                                  : v == "Shuangpin" ? L"每个字两个键，编辑区显示成全拼"
+                                  : v == "Wubi86" ? L"86 版，z 键临时打拼音" : L"";
+                    s.rows.push_back(rr);
+                }
+                continue;
+            }
+            s.rows.push_back(designRowFor(row));
+        }
+        return s;
+    };
+
+    auto action = [](design::Section &s, const std::wstring &title, const std::wstring &subtitle, const std::wstring &btn,
+                     long cmd) {
+        design::Row r;
+        r.type = btn.empty() ? design::Row::Type::Info : design::Row::Type::Action;
+        r.title = title;
+        r.subtitle = subtitle;
+        r.buttonText = btn;
+        r.key = btn.empty() ? "" : "cmd:" + std::to_string(cmd);
+        s.rows.push_back(r);
+    };
+    auto textRow = [&](design::Section &s, const std::wstring &title, HWND edit, bool secret) {
+        design::Row r;
+        r.type = design::Row::Type::Text;
+        r.title = title;
+        const std::wstring v = ctlText(edit);
+        r.valueText = secret && !v.empty() ? L"••••••" : v;
+        r.key = "sp:text:" + std::to_string(reinterpret_cast<INT_PTR>(edit));
+        designTargets_[r.key] = {0, edit};
+        s.rows.push_back(r);
+    };
+    auto comboTarget = [&](design::Section &s, const std::wstring &title, HWND combo, int comboId) {
+        design::Row r;
+        r.type = design::Row::Type::Picker;
+        r.title = title;
+        const int sel = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
+        wchar_t buf[256] = {};
+        if (sel >= 0) {
+            SendMessageW(combo, CB_GETLBTEXT, sel, reinterpret_cast<LPARAM>(buf));
+        }
+        r.valueText = buf;
+        r.key = "sp:combo:" + std::to_string(comboId);
+        designTargets_[r.key] = {1, combo};
+        s.rows.push_back(r);
+    };
+
+    if (designPage == 5) {
+        // 「更新」：版本、检查更新 / 下载安装、诊断、数据目录、模型
+        design::Section s;
+        s.title = L"更新";
+        action(s, L"当前版本", widen(std::string(WOWTYPE_VERSION)), L"检查更新", kIdUpdateCheck);
+        action(s, L"下载并安装新版本", L"从 GitHub 发布页下载、校验后交给安装程序", L"下载并安装", kIdUpdateInstall);
+        if (!s.rows.empty()) {
+            sections.push_back(s);
+        }
+        design::Section more;
+        more.title = L"其他";
+        action(more, L"复制诊断信息", L"版本、数据文件、设置（打码）和最近的日志", L"复制", kIdDiagnostics);
+        action(more, L"打开数据目录", dataDir(), L"打开", kIdDataDir);
+        action(more, L"导入整句增强模型", L"微信输入法的 nlrgpt2_nnlm.bin", L"导入…", kIdNnlm);
+        action(more, L"导出打字记录", L"开发者模式记的明文", L"导出…", kIdDevlogExport);
+        action(more, L"清空打字记录", L"", L"清空", kIdDevlogClear);
+        sections.push_back(more);
+        return sections;
+    }
+
+    if (page == pageNamed(L"翻译")) {
+        const translate::Engine engine = translate_.engine();
+        design::Section eng;
+        eng.title = L"翻译引擎";
+        // 引擎：用下拉（特殊行）
+        {
+            design::Row r;
+            r.type = design::Row::Type::Picker;
+            r.title = L"翻译引擎";
+            r.valueText = widen(translate::engines()[static_cast<std::size_t>(engine)].name);
+            r.key = "sp:combo:" + std::to_string(kIdEngine);
+            designTargets_[r.key] = {1, engine_};
+            eng.rows.push_back(r);
+        }
+        // 引擎的说明单独一行，占满整行宽，长句也能完整换行显示
+        action(eng, L"", widen(translate::engines()[static_cast<std::size_t>(engine)].note), L"", 0);
+        if (engine == translate::Engine::Custom) {
+            textRow(eng, L"翻译服务地址（OpenAI 格式）", customUrl_, false);
+            textRow(eng, L"API Key（存在 translate.key，本机服务可不填）", apiKey_, true);
+            textRow(eng, L"模型", customModel_, false);
+            action(eng, L"测试连接", ctlText(customTestResult_), L"测试", kIdCustomTest);
+        } else if (engine == translate::Engine::Bilibili) {
+            comboTarget(eng, L"模型", biliModel_, kIdBiliModel);
+            action(eng, L"隐私说明", widen(translate::kBilibiliPrivacy), L"", 0);
+            action(eng, L"测试连接", ctlText(biliTestResult_), L"测试", kIdBiliTest);
+        }
+        sections.push_back(eng);
+        if (engine == translate::Engine::Local) {
+            // 本地：模型文件、llama-server、闲置释放（配置行）
+            design::Section local;
+            local.title = L"本地模型";
+            for (const auto &row : rows_) {
+                if (row.page == page && isLocalTranslateKey(row.def->key)) {
+                    local.rows.push_back(designRowFor(row));
+                }
+            }
+            action(local, L"下载本地翻译模型", L"腾讯混元 Hy-MT3 1.8B（约 1.1 GB）", L"下载", kIdLocalModel);
+            sections.push_back(local);
+        }
+        // 互译：Translate、TranslateOneShot、TranslateModeKey、TranslateTarget、TranslateFormal
+        design::Section mutual;
+        mutual.title = L"互译";
+        for (const auto &row : rows_) {
+            if (row.page != page) {
+                continue;
+            }
+            const std::string k = row.def->key;
+            if (isLocalTranslateKey(k) || k == "TranslateLocal") {
+                continue;
+            }
+            if (k.rfind("Translate", 0) == 0) {
+                mutual.rows.push_back(designRowFor(row));
+            }
+        }
+        if (!mutual.rows.empty()) {
+            sections.push_back(mutual);
+        }
+        return sections;
+    }
+
+    if (page == pageNamed(L"跨设备")) {
+        design::Section base = configSection(L"跨设备复制粘贴", {}, false);
+        // 开 / 关、局域网、设备名是配置项；配对码、口令用原生框
+        design::Section pair;
+        pair.title = L"配对";
+        action(pair, L"状态", ctlText(syncStatus_), L"", 0);
+        action(pair, L"给这台电脑配一个新设备", L"生成 6 位配对码，在另一台上输入", L"生成", kIdSyncHost);
+        textRow(pair, L"输入配对码（加入另一台）", syncCode_, false);
+        action(pair, L"加入", L"", L"加入", kIdSyncJoin);
+        action(pair, L"取消配对", L"", L"取消", kIdSyncUnpair);
+        textRow(pair, L"中转服务访问口令", syncToken_, true);
+        action(pair, L"测试中转服务", L"", L"测试", kIdSyncPing);
+        if (!base.rows.empty()) sections.push_back(base);
+        sections.push_back(pair);
+        return sections;
+    }
+
+    if (page == customPage()) {
+        return sections; // native 页面，designShowNativePage 处理
+    }
+    if (page == statsPage()) {
+        return sections; // native 页面（统计图 + 刷新/清空按钮）
+    }
+
+    // 其余页：纯配置行
+    design::Section s = configSection(L"设置", {}, false);
+    if (!s.rows.empty()) {
+        sections.push_back(s);
+    }
+    return sections;
+}
+
+void SettingsWindow::paintDesign(HDC dc) {
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    design::Painter p(dc, designPalette_, designFont_, designBold_, designTitle_, static_cast<int>(dpi_), designSideTitle_);
+    p.begin();
+    p.setHover(designHoverKind_ < 0 ? design::WidgetKind::None : static_cast<design::WidgetKind>(designHoverKind_),
+               designHoverPage_, designHoverKey_);
+    const int sideW = p.px(210);
+    // 侧栏
+    RECT sidebarRect{0, 0, sideW, client.bottom};
+    RECT logo{p.px(22), p.px(18), p.px(22) + p.px(36), p.px(18) + p.px(36)};
+    std::vector<design::NavItem> nav;
+    for (const auto &n : designNav()) {
+        nav.push_back({n.label, n.icon});
+    }
+    // 侧栏导航太多、窗口又矮时：按可用高度算最大滚动，超出就裁
+    {
+        const int navTop = logo.bottom + p.px(18);
+        const int navContentH = navTop + static_cast<int>(nav.size()) * (p.px(40) + p.px(4)) + p.px(8);
+        designNavMax_ = std::max(0, navContentH - static_cast<int>(client.bottom));
+        designNavScroll_ = std::max(0, std::min(designNavScroll_, designNavMax_));
+    }
+    p.sidebar(sidebarRect, nav, designPage_, logo, L"WowType", L"设置", designNavScroll_);
+
+    // 内容区底色
+    RECT content{sideW, 0, client.right, client.bottom};
+    HBRUSH brush = CreateSolidBrush(design::ref(designPalette_.content));
+    FillRect(dc, &content, brush);
+    DeleteObject(brush);
+
+    // 页标题（吸顶：内容滚动时它不动）
+    RECT titleRect{content.left + p.px(32), p.px(18), content.right - p.px(32), p.px(54)};
+    int page = designNavPages_.empty() ? 0 : designNavPages_[designPage_];
+    const std::wstring pageTitle =
+        designPage_ >= 0 && designPage_ < static_cast<int>(designNav().size()) ? designNav()[designPage_].label : L"设置";
+    p.pageTitle(titleRect, pageTitle);
+
+    // 分组：按页构卡片
+    std::vector<design::Section> sections = designBuildPage(designPage_, page);
+    // 自定义词、统计页：原生控件（列表、图表）显示在内容区，底下垫一张卡片
+    if (page == customPage() || page == statsPage()) {
+        RECT card{content.left + p.px(16), p.px(74), content.right - p.px(16), client.bottom - p.px(16)};
+        p.roundedRect(card, p.px(12), designPalette_.card, designPalette_.cardBorder, 1);
+        // 原生控件只在换页/改窗口大小时摆一次，别每次重画都 MoveWindow（会闪）
+        if (designNativePage_ != page || designNativeW_ != client.right || designNativeH_ != client.bottom) {
+            designShowNativePage(page);
+            designNativePage_ = page;
+            designNativeW_ = client.right;
+            designNativeH_ = client.bottom;
+        }
+    } else {
+        designNativePage_ = -1;
+    }
+    if (page == customPage()) {
+        // 标签、输入框、词表都用存好的布局矩形画
+        const int left = designWordListArea_.left;
+        const int right = designWordListArea_.right;
+        const int listTop = designWordListArea_.top;
+        const int listBottom = designWordListArea_.bottom;
+        // 标签
+        p.text(designWordLabel_, L"词（换行写成 \\n）", designFont_, designPalette_.secondary,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        p.text(designCodeLabel_, L"编码（拼音，自动猜；也可以是 mail 这类字母）", designFont_, designPalette_.secondary,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        // 输入框圆角框
+        RECT wbox{designWordField_.left - p.px(3), designWordField_.top - p.px(3),
+                  designWordField_.right + p.px(3), designWordField_.bottom + p.px(3)};
+        RECT cbox{designCodeField_.left - p.px(3), designCodeField_.top - p.px(3),
+                  designCodeField_.right + p.px(3), designCodeField_.bottom + p.px(3)};
+        p.roundedRect(wbox, p.px(6), designPalette_.card, designPalette_.cardBorder, 1);
+        p.roundedRect(cbox, p.px(6), designPalette_.card, designPalette_.cardBorder, 1);
+
+        // 词表：自己画（编码 / 词两列），选中高亮、可滚、空状态提示
+        const int headerH = p.px(26);
+        const int itemH = p.px(30);
+        // 表头
+        p.text(RECT{left + p.px(8), listTop, left + p.px(180), listTop + headerH}, L"编码", designBold_,
+               designPalette_.secondary, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        p.text(RECT{left + p.px(210), listTop, right - p.px(8), listTop + headerH}, L"词", designBold_,
+               designPalette_.secondary, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        p.line(RECT{left, listTop + headerH, right, listTop + headerH + 1}, designPalette_.dividerColor());
+        const auto &entries = words_.entries();
+        const int listBodyTop = listTop + headerH + 1;
+        const int bodyH = listBottom - listBodyTop;
+        const int visibleRows = std::max(1, bodyH / itemH);
+        const int maxScroll = std::max(0, static_cast<int>(entries.size()) * itemH - bodyH);
+        designWordScroll_ = std::max(0, std::min(designWordScroll_, maxScroll));
+        const int sel = static_cast<int>(SendMessageW(wordList_, LVM_GETNEXTITEM, static_cast<WPARAM>(-1), LVNI_SELECTED));
+        if (entries.empty()) {
+            p.text(RECT{left, listBodyTop, right, listBottom}, L"还没有自定义词。在下面填「词」和「编码」后点「添加」。",
+                   designFont_, designPalette_.secondary, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            p.setClip(RECT{left, listBodyTop, right, listBottom});
+            const int first = designWordScroll_ / itemH;
+            const int offset = designWordScroll_ % itemH;
+            for (int k = 0; k <= visibleRows && first + k < static_cast<int>(entries.size()); ++k) {
+                const int idx = first + k;
+                const int rowTop = listBodyTop + k * itemH - offset;
+                RECT row{left, rowTop, right, rowTop + itemH};
+                if (idx == sel) {
+                    RECT hl{left + p.px(4), rowTop + p.px(2), right - p.px(4), rowTop + itemH - p.px(2)};
+                    p.roundedRect(hl, p.px(6), design::blend(designPalette_.accentColor, designPalette_.card,
+                                                             designPalette_.dark ? 0.30 : 0.20));
+                    RECT bar{hl.left + p.px(1), hl.top + p.px(4), hl.left + p.px(4), hl.bottom - p.px(4)};
+                    p.roundedRect(bar, p.px(2), designPalette_.accentStrong);
+                }
+                const auto &e = entries[static_cast<std::size_t>(idx)];
+                p.text(RECT{left + p.px(10), rowTop, left + p.px(200), rowTop + itemH}, widen(e.code), designFont_,
+                       designPalette_.textColor, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                p.text(RECT{left + p.px(212), rowTop, right - p.px(10), rowTop + itemH},
+                       widen(CustomWords::shown(e.word)), designFont_, designPalette_.textColor,
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                p.addHotspot(design::WidgetKind::Button, row, -1, "word:" + std::to_string(idx), -1);
+            }
+            p.resetClip();
+        }
+    }
+    int y = p.px(90) - designScroll_;
+    int cw = content.right - content.left - p.px(64);
+    int cx = content.left + p.px(32);
+    // 卡片在标题下面滚动：把绘制裁到标题下面，卡片不会盖住吸顶的标题
+    const int clipTop = p.px(60);
+    p.setClip(RECT{content.left, clipTop, content.right, static_cast<LONG>(client.bottom)});
+    for (const auto &s : sections) {
+        // 先测量卡片高度（副标题换行也算进去）
+        int cardH = 0;
+        for (const auto &r : s.rows) {
+            cardH += p.measureRow(r, cw);
+        }
+        RECT card{cx, y, cx + cw, y + cardH};
+        p.section(card, s);
+        int ry = y;
+        for (const auto &r : s.rows) {
+            int h = p.measureRow(r, cw);
+            p.row(card, ry, cw, r, nullptr);
+            ry += h;
+        }
+        // 行与行之间的分隔线
+        ry = y;
+        for (std::size_t i = 0; i + 1 < s.rows.size(); ++i) {
+            ry += p.measureRow(s.rows[i], cw);
+            RECT div{cx + p.px(14), ry - 1, cx + cw, ry};
+            p.line(div, designPalette_.dividerColor());
+        }
+        y += cardH + p.px(26);
+    }
+    p.resetClip();
+    // 滚动条：内容比窗口高时，右侧画一条，能拖
+    {
+        const int clientBottom = static_cast<int>(client.bottom);
+        const int contentH = y + designScroll_ + p.px(16);
+        designMaxScroll_ = std::max(0, contentH - clientBottom);
+        designScroll_ = std::max(0, std::min(designScroll_, designMaxScroll_));
+        designTrack_ = RECT{};
+        designThumb_ = RECT{};
+        if (designMaxScroll_ > 0) {
+            const int trackTop = p.px(62);
+            const int trackBottom = clientBottom - p.px(12);
+            int trackX = static_cast<int>(client.right) - p.px(12);
+            int trackW = p.px(4);
+            designTrack_ = RECT{trackX, trackTop, trackX + trackW, trackBottom};
+            int trackH = trackBottom - trackTop;
+            int thumbH = std::max(p.px(30), trackH * clientBottom / (clientBottom + designMaxScroll_));
+            int thumbY = trackTop + (trackH - thumbH) * designScroll_ / std::max(1, designMaxScroll_);
+            designThumb_ = RECT{trackX, thumbY, trackX + trackW, thumbY + thumbH};
+            p.line(designTrack_, design::blend(designPalette_.textColor, designPalette_.content, 0.10));
+            p.line(designThumb_, design::blend(designPalette_.textColor, designPalette_.content, 0.45));
+        }
+    }
+    designSpots_ = p.hotspots();
+    p.flushText(); // 形状已用 GDI+ 抗锯齿画完，最后统一画文字
+}
+
+void SettingsWindow::designCommit() {
+    // 存盘（和点「保存」一样），把活动控件里改过的值写进文件；再重画
+    const Config before = fromControls();
+    save();
+    if (before.value("SettingsTheme") != base_.value("SettingsTheme") ||
+        before.value("SettingsAccent") != base_.value("SettingsAccent")) {
+        applyLook(fromControls());
+    }
+    InvalidateRect(hwnd_, nullptr, TRUE);
+}
+
+void SettingsWindow::designClick(const design::Hotspot &spot, int x, int y) {
+    if (spot.kind == design::WidgetKind::Nav) {
+        designPage_ = spot.page;
+        page_ = designNavPages_[designPage_];
+        for (HWND h = GetWindow(hwnd_, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+            ShowWindow(h, SW_HIDE);
+        }
+        designEditing_ = nullptr;
+        showPage(page_);
+        InvalidateRect(hwnd_, nullptr, TRUE);
+        return;
+    }
+    if (spot.key.empty()) {
+        return;
+    }
+    // 自定义词表：点一行选中（选中项写进 wordList_，删除按钮照旧用）
+    if (spot.key.rfind("word:", 0) == 0) {
+        const int idx = std::atoi(spot.key.c_str() + 5);
+        const int n = static_cast<int>(SendMessageW(wordList_, LVM_GETITEMCOUNT, 0, 0));
+        for (int i = 0; i < n; ++i) {
+            ListView_SetItemState(wordList_, i, 0, LVIS_SELECTED);
+        }
+        ListView_SetItemState(wordList_, idx, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        InvalidateRect(hwnd_, &designWordListArea_, FALSE);
+        return;
+    }
+    // 命令按钮（更新、诊断、配对、测试连接……）
+    if (spot.key.rfind("cmd:", 0) == 0) {
+        const long id = std::atol(spot.key.c_str() + 4);
+        if (id > 0) {
+            SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(static_cast<WORD>(id), BN_CLICKED), 0);
+            designCommit();
+        }
+        return;
+    }
+    // 复杂页的特殊控件：文字框（行内编辑）、下拉（弹菜单）
+    const auto tgt = designTargets_.find(spot.key);
+    if (tgt != designTargets_.end()) {
+        if (tgt->second.first == 0) {
+            HWND edit = tgt->second.second;
+            if (designEditing_) {
+                SetFocus(designEditing_);
+                return;
+            }
+            designEditing_ = edit;
+            RECT r = spot.textRect;
+            MapWindowPoints(hwnd_, nullptr, reinterpret_cast<POINT *>(&r), 2);
+            SetWindowPos(edit, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_SHOWWINDOW);
+            ShowWindow(edit, SW_SHOW);
+            SetFocus(edit);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+            return;
+        }
+        // 下拉
+        HWND combo = tgt->second.second;
+        HMENU menu = CreatePopupMenu();
+        const int n = static_cast<int>(SendMessageW(combo, CB_GETCOUNT, 0, 0));
+        for (int i = 0; i < n; ++i) {
+            wchar_t buf[256] = {};
+            SendMessageW(combo, CB_GETLBTEXT, i, reinterpret_cast<LPARAM>(buf));
+            AppendMenuW(menu, MF_STRING, i + 1, buf);
+        }
+        POINT pt{x, y};
+        ClientToScreen(hwnd_, &pt);
+        const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+        DestroyMenu(menu);
+        if (cmd > 0) {
+            SendMessageW(combo, CB_SETCURSEL, cmd - 1, 0);
+            SendMessageW(hwnd_, WM_COMMAND,
+                         MAKEWPARAM(static_cast<WORD>(GetDlgCtrlID(combo)), CBN_SELCHANGE),
+                         reinterpret_cast<LPARAM>(combo));
+            designCommit();
+        }
+        return;
+    }
+    for (const auto &row : rows_) {
+        if (row.def->key != spot.key) {
+            continue;
+        }
+        switch (row.def->type) {
+        case SettingType::Bool:
+            SendMessageW(row.control, BM_SETCHECK,
+                         SendMessageW(row.control, BM_GETCHECK, 0, 0) == BST_CHECKED ? BST_UNCHECKED : BST_CHECKED, 0);
+            // 开发者模式要先确认（现有 WM_COMMAND 里弹警告）；别的直接存
+            SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(static_cast<WORD>(GetDlgCtrlID(row.control)), BN_CLICKED),
+                         reinterpret_cast<LPARAM>(row.control));
+            designCommit();
+            return;
+        case SettingType::Enum: {
+            if (spot.kind == design::WidgetKind::Picker) {
+                // 下拉框：弹出菜单选一项
+                HMENU menu = CreatePopupMenu();
+                for (std::size_t i = 0; i < row.def->values.size(); ++i) {
+                    AppendMenuW(menu, MF_STRING, i + 1, valueName(row.def->key, row.def->values[i]).c_str());
+                }
+                POINT pt{x, y};
+                ClientToScreen(hwnd_, &pt);
+                const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+                DestroyMenu(menu);
+                if (cmd > 0) {
+                    SendMessageW(row.control, CB_SETCURSEL, cmd - 1, 0);
+                    SendMessageW(hwnd_, WM_COMMAND,
+                                 MAKEWPARAM(static_cast<WORD>(GetDlgCtrlID(row.control)), CBN_SELCHANGE),
+                                 reinterpret_cast<LPARAM>(row.control));
+                    designCommit();
+                }
+                return;
+            }
+            // 单选
+            const int next = spot.index;
+            SendMessageW(row.control, CB_SETCURSEL, next, 0);
+            SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(static_cast<WORD>(GetDlgCtrlID(row.control)), CBN_SELCHANGE),
+                         reinterpret_cast<LPARAM>(row.control));
+            designCommit();
+            return;
+        }
+        case SettingType::Int: {
+            wchar_t buffer[64] = {};
+            GetWindowTextW(row.control, buffer, 64);
+            int v = std::atoi(narrow(buffer).c_str());
+            v += spot.index; // StepperMinus=-1, Plus=+1
+            v = std::max(row.def->min, std::min(row.def->max, v));
+            SetWindowTextW(row.control, std::to_wstring(v).c_str());
+            designCommit();
+            return;
+        }
+        default: {
+            // 文字 / 快捷键：把隐藏的 Edit 临时盖在行上，编辑完失焦再收起
+            if (designEditing_) {
+                SetFocus(designEditing_);
+                return;
+            }
+            designEditing_ = row.control;
+            RECT r = spot.textRect;
+            MapWindowPoints(hwnd_, nullptr, reinterpret_cast<POINT *>(&r), 2);
+            SetWindowPos(row.control, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_SHOWWINDOW);
+            ShowWindow(row.control, SW_SHOW);
+            SetFocus(row.control);
+            SendMessageW(row.control, EM_SETSEL, 0, -1);
+            return;
+        }
+        }
+    }
+    }
 
 void SettingsWindow::paintTabs(HWND tabs, HDC dc) {
     RECT client{};
@@ -2363,6 +3177,183 @@ LRESULT CALLBACK SettingsWindow::proc(HWND hwnd, UINT message, WPARAM wParam, LP
 
 LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd_, &ps);
+        // 双缓冲：先画到内存 DC，再一次性贴到窗口，避免闪屏
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        if (client.right > 0 && client.bottom > 0) {
+            HDC mem = CreateCompatibleDC(dc);
+            HBITMAP bmp = CreateCompatibleBitmap(dc, client.right, client.bottom);
+            HBITMAP oldBmp = reinterpret_cast<HBITMAP>(SelectObject(mem, bmp));
+            paintDesign(mem);
+            BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+        EndPaint(hwnd_, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1; // 双缓冲自己铺满，不要系统擦背景（擦了会闪）
+    case WM_DRAWITEM: {
+        auto *dis = reinterpret_cast<DRAWITEMSTRUCT *>(lParam);
+        if (dis->CtlType != ODT_BUTTON) {
+            break;
+        }
+        design::Painter p(dis->hDC, designPalette_, designFont_, designBold_, designTitle_, static_cast<int>(dpi_));
+        RECT rc = dis->rcItem;
+        // 底下先铺卡片色，避免圆角外露出黑底
+        HBRUSH under = CreateSolidBrush(design::ref(designPalette_.card));
+        FillRect(dis->hDC, &rc, under);
+        DeleteObject(under);
+        const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+        p.roundedRect(rc, scale(6), design::blend(designPalette_.accentColor, designPalette_.card, pressed ? 0.30 : 0.14),
+                      designPalette_.cardBorder, 1);
+        p.text(rc, ctlText(dis->hwndItem), designFont_, designPalette_.accentText,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        p.flushText();
+        return TRUE;
+    }
+    case WM_GETMINMAXINFO: {
+        auto *mmi = reinterpret_cast<MINMAXINFO *>(lParam);
+        mmi->ptMinTrackSize.x = scale(720);
+        mmi->ptMinTrackSize.y = scale(500);
+        return 0;
+    }
+    case WM_SIZE: {
+        if (wParam != SIZE_MINIMIZED) {
+            InvalidateRect(hwnd_, nullptr, TRUE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        const int x = GET_X_LPARAM(lParam);
+        const int y = GET_Y_LPARAM(lParam);
+        // 滚动条：拖滑块 / 点轨道
+        if (designMaxScroll_ > 0 &&
+            (x >= designTrack_.left - scale(4) && x <= designTrack_.right + scale(4) && y >= designTrack_.top &&
+             y <= designTrack_.bottom)) {
+            if (y >= designThumb_.top && y <= designThumb_.bottom) {
+                designScrollDrag_ = true;
+                designDragGrab_ = y - designThumb_.top;
+                SetCapture(hwnd_);
+            } else {
+                // 点轨道：向上 / 向下翻一屏
+                designScroll_ += (y < designThumb_.top ? -1 : 1) * (designMaxScroll_ / 2 + 1);
+                designScroll_ = std::max(0, std::min(designScroll_, designMaxScroll_));
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
+        // 有行内编辑先收起、存盘（点别处时 Edit 不一定失焦）
+        if (designEditing_) {
+            HWND e = designEditing_;
+            designEditing_ = nullptr;
+            ShowWindow(e, SW_HIDE);
+            designCommit();
+        }
+        design::Hotspot spot = design::Painter::hitTest(designSpots_, x, y);
+        if (spot.kind != design::WidgetKind::None) {
+            designClick(spot, x, y);
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        const int x = GET_X_LPARAM(lParam);
+        const int y = GET_Y_LPARAM(lParam);
+        if (designScrollDrag_ && designMaxScroll_ > 0) {
+            const int trackH = designTrack_.bottom - designTrack_.top;
+            const int thumbH = designThumb_.bottom - designThumb_.top;
+            int thumbTop = y - designDragGrab_;
+            const int trackTop = static_cast<int>(designTrack_.top);
+            const int trackBottom = static_cast<int>(designTrack_.bottom);
+            thumbTop = std::max(trackTop, std::min(thumbTop, trackBottom - thumbH));
+            const int span = std::max(1, trackH - thumbH);
+            designScroll_ = (thumbTop - trackTop) * designMaxScroll_ / span;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        design::Hotspot spot = design::Painter::hitTest(designSpots_, x, y);
+        const bool clickable = spot.kind != design::WidgetKind::None;
+        static HCURSOR hand = LoadCursorW(nullptr, IDC_HAND);
+        SetCursor(clickable ? hand : LoadCursorW(nullptr, IDC_ARROW));
+        // 跟着鼠标离开窗口清掉悬停
+        TRACKMOUSEEVENT tme{sizeof tme, TME_LEAVE, hwnd_, 0};
+        TrackMouseEvent(&tme);
+        // 悬停反馈：导航、按钮加底色（变了才重画）
+        const int hk = clickable ? static_cast<int>(spot.kind) : -1;
+        if (hk != designHoverKind_ || spot.page != designHoverPage_ || spot.key != designHoverKey_) {
+            const int prev = designHoverKind_;
+            designHoverKind_ = hk;
+            designHoverPage_ = spot.page;
+            designHoverKey_ = spot.key;
+            // 只在侧栏上悬停时，只重画侧栏；否则整窗重画。
+            // 这样自定义词/统计页右侧的原生控件不会被父窗口反复重画，避免闪烁。
+            const auto navy = [](int k) { return k < 0 || k == static_cast<int>(design::WidgetKind::Nav); };
+            RECT inv{};
+            if (navy(hk) && navy(prev)) {
+                RECT client{};
+                GetClientRect(hwnd_, &client);
+                inv = RECT{0, 0, scale(210), client.bottom};
+            } else {
+                GetClientRect(hwnd_, &inv);
+            }
+            InvalidateRect(hwnd_, &inv, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        if (designScrollDrag_) {
+            designScrollDrag_ = false;
+            ReleaseCapture();
+            return 0;
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (designHoverKind_ >= 0) {
+            const bool wasNav = designHoverKind_ == static_cast<int>(design::WidgetKind::Nav);
+            designHoverKind_ = -1;
+            designHoverPage_ = -1;
+            designHoverKey_.clear();
+            if (wasNav) {
+                RECT client{};
+                GetClientRect(hwnd_, &client);
+                RECT inv{0, 0, scale(210), client.bottom};
+                InvalidateRect(hwnd_, &inv, FALSE);
+            } else {
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        }
+        return 0;
+    case WM_MOUSEWHEEL: {
+        const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ScreenToClient(hwnd_, &pt);  // 滚轮消息的坐标是屏幕坐标
+        // 自定义词页：滚轮在词表区域上滚词表
+        if (page_ == customPage() && PtInRect(&designWordListArea_, pt)) {
+            const int itemH = scale(30);
+            const int bodyH = designWordListArea_.bottom - designWordListArea_.top - scale(27);
+            const int total = static_cast<int>(words_.entries().size()) * itemH;
+            const int maxScroll = std::max(0, total - bodyH);
+            designWordScroll_ += (delta > 0 ? -itemH : itemH);
+            designWordScroll_ = std::max(0, std::min(designWordScroll_, maxScroll));
+            InvalidateRect(hwnd_, &designWordListArea_, FALSE);
+            return 0;
+        }
+        if (pt.x < scale(210) && designNavMax_ > 0) {
+            // 在侧栏上滚：滚导航
+            designNavScroll_ += (delta > 0 ? -scale(56) : scale(56));
+            designNavScroll_ = std::max(0, std::min(designNavScroll_, designNavMax_));
+        } else {
+            designScroll_ += (delta > 0 ? -scale(60) : scale(60));
+            designScroll_ = std::max(0, std::min(designScroll_, designMaxScroll_));
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+    }
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLORBTN: {
         // 页面直接画在窗口底色上：说明文字、勾选框也用窗口的底色和字色（不然是一条条灰的，深色时是黑字）
@@ -2378,13 +3369,6 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         SetTextColor(dc, colorRef(g_look.fg));
         return reinterpret_cast<LRESULT>(fieldBrush_ ? fieldBrush_ : GetSysColorBrush(COLOR_WINDOW));
     }
-    case WM_ERASEBKGND: {
-        RECT client{};
-        GetClientRect(hwnd_, &client);
-        FillRect(reinterpret_cast<HDC>(wParam), &client,
-                 backgroundBrush_ ? backgroundBrush_ : GetSysColorBrush(COLOR_WINDOW));
-        return 1;
-    }
     case WM_SETTINGCHANGE:
         // 「设置 → 个性化 → 颜色」换了浅色 / 深色：跟随系统时跟着换
         if (lParam && std::wstring(reinterpret_cast<const wchar_t *>(lParam)) == L"ImmersiveColorSet") {
@@ -2396,10 +3380,20 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         const auto *header = reinterpret_cast<NMHDR *>(lParam);
         if (header->hwndFrom == tabs_ && header->code == TCN_SELCHANGE) {
             showPage(static_cast<int>(SendMessageW(tabs_, TCM_GETCURSEL, 0, 0)));
+            // 标签是自己画的（paintTabs），强调色下划线画在 GetCurSel 那一项下面：
+            // 换选中项后必须让标签条重画，否则下划线还留在旧标签下面
+            InvalidateRect(tabs_, nullptr, FALSE);
         }
         return 0;
     }
     case WM_COMMAND:
+        // 新版界面行内编辑：隐藏的 Edit 失焦就收起并存盘
+        if (designEditing_ && reinterpret_cast<HWND>(lParam) == designEditing_ && HIWORD(wParam) == EN_KILLFOCUS) {
+            designEditing_ = nullptr;
+            ShowWindow(reinterpret_cast<HWND>(lParam), SW_HIDE);
+            designCommit();
+            return 0;
+        }
         switch (LOWORD(wParam)) {
         case kIdSave:
             save();
@@ -2501,12 +3495,17 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
             return 0;
         case kIdWordAdd:
             addWord();
+            designWordScroll_ = 0; // 加完从头看
+            InvalidateRect(hwnd_, &designWordListArea_, FALSE);
             return 0;
         case kIdWordRemove:
             removeWord();
+            InvalidateRect(hwnd_, &designWordListArea_, FALSE);
             return 0;
         case kIdWordImport:
             importWords();
+            designWordScroll_ = 0;
+            InvalidateRect(hwnd_, &designWordListArea_, FALSE);
             return 0;
         case kIdWord:
             if (HIWORD(wParam) == EN_CHANGE) {
@@ -2554,6 +3553,11 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         break;
     case WM_TIMER:
+        if (wParam == 99) {
+            KillTimer(hwnd_, 99);
+            InvalidateRect(hwnd_, nullptr, TRUE);
+            return 0;
+        }
         if (wParam == kTimerTranslateTest) {
             pollTranslateTest();
             return 0;

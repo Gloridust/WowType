@@ -115,11 +115,17 @@ OnlyOnTheseArchitectures=这个安装程序只能装在这些处理器的 Window
 [InstallDelete]
 ; 以前升级时换下来的旧文件：现在没人用了就删掉（还被用着的删不掉，留到下一次）
 Type: files; Name: "{app}\wowtype.dll.old-*"
+Type: files; Name: "{app}\wowtype-x86.dll.old-*"
 Type: files; Name: "{app}\wowtype-settings.exe.old-*"
 
 [Files]
 ; regserver：装好后调 DllRegisterServer（COM 类、简体中文的输入法配置、能力类别），卸载时先注销
 Source: "{#SourceDir}\wowtype.dll"; DestDir: "{app}"; Flags: ignoreversion regserver uninsrestartdelete
+; x64 系统里还有 32 位程序：它们只能载入 32 位输入法。装一个 32 位 DLL，用 SysWOW64 的 regsvr32 注册
+; （写进 Wow6432Node 的 CLSID，64 位和 32 位各指向各自的 DLL，共用同一个 CLSID）
+#if Arch == "x64"
+Source: "{#SourceDir}\wowtype-x86.dll"; DestDir: "{app}"; Flags: ignoreversion uninsrestartdelete
+#endif
 Source: "{#SourceDir}\wowtype-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs
@@ -128,16 +134,25 @@ Source: "{#SourceDir}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recur
 Name: "{autoprograms}\WowType 设置"; Filename: "{app}\wowtype-settings.exe"
 
 [Run]
+; 用 32 位 regsvr32 注册 32 位输入法（写 Wow6432Node；x64 系统才有 SysWOW64）
+#if Arch == "x64"
+Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s ""{app}\wowtype-x86.dll"""; StatusMsg: "正在注册 32 位输入法……"; Flags: runhidden waituntilterminated
+#endif
 ; 加进当前用户的键盘列表（没有中文就连中文一起加），Win + 空格就能切到；以装的人自己的身份，不是管理员的
 Filename: "{app}\wowtype-settings.exe"; Parameters: "--enable-input"; StatusMsg: "正在把 WowType 加进键盘列表……"; Flags: runasoriginaluser waituntilterminated
 Filename: "{app}\wowtype-settings.exe"; Description: "打开 WowType 设置"; Flags: postinstall nowait skipifsilent unchecked
 
 [UninstallRun]
+; 先注销 32 位输入法
+#if Arch == "x64"
+Filename: "{syswow64}\regsvr32.exe"; Parameters: "/s /u ""{app}\wowtype-x86.dll"""; RunOnceId: "UnregX86"; Flags: runhidden waituntilterminated
+#endif
 ; 卸载程序总是以管理员身份跑（不能换回原来的用户）：一般就是同一个账户，从它的键盘列表里去掉
 Filename: "{app}\wowtype-settings.exe"; Parameters: "--disable-input"; RunOnceId: "DisableInput"; Flags: waituntilterminated
 
 [UninstallDelete]
 Type: files; Name: "{app}\wowtype.dll.old-*"
+Type: files; Name: "{app}\wowtype-x86.dll.old-*"
 Type: files; Name: "{app}\wowtype-settings.exe.old-*"
 
 [Code]
@@ -162,6 +177,7 @@ begin
   if CurStep = ssInstall then
   begin
     MoveAside('wowtype.dll');
+    MoveAside('wowtype-x86.dll');
     MoveAside('wowtype-settings.exe');
   end;
 end;
