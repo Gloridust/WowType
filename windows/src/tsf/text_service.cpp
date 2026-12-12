@@ -178,6 +178,13 @@ std::optional<wchar_t> firstUnit(TfEditCookie ec, ITfRange *range) {
     return buffer[0];
 }
 
+/// Ctrl+Space 是不是正被按着（Alt 没按）。系统用 Ctrl+Space 开关输入法时，隔间变化正是在这几键按着的时候发生的，
+/// 靠它把系统开关和我们自己（语言栏、--enable-input）写的隔间值区分开（同参考实现 IsSystemCtrlSpaceToggleHeld）。
+bool ctrlSpaceHeld() {
+    return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 && (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0 &&
+           (GetAsyncKeyState(VK_MENU) & 0x8000) == 0;
+}
+
 } // namespace
 
 TextService::TextService() { dllAddRef(); }
@@ -200,6 +207,8 @@ STDMETHODIMP TextService::QueryInterface(REFIID riid, void **ppv) {
         *ppv = static_cast<ITfCompositionSink *>(this);
     } else if (IsEqualIID(riid, __uuidof(ITfThreadFocusSink))) {
         *ppv = static_cast<ITfThreadFocusSink *>(this);
+    } else if (IsEqualIID(riid, __uuidof(ITfCompartmentEventSink))) {
+        *ppv = static_cast<ITfCompartmentEventSink *>(this);
     } else if (IsEqualIID(riid, __uuidof(ITfDisplayAttributeProvider))) {
         *ppv = static_cast<ITfDisplayAttributeProvider *>(this);
     } else {
@@ -241,6 +250,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientI
     }
     ComPtr<ITfKeystrokeMgr> keystrokes;
     adviseKeyEventSink();
+    adviseOpenCloseSink();
     ComPtr<ITfCategoryMgr> categories;
     if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&categories)))) {
         categories->RegisterGUID(kGuidDisplayAttributeInput, &inputAttribute_);
@@ -358,6 +368,7 @@ STDMETHODIMP TextService::Deactivate() {
         if (keySinkAdvised_ && SUCCEEDED(threadMgr_.As(&keystrokes))) {
             keystrokes->UnadviseKeyEventSink(clientId_);
         }
+        unadviseOpenCloseSink();
     }
     threadMgrSinkCookie_ = threadFocusSinkCookie_ = TF_INVALID_COOKIE;
     keySinkAdvised_ = false;
@@ -438,6 +449,61 @@ void TextService::setKeyboardOpen(bool open) {
     value.vt = VT_I4;
     value.lVal = open ? TRUE : FALSE;
     compartment->SetValue(clientId_, &value);
+}
+
+void TextService::adviseOpenCloseSink() {
+    if (openCloseSinkCookie_ != TF_INVALID_COOKIE || !threadMgr_) {
+        return;
+    }
+    ComPtr<ITfCompartmentMgr> compartments;
+    ComPtr<ITfCompartment> compartment;
+    ComPtr<ITfSource> source;
+    if (FAILED(threadMgr_.As(&compartments)) ||
+        FAILED(compartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &compartment)) ||
+        FAILED(compartment.As(&source))) {
+        return;
+    }
+    source->AdviseSink(__uuidof(ITfCompartmentEventSink), static_cast<ITfCompartmentEventSink *>(this),
+                       &openCloseSinkCookie_);
+}
+
+void TextService::unadviseOpenCloseSink() {
+    if (openCloseSinkCookie_ == TF_INVALID_COOKIE) {
+        return;
+    }
+    ComPtr<ITfCompartmentMgr> compartments;
+    ComPtr<ITfCompartment> compartment;
+    ComPtr<ITfSource> source;
+    if (threadMgr_ && SUCCEEDED(threadMgr_.As(&compartments)) &&
+        SUCCEEDED(compartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &compartment)) &&
+        SUCCEEDED(compartment.As(&source))) {
+        source->UnadviseSink(openCloseSinkCookie_);
+    }
+    openCloseSinkCookie_ = TF_INVALID_COOKIE;
+}
+
+STDMETHODIMP TextService::OnChange(REFGUID guid) {
+    if (!IsEqualGUID(guid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
+        return S_OK;
+    }
+    auto &host = EngineHost::instance();
+    std::lock_guard<std::recursive_mutex> lock(host.mutex());
+    if (!composer_) {
+        return S_OK;
+    }
+    // 只有系统 Ctrl+Space 开关输入法时才跟着切；语言栏、--enable-input 自己写的隔间值不理
+    if (!ctrlSpaceHeld()) {
+        return S_OK;
+    }
+    sync();
+    const bool open = keyboardOpen();
+    const Composer::Mode target = open ? Composer::Mode::Chinese : Composer::Mode::English;
+    if (composer_->mode() != target) {
+        composer_->switchMode(target);
+        modeChanged();
+        flush(currentContext());
+    }
+    return S_OK;
 }
 
 void TextService::setConversionMode() {
