@@ -1,38 +1,23 @@
-//! 一个词打出来的是它的哪种读音。
+//! 一个词打出来的是它的哪种读音，这种读音有多常用。
 //!
 //! 学到的东西（选词热度、搭配）和语言模型的证据本来都只认字：用 `he` 天天打的「和」，打 `huo` 时带着一样的
 //! 热度、一样的「我 → 和」搭配，于是 `huo` 第一个出来的是「和」，「或」只排第二；「的」（de / di）、「了」（le /
 //! liao）、「还」（hai / huan）、「没」（mei / mo）、「同行」（tong hang / tong xing）都一样。
 //!
-//! 规矩：**一条证据只算在一种读音上**。字（词）本身代表它最常用的那种读音——词库里频次最高的，也是没写明读音的
-//! 记录（以前学的、只打了声母选的、语言模型的）最可能指的那种；按别的读音打的另外算。
+//! 规矩：**一条证据只算在一种读音上**。
+//!
+//! - 学到的：知道是按哪种读音选的，就只算在那种读音上。字（词）本身代表它最常用的读音，也是没写明读音的记录
+//!   （以前学的、只打了声母选的）最可能指的那种；别的读音另外记（[`crate::learn::entry_for_reading`]）。
+//! - 语言模型的：只看得见字，不知道读什么，按这种读音平时占多少分（[`Readings::share`]）；和前面的字拼得成词
+//!   的（「出」后面的「差」读 chai）看那个词里读什么（[`Readings::joined`]）。
 //!
 //! 有哪些读音、哪种最常用，都从基础词库里查（[`Lexicon::char_readings`]），不另外维护名单。
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use crate::lexicon::Lexicon;
+use crate::lexicon::{CharReading, Lexicon};
 use crate::syllable::{self, SyllableId, SyllableQuery};
-
-/// 这个字按 `id` 打出来时，是它的哪种读音（在 [`Lexicon::char_readings`] 里的下标）。
-/// 模糊音打的（`zong` 的「中」）找模糊音对得上的那种；都对不上是 None。
-pub fn char_reading_index(readings: &[(SyllableId, f32)], id: SyllableId) -> Option<usize> {
-    readings.iter().position(|r| r.0 == id).or_else(|| {
-        readings
-            .iter()
-            .position(|r| syllable::fuzzy_groups_between(id, r.0).is_some())
-    })
-}
-
-/// 单字按 `id` 这个读音的频次是它最常用读音的多少倍（0 到 1）。只有一种读音、查不到的是 1。
-pub fn char_share(lexicon: &dyn Lexicon, ch: char, id: SyllableId) -> f32 {
-    let readings = lexicon.char_readings(ch);
-    match (readings.first(), char_reading_index(readings, id)) {
-        (Some(&(_, top)), Some(at)) if at > 0 && top > 0.0 => (readings[at].1 / top).clamp(0.0, 1.0),
-        _ => 1.0,
-    }
-}
 
 /// 一个词按某串拼音打出来，是它的哪种读音。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -40,7 +25,7 @@ pub struct Reading {
     /// None：最常用的那种（只有一种读音、词库里没有、看不出是哪种的也算）；
     /// Some：别的读音（全拼，音节之间一个空格）。
     pub other: Option<String>,
-    /// 词库里这个词的各种读音和频次，最常用的在前；只有一种的是空的。
+    /// 词库里这个词的各种读音和有多常用，最常用的在前；只有一种的是空的。
     all: Arc<[(String, f64)]>,
 }
 
@@ -50,20 +35,23 @@ impl Reading {
         self.all.iter().skip(1).map(|r| r.0.as_str())
     }
 
-    /// 有几种读音的词：词库里这种读音的频次（用户自己加的读音是 0）。只有一种读音的是 None。
-    pub fn lexicon_freq(&self) -> Option<f64> {
-        let top = self.all.first()?;
-        Some(match &self.other {
-            None => top.1,
-            Some(other) => self.all.iter().find(|r| r.0 == *other).map_or(0.0, |r| r.1),
-        })
+    /// 这种读音有多常用，是最常用读音的多少倍（0 到 1）。只有一种读音的、词库里没有这种读音的
+    /// （用户自己加的词就是这么读的）是 1。
+    pub fn share(&self) -> f64 {
+        let Some(other) = &self.other else {
+            return 1.0;
+        };
+        match (self.all.iter().find(|r| r.0 == *other), self.all.first()) {
+            (Some(this), Some(top)) if top.1 > 0.0 => this.1 / top.1,
+            _ => 1.0,
+        }
     }
 }
 
 /// 词的读音表：单字直接查词库，词由字的读音拼出来再查词库里有没有，查过的记着。
 pub struct Readings {
     lexicon: Arc<dyn Lexicon>,
-    /// 词 -> 它的各种读音和频次，最常用的在前；只有一种的是空的。
+    /// 词 -> 它的各种读音和有多常用，最常用的在前；只有一种的是空的。
     words: RwLock<HashMap<String, Arc<[(String, f64)]>>>,
 }
 
@@ -71,6 +59,8 @@ pub struct Readings {
 const CACHE_MAX: usize = 8192;
 /// 一个词最多试这么多种读音的组合；再多（四个多音字连在一起）就只一次换一个字的读音。
 const COMBOS_MAX: usize = 64;
+/// 看光标前最多几个字能不能和后面的拼成词（受不|了、信用卡|还款）。
+const JOIN_CHARS: usize = 3;
 
 impl Readings {
     pub fn new(lexicon: Arc<dyn Lexicon>) -> Self {
@@ -106,20 +96,110 @@ impl Readings {
         Reading { other, all }
     }
 
-    /// 词库里 `word` 的各种读音和频次，最常用的在前（一样多时按拼音的先后）；只有一种、查不到时是空的。
+    /// `word` 读作 `pinyin` 有多常用，是它最常用读音的多少倍（0 到 1），见 [`Reading::share`]。
+    pub fn share(&self, word: &str, pinyin: &str) -> f64 {
+        let mut chars = word.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            // 单字最多，也最快：不用拼字符串、查缓存
+            let readings = self.lexicon.char_readings(ch);
+            return match (readings.first(), fitting(pinyin.trim(), readings).next()) {
+                (Some(top), Some(this)) if top.weight > 0.0 => f64::from(this.weight / top.weight),
+                _ => 1.0,
+            };
+        }
+        if !self.polyphonic(word) {
+            return 1.0;
+        }
+        self.of(word, pinyin).share()
+    }
+
+    /// `before` 这几个字加上 `word` 是词库里的词时，`word` 在里面读作 `pinyin` 有多常用，是最常用读法的多少倍：
+    /// 「银」后面的「行」读 hang 是 1、读 xing 是 0。不是词库里的词、`word` 只有一种读音的是 None。
+    pub fn joined(&self, before: &[char], word: &str, pinyin: &str) -> Option<f64> {
+        if !self.polyphonic(word) {
+            return None;
+        }
+        let typed: Vec<&str> = pinyin.split_whitespace().collect();
+        let whole: String = before.iter().copied().chain(word.chars()).collect();
+        let options: Vec<&[CharReading]> =
+            whole.chars().map(|ch| self.lexicon.char_readings(ch)).collect();
+        let own = options.get(before.len()..).filter(|own| own.len() == typed.len())?;
+        let lens: Vec<usize> = options.iter().map(|o| o.len()).collect();
+        if lens.contains(&0) || lens.iter().product::<usize>() > COMBOS_MAX {
+            return None;
+        }
+        // 每个字的哪几种读音和打的对得上
+        let fits: Vec<Vec<SyllableId>> =
+            own.iter().zip(&typed).map(|(o, t)| fitting(t, o).map(|r| r.id).collect()).collect();
+        let (mut top, mut this) = (0.0f64, 0.0f64);
+        each_combo(&lens, |at| {
+            let ids: Vec<SyllableId> = at.iter().zip(&options).map(|(&i, o)| o[i].id).collect();
+            let query: Vec<SyllableQuery> =
+                ids.iter().map(|&id| SyllableQuery::Full { id, erhua: false }).collect();
+            let mut freq = 0.0f64;
+            self.lexicon.visit(&query, false, &mut |w, f| {
+                if w == whole {
+                    freq = freq.max(f);
+                }
+            });
+            top = top.max(freq);
+            if ids[before.len()..].iter().zip(&fits).all(|(id, fits)| fits.contains(id)) {
+                this = this.max(freq);
+            }
+        });
+        (top > 0.0).then(|| this / top)
+    }
+
+    /// 接在 `context` 后面的 `word` 读作 `pinyin` 有多常用（0 到 1）：和前面的字拼得成词、在那个词里这么读的，
+    /// 按那个词算（「归」后面的「还」读 huan）；拼不成的按它自己平时的算。
+    ///
+    /// 前面的字只用来确认冷僻的读音，不用来否定平时的读音：「搭配」后面打 gei，不能因为有「配给」（pei ji）
+    /// 就说「给」不读 gei。
+    pub fn in_context(&self, context: &str, word: &str, pinyin: &str) -> f64 {
+        let own = self.share(word, pinyin);
+        if own >= 1.0 {
+            return own;
+        }
+        let mut before: Vec<char> = context.chars().rev().take(JOIN_CHARS).collect();
+        before.reverse();
+        (0..before.len())
+            .filter_map(|from| self.joined(&before[from..], word, pinyin))
+            .fold(own, f64::max)
+    }
+
+    /// 有几种读音的词：词库里它按 `pinyin` 这种读音自己那一条的频次（没有这种读音是 0）。
+    /// 只有一种读音的是 None。
+    pub fn lexicon_freq(&self, word: &str, pinyin: &str) -> Option<f64> {
+        if self.all(word, pinyin).len() < 2 {
+            return None;
+        }
+        let query: Vec<SyllableQuery> = pinyin.split_whitespace().filter_map(query_of).collect();
+        let mut freq = 0.0f64;
+        self.lexicon.visit(&query, false, &mut |w, f| {
+            if w == word {
+                freq = freq.max(f);
+            }
+        });
+        Some(freq)
+    }
+
+    /// 有没有多音字。没有的词（大多数）不用查读音。
+    fn polyphonic(&self, word: &str) -> bool {
+        word.chars().any(|ch| self.lexicon.char_readings(ch).len() > 1)
+    }
+
+    /// 词库里 `word` 的各种读音和有多常用，最常用的在前（一样多时按拼音的先后）；只有一种、查不到时是空的。
     fn all(&self, word: &str, pinyin: &str) -> Arc<[(String, f64)]> {
-        let chars: Vec<char> = word.chars().collect();
-        // 没有多音字的词（大多数）：不用查表
-        if chars.iter().all(|&ch| self.lexicon.char_readings(ch).is_empty()) {
+        if !self.polyphonic(word) {
             return Arc::from([]);
         }
         if let Some(found) = self.words.read().ok().and_then(|w| w.get(word).cloned()) {
             return found;
         }
+        let chars: Vec<char> = word.chars().collect();
         let (all, sure) = if chars.len() == 1 {
-            let readings = self.lexicon.char_readings(chars[0]);
-            let named = |r: &(SyllableId, f32)| Some((text_of(r.0)?, f64::from(r.1)));
-            (readings.iter().filter_map(named).collect(), true)
+            let named = |r: &CharReading| (text_of(r.id).to_string(), f64::from(r.weight));
+            (self.lexicon.char_readings(chars[0]).iter().map(named).collect(), true)
         } else {
             self.word_readings(word, &chars, pinyin)
         };
@@ -147,12 +227,12 @@ impl Readings {
             .zip(&typed)
             .map(|(&ch, t)| {
                 let readings = self.lexicon.char_readings(ch);
-                if readings.is_empty() {
+                if readings.len() < 2 {
                     query_of(t).into_iter().collect()
                 } else {
                     readings
                         .iter()
-                        .map(|&(id, _)| SyllableQuery::Full { id, erhua: false })
+                        .map(|r| SyllableQuery::Full { id: r.id, erhua: false })
                         .collect()
                 }
             })
@@ -169,7 +249,7 @@ impl Readings {
                 let reading = entry
                     .keys
                     .iter()
-                    .filter_map(|k| text_of(k.id))
+                    .map(|k| text_of(k.id))
                     .collect::<Vec<_>>()
                     .join(" ");
                 match found.iter_mut().find(|f| f.0 == reading) {
@@ -178,18 +258,12 @@ impl Readings {
                 }
             }
         };
-        if options.iter().map(Vec::len).product::<usize>() <= COMBOS_MAX {
-            let mut at = vec![0usize; options.len()];
-            loop {
+        let lens: Vec<usize> = options.iter().map(Vec::len).collect();
+        if lens.iter().product::<usize>() <= COMBOS_MAX {
+            each_combo(&lens, |at| {
                 let query: Vec<SyllableQuery> = at.iter().zip(&options).map(|(&i, o)| o[i]).collect();
                 look_up(&query);
-                // 进位到下一种组合
-                let Some(next) = (0..at.len()).find(|&i| at[i] + 1 < options[i].len()) else {
-                    break;
-                };
-                at[next] += 1;
-                at[..next].fill(0);
-            }
+            });
         } else {
             // 照着打的读音为准（没打全的位置用这个字最常用的读音），一次换一个字
             let base: Vec<SyllableQuery> = typed
@@ -216,8 +290,29 @@ impl Readings {
     }
 }
 
-fn text_of(id: SyllableId) -> Option<String> {
-    syllable::SYLLABLES.get(usize::from(id)).map(|s| s.to_string())
+fn text_of(id: SyllableId) -> &'static str {
+    syllable::SYLLABLES[usize::from(id)]
+}
+
+/// 打的这个音节（可以只有声母）对得上这个字的哪几种读音，最常用的在前。一模一样的优先，
+/// 没有才看模糊音（`zong` 的「中」）。
+fn fitting<'a>(typed: &'a str, readings: &'a [CharReading]) -> impl Iterator<Item = &'a CharReading> {
+    let fuzzy = !readings.iter().any(|r| fits_syllable(typed, text_of(r.id), false));
+    readings.iter().filter(move |r| fits_syllable(typed, text_of(r.id), fuzzy))
+}
+
+/// 每一列各取一个，所有的组合挨个给 `f`：`lens` 是各列有几个，给的是各列取第几个。
+fn each_combo(lens: &[usize], mut f: impl FnMut(&[usize])) {
+    let mut at = vec![0usize; lens.len()];
+    loop {
+        f(&at);
+        // 进位到下一种组合
+        let Some(next) = (0..at.len()).find(|&i| at[i] + 1 < lens[i]) else {
+            break;
+        };
+        at[next] += 1;
+        at[..next].fill(0);
+    }
 }
 
 /// 候选拼音里的一个音节 -> 查词库用的写法：打全的按音节，只打了声母的按声母。
@@ -258,13 +353,11 @@ mod tests {
     }
 
     #[test]
-    fn single_char_readings_sort_by_freq() {
+    fn single_char_readings_sort_by_use() {
         let r = readings("hu\t和\t41260\nhe\t和\t6252031\nhuo\t和\t4126\nhuo\t或\t8967870\n");
         assert_eq!(r.of("和", "he").other, None, "最常用的读音就是字本身");
         assert_eq!(r.of("和", "huo").other.as_deref(), Some("huo"));
         assert_eq!(r.of("和", "he").others().collect::<Vec<_>>(), ["hu", "huo"]);
-        assert_eq!(r.of("和", "he").lexicon_freq(), Some(6252031.0));
-        assert_eq!(r.of("和", "huo").lexicon_freq(), Some(4126.0));
         // 只打了声母：对得上的里面最常用的
         assert_eq!(r.of("和", "h").other, None);
         // 只有一种读音、词库里没有的字
@@ -272,8 +365,23 @@ mod tests {
         assert_eq!(r.of("霜", "shuang"), Reading::default());
         // 词库里没有的读音，打全了单独算
         assert_eq!(r.of("和", "hai").other.as_deref(), Some("hai"));
-        assert_eq!(r.of("和", "hai").lexicon_freq(), Some(0.0));
         assert_eq!(r.of("和", "").other, None);
+        assert_eq!(r.lexicon_freq("和", "he"), Some(6252031.0));
+        assert_eq!(r.lexicon_freq("和", "huo"), Some(4126.0));
+        assert_eq!(r.lexicon_freq("和", "hai"), Some(0.0));
+        assert_eq!(r.lexicon_freq("或", "huo"), None);
+    }
+
+    #[test]
+    fn words_decide_how_common_a_reading_is() {
+        // 单字自己的频次不分读音（雾凇的「长」「得」）：看用到它的词
+        let r = readings("chang\t长\t100\nzhang\t长\t100\nchang cheng\t长城\t300\nxiao zhang\t校长\t100\ncheng\t城\t50\nxiao\t校\t9\n");
+        assert_eq!(r.of("长", "chang").other, None);
+        assert_eq!(r.of("长", "zhang").other.as_deref(), Some("zhang"));
+        assert_eq!(r.share("长", "chang"), 1.0);
+        assert_eq!(r.share("长", "zhang"), 0.5);
+        // 词库自己那一条的频次照实给
+        assert_eq!(r.lexicon_freq("长", "zhang"), Some(100.0));
     }
 
     #[test]
@@ -329,11 +437,38 @@ mod tests {
 
     #[test]
     fn share_is_relative_to_the_main_reading() {
-        let lex = MemoryLexicon::from_tsv_str("hai\t还\t1000\nhuan\t还\t60\nhuan\t换\t900\n").unwrap();
-        let id = |s: &str| syllable::id_of(s).unwrap();
-        assert_eq!(char_share(&lex, '还', id("hai")), 1.0);
-        assert!((char_share(&lex, '还', id("huan")) - 0.06).abs() < 1e-6);
-        assert_eq!(char_share(&lex, '换', id("huan")), 1.0);
-        assert_eq!(char_share(&lex, '还', id("ma")), 1.0, "对不上的不当成冷读音");
+        let r = readings("hai\t还\t1000\nhuan\t还\t60\nhuan\t换\t900\ntong hang\t同行\t300\ntong xing\t同行\t30\ntong\t同\t1\nhang\t行\t1\nxing\t行\t1\n");
+        assert_eq!(r.share("还", "hai"), 1.0);
+        assert!((r.share("还", "huan") - 0.06).abs() < 1e-6);
+        assert_eq!(r.share("换", "huan"), 1.0);
+        assert_eq!(r.share("还", "ma"), 1.0, "对不上的不当成冷读音");
+        assert_eq!(r.share("同行", "tong hang"), 1.0);
+        assert!((r.share("同行", "tong xing") - 0.1).abs() < 1e-6);
+        assert_eq!(r.share("同行", "t h"), 1.0);
+    }
+
+    #[test]
+    fn text_before_the_cursor_confirms_a_rare_reading() {
+        let r = readings(concat!(
+            "cha\t差\t900\nchai\t差\t10\nchu\t出\t500\nchu chai\t出差\t80\n",
+            "gei\t给\t900\nji\t给\t2\npei\t配\t50\npei ji\t配给\t3\nda\t搭\t20\n",
+            "shui\t睡\t90\nzhe\t着\t900\nzhao\t着\t50\nshui zhe\t睡着\t40\nshui zhao\t睡着\t20\n",
+            "shou\t受\t90\nbu\t不\t900\nle\t了\t900\nliao\t了\t3\nshou bu liao\t受不了\t70\n",
+        ));
+        let before = |s: &str| s.chars().collect::<Vec<char>>();
+        // 词里怎么读就怎么算
+        assert_eq!(r.joined(&before("出"), "差", "chai"), Some(1.0));
+        assert_eq!(r.joined(&before("出"), "差", "cha"), Some(0.0));
+        assert_eq!(r.joined(&before("睡"), "着", "zhao"), Some(0.5));
+        assert_eq!(r.joined(&before("给"), "差", "chai"), None, "不是词");
+        assert_eq!(r.joined(&before("出"), "出", "chu"), None, "只有一种读音");
+        // 冷僻的读音：和前面的字拼得成词才算常用，前面最多看三个字
+        assert_eq!(r.in_context("明天我要出", "差", "chai"), 1.0);
+        assert!(r.in_context("这个有点", "差", "chai") < 0.2);
+        assert!(r.in_context("", "差", "chai") < 0.2);
+        assert_eq!(r.in_context("真的受不", "了", "liao"), 1.0);
+        assert_eq!(r.in_context("他睡", "着", "zhao"), 0.5);
+        // 平时的读音不会因为前面拼得出别的读法被否定：「搭配」后面的「给」
+        assert_eq!(r.in_context("没见过的搭配", "给", "gei"), 1.0);
     }
 }

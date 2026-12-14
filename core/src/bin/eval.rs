@@ -431,7 +431,6 @@ fn main() {
         None => lm,
     };
     let lex: Arc<dyn Lexicon> = Arc::new(lexicon);
-    let lex_for_checks = lex.clone();
     let ranker = Arc::new(LinearRanker::new(weights));
     let mut config = if legacy {
         EngineConfig {
@@ -501,7 +500,13 @@ fn main() {
             "全拼".to_string()
         }
     );
-    let mut engine = Engine::new(lex, lm).with_config(config).with_ranker(ranker);
+    // 没学过东西的引擎；--invariants 要好多个
+    let fresh = || {
+        Engine::new(lex.clone(), lm.clone())
+            .with_config(config.clone())
+            .with_ranker(ranker.clone())
+    };
+    let mut engine = fresh();
     engine.prepare_fuzzy();
     let nnlm_model = nnlm_path.as_ref().map(|path| {
         Arc::new(wowtype_core::nnlm::Nnlm::load(path).unwrap_or_else(|e| fail(&format!("{e:#}"))))
@@ -537,13 +542,7 @@ fn main() {
             allow: inv_allow,
             out: inv_out,
         };
-        let failed = invariants::run(
-            &mut engine,
-            lex_for_checks.as_ref(),
-            nnlm_model,
-            &cases,
-            &opts,
-        );
+        let failed = invariants::run(&mut engine, &fresh, lex.clone(), nnlm_model, &cases, &opts);
         if failed {
             eprintln!("有不变量被违反了");
             std::process::exit(1);

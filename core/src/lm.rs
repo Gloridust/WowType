@@ -28,6 +28,11 @@ pub trait LanguageModel: Send + Sync {
         false
     }
 
+    /// `prev` 后面接没跟它搭配过的词时给多少分（没有证据时的分，≤ 0）；None 表示没有这个词、或者说不出来。
+    fn unseen_score(&self, _prev: &str) -> Option<f64> {
+        None
+    }
+
     /// 词表里有没有这个词；None 表示这个模型没有词表可查（字级、测试用的模型）。
     fn knows_word(&self, _word: &str) -> Option<bool> {
         None
@@ -518,6 +523,14 @@ impl LanguageModel for MixedLm {
 
     fn knows_word(&self, word: &str) -> Option<bool> {
         self.general.knows_word(word)
+    }
+
+    fn unseen_score(&self, prev: &str) -> Option<f64> {
+        // 领域模型不认识 prev 时它给 0（见 score）
+        let domain = self.domain.unseen_score(prev).unwrap_or(0.0);
+        self.general
+            .unseen_score(prev)
+            .map(|general| (1.0 - self.weight) * general + self.weight * domain)
     }
 
     fn top_next(&self, prev: &str, limit: usize) -> Vec<(String, f64)> {

@@ -234,6 +234,10 @@ impl LanguageModel for WordLm {
         Some(self.id(word).is_some())
     }
 
+    fn unseen_score(&self, prev: &str) -> Option<f64> {
+        self.id(prev).map(|p| f64::from(self.backoff[p as usize]))
+    }
+
     fn has_bigram(&self, prev: &str, cur: &str) -> bool {
         match (self.id(prev), self.id(cur)) {
             (Some(p), Some(c)) => self.pair(p, c).is_some(),
@@ -559,6 +563,12 @@ mod tests {
         assert_eq!((n, m), (5, 3));
         let lm = WordLm::from_bytes(&bytes).unwrap();
         assert!(lm.has_bigram("我们", "明天"));
+        // 没见过的搭配都是这个分
+        let unseen = lm.unseen_score("我们").unwrap();
+        assert!(unseen < 0.0);
+        assert_eq!(lm.score(Some("我们"), "面"), unseen);
+        assert!(lm.score(Some("我们"), "明天") > unseen);
+        assert_eq!(lm.unseen_score("他们"), None, "词表里没有");
         assert!(!lm.has_bigram("明天", "面"));
         // 见过的搭配比没见过的好；没见过的 ≤ 0
         assert!(lm.score(Some("明天"), "见") > 0.0);

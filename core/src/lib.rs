@@ -400,7 +400,7 @@ impl Engine {
         let freq = (1000.0 * heat.round().max(1.0)).min(50_000.0);
         // 有几种读音的词，词库里这种读音本来就不比它少见：收了也不会更靠前。用户词库一个词只记一种读音，
         // 「还」一会儿 hai 一会儿 huan 的话，每上屏一次都要换读音、把用户词典从头建一遍
-        if self.readings.of(word, pinyin).lexicon_freq().is_some_and(|f| f >= freq) {
+        if self.readings.lexicon_freq(word, pinyin).is_some_and(|f| f >= freq) {
             return;
         }
         let before = self.lexicon.entry(word);
@@ -919,8 +919,8 @@ impl Engine {
         self.config.fuzzy = on;
     }
 
-    /// 把模糊音索引先建好。模糊音打开或者兜底（默认开）都要用；不先建的话，第一次碰到
-    /// 要查模糊音的输入时现建，会卡一下（55 万条约 0.2 秒）。载入词库的后台线程里调。
+    /// 把模糊音索引、单字的读音表先建好（从快照载入的已经带着）。模糊音打开或者兜底（默认开）都要用；
+    /// 不先建的话，第一次碰到要查模糊音的输入时现建，会卡一下（55 万条约 0.2 秒）。载入词库的后台线程里调。
     pub fn prepare_fuzzy(&self) {
         self.base_lexicon.prepare_fuzzy();
     }
@@ -2482,11 +2482,53 @@ impl Engine {
                 .then_with(|| a.text.cmp(&b.text))
         });
         let mut deduped = exact_syllable_first(deduped);
+        self.rare_reading_not_first(&mut deduped);
         deduped.truncate(self.config.max_candidates.max(1));
         Ok(deduped)
     }
 
+    /// 输入正好是一个完整音节时，第一个不能是「平时不这么读」的字（不到最常用读音的 [`RARE_READING`]）：
+    /// `huo` 的「和」、`huan` 的「还」、`kuai` 的「会」。前面有平时就这么读、词库里又不比它少见的字时，
+    /// 让那个字排第一，它跟在后面。
+    ///
+    /// 上文的证据已经按读音占比打过折（[`Engine::word_lm_context_score`]、[`Engine::nnlm_scores`]），可是
+    /// 「还」「着」这样的字太常用，打完折有时还是最高：占比是平均数，接在名词后面的「还」比平时更可能是 hai，
+    /// 模型看不出来。所以再按这条规矩兜一次底，上文和模型怎么算分都冲不掉。
+    ///
+    /// 两种情况不动：这种读音自己常选（按读音学的，见 [`learn`]），以及和光标前的字拼得成词、词里就这么读
+    /// （「归」后面的「还」）。
+    fn rare_reading_not_first(&self, candidates: &mut Vec<Candidate>) {
+        let context = self.context();
+        let one_char = |c: &Candidate| {
+            c.words.len() == 1
+                && c.words[0].known
+                && c.features.typo_count == 0.0
+                && c.features.prefix_completion == 0.0
+                && c.features.full_jianpin == 0.0
+                && c.text.chars().count() == 1
+                && !c.pinyin.contains(' ')
+        };
+        let rare = |c: &Candidate| self.readings.in_context(&context, &c.words[0].text, &c.pinyin) < RARE_READING;
+        let Some(freq) = candidates
+            .first()
+            .filter(|c| one_char(c) && !is_picked(c) && rare(c))
+            .map(|c| c.words[0].freq)
+        else {
+            return;
+        };
+        let usual = |c: &Candidate| one_char(c) && c.words[0].freq >= freq && !rare(c);
+        let Some(at) = candidates.iter().position(usual) else {
+            return;
+        };
+        let c = candidates.remove(at);
+        candidates.insert(0, c);
+        make_scores_monotonic(candidates);
+    }
+
     /// 每条路径的神经语言模型特征：log P(整句 | 光标前的文本) 减去这批里最好的那条，≤ 0。
+    ///
+    /// 模型给的是这串字的概率，不分读音。要的是「这串字、而且是这么读的」，所以再乘上每个字（词）这么读的可能
+    /// （[`readings::Readings::in_context`]）：接着「我」，「和」的概率很高，但几乎都是 he，打 huo 时不能全算给它。
     ///
     /// 只算束搜索分数最高的 `nnlm_rerank` 条（模型一步约 1 ms，同一前缀会缓存）；
     /// 其余的给比算过的最差那条还低一点的值。没有模型时全是 0。
@@ -2523,12 +2565,14 @@ impl Engine {
             return out;
         }
         let picked = nnlm_picks(paths, &order, limit);
-        let context = model.context_tokens(&self.context());
+        let before = self.context();
+        let context = model.context_tokens(&before);
         let texts: Vec<&str> = picked.iter().map(|&i| paths[i].text.as_str()).collect();
         let scored: Vec<(usize, f64)> = picked
             .iter()
             .copied()
             .zip(model.score_many(&context, &texts))
+            .map(|(i, s)| (i, s + self.reading_cost(&before, &paths[i])))
             .collect();
         let max_of = |it: &mut dyn Iterator<Item = f64>| it.fold(f64::NEG_INFINITY, f64::max);
         let fewest = typed.iter().flatten().copied().min();
@@ -2554,6 +2598,21 @@ impl Engine {
         out
     }
 
+    /// ln P(这么读 | 这串字)，≤ 0：每个词按这种读音有多常用算。第一个词还看能不能和光标前的字拼成词；
+    /// 后面的不用看，拼得成词的话词库里那个词自己就是一条路径。
+    fn reading_cost(&self, before: &str, path: &BeamPath) -> f64 {
+        let share = |(i, w): (usize, &beam::BeamWord)| match i {
+            0 => self.readings.in_context(before, &w.text, &w.pinyin),
+            _ => self.readings.share(&w.text, &w.pinyin),
+        };
+        path.words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.known)
+            .map(|w| share(w).max(READING_SHARE_FLOOR).ln())
+            .sum()
+    }
+
     /// 词级语言模型下，光标前的文字接这个词的分数（上文排序特征）。
     ///
     /// 上文末尾 1–4 个字里，模型认识的每个后缀都当一次前一个词，取最高分。以前只试「整段上文」
@@ -2562,21 +2621,38 @@ impl Engine {
     /// 「后缀 + 这个词」本身是模型里的一个词时（我 + 要 = 我要、不 + 知道 = 不知道），
     /// 语料分词时它们被并成了一个词，这个搭配从没被计过数，模型给的是「没见过」的负分，
     /// 还不如偶然见过几次的「我腰」「我悔」。这时按见过的常用搭配算，至少给 [`MERGED_PAIR_SCORE`]。
-    fn word_lm_context_score(&self, context: &str, word: &str) -> f32 {
+    ///
+    /// 模型只认字，不知道读什么。「我不太」后面常接「会」，说的是 hui；打 kuai 时这份证据只能按
+    /// 「会」有多常读 kuai 算，不然「会」就排到「快」前面了。比没见过的多出来的那部分才是证据，乘上
+    /// 这种读音的占比（[`readings::Readings::share`]）；并成一个词的，看那个词里读什么（「出差」只读 chai）。
+    fn word_lm_context_score(&self, context: &str, word: &str, pinyin: &str) -> f32 {
         let chars: Vec<char> = context.chars().collect();
-        let merged_floor = MERGED_PAIR_SCORE;
-        let mut best: Option<f64> = None;
+        let own = self.readings.share(word, pinyin);
+        // 模型不认识的单字是真的没人用（语料里几乎没有），和没见过的搭配一样算。模型不认识的词不一样，
+        // 多半是语料以后才有的新词，扣分有下限（wordlm::OOV_FLOOR）；单字也照那样算的话，碰上后面很少
+        // 接别的词的上文（小伙子），「藨」这样的字反倒比所有常用字扣得少，排到第一个
+        let unused_char = word.chars().count() == 1 && self.lm.knows_word(word) == Some(false);
+        let mut unseen: Option<f64> = None;
+        let mut pair: Option<f64> = None;
+        let mut merged: Option<f64> = None;
+        let keep_max = |best: &mut Option<f64>, s: f64| *best = Some(best.map_or(s, |b| b.max(s)));
         for n in 1..=chars.len().min(4) {
-            let prev: String = chars[chars.len() - n..].iter().collect();
+            let tail = &chars[chars.len() - n..];
+            let prev: String = tail.iter().collect();
             if self.lm.knows_word(&prev) == Some(true) {
-                let s = self.lm.score(Some(&prev), word);
-                best = Some(best.map_or(s, |b| b.max(s)));
+                let none = self.lm.unseen_score(&prev).unwrap_or(0.0).min(0.0);
+                keep_max(&mut unseen, none);
+                keep_max(&mut pair, if unused_char { none } else { self.lm.score(Some(&prev), word) });
             }
             if self.lm.knows_word(&format!("{prev}{word}")) == Some(true) {
-                best = Some(best.map_or(merged_floor, |b| b.max(merged_floor)));
+                keep_max(&mut merged, self.readings.joined(tail, word, pinyin).unwrap_or(own));
             }
         }
-        best.unwrap_or(0.0) as f32
+        let unseen = unseen.unwrap_or(0.0);
+        let credit = |s: f64, share: f64| if s > unseen { unseen + (s - unseen) * share } else { s };
+        let pair = pair.map(|s| credit(s, own));
+        let merged = merged.map(|share| credit(MERGED_PAIR_SCORE, share));
+        pair.into_iter().chain(merged).reduce(f64::max).unwrap_or(0.0) as f32
     }
 
     fn make_candidate(&self, path: BeamPath, best_score: f64, at_ms: u64, nnlm: f32) -> Candidate {
@@ -2669,7 +2745,8 @@ impl Engine {
                     return (0.0, 0.0);
                 }
                 if self.lm.knows_word(&candidate.text).is_some() {
-                    return (1.0, self.word_lm_context_score(context, &candidate.text));
+                    let score = self.word_lm_context_score(context, &candidate.text, &candidate.pinyin);
+                    return (1.0, score);
                 }
                 let mut best: Option<f32> = None;
                 let mut consider = |prev: &str| {
@@ -2803,6 +2880,13 @@ const EXACT_LONG_MIN_FREQ: f64 = 10.0;
 const NNLM_MIN_SYLLABLES: usize = 5;
 /// 神经语言模型特征最低到多少（自然对数），免得一条特别离谱的把分数拉得太开。
 const NNLM_FLOOR: f64 = 20.0;
+
+/// 读音不到这个字最常用读音的这么多倍，算「平时不这么读」（[`Engine::rare_reading_not_first`]）：
+/// 和 huo、会 kuai、了 liao、还 huan、着 zhao 都在下面；重 chong、行 hang、长 chang、乐 yue 在上面，不受限制。
+const RARE_READING: f64 = 0.1;
+
+/// 再冷僻的读音也按最常用读音的千分之一算（词库里有的记成 0）。
+const READING_SHARE_FLOOR: f64 = 1e-3;
 /// 一次重排最多让神经语言模型算多少个字（几条路径按公共前缀合并后数），给每键的开销定个上限（约 0.1 ms 一个字）。
 /// 实测日常整句逐键打（tools/eval/daily.tsv 的 138 句、3114 键）一次最多 59 个字、平均 20 个，
 /// 上限 24 时排序评测也一样；只有特别长、几条路径又各说各的输入会被截。
@@ -4577,6 +4661,141 @@ mod tests {
             let texts: Vec<String> = e.input("yao").into_iter().map(|c| c.text).collect();
             assert_eq!(texts.first().map(String::as_str), Some("要"), "{context}: {texts:?}");
         }
+    }
+
+    /// 只认字的模型：`pairs` 是见过的搭配，别的都给 `unseen`。
+    struct TextOnlyLm {
+        pairs: &'static [(&'static str, &'static str, f64)],
+        words: &'static [&'static str],
+        unseen: f64,
+    }
+
+    impl LanguageModel for TextOnlyLm {
+        fn score(&self, prev: Option<&str>, cur: &str) -> f64 {
+            let Some(prev) = prev else { return 0.0 };
+            let seen = self.pairs.iter().find(|p| p.0 == prev && p.1 == cur).map(|p| p.2);
+            // 和 wordlm 一样：词表里没有的词扣分有下限
+            let floor = if self.words.contains(&cur) { f64::MIN } else { wordlm::OOV_FLOOR };
+            seen.unwrap_or(self.unseen.max(floor))
+        }
+
+        fn unseen_score(&self, _prev: &str) -> Option<f64> {
+            Some(self.unseen)
+        }
+
+        fn knows_word(&self, word: &str) -> Option<bool> {
+            Some(self.words.contains(&word))
+        }
+    }
+
+    fn texts_after(e: &Engine, context: &str, raw: &str) -> Vec<String> {
+        e.set_context(context);
+        e.input_at(raw, 0).into_iter().map(|c| c.text).collect()
+    }
+
+    #[test]
+    fn context_evidence_counts_for_the_usual_reading_only() {
+        // 「我」后面常接「和」「会」，说的是 he、hui：打 huo、kuai 时不能靠这个排到前面
+        let tsv = concat!(
+            "he\t和\t6252031\nhe\t喝\t900000\n",
+            "huo\t或\t8967870\nhuo\t活\t1317244\nhuo\t和\t4126\n",
+            "hui\t会\t9000000\nhui\t回\t8000000\n",
+            "kuai\t快\t2000000\nkuai\t块\t900000\nkuai\t会\t30000\n",
+        );
+        let lm = TextOnlyLm {
+            pairs: &[("我", "和", 6.0), ("我", "会", 6.0)],
+            words: &["我", "和", "喝", "或", "活", "会", "回", "快", "块"],
+            unseen: -1.0,
+        };
+        let e = Engine::new(Arc::new(MemoryLexicon::from_tsv_str(tsv).unwrap()), Arc::new(lm));
+        assert_eq!(texts_after(&e, "我", "huo")[..3], ["或", "活", "和"]);
+        assert_eq!(texts_after(&e, "我", "kuai")[..3], ["快", "块", "会"]);
+        // 平时就这么读的，上文该起的作用一点不少
+        assert_eq!(texts_after(&e, "我", "hui")[..2], ["会", "回"]);
+        assert_eq!(texts_after(&e, "我", "he")[..2], ["和", "喝"]);
+        assert_eq!(e.word_lm_context_score("我", "会", "hui"), 6.0);
+        // 冷读音：比没见过的多出来的 7 分，只拿到那么一点
+        let share = e.readings.share("会", "kuai");
+        assert!(share < 0.01);
+        let got = f64::from(e.word_lm_context_score("我", "会", "kuai"));
+        assert!((got - (-1.0 + 7.0 * share)).abs() < 1e-5, "{got}");
+    }
+
+    #[test]
+    fn rare_reading_needs_a_word_or_a_habit_to_come_first() {
+        // 「还」太常用：接在有的词后面模型给的分高得离谱，打完折，打 huan 时照样压过「换」
+        let tsv = concat!(
+            "hai\t还\t6776145\nhuan\t换\t996459\nhuan\t还\t406569\nhuan\t欢\t300000\n",
+            "gui\t归\t200000\ngui huan\t归还\t20000\n",
+        );
+        let make = || {
+            let lm = TextOnlyLm {
+                pairs: &[("页", "还", 90.0)],
+                words: &["页", "归", "还", "换", "欢", "归还"],
+                unseen: -1.0,
+            };
+            Engine::new(Arc::new(MemoryLexicon::from_tsv_str(tsv).unwrap()), Arc::new(lm))
+        };
+        let e = make();
+        assert!(e.word_lm_context_score("页", "还", "huan") > 4.0);
+        // 平时就读 huan 的「换」排第一，「还」跟在后面
+        assert_eq!(texts_after(&e, "页", "huan")[..2], ["换", "还"]);
+        // 和前面的字拼得成词、词里就这么读：「归」后面的「还」
+        assert_eq!(texts_after(&e, "归", "huan")[0], "还");
+        // 这种读音自己常选
+        for t in 0..8 {
+            e.record_selection_with_pinyin_at("还", Some("huan"), t);
+        }
+        assert_eq!(texts_after(&e, "页", "huan")[0], "还");
+        // 只在 hai 里常选不算
+        let e = make();
+        for t in 0..8 {
+            e.record_selection_with_pinyin_at("还", Some("hai"), t);
+        }
+        assert_eq!(texts_after(&e, "页", "huan")[..2], ["换", "还"]);
+    }
+
+    #[test]
+    fn rare_reading_stays_first_when_nothing_usual_is_as_common() {
+        // 这个音节没有比它更常用、平时就这么读的字（qia 的「卡」）：排第一没错
+        let e = engine("ka\t卡\t900000\nqia\t卡\t30000\nqia\t掐\t9000\n");
+        assert!(e.readings.share("卡", "qia") < RARE_READING);
+        assert_eq!(texts_after(&e, "信用", "qia")[..2], ["卡", "掐"]);
+    }
+
+    #[test]
+    fn characters_the_model_never_saw_get_no_head_start() {
+        // 「小伙子」后面很少接别的词，没见过的搭配都扣 4.2 分；「藨」连词表里都没有，以前按新词只扣 1.5，
+        // 反倒比「表」「标」都靠前
+        let tsv = "biao\t表\t3000000\nbiao\t标\t900000\nbiao\t藨\t250000\n";
+        let lm = TextOnlyLm { pairs: &[], words: &["小伙子", "表", "标"], unseen: -4.2 };
+        let e = Engine::new(Arc::new(MemoryLexicon::from_tsv_str(tsv).unwrap()), Arc::new(lm));
+        assert_eq!(texts_after(&e, "小伙子", "biao")[..3], ["表", "标", "藨"]);
+        assert_eq!(e.word_lm_context_score("小伙子", "藨", "biao"), -4.2);
+        // 词不一样：词表里没有的多半是新词，扣分照样有下限
+        assert_eq!(e.word_lm_context_score("小伙子", "大模型", "da mo xing"), wordlm::OOV_FLOOR as f32);
+    }
+
+    #[test]
+    fn neural_score_is_split_by_reading() {
+        // 字级模型给的是整串字的概率：每个词再乘上这么读的可能
+        let e = engine(concat!(
+            "he\t和\t6000000\nhuo\t和\t6000\nhuo\t或\t9000000\nwo\t我\t9000000\n",
+            "chu\t出\t900000\ncha\t差\t600000\nchai\t差\t6000\nchu chai\t出差\t90000\n",
+        ));
+        let cost = |before: &str, words: &[(&str, &str, usize, usize, bool)]| {
+            e.reading_cost(before, &beam_path(words))
+        };
+        assert_eq!(cost("我", &[("或", "huo", 0, 0, true)]), 0.0);
+        assert_eq!(cost("我", &[("和", "he", 0, 0, true), ("或", "huo", 0, 0, true)]), 0.0);
+        let rare = cost("我", &[("和", "huo", 0, 0, true)]);
+        assert!((rare - 0.001f64.ln()).abs() < 1e-3, "{rare}");
+        // 整句中间的也算
+        assert_eq!(cost("", &[("我", "wo", 0, 0, true), ("和", "huo", 0, 0, true)]), rare);
+        // 和光标前的字拼得成词：照那个词里的读法
+        assert_eq!(cost("出", &[("差", "chai", 0, 0, true)]), 0.0);
+        // 只打了声母、词库不认识的段：看不出是哪种读音，不扣
+        assert_eq!(cost("", &[("和", "h", 1, 0, true), ("xyz", "x y z", 3, 0, false)]), 0.0);
     }
 
     #[test]
