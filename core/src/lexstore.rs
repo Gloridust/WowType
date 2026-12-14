@@ -177,7 +177,7 @@ impl Blob {
 
     /// `[offset, offset + count * size_of::<T>())` 这一段当成 `T` 的数组。越界、没对齐返回 None。
     ///
-    /// 只给 u8/u16/u32/f64 这些任何字节都合法的类型用。
+    /// 只给 u8/u16/u32/f64、`CharReading` 这些任何字节都合法的类型用。
     pub(crate) fn section<T: Copy>(&self, offset: usize, count: usize) -> Option<Arr<T>> {
         let size = std::mem::size_of::<T>();
         let bytes = count.checked_mul(size)?;

@@ -23,13 +23,14 @@ use crate::syllable::{Syllable, SyllableId, SyllableQuery};
 
 /// 词库快照的魔数与格式版本。格式一变就改版本号，旧快照自动失效。
 ///
-/// 3：各列数组原样写下来、载入时映射进来直接用（#233）；2 以前是一条一条的词条。
+/// 4：多了单字的读音表（[`CharReadings`]）；3：各列数组原样写下来、载入时映射进来直接用（#233）；
+/// 2 以前是一条一条的词条。
 const CACHE_MAGIC: &[u8; 4] = b"WLC1";
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 /// 快照头的定长部分（后面接 [`CACHE_SECTIONS`] 个「偏移、字节数」）。
 const CACHE_HEADER: usize = 48;
 /// 快照里有几节数组，见 `MemoryLexicon::sections`。
-const CACHE_SECTIONS: usize = 20;
+const CACHE_SECTIONS: usize = 23;
 
 /// 快照里存的是音节 ID（音节表的下标），音节表一改（比如补了 biang）旧快照就对不上了。
 /// 所以写进快照的版本号混进音节表的指纹：表一变，旧快照自动作废重建。
@@ -206,8 +207,15 @@ pub trait Lexicon: Send + Sync {
         Vec::new()
     }
 
-    /// 把模糊音查询要用的索引先建好（载入词库的后台线程里调，免得第一次按键时现建）。默认什么都不做。
+    /// 把模糊音索引、单字的读音表先建好（载入词库的后台线程里调，免得第一次按键时现建）。默认什么都不做。
     fn prepare_fuzzy(&self) {}
+
+    /// 一个字在词库里的各种读音（只在词里这么读的也算），最常用的在前（一样多时按音节的先后）。词库里没有、
+    /// 或者只有一种读音又几乎没人用（[`RARE_READING_WEIGHT`]）的字是空的。学到的东西、上文的证据算在哪种读音上都看它
+    /// （[`crate::readings`]）。
+    fn char_readings(&self, _ch: char) -> &[CharReading] {
+        &[]
+    }
 
     /// 是否存在比 query 更长、且以 query 开头的词。
     ///
@@ -367,6 +375,141 @@ struct FuzzyIndex {
     table: IdTable,
 }
 
+/// 单字的一种读音，见 [`Lexicon::char_readings`]。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharReading {
+    /// 词库里用到这个字、在里面读这个音的词，频次加起来（单字自己也算一个词）。
+    ///
+    /// 不用单字自己那一条的频次：两份词库里多音字的那个数都靠不住。雾凇把「地、得、长、行、系」的每种读音
+    /// 记成一样多，把「还 huan、重 chong、着 zhao」一律记成最常用读音的 6%；万象里「炮 bao」是「炮 pao」的
+    /// 17%。按词加起来两份词库就对得上了：重 chong 27% / 35%，炮 bao 0.1% / 0.3%，和 huo 0.9% / 0.4%。
+    pub weight: f32,
+    pub id: SyllableId,
+    /// 凑满 8 字节：整个数组原样写进快照，中间不能有填充。
+    _pad: u16,
+}
+
+/// 只有一种读音、权重又不到这么多的单字不收进 [`Lexicon::char_readings`]（大字表补进来的生僻字，
+/// 雾凇和万象都有三万来个，收了只占地方）。
+const RARE_READING_WEIGHT: f64 = 10.0;
+
+/// 单字 -> 它的各种读音，见 [`Lexicon::char_readings`]。
+///
+/// 要把整个词库过一遍（百万条的 0.2 秒），所以建快照时算好一起存着，载入时不用再算。
+#[derive(Default)]
+struct CharReadings {
+    /// 字的码位，从小到大。
+    chars: Arr<u32>,
+    /// 每个字的读音在 `items` 里到哪结束（从上一个字结束的地方开始）。
+    end: Arr<u32>,
+    items: Arr<CharReading>,
+}
+
+impl CharReadings {
+    fn build(lexicon: &MemoryLexicon) -> Self {
+        // 每个字有哪些读音：先看单字的条目
+        let mut all: Vec<(char, SyllableId, f64)> = Vec::new();
+        for id in 0..crate::syllable::SYLLABLES.len() as SyllableId {
+            let query = [SyllableQuery::Full { id, erhua: false }];
+            lexicon.visit_ids(&query, false, &mut |i| {
+                let mut chars = lexicon.word(i).chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    all.push((ch, id, 0.0));
+                }
+            });
+        }
+        all.sort_unstable_by_key(|&(ch, id, _)| (ch, id));
+        all.dedup_by_key(|r| (r.0, r.1));
+        // 码位 -> 这个字的读音在 all 里从哪开始
+        let mut start = vec![all.len() as u32; all.last().map_or(0, |r| r.0 as usize + 1)];
+        for (i, r) in all.iter().enumerate().rev() {
+            start[r.0 as usize] = i as u32;
+        }
+        // 词库里每个词的频次记到它每个字的读音上。有的读音只在词里有（「落魄」的 tuo、给读错的人留的「解剖」
+        // jie pao），单字的条目里没有，也算一种：不然词的几种读音就分不开了。这样的很少，另外放着
+        let mut only_in_words: HashMap<(char, SyllableId), f64> = HashMap::new();
+        for i in 0..lexicon.len() as u32 {
+            let keys = lexicon.keys_at(i);
+            let word = lexicon.word(i);
+            if word.chars().count() != keys.len() {
+                continue; // 儿化、带字母数字的词：字和音节对不齐
+            }
+            let freq = lexicon.freq(i);
+            for (ch, &raw) in word.chars().zip(keys) {
+                let id = raw & 0x7fff;
+                let from = start
+                    .get(ch as usize)
+                    .map_or(all.len(), |&from| from as usize);
+                let mut readings = all[from..].iter_mut().take_while(|r| r.0 == ch);
+                match readings.find(|r| r.1 == id) {
+                    Some(r) => r.2 += freq,
+                    None => *only_in_words.entry((ch, id)).or_default() += freq,
+                }
+            }
+        }
+        if !only_in_words.is_empty() {
+            all.extend(
+                only_in_words
+                    .into_iter()
+                    .map(|((ch, id), freq)| (ch, id, freq)),
+            );
+            all.sort_unstable_by_key(|&(ch, id, _)| (ch, id));
+        }
+        let (mut chars, mut end, mut items) = (Vec::new(), Vec::new(), Vec::new());
+        for group in all.chunk_by_mut(|a, b| a.0 == b.0) {
+            if group.len() < 2 && group[0].2 < RARE_READING_WEIGHT {
+                continue;
+            }
+            group.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.cmp(&b.1)));
+            items.extend(group.iter().map(|&(_, id, weight)| CharReading {
+                weight: weight as f32,
+                id,
+                _pad: 0,
+            }));
+            chars.push(group[0].0 as u32);
+            end.push(items.len() as u32);
+        }
+        let mut out = Self {
+            chars: chars.into(),
+            end: end.into(),
+            items: items.into(),
+        };
+        out.chars.shrink();
+        out.end.shrink();
+        out.items.shrink();
+        out
+    }
+
+    /// 从快照读出来的：字从小到大、每个字至少一种读音、音节都在音节表里。
+    fn check(&self) -> bool {
+        self.chars.len() == self.end.len()
+            && self.chars.windows(2).all(|w| w[0] < w[1])
+            && crate::lexstore::strictly_increasing(&self.end, self.items.len())
+            && self.items.iter().all(|r| {
+                usize::from(r.id) < crate::syllable::SYLLABLES.len()
+                    && r.weight.is_finite()
+                    && r.weight >= 0.0
+            })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.chars.heap_bytes() + self.end.heap_bytes() + self.items.heap_bytes()
+    }
+
+    fn get(&self, ch: char) -> &[CharReading] {
+        let Ok(at) = self.chars.binary_search(&(ch as u32)) else {
+            return &[];
+        };
+        let start = if at == 0 {
+            0
+        } else {
+            self.end[at - 1] as usize
+        };
+        &self.items[start..self.end[at] as usize]
+    }
+}
+
 /// TSV 解析出来、还没建索引的词条。
 #[derive(Default)]
 struct Parsed {
@@ -398,6 +541,8 @@ pub struct MemoryLexicon {
     ///
     /// 默认不构建——模糊音默认关闭；第一次模糊查询或 `prepare_fuzzy` 时再建。快照里带着一份。
     fuzzy_index: OnceLock<FuzzyIndex>,
+    /// 单字的各种读音，见 [`CharReadings`]：第一次用到，或者 `prepare_fuzzy` 时建。快照里带着一份。
+    char_readings: OnceLock<CharReadings>,
     /// 全拼读音组所有「真前缀」的哈希，供 has_longer 剪枝（哈希碰撞只会少剪，不会错剪）。
     full_prefixes: FpSet,
     /// 同上，按声母：简拼和「全拼混简拼」（kyi、yongzwen）的查询用它剪枝。
@@ -532,8 +677,9 @@ impl MemoryLexicon {
         self.full.post.extra.insert(g, full);
         self.jianpin.post.extra.insert(jp, jianpin);
         self.total_freq += freq;
-        // 模糊音索引是按当时的词条建的，多了一个词就不全了：丢掉，下次模糊查询再建
+        // 模糊音索引、多音字表是按当时的词条建的，多了一个词就不全了：丢掉，下次用到再建
         self.fuzzy_index.take();
+        self.char_readings.take();
     }
 
     /// 解析好的词条一次建好全部索引（TSV 载入走这里）。
@@ -667,6 +813,7 @@ impl MemoryLexicon {
             full,
             jianpin,
             fuzzy_index: OnceLock::new(),
+            char_readings: OnceLock::new(),
             full_prefixes,
             initial_prefixes,
             total_freq: p.total_freq,
@@ -715,10 +862,11 @@ impl MemoryLexicon {
     /// 快照里一节一节的数组（顺序就是文件里的顺序）。
     fn sections(&self) -> Vec<&[u8]> {
         fn bytes<T: Copy>(a: &[T]) -> &[u8] {
-            // 安全：u8/u16/u32/f64 没有填充字节
+            // 安全：u8/u16/u32/f64 和 CharReading 没有填充字节
             unsafe { std::slice::from_raw_parts(a.as_ptr().cast::<u8>(), std::mem::size_of_val(a)) }
         }
         let fz = self.fuzzy();
+        let readings = self.readings();
         vec![
             bytes(&self.words[..]),
             bytes(&self.word_end[..]),
@@ -740,6 +888,9 @@ impl MemoryLexicon {
             bytes(&fz.post.end[..]),
             bytes(&fz.post.ids[..]),
             bytes(&fz.table.slots[..]),
+            bytes(&readings.chars[..]),
+            bytes(&readings.end[..]),
+            bytes(&readings.items[..]),
         ]
     }
 
@@ -858,6 +1009,11 @@ impl MemoryLexicon {
         fuzzy.post.end = arr!(u32);
         fuzzy.post.ids = arr!(u32);
         let fz_slots: Arr<u32> = arr!(u32);
+        let readings = CharReadings {
+            chars: arr!(u32),
+            end: arr!(u32),
+            items: arr!(CharReading),
+        };
 
         // 词条：字的偏移单调，每个词不空、是合法 UTF-8；读音组号在范围内
         let n = freqs.len();
@@ -895,6 +1051,9 @@ impl MemoryLexicon {
             return None;
         }
         fuzzy.table = IdTable::from_slots(fz_slots, fz_groups)?;
+        if !readings.check() {
+            return None;
+        }
 
         Some(MemoryLexicon {
             words,
@@ -904,6 +1063,7 @@ impl MemoryLexicon {
             full,
             jianpin,
             fuzzy_index: OnceLock::from(fuzzy),
+            char_readings: OnceLock::from(readings),
             full_prefixes,
             initial_prefixes,
             total_freq,
@@ -1107,6 +1267,10 @@ impl MemoryLexicon {
         self.fuzzy_index.get_or_init(|| self.build_fuzzy_index())
     }
 
+    fn readings(&self) -> &CharReadings {
+        self.char_readings.get_or_init(|| CharReadings::build(self))
+    }
+
     /// 加载时被跳过的行数。
     pub fn skipped(&self) -> usize {
         self.skipped
@@ -1125,7 +1289,8 @@ impl MemoryLexicon {
             + self.initial_prefixes.heap_bytes()
             + fz.map_or(0, |f| {
                 f.rep.heap_bytes() + f.post.heap_bytes() + f.table.heap_bytes()
-            });
+            })
+            + self.char_readings.get().map_or(0, CharReadings::heap_bytes);
         (heap, self.blob.as_ref().map_or(0, |b| b.bytes().len()))
     }
 
@@ -1353,8 +1518,13 @@ impl Lexicon for MemoryLexicon {
     }
 
     fn prepare_fuzzy(&self) {
-        // 93 万条的词库约 0.1 秒；从快照载入的已经带着
+        // 93 万条的词库约 0.3 秒；从快照载入的已经带着
         self.fuzzy();
+        self.readings();
+    }
+
+    fn char_readings(&self, ch: char) -> &[CharReading] {
+        self.readings().get(ch)
     }
 
     fn lookup_fuzzy(&self, query: &[SyllableQuery], groups: u32) -> Vec<LexEntry> {
@@ -1484,6 +1654,10 @@ impl Lexicon for FuzzyLexicon<'_> {
 
     fn lookup_fuzzy(&self, query: &[SyllableQuery], groups: u32) -> Vec<LexEntry> {
         self.inner.lookup_fuzzy(query, groups)
+    }
+
+    fn char_readings(&self, ch: char) -> &[CharReading] {
+        self.inner.char_readings(ch)
     }
 
     fn total_freq(&self) -> f64 {
@@ -1865,6 +2039,14 @@ impl UserLexicon {
             .unwrap_or(false)
     }
 
+    /// 设置里添加的自定义词里有没有这个词、而且就是这么读的。`pinyin` 是候选上的拼音，可以只打了声母。
+    pub fn is_custom_reading(&self, word: &str, pinyin: &str) -> bool {
+        self.custom
+            .read()
+            .map(|c| c.iter().any(|(p, w, _)| w == word && crate::readings::same_reading(pinyin, p)))
+            .unwrap_or(false)
+    }
+
     /// 自定义编码对应的词（按文件里的顺序）。code 不分大小写、忽略隔音符。
     pub fn custom_code_words(&self, code: &str) -> Vec<String> {
         let code: String = code
@@ -1959,6 +2141,11 @@ impl Lexicon for UserLexicon {
 
     fn prepare_fuzzy(&self) {
         self.base.prepare_fuzzy();
+    }
+
+    /// 读音看基础词库：用户词一个词只记一种读音。
+    fn char_readings(&self, ch: char) -> &[CharReading] {
+        self.base.char_readings(ch)
     }
 
     fn lookup_fuzzy(&self, query: &[SyllableQuery], groups: u32) -> Vec<LexEntry> {
@@ -2658,6 +2845,9 @@ mod tests {
             vec![],
         ];
         let mut out = Vec::new();
+        for ch in "中种重众国过可一子字万完儿花西先仙宗三散之只支".chars() {
+            out.push(format!("R {ch} {:?}", lex.char_readings(ch)));
+        }
         for query in &queries {
             for e in lex.lookup(query) {
                 out.push(format!("L {query:?} {e:?}"));

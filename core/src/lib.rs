@@ -26,6 +26,7 @@ pub mod nnlm;
 pub mod platform;
 pub mod preedit;
 pub mod rank;
+pub mod readings;
 pub mod recent_emoji;
 pub mod saver;
 pub mod session;
@@ -206,6 +207,17 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 候选里的一个词：词库里的写法和它的拼音（选词时学搭配用）。
+#[derive(Clone, Debug)]
+struct PickedWord {
+    text: String,
+    pinyin: String,
+}
+
+fn joined_text(words: &[PickedWord]) -> String {
+    words.iter().map(|w| w.text.as_str()).collect()
+}
+
 /// 拼音引擎。
 pub struct Engine {
     /// 原始词库（只读）。
@@ -226,9 +238,11 @@ pub struct Engine {
     pairs: RwLock<UserPairs>,
     /// 最近一次选的词的最后一个词；光标前的文本以它结尾时，下一个词和它组成搭配。
     last_word: RwLock<String>,
-    /// 上一次 input() 给出的候选：文本 -> 分词，选词时用它知道整句是哪几个词。
+    /// 上一次 input() 给出的候选：文本 -> 分词，选词时用它知道整句是哪几个词、各是怎么打的。
     /// 分词是词库里的写法；开着繁体时显示的文本和转换前的文本都能查到。
-    last_words: RwLock<HashMap<String, Vec<String>>>,
+    last_words: RwLock<HashMap<String, Vec<PickedWord>>>,
+    /// 词的读音表：学到的东西按读音分开记，见 [`learn::entry_for_reading`]。
+    readings: readings::Readings,
     /// 简繁字符映射表。
     converter: RwLock<Arc<Converter>>,
     /// 英文词表：小写编码 -> 上屏形式（github -> GitHub）。
@@ -253,6 +267,7 @@ impl Engine {
     pub fn new(lexicon: Arc<dyn Lexicon>, lm: Arc<dyn LanguageModel>) -> Self {
         let merged = Arc::new(UserLexicon::new(lexicon.clone()));
         Self {
+            readings: readings::Readings::new(lexicon.clone()),
             base_lexicon: lexicon,
             lexicon: merged,
             general_lm: lm.clone(),
@@ -352,23 +367,21 @@ impl Engine {
         legacy_shuangpin: bool,
     ) {
         let word = &self.lexicon_form(word);
-        let heat = self.record_selection_at(word, at_ms);
-        if let Some(reading) = pinyin.and_then(|p| learn::single_reading(word, p)) {
-            self.record_reading(word, reading, at_ms);
-        }
+        // 旧前端可能传双拼键串（如 vsgo）。会话传的候选读音已是全拼，xian 不能再解成 xi an。
+        let decoded;
+        let pinyin = match pinyin.filter(|p| !p.trim().is_empty()) {
+            Some(keys) if legacy_shuangpin && self.config.shuangpin && !keys.trim().contains(' ') => {
+                decoded = crate::shuangpin::to_full_pinyin(self.config.shuangpin_scheme, keys.trim());
+                Some(decoded.as_str())
+            }
+            pinyin => pinyin,
+        };
+        let heat = self.record_pick(word, pinyin, at_ms);
         if !self.config.auto_learn || word.is_empty() {
             return;
         }
-        let Some(pinyin) = pinyin.filter(|p| !p.trim().is_empty()) else {
+        let Some(pinyin) = pinyin else {
             return;
-        };
-        // 旧前端可能传双拼键串（如 vsgo）。会话传的候选读音已是全拼，xian 不能再解成 xi an。
-        let decoded;
-        let pinyin = if legacy_shuangpin && self.config.shuangpin && !pinyin.trim().contains(' ') {
-            decoded = crate::shuangpin::to_full_pinyin(self.config.shuangpin_scheme, pinyin.trim());
-            decoded.as_str()
-        } else {
-            pinyin
         };
         let threshold = f64::from(self.config.auto_learn_threshold.max(1));
         if reached(heat, threshold) {
@@ -378,35 +391,6 @@ impl Engine {
         }
     }
 
-    /// 单字另按读音记一次热度（[`learn::reading_key`]，#318）。[`Engine::record_selection_at`] 已经按字记过了。
-    ///
-    /// 这个字第一次按读音记时，按字攒下的热度（升级前学的，连这一次）都算在这次的读音上：
-    /// 多半就是常打的那个读音，「或」以前选过的不会因为升级清零。
-    fn record_reading(&self, word: &str, reading: &str, at_ms: u64) {
-        let Ok(mut history) = self.history.write() else {
-            return;
-        };
-        let marker = learn::reading_marker(word);
-        let key = learn::reading_key(word, reading);
-        let first = !history.contains_key(&marker);
-        let mut changes = Vec::new();
-        for key in [marker, key] {
-            let before = history.get(&key).copied();
-            let after = match (first, history.get(word).copied()) {
-                (true, Some(all)) => all,
-                _ => learn::bumped(before, at_ms),
-            };
-            history.insert(key.clone(), after);
-            changes.push(learn::Change::Word {
-                word: key,
-                before,
-                after: Some(after),
-            });
-        }
-        drop(history);
-        self.journal(changes);
-    }
-
     /// 学到的词收进用户词库。heat 是选用热度，决定频次。
     fn add_learned_word(&self, word: &str, pinyin: &str, heat: f64) {
         if pinyin.trim().is_empty() {
@@ -414,6 +398,11 @@ impl Engine {
         }
         // 频次随选用次数增长但有上限，避免用户词压过通用高频词
         let freq = (1000.0 * heat.round().max(1.0)).min(50_000.0);
+        // 有几种读音的词，词库里这种读音本来就不比它少见：收了也不会更靠前。用户词库一个词只记一种读音，
+        // 「还」一会儿 hai 一会儿 huan 的话，每上屏一次都要换读音、把用户词典从头建一遍
+        if self.readings.lexicon_freq(word, pinyin).is_some_and(|f| f >= freq) {
+            return;
+        }
         let before = self.lexicon.entry(word);
         if self.lexicon.add(pinyin, word, freq).is_ok() {
             self.journal(vec![learn::Change::UserWord {
@@ -443,7 +432,7 @@ impl Engine {
             self.record_selection_reading(word, Some(pinyin), at_ms, false);
             return;
         }
-        let heat = self.record_selection_at(word, at_ms);
+        let heat = self.record_pick(word, Some(pinyin), at_ms);
         if !self.config.auto_learn || word.is_empty() || pinyin.trim().is_empty() {
             return;
         }
@@ -553,50 +542,73 @@ impl Engine {
     }
 
     /// 带时间戳的选词记录（方便测试），返回这次以后的热度。
-    ///
-    /// 记两样：这个词的热度，和它跟前后词的搭配（见 [`learn`]）。改了什么记进学习日志，
-    /// [`Engine::undo_learning`] 能退回去。
     pub fn record_selection_at(&self, word: &str, at_ms: u64) -> f64 {
+        self.record_pick(word, None, at_ms)
+    }
+
+    /// 记一次选词，返回这次以后这个词**按这种读音**的热度（[`learn::entry_for_reading`]）。
+    ///
+    /// 记两样：这个词的热度，和它跟前后词的搭配（见 [`learn`]），都分读音。`pinyin` 是怎么打的，
+    /// 不知道时看上一次 input() 的候选。改了什么记进学习日志，[`Engine::undo_learning`] 能退回去。
+    fn record_pick(&self, word: &str, pinyin: Option<&str>, at_ms: u64) -> f64 {
         if word.is_empty() {
             return 0.0;
         }
         let word = &self.lexicon_form(word);
-        let mut changes = Vec::new();
-        let mut heat = 0.0;
-        if let Ok(mut history) = self.history.write() {
-            // 先按时间衰减再加 1：很久以前用得多的词不会一直顶着
-            let before = history.get(word.as_str()).copied();
-            let after = learn::bumped(before, at_ms);
-            heat = after.count;
-            history.insert(word.to_string(), after);
-            changes.push(learn::Change::Word {
-                word: word.to_string(),
-                before,
-                after: Some(after),
-            });
-        }
         // 这个候选是哪几个词拼的（整句「我发给你」= 我 | 发给 | 你）
-        let words: Vec<String> = self
+        let words: Vec<PickedWord> = self
             .last_words
             .read()
             .ok()
             .and_then(|m| m.get(word).cloned())
             .filter(|w| !w.is_empty())
-            .unwrap_or_else(|| vec![word.to_string()]);
+            .unwrap_or_else(|| {
+                vec![PickedWord {
+                    text: word.to_string(),
+                    pinyin: pinyin.unwrap_or_default().to_string(),
+                }]
+            });
+        let typed = pinyin.map(str::to_string).unwrap_or_else(|| {
+            words.iter().map(|w| w.pinyin.as_str()).collect::<Vec<_>>().join(" ")
+        });
+        let reading = self.readings.of(word, &typed);
+        let mut changes = Vec::new();
+        let mut heat = 0.0;
+        if let Ok(mut history) = self.history.write() {
+            // 词本身的那条是总数，不是最常用的读音另外再记一条
+            let keys = std::iter::once(word.to_string())
+                .chain(reading.other.iter().map(|other| learn::reading_key(word, other)));
+            for key in keys {
+                // 先按时间衰减再加 1：很久以前用得多的词不会一直顶着
+                let before = history.get(&key).copied();
+                let after = learn::bumped(before, at_ms);
+                history.insert(key.clone(), after);
+                changes.push(learn::Change::Word {
+                    word: key,
+                    before,
+                    after: Some(after),
+                });
+            }
+            heat = learn::entry_for_reading(&history, word, &reading).map_or(0.0, |e| e.count);
+        }
         let start = self.start_word();
         if let Ok(mut pairs) = self.pairs.write() {
+            let mut learn = |prev: &str, cur: &PickedWord| {
+                let reading = self.readings.of(&cur.text, &cur.pinyin);
+                changes.extend(pairs.learn_reading(prev, &cur.text, &reading, at_ms));
+            };
             if let Some(prev) = &start {
-                changes.extend(pairs.learn(prev, &words[0], at_ms));
+                learn(prev, &words[0]);
             }
             for pair in words.windows(2) {
-                changes.extend(pairs.learn(&pair[0], &pair[1], at_ms));
+                learn(&pair[0].text, &pair[1]);
             }
         }
         if let (Ok(mut last), Some(tail)) = (self.last_word.write(), words.last()) {
-            if *last != *tail {
+            if *last != tail.text {
                 changes.push(learn::Change::LastWord {
-                    before: std::mem::replace(&mut *last, tail.clone()),
-                    after: tail.clone(),
+                    before: std::mem::replace(&mut *last, tail.text.clone()),
+                    after: tail.text.clone(),
                 });
             }
         }
@@ -731,7 +743,7 @@ impl Engine {
         if self.config.traditional {
             if let Some(words) = self.last_words.read().ok().and_then(|m| m.get(shown).cloned()) {
                 if !words.is_empty() {
-                    return words.concat();
+                    return joined_text(&words);
                 }
             }
         }
@@ -907,8 +919,8 @@ impl Engine {
         self.config.fuzzy = on;
     }
 
-    /// 把模糊音索引先建好。模糊音打开或者兜底（默认开）都要用；不先建的话，第一次碰到
-    /// 要查模糊音的输入时现建，会卡一下（55 万条约 0.2 秒）。载入词库的后台线程里调。
+    /// 把模糊音索引、单字的读音表先建好（从快照载入的已经带着）。模糊音打开或者兜底（默认开）都要用；
+    /// 不先建的话，第一次碰到要查模糊音的输入时现建，会卡一下（55 万条约 0.2 秒）。载入词库的后台线程里调。
     pub fn prepare_fuzzy(&self) {
         self.base_lexicon.prepare_fuzzy();
     }
@@ -1188,8 +1200,8 @@ impl Engine {
         let mut forgot = self.lexicon.remove(word);
         if let Ok(mut history) = self.history.write() {
             forgot |= history.remove(word).is_some();
-            // 单字按读音记的（和|he、和|）也去掉
-            history.retain(|key, _| key == word || learn::base_word(key) != word);
+            // 按别的读音另记的（和(huo)）也去掉
+            history.retain(|key, _| learn::base_word(key) != word);
         }
         if let Ok(mut new_words) = self.new_words.write() {
             forgot |= new_words.remove(word).is_some();
@@ -1393,9 +1405,16 @@ impl Engine {
             last.clear();
             for c in &result {
                 if !is_raw_candidate(c) {
-                    let words: Vec<String> = c.words.iter().map(|w| w.text.clone()).collect();
+                    let words: Vec<PickedWord> = c
+                        .words
+                        .iter()
+                        .map(|w| PickedWord {
+                            text: w.text.clone(),
+                            pinyin: w.pinyin.clone(),
+                        })
+                        .collect();
                     if self.config.traditional {
-                        last.insert(words.concat(), words.clone());
+                        last.insert(joined_text(&words), words.clone());
                     }
                     last.insert(c.text.clone(), words);
                 }
@@ -1644,8 +1663,9 @@ impl Engine {
                 &mut result,
             )?;
         }
-        // 最后一步：纠错候选的名额和位置。放在所有按位置挪候选的步骤之后，没有谁能再把它冲掉
+        // 最后两步：纠错候选的名额和位置，冷僻读音的字不排最前。放在所有按位置挪候选的步骤之后，没有谁能再把它们冲掉
         settle_corrections(&mut result, raw.len());
+        self.rare_reading_not_first(&mut result);
         Ok(result)
     }
 
@@ -1824,7 +1844,8 @@ impl Engine {
                     && word.abbrev == 0
                     && !word.jianpin
                     && word.syllable_count >= 2;
-                if exact && exact_top {
+                // 第一名是纠错出来的时也一样（`taa` 的「她啊」不能排到补全出来的「他爱」后面）
+                if exact {
                     homophones.push(to_candidate(word, cost));
                 } else {
                     whole.push(to_candidate(word, cost));
@@ -1868,7 +1889,7 @@ impl Engine {
         let mut at = result
             .iter()
             .rposition(|c| c.consumed >= raw.len() && c.features.typo_count == 0.0)
-            .map_or(0, |i| i + 1);
+            .map_or(usize::from(!exact_top && !result.is_empty()), |i| i + 1);
         // 三个音节以上的同音词还要排在读音一样、几个词拼出来的整句前面（qidongqi：启动器 在 启动 | 其
         // 前面），和 protect_exact_input 对束搜索结果做的一样；用户选过的整句不动。
         // 有音节更少、够常用的整词时（jieran 的「截然」），换切法才对得上的长词（己二胺）不往前提
@@ -2423,12 +2444,12 @@ impl Engine {
         let lm = LearnedLm {
             base: self.lm.as_ref(),
             pairs: &pairs,
+            readings: &self.readings,
             start: start.as_deref(),
             at_ms,
             mid_sentence,
         };
         let mut paths = beam_search(graph, lexicon, &lm, &self.config.beam);
-        drop(pairs);
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -2440,6 +2461,18 @@ impl Engine {
         } else if paths.iter().any(|p| p.coverage > 0.0) {
             paths.retain(|p| p.coverage > 0.0);
         }
+        // 纠错出来的路径里，学过的搭配加了多少分（热度加的在下面算）
+        let pair_gain: Vec<f64> = paths
+            .iter()
+            .map(|p| {
+                if p.typos == 0 {
+                    return 0.0;
+                }
+                let words = p.words.iter().map(|w| (w.text.as_str(), w.pinyin.as_str()));
+                self.config.beam.lm_weight * lm.learned_bonus(words)
+            })
+            .collect();
+        drop(pairs);
 
         let best_score = paths
             .iter()
@@ -2453,6 +2486,12 @@ impl Engine {
             .zip(nnlm)
             .map(|(path, nnlm)| self.make_candidate(path, best_score, at_ms, nnlm))
             .collect();
+        let learned: Vec<f64> = candidates
+            .iter()
+            .zip(pair_gain)
+            .map(|(c, pairs)| if c.features.typo_count > 0.0 { pairs + self.heat_gain(&c.features) } else { 0.0 })
+            .collect();
+        learning_never_excuses_typos(&mut candidates, &as_typed, &learned);
         typed_reading_first(&mut candidates, &as_typed);
 
         let mut deduped = dedupe_by_text(candidates);
@@ -2466,7 +2505,50 @@ impl Engine {
         Ok(deduped)
     }
 
+    /// 一个音节的单字里，排最前的不能是「平时不这么读」的字（不到最常用读音的 [`RARE_READING`]）：`huo` 的「和」、
+    /// `huan` 的「还」、`kuai` 的「会」。后面有平时就这么读、词库里又不比它少见的字时，让那个字排它前面。
+    ///
+    /// 上文的证据已经按读音占比打过折（[`Engine::word_lm_context_score`]、[`Engine::nnlm_scores`]），可是
+    /// 「还」「着」这样的字太常用，打完折有时还是最高：占比是平均数，接在名词后面的「还」比平时更可能是 hai，
+    /// 模型看不出来。所以再按这条规矩兜一次底。放在整条管线的最后，前面怎么算分、怎么挪都冲不掉
+    /// （放在束搜索后面不行：接着「代码」打 zhuo，那时第一名是「住哦」，后面的步骤才把「着」提到第一个）。
+    ///
+    /// 三种情况不动：这种读音自己常选（按读音学的，见 [`learn`]）；自定义词；和光标前的字拼得成词、
+    /// 词里就这么读（「归」后面的「还」）。
+    fn rare_reading_not_first(&self, candidates: &mut Vec<Candidate>) {
+        let one_char = |c: &Candidate| {
+            c.words.len() == 1
+                && c.words[0].known
+                && c.features.typo_count == 0.0
+                && c.features.prefix_completion == 0.0
+                && c.features.full_jianpin == 0.0
+                && c.text.chars().count() == 1
+                && !c.pinyin.contains(' ')
+        };
+        let Some(first) = candidates.iter().position(one_char) else {
+            return;
+        };
+        let context = self.context();
+        let rare = |c: &Candidate| self.readings.in_context(&context, &c.words[0].text, &c.pinyin) < RARE_READING;
+        let top = &candidates[first];
+        if !rare(top) || is_picked(top) || self.lexicon.is_custom_reading(&top.words[0].text, &top.pinyin) {
+            return;
+        }
+        let usual = |c: &Candidate| {
+            one_char(c) && c.pinyin == top.pinyin && c.words[0].freq >= top.words[0].freq && !rare(c)
+        };
+        let Some(at) = candidates.iter().position(usual) else {
+            return;
+        };
+        let c = candidates.remove(at);
+        candidates.insert(first, c);
+        make_scores_monotonic(candidates);
+    }
+
     /// 每条路径的神经语言模型特征：log P(整句 | 光标前的文本) 减去这批里最好的那条，≤ 0。
+    ///
+    /// 模型给的是这串字的概率，不分读音。要的是「这串字、而且是这么读的」，所以再乘上每个字（词）这么读的可能
+    /// （[`readings::Readings::in_context`]）：接着「我」，「和」的概率很高，但几乎都是 he，打 huo 时不能全算给它。
     ///
     /// 只算束搜索分数最高的 `nnlm_rerank` 条（模型一步约 1 ms，同一前缀会缓存）；
     /// 其余的给比算过的最差那条还低一点的值。没有模型时全是 0。
@@ -2503,12 +2585,14 @@ impl Engine {
             return out;
         }
         let picked = nnlm_picks(paths, &order, limit);
-        let context = model.context_tokens(&self.context());
+        let before = self.context();
+        let context = model.context_tokens(&before);
         let texts: Vec<&str> = picked.iter().map(|&i| paths[i].text.as_str()).collect();
         let scored: Vec<(usize, f64)> = picked
             .iter()
             .copied()
             .zip(model.score_many(&context, &texts))
+            .map(|(i, s)| (i, s + self.reading_cost(&before, &paths[i])))
             .collect();
         let max_of = |it: &mut dyn Iterator<Item = f64>| it.fold(f64::NEG_INFINITY, f64::max);
         let fewest = typed.iter().flatten().copied().min();
@@ -2534,6 +2618,21 @@ impl Engine {
         out
     }
 
+    /// ln P(这么读 | 这串字)，≤ 0：每个词按这种读音有多常用算。第一个词还看能不能和光标前的字拼成词；
+    /// 后面的不用看，拼得成词的话词库里那个词自己就是一条路径。
+    fn reading_cost(&self, before: &str, path: &BeamPath) -> f64 {
+        let share = |(i, w): (usize, &beam::BeamWord)| match i {
+            0 => self.readings.in_context(before, &w.text, &w.pinyin),
+            _ => self.readings.share(&w.text, &w.pinyin),
+        };
+        path.words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.known)
+            .map(|w| share(w).max(READING_SHARE_FLOOR).ln())
+            .sum()
+    }
+
     /// 词级语言模型下，光标前的文字接这个词的分数（上文排序特征）。
     ///
     /// 上文末尾 1–4 个字里，模型认识的每个后缀都当一次前一个词，取最高分。以前只试「整段上文」
@@ -2542,21 +2641,38 @@ impl Engine {
     /// 「后缀 + 这个词」本身是模型里的一个词时（我 + 要 = 我要、不 + 知道 = 不知道），
     /// 语料分词时它们被并成了一个词，这个搭配从没被计过数，模型给的是「没见过」的负分，
     /// 还不如偶然见过几次的「我腰」「我悔」。这时按见过的常用搭配算，至少给 [`MERGED_PAIR_SCORE`]。
-    fn word_lm_context_score(&self, context: &str, word: &str) -> f32 {
+    ///
+    /// 模型只认字，不知道读什么。「我不太」后面常接「会」，说的是 hui；打 kuai 时这份证据只能按
+    /// 「会」有多常读 kuai 算，不然「会」就排到「快」前面了。比没见过的多出来的那部分才是证据，乘上
+    /// 这种读音的占比（[`readings::Readings::share`]）；并成一个词的，看那个词里读什么（「出差」只读 chai）。
+    fn word_lm_context_score(&self, context: &str, word: &str, pinyin: &str) -> f32 {
         let chars: Vec<char> = context.chars().collect();
-        let merged_floor = MERGED_PAIR_SCORE;
-        let mut best: Option<f64> = None;
+        let own = self.readings.share(word, pinyin);
+        // 模型不认识的单字是真的没人用（语料里几乎没有），和没见过的搭配一样算。模型不认识的词不一样，
+        // 多半是语料以后才有的新词，扣分有下限（wordlm::OOV_FLOOR）；单字也照那样算的话，碰上后面很少
+        // 接别的词的上文（小伙子），「藨」这样的字反倒比所有常用字扣得少，排到第一个
+        let unused_char = word.chars().count() == 1 && self.lm.knows_word(word) == Some(false);
+        let mut unseen: Option<f64> = None;
+        let mut pair: Option<f64> = None;
+        let mut merged: Option<f64> = None;
+        let keep_max = |best: &mut Option<f64>, s: f64| *best = Some(best.map_or(s, |b| b.max(s)));
         for n in 1..=chars.len().min(4) {
-            let prev: String = chars[chars.len() - n..].iter().collect();
+            let tail = &chars[chars.len() - n..];
+            let prev: String = tail.iter().collect();
             if self.lm.knows_word(&prev) == Some(true) {
-                let s = self.lm.score(Some(&prev), word);
-                best = Some(best.map_or(s, |b| b.max(s)));
+                let none = self.lm.unseen_score(&prev).unwrap_or(0.0).min(0.0);
+                keep_max(&mut unseen, none);
+                keep_max(&mut pair, if unused_char { none } else { self.lm.score(Some(&prev), word) });
             }
             if self.lm.knows_word(&format!("{prev}{word}")) == Some(true) {
-                best = Some(best.map_or(merged_floor, |b| b.max(merged_floor)));
+                keep_max(&mut merged, self.readings.joined(tail, word, pinyin).unwrap_or(own));
             }
         }
-        best.unwrap_or(0.0) as f32
+        let unseen = unseen.unwrap_or(0.0);
+        let credit = |s: f64, share: f64| if s > unseen { unseen + (s - unseen) * share } else { s };
+        let pair = pair.map(|s| credit(s, own));
+        let merged = merged.map(|share| credit(MERGED_PAIR_SCORE, share));
+        pair.into_iter().chain(merged).reduce(f64::max).unwrap_or(0.0) as f32
     }
 
     fn make_candidate(&self, path: BeamPath, best_score: f64, at_ms: u64, nnlm: f32) -> Candidate {
@@ -2594,47 +2710,42 @@ impl Engine {
         }
     }
 
+    /// 排序分数里有多少是选词热度加的。
+    fn heat_gain(&self, feature: &Feature) -> f64 {
+        let unlearned = Feature {
+            history_count: 0.0,
+            history_use_count: 0.0,
+            history_time_diff: 0.0,
+            history_hot_val: 0.0,
+            ..*feature
+        };
+        f64::from(self.ranker.score(feature) - self.ranker.score(&unlearned))
+    }
+
+    /// `map`（选词热度）里 `word` 按 `pinyin` 打出来的这种读音学到的；没学过的词不用去查读音。
+    fn learned(&self, map: &HashMap<String, HistoryEntry>, word: &str, pinyin: &str) -> Option<HistoryEntry> {
+        map.contains_key(word)
+            .then(|| learn::entry_for_reading(map, word, &self.readings.of(word, pinyin)))
+            .flatten()
+    }
+
     fn make_feature(&self, path: &BeamPath, best_score: f64, at_ms: u64) -> Feature {
         // 历史：整句命中与末词命中都算。
         //
         // 排序用热度（30 天半衰期衰减后的次数，取 ln(1+热度)），见 [`learn`]。
         // 末词只算多字词，而且算一半：选过「种地」，「我想种地」也该靠前；
         // 选过「你」不能把所有以「你」结尾的整句都抬上来。
-        // 单字按读音（[`learn::entry_for_reading`]）：用 he 选的「和」不算到 huo 的「和」上（#318）。
-        let reading = match path.words.as_slice() {
-            [word] if !word.jianpin && word.abbrev == 0 && word.completion == 0 => Some(word.pinyin.as_str()),
-            _ => None,
-        };
-        let history_hot_val = self
+        // 都只看按这种读音学到的（[`learn::entry_for_reading`]）：用 he 选的「和」不算到 huo 的「和」上（#318）。
+        let (history_hot_val, picked, history_count, history_time_diff) = self
             .history
             .read()
-            .ok()
             .map(|history| {
-                let exact = learn::entry_for_reading(&history, &path.text, reading)
-                    .map(|e| crate::learn::decayed(e, at_ms))
-                    .unwrap_or(0.0);
-                let tail = path
-                    .words
-                    .last()
-                    .filter(|w| path.words.len() >= 2 && w.text.chars().count() >= 2)
-                    .and_then(|w| history.get(&w.text))
-                    .map(|e| crate::learn::decayed(*e, at_ms))
-                    .unwrap_or(0.0);
-                ((1.0 + exact + 0.5 * tail).ln() as f32, exact as f32)
-            })
-            .unwrap_or((0.0, 0.0));
-        let (history_hot_val, picked) = history_hot_val;
-        let (history_count, history_time_diff) = self
-            .history
-            .read()
-            .ok()
-            .map(|history| {
-                let exact = learn::entry_for_reading(&history, &path.text, reading);
-                let tail = path
-                    .words
-                    .last()
-                    .and_then(|w| history.get(&w.text))
-                    .copied();
+                let heat = |e: Option<HistoryEntry>| e.map_or(0.0, |e| learn::decayed(e, at_ms));
+                let exact = self.learned(&history, &path.text, &path.pinyin);
+                let last = path.words.last().filter(|w| w.text != path.text);
+                let tail = last.and_then(|w| self.learned(&history, &w.text, &w.pinyin));
+                let word_tail = tail.filter(|_| last.is_some_and(|w| w.text.chars().count() >= 2));
+                let hot = (1.0 + heat(exact) + 0.5 * heat(word_tail)).ln() as f32;
                 let merged = match (exact, tail) {
                     (Some(a), Some(b)) if b.count > a.count => b,
                     (Some(a), _) => a,
@@ -2645,9 +2756,9 @@ impl Engine {
                     },
                 };
                 let seconds = at_ms.saturating_sub(merged.last_used_ms) as f64 / 1000.0;
-                (merged.count as f32, (1.0 + seconds).ln() as f32)
+                (hot, heat(exact) as f32, merged.count as f32, (1.0 + seconds).ln() as f32)
             })
-            .unwrap_or((0.0, 0.0));
+            .unwrap_or_default();
 
         // 上下文：用候选首词去查二元分。
         //
@@ -2666,7 +2777,8 @@ impl Engine {
                     return (0.0, 0.0);
                 }
                 if self.lm.knows_word(&candidate.text).is_some() {
-                    return (1.0, self.word_lm_context_score(context, &candidate.text));
+                    let score = self.word_lm_context_score(context, &candidate.text, &candidate.pinyin);
+                    return (1.0, score);
                 }
                 let mut best: Option<f32> = None;
                 let mut consider = |prev: &str| {
@@ -2800,6 +2912,13 @@ const EXACT_LONG_MIN_FREQ: f64 = 10.0;
 const NNLM_MIN_SYLLABLES: usize = 5;
 /// 神经语言模型特征最低到多少（自然对数），免得一条特别离谱的把分数拉得太开。
 const NNLM_FLOOR: f64 = 20.0;
+
+/// 读音不到这个字最常用读音的这么多倍，算「平时不这么读」（[`Engine::rare_reading_not_first`]）：
+/// 和 huo、会 kuai、了 liao、还 huan、着 zhao 都在下面；重 chong、行 hang、长 chang、乐 yue 在上面，不受限制。
+const RARE_READING: f64 = 0.1;
+
+/// 再冷僻的读音也按最常用读音的千分之一算（词库里有的记成 0）。
+const READING_SHARE_FLOOR: f64 = 1e-3;
 /// 一次重排最多让神经语言模型算多少个字（几条路径按公共前缀合并后数），给每键的开销定个上限（约 0.1 ms 一个字）。
 /// 实测日常整句逐键打（tools/eval/daily.tsv 的 138 句、3114 键）一次最多 59 个字、平均 20 个，
 /// 上限 24 时排序评测也一样；只有特别长、几条路径又各说各的输入会被截。
@@ -2847,6 +2966,52 @@ fn typed_reading_typos(path: &BeamPath) -> Option<usize> {
         return None;
     }
     Some(path.typos)
+}
+
+/// 照着字母读得通时，学来的加分（选词热度、搭配）只用来在纠错候选之间排先后，不帮它们越过照着打的。
+///
+/// 常选「我」，说明「我」常用，说明不了这次的 l 是按错的。可是热度的加分没有上限（选过五次 +5.4，几十次 +12），
+/// 纠一处错一共才扣十来分：用上几天，常用字词的热度就把「按错了键」的罚分全抵掉了。`wol` 第一个成了「我」、
+/// `zhongb` 成了「中」（最后一个字母当成多按的吞掉），`shul` 成了「说」，而这些都只是下一个音节刚打了个声母。
+/// 照日常句子学一遍以后，第一名是纠错出来的前缀从 47 个变成 247 个（雾凇，逐键 2.4 万个前缀）。
+///
+/// 所以和纠错更少的读法比的时候，不算学来的加分：一组纠错处数一样的候选，最高只能排到「不算加分时最好的那条」的位置，
+/// 组里谁常用谁在前。要让的只有像样的读法：全拼照着字母读（[`typed_reading_typos`]，末音节可以没打完），
+/// 而且不是几个单字硬凑的。只能拿声母硬解（`jnbu` 的「叫 | 你不」）、单字硬凑（`zia` 的「自 | 啊」）时，
+/// 多半真是按错了，加分照旧：学过的词按错一个键，靠它才排得到前面。
+/// `typed[i]`、`learned[i]` 是第 i 个候选的 [`typed_reading_typos`]、学来的加分（不是纠错的是 0）。
+fn learning_never_excuses_typos(candidates: &mut [Candidate], typed: &[Option<usize>], learned: &[f64]) {
+    let forced = |c: &Candidate| {
+        c.words.len() >= 2 && c.words.iter().all(|w| w.pinyin.split_whitespace().count() == 1)
+    };
+    let fewest = candidates
+        .iter()
+        .zip(typed)
+        .filter(|(c, _)| !forced(c))
+        .filter_map(|(_, t)| *t)
+        .min();
+    let Some(fewest) = fewest else { return };
+    let typos = |c: &Candidate| c.features.typo_count as usize;
+    // 纠错处数 -> 不算学来的加分时，这一组最好的分数；种类很少
+    let mut caps: Vec<(usize, f64)> = Vec::new();
+    for (c, gain) in candidates.iter().zip(learned).filter(|(c, _)| typos(c) > fewest) {
+        let bare = c.score - gain;
+        match caps.iter_mut().find(|(t, _)| *t == typos(c)) {
+            Some((_, cap)) => *cap = cap.max(bare),
+            None => caps.push((typos(c), bare)),
+        }
+    }
+    let cap_of = |c: &Candidate| caps.iter().find(|(t, _)| *t == typos(c)).map(|(_, cap)| *cap);
+    let mut over: Vec<usize> = (0..candidates.len())
+        .filter(|&i| cap_of(&candidates[i]).is_some_and(|cap| candidates[i].score > cap))
+        .collect();
+    // 超过的都压到这个位置上，它们之间保持原来的先后
+    over.sort_by(|&a, &b| candidates[a].score.total_cmp(&candidates[b].score));
+    for (step, i) in over.into_iter().enumerate() {
+        if let Some(cap) = cap_of(&candidates[i]) {
+            candidates[i].score = cap + 1e-6 * (step + 1) as f64;
+        }
+    }
 }
 
 /// 纠错多的候选不能排到纠错少的「照着打的字母读」的候选前面。
@@ -3125,10 +3290,13 @@ const TYPO_QUOTA: usize = 3;
 ///    第一名读得通（全拼、补全、简拼都算：`mhw` 的「美猴王」）时，按错键的可能性本来就小，值得一看的只有最好的那几个。
 ///
 /// 排第一的本身就是纠错出来的（`zhognguo`、`nihoa` 本来就读不通，`jintiam` 纠了以后音节更少）时不限名额：
-/// 这时纠错的就是正经候选。用户选过的纠错词不占名额也不挪。`total` 是整个输入的字节数。
+/// 这时纠错的就是正经候选。`total` 是整个输入的字节数。
+///
+/// 名额先给用户选过的（选得多的在前），别的按原来的先后。以前选过的不占名额也不挪，可是「选过」认的是字，不是这么打的：
+/// 用 `jing` 选过的「经、惊、竟、静」，打 `ming` 时把 m 当成按错的 j 也读得出来，全都留在原位。用上几天，常用字词
+/// 差不多都选过，名额就形同虚设了（照日常句子学一遍以后，逐键 2.4 万个前缀里有三千多个超过 3 个）。
 fn settle_corrections(candidates: &mut Vec<Candidate>, total: usize) {
     let correction = |c: &Candidate| !is_raw_candidate(c) && c.features.typo_count > 0.0;
-    let picked = |c: &Candidate| c.features.history_use_count > 0.0;
     if !candidates.iter().any(correction) {
         return;
     }
@@ -3149,20 +3317,20 @@ fn settle_corrections(candidates: &mut Vec<Candidate>, total: usize) {
         .iter()
         .rposition(|c| !is_raw_candidate(c) && !correction(c));
     if let (false, Some(last_normal)) = (top_corrected, last_normal) {
-        let counted = |c: &Candidate| correction(c) && !picked(c);
-        if candidates[..last_normal].iter().filter(|c| counted(c)).count() > TYPO_QUOTA {
+        let mut quota: Vec<usize> = (0..last_normal).filter(|&i| correction(&candidates[i])).collect();
+        if quota.len() > TYPO_QUOTA {
+            let heat = |i: usize| candidates[i].features.history_use_count;
+            // 稳定排序：热度一样（多半都是 0）时保持原来的先后
+            quota.sort_by(|&a, &b| heat(b).total_cmp(&heat(a)));
+            quota.truncate(TYPO_QUOTA);
             let mut keep = Vec::with_capacity(candidates.len());
             let mut rest = Vec::new();
-            let mut kept = 0usize;
             for (i, c) in candidates.drain(..).enumerate() {
-                if i < last_normal && counted(&c) {
-                    kept += 1;
-                    if kept > TYPO_QUOTA {
-                        rest.push(c);
-                        continue;
-                    }
+                if i < last_normal && correction(&c) && !quota.contains(&i) {
+                    rest.push(c);
+                } else {
+                    keep.push(c);
                 }
-                keep.push(c);
             }
             // 接在最后一个正常候选后面（原来就在最后的纠错候选之前），先后不变
             let at = keep
@@ -3271,15 +3439,17 @@ fn fewest_exact_syllables(candidates: &[Candidate]) -> Option<usize> {
 
 /// 用户在设置里加的自定义词排最前（语言模型不认识它们，光靠词频排不上来）。
 ///
-/// 纠错（#269）和末音节补全（#373）读出来的不提，简拼照常。
+/// 纠错（#269）和末音节补全（#373）读出来的不提，简拼照常：导入的自定义词里常有词库本来就有的常用词，
 /// 打 `nishi` 时，纠错的「及时」不能顶掉「你是」；打 `zhongdi` 时，补全的「重点」不能顶掉「种地」。
+///
+/// 读音也要是自定义词写的那种：加的是「同行 tong hang」，打 `tongxing` 时「同行」不提到「通行」前面。
 impl Engine {
     fn promote_custom(&self, candidates: &mut [Candidate]) {
         let custom = |c: &Candidate| {
             c.words.len() == 1
                 && c.features.typo_count == 0.0
                 && c.features.prefix_completion == 0.0
-                && self.lexicon.is_custom(&c.text)
+                && self.lexicon.is_custom_reading(&c.text, &c.pinyin)
         };
         if candidates.iter().any(custom) {
             // 稳定排序：自定义词之间、其余候选之间都保持原来的顺序
@@ -4578,6 +4748,141 @@ mod tests {
         }
     }
 
+    /// 只认字的模型：`pairs` 是见过的搭配，别的都给 `unseen`。
+    struct TextOnlyLm {
+        pairs: &'static [(&'static str, &'static str, f64)],
+        words: &'static [&'static str],
+        unseen: f64,
+    }
+
+    impl LanguageModel for TextOnlyLm {
+        fn score(&self, prev: Option<&str>, cur: &str) -> f64 {
+            let Some(prev) = prev else { return 0.0 };
+            let seen = self.pairs.iter().find(|p| p.0 == prev && p.1 == cur).map(|p| p.2);
+            // 和 wordlm 一样：词表里没有的词扣分有下限
+            let floor = if self.words.contains(&cur) { f64::MIN } else { wordlm::OOV_FLOOR };
+            seen.unwrap_or(self.unseen.max(floor))
+        }
+
+        fn unseen_score(&self, _prev: &str) -> Option<f64> {
+            Some(self.unseen)
+        }
+
+        fn knows_word(&self, word: &str) -> Option<bool> {
+            Some(self.words.contains(&word))
+        }
+    }
+
+    fn texts_after(e: &Engine, context: &str, raw: &str) -> Vec<String> {
+        e.set_context(context);
+        e.input_at(raw, 0).into_iter().map(|c| c.text).collect()
+    }
+
+    #[test]
+    fn context_evidence_counts_for_the_usual_reading_only() {
+        // 「我」后面常接「和」「会」，说的是 he、hui：打 huo、kuai 时不能靠这个排到前面
+        let tsv = concat!(
+            "he\t和\t6252031\nhe\t喝\t900000\n",
+            "huo\t或\t8967870\nhuo\t活\t1317244\nhuo\t和\t4126\n",
+            "hui\t会\t9000000\nhui\t回\t8000000\n",
+            "kuai\t快\t2000000\nkuai\t块\t900000\nkuai\t会\t30000\n",
+        );
+        let lm = TextOnlyLm {
+            pairs: &[("我", "和", 6.0), ("我", "会", 6.0)],
+            words: &["我", "和", "喝", "或", "活", "会", "回", "快", "块"],
+            unseen: -1.0,
+        };
+        let e = Engine::new(Arc::new(MemoryLexicon::from_tsv_str(tsv).unwrap()), Arc::new(lm));
+        assert_eq!(texts_after(&e, "我", "huo")[..3], ["或", "活", "和"]);
+        assert_eq!(texts_after(&e, "我", "kuai")[..3], ["快", "块", "会"]);
+        // 平时就这么读的，上文该起的作用一点不少
+        assert_eq!(texts_after(&e, "我", "hui")[..2], ["会", "回"]);
+        assert_eq!(texts_after(&e, "我", "he")[..2], ["和", "喝"]);
+        assert_eq!(e.word_lm_context_score("我", "会", "hui"), 6.0);
+        // 冷读音：比没见过的多出来的 7 分，只拿到那么一点
+        let share = e.readings.share("会", "kuai");
+        assert!(share < 0.01);
+        let got = f64::from(e.word_lm_context_score("我", "会", "kuai"));
+        assert!((got - (-1.0 + 7.0 * share)).abs() < 1e-5, "{got}");
+    }
+
+    #[test]
+    fn rare_reading_needs_a_word_or_a_habit_to_come_first() {
+        // 「还」太常用：接在有的词后面模型给的分高得离谱，打完折，打 huan 时照样压过「换」
+        let tsv = concat!(
+            "hai\t还\t6776145\nhuan\t换\t996459\nhuan\t还\t406569\nhuan\t欢\t300000\n",
+            "gui\t归\t200000\ngui huan\t归还\t20000\n",
+        );
+        let make = || {
+            let lm = TextOnlyLm {
+                pairs: &[("页", "还", 90.0)],
+                words: &["页", "归", "还", "换", "欢", "归还"],
+                unseen: -1.0,
+            };
+            Engine::new(Arc::new(MemoryLexicon::from_tsv_str(tsv).unwrap()), Arc::new(lm))
+        };
+        let e = make();
+        assert!(e.word_lm_context_score("页", "还", "huan") > 4.0);
+        // 平时就读 huan 的「换」排第一，「还」跟在后面
+        assert_eq!(texts_after(&e, "页", "huan")[..2], ["换", "还"]);
+        // 和前面的字拼得成词、词里就这么读：「归」后面的「还」
+        assert_eq!(texts_after(&e, "归", "huan")[0], "还");
+        // 这种读音自己常选
+        for t in 0..8 {
+            e.record_selection_with_pinyin_at("还", Some("huan"), t);
+        }
+        assert_eq!(texts_after(&e, "页", "huan")[0], "还");
+        // 只在 hai 里常选不算
+        let e = make();
+        for t in 0..8 {
+            e.record_selection_with_pinyin_at("还", Some("hai"), t);
+        }
+        assert_eq!(texts_after(&e, "页", "huan")[..2], ["换", "还"]);
+    }
+
+    #[test]
+    fn rare_reading_stays_first_when_nothing_usual_is_as_common() {
+        // 这个音节没有比它更常用、平时就这么读的字（qia 的「卡」）：排第一没错
+        let e = engine("ka\t卡\t900000\nqia\t卡\t30000\nqia\t掐\t9000\n");
+        assert!(e.readings.share("卡", "qia") < RARE_READING);
+        assert_eq!(texts_after(&e, "信用", "qia")[..2], ["卡", "掐"]);
+    }
+
+    #[test]
+    fn characters_the_model_never_saw_get_no_head_start() {
+        // 「小伙子」后面很少接别的词，没见过的搭配都扣 4.2 分；「藨」连词表里都没有，以前按新词只扣 1.5，
+        // 反倒比「表」「标」都靠前
+        let tsv = "biao\t表\t3000000\nbiao\t标\t900000\nbiao\t藨\t250000\n";
+        let lm = TextOnlyLm { pairs: &[], words: &["小伙子", "表", "标"], unseen: -4.2 };
+        let e = Engine::new(Arc::new(MemoryLexicon::from_tsv_str(tsv).unwrap()), Arc::new(lm));
+        assert_eq!(texts_after(&e, "小伙子", "biao")[..3], ["表", "标", "藨"]);
+        assert_eq!(e.word_lm_context_score("小伙子", "藨", "biao"), -4.2);
+        // 词不一样：词表里没有的多半是新词，扣分照样有下限
+        assert_eq!(e.word_lm_context_score("小伙子", "大模型", "da mo xing"), wordlm::OOV_FLOOR as f32);
+    }
+
+    #[test]
+    fn neural_score_is_split_by_reading() {
+        // 字级模型给的是整串字的概率：每个词再乘上这么读的可能
+        let e = engine(concat!(
+            "he\t和\t6000000\nhuo\t和\t6000\nhuo\t或\t9000000\nwo\t我\t9000000\n",
+            "chu\t出\t900000\ncha\t差\t600000\nchai\t差\t6000\nchu chai\t出差\t90000\n",
+        ));
+        let cost = |before: &str, words: &[(&str, &str, usize, usize, bool)]| {
+            e.reading_cost(before, &beam_path(words))
+        };
+        assert_eq!(cost("我", &[("或", "huo", 0, 0, true)]), 0.0);
+        assert_eq!(cost("我", &[("和", "he", 0, 0, true), ("或", "huo", 0, 0, true)]), 0.0);
+        let rare = cost("我", &[("和", "huo", 0, 0, true)]);
+        assert!((rare - 0.001f64.ln()).abs() < 1e-3, "{rare}");
+        // 整句中间的也算
+        assert_eq!(cost("", &[("我", "wo", 0, 0, true), ("和", "huo", 0, 0, true)]), rare);
+        // 和光标前的字拼得成词：照那个词里的读法
+        assert_eq!(cost("出", &[("差", "chai", 0, 0, true)]), 0.0);
+        // 只打了声母、词库不认识的段：看不出是哪种读音，不扣
+        assert_eq!(cost("", &[("和", "h", 1, 0, true), ("xyz", "x y z", 3, 0, false)]), 0.0);
+    }
+
     #[test]
     fn complete_syllable_keeps_its_own_characters_first() {
         // 「想」字频高得多，但 xian 已经打全了：本音节的字都排在补全出来的「想」前面；
@@ -4836,6 +5141,99 @@ mod tests {
         assert_eq!(texts[0], "你是", "{texts:?}");
         // 照着打就是自定义词时照常排第一
         assert_eq!(e.input("jishi")[0].text, "及时");
+    }
+
+    /// 选得再多，也只说明这个字常用，说明不了这次是按错了键：`wol` 照着打读得通（我来、我俩），
+    /// 常选的「我」不能把 l 当成多按的键吞掉、排到它们前面。
+    #[test]
+    fn picking_a_word_often_never_excuses_a_typo() {
+        let tsv = concat!(
+            "wo\t我\t29569261\nwo\t握\t50000\nwo lai\t我来\t312668\nwo lia\t我俩\t41383\nwo li\t窝里\t14502\n",
+            "lai\t来\t3000000\nli\t里\t2000000\nlia\t俩\t40000\n",
+            "zhong\t中\t7680869\nzhong\t种\t1500000\nzhong\t钟\t300000\nzhong bu\t中部\t114626\nzhong ban\t中班\t15410\n",
+            "bu\t不\t20000000\nban\t办\t900000\n",
+        );
+        let corrected = |c: &Candidate| c.features.typo_count > 0.0;
+        let before = engine(tsv);
+        let e = engine(tsv);
+        for _ in 0..60 {
+            e.record_selection_with_pinyin("我", Some("wo"));
+            e.record_selection_with_pinyin("中", Some("zhong"));
+        }
+        for raw in ["wol", "zhongb"] {
+            assert!(!corrected(&before.input(raw)[0]), "{raw}：没学过时第一个是照着打的");
+            let cands = e.input(raw);
+            let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
+            assert!(!corrected(&cands[0]), "{raw}：学过以后也是：{texts:?}");
+        }
+        // 学过的搭配也一样：刚上屏「中」，又常接着打「我」
+        e.record_selection_with_pinyin("中", Some("zhong"));
+        assert!(!corrected(&e.input("wol")[0]));
+
+        // 照着字母读不通时，纠错的就是正经候选，照样按选得多少排
+        let first = |e: &Engine| texts_after(e, "", "zhogn")[0].clone();
+        assert_eq!(first(&before), "中");
+        let e = engine(tsv);
+        for _ in 0..5 {
+            e.record_selection_with_pinyin("钟", Some("zhong"));
+        }
+        assert_eq!(first(&e), "钟");
+        // 读得通时学来的加分也还在纠错候选之间管用，只是整体不往前
+        let e = engine(tsv);
+        for _ in 0..5 {
+            e.record_selection_with_pinyin("握", Some("wo"));
+        }
+        let cands = e.input("wol");
+        let of = |text: &str| cands.iter().position(|c| c.text == text && corrected(c));
+        assert!(!corrected(&cands[0]));
+        assert!(of("握") < of("我") || of("我").is_none(), "{:?} {:?}", of("握"), of("我"));
+    }
+
+    /// 同一个词既有照着打的（句首词，后面的字母留着接着打）、又有纠错出来的（多吞一个字母）时，留照着打的那条。
+    #[test]
+    fn a_typed_head_word_is_not_replaced_by_its_corrected_twin() {
+        let e = engine(concat!(
+            "te bie\t特别\t1065787\nte bie lei\t特别累\t9000000\n",
+            "te\t特\t108981\nbie\t别\t900000\nlei\t累\t300000\ne\t鹅\t10\nli\t里\t10\n",
+        ));
+        let cands = e.input("tebieeli");
+        assert_eq!((cands[0].text.as_str(), cands[0].features.typo_count), ("特别累", 1.0), "eli 当成 lei");
+        let of = |text: &str| cands.iter().find(|c| c.text == text).map(|c| (c.features.typo_count, c.consumed));
+        assert_eq!(of("特别"), Some((0.0, 5)), "后面的 eli 留着接着打");
+    }
+
+    /// 第一名是纠错出来的时，打全了的词也不排到补全出来的词后面。
+    #[test]
+    fn an_exact_word_stays_ahead_of_completions_behind_a_correction() {
+        let mut e = engine(concat!(
+            "ta\t他\t9000000000\nta\t她\t7870163\na\t阿\t10\n",
+            "ta ai\t他爱\t27135\nta ai\t她爱\t18915\nta a\t她啊\t1111\n",
+        ));
+        // 词频高的补全、纠错把束搜索的名额占满（真词库里是 32 个），「她啊」只能从补长尾那一步进来
+        e.config.beam.max_expansions_per_state = 2;
+        let texts = texts_after(&e, "", "taa");
+        let at = |text: &str| texts.iter().position(|t| t == text);
+        assert_eq!(texts[0], "他", "{texts:?}");
+        assert!(at("她啊") < at("她爱"), "{texts:?}");
+    }
+
+    #[test]
+    fn custom_word_is_promoted_only_in_its_own_reading() {
+        let e = engine(concat!(
+            "tong xing\t通行\t200000\n",
+            "tong xing\t同行\t90000\n",
+            "tong hang\t同航\t90000\n",
+            "tong hang\t同行\t100\n",
+            "he\t和\t6252031\nhuo\t或\t8967870\nhuo\t和\t4126\n",
+        ));
+        assert_eq!(texts_after(&e, "", "tonghang")[0], "同航");
+        e.lexicon().set_custom_tsv("tong hang\t同行\nhuo\t和\n");
+        assert_eq!(texts_after(&e, "", "tonghang")[0], "同行");
+        assert_eq!(texts_after(&e, "", "tongxing")[0], "通行", "加的是 tong hang");
+        // 没打完、只打声母也认
+        assert_eq!(texts_after(&e, "", "tongh")[0], "同行");
+        // 自己加的冷僻读音照样排第一
+        assert_eq!(texts_after(&e, "", "huo")[0], "和");
     }
 
     #[test]
@@ -6318,28 +6716,133 @@ mod tests {
         // 只打声母照旧按字：常选的「和」还是排第一（#156 那条不变）
         assert_eq!(texts(&e, "h", 200)[0], "和");
 
-        // 升级前只按字记的热度：这个字第一次按读音记时，都算在这次的读音上
+        // 只按字记的热度（以前学的、不知道怎么打的）算在最常用的读音上：和 he；不管先按哪个读音再选一次
         let e = engine(lexicon);
         for t in 0..8 {
             e.record_selection_at("或", t);
             e.record_selection_at("和", t);
         }
-        e.record_selection_with_pinyin_at("或", Some("huo"), 10);
-        e.record_selection_with_pinyin_at("和", Some("he"), 10);
-        assert_eq!(texts(&e, "huo", 20)[0], "或", "{:?}", texts(&e, "huo", 20));
-        assert!(e.history_heat("或|huo", 20) > 8.0);
-        assert_eq!(e.history_heat("和|huo", 20), 0.0);
+        assert_eq!(texts(&e, "huo", 9)[0], "或", "{:?}", texts(&e, "huo", 9));
+        e.record_selection_with_pinyin_at("和", Some("huo"), 10);
+        assert_eq!(texts(&e, "huo", 20)[..2], ["或", "和"], "在 huo 里点过一次：找过的字排第二，不把 he 的热度带过来");
+        assert!((e.history_heat("和(huo)", 20) - 1.0).abs() < 1e-3);
+        assert!((e.history_heat("和", 20) - 9.0).abs() < 1e-3, "词本身那条是总数");
         // 撤销学习连按读音记的一起退回去
         let mark = e.learn_mark();
         e.record_selection_with_pinyin_at("和", Some("huo"), 30);
-        assert!(e.history_heat("和|huo", 30) > 0.0);
+        assert!(e.history_heat("和(huo)", 30) > 1.5);
         assert!(e.undo_learning(mark, e.learn_mark()));
-        assert_eq!(e.history_heat("和|huo", 30), 0.0);
+        assert!((e.history_heat("和(huo)", 30) - 1.0).abs() < 1e-3);
         // 忘掉这个字：按读音记的也去掉
         assert!(e.forget_word("和"));
-        assert_eq!(e.history_heat("和|he", 30), 0.0);
-        assert_eq!(e.history_heat("和|", 30), 0.0);
-        assert!(e.history_heat("或|huo", 30) > 0.0);
+        assert_eq!(e.history_heat("和(huo)", 30), 0.0);
+        assert_eq!(e.history_heat("和", 30), 0.0);
+        assert!(e.history_heat("或", 30) > 0.0);
+    }
+
+    #[test]
+    fn learned_pairs_stay_with_their_reading() {
+        // 天天打「我 和（he）」：接着「我」打 huo，「和」不能靠这个搭配排上来
+        let e = engine(concat!(
+            "wo\t我\t9000000\n",
+            "he\t和\t6252031\n",
+            "huo\t或\t8967870\n",
+            "huo\t活\t1317244\n",
+            "huo\t火\t1180390\n",
+            "huo\t和\t4126\n",
+        ));
+        let texts = |raw: &str, at: u64| e.input_at(raw, at).into_iter().map(|c| c.text).collect::<Vec<_>>();
+        let before = texts("huo", 0);
+        assert_eq!(before, ["或", "活", "火", "和"]);
+        let mut at = 0;
+        for _ in 0..30 {
+            for (word, raw, context) in [("我", "wo", ""), ("和", "he", "我")] {
+                at += 1;
+                e.set_context(context);
+                e.input_at(raw, at);
+                e.record_selection_with_pinyin_at(word, Some(raw), at);
+            }
+        }
+        e.record_selection_with_pinyin_at("我", Some("wo"), at);
+        e.set_context("我");
+        assert_eq!(texts("he", at)[0], "和");
+        assert_eq!(texts("huo", at), before, "huo 的候选和没学过时一模一样");
+        // 整句里也一样
+        e.set_context("");
+        assert_eq!(texts("wohuo", at)[0], "我或", "{:?}", texts("wohuo", at));
+        assert_eq!(texts("wohe", at)[0], "我和");
+        // 真在 huo 里常选「和」（和面）：这种读音自己学到的照样有用
+        for _ in 0..8 {
+            at += 1;
+            e.set_context("我");
+            e.input_at("huo", at);
+            e.record_selection_with_pinyin_at("和", Some("huo"), at);
+            e.record_selection_with_pinyin_at("我", Some("wo"), at);
+        }
+        assert_eq!(texts("huo", at)[0], "和", "{:?}", texts("huo", at));
+    }
+
+    #[test]
+    fn words_with_two_readings_learn_separately() {
+        // 同行（tong hang）选得再多，打 tongxing 时也不能顶掉「同性」
+        let e = engine(concat!(
+            "tong\t同\t900000\n",
+            "hang\t行\t500000\n",
+            "xing\t行\t800000\n",
+            "tong hang\t同行\t210149\n",
+            "tong xing\t同行\t100\n",
+            "tong xing\t同性\t300000\n",
+            "tong xing\t通行\t200000\n",
+        ));
+        let texts = |raw: &str| e.input_at(raw, 100).into_iter().map(|c| c.text).collect::<Vec<_>>();
+        let before = texts("tongxing");
+        for t in 0..20 {
+            e.record_selection_with_pinyin_at("同行", Some("tong hang"), t);
+        }
+        assert_eq!(texts("tonghang")[0], "同行");
+        assert_eq!(texts("tongxing"), before);
+        // 只打声母的 t x：对得上的是 tong xing
+        e.record_selection_with_pinyin_at("同行", Some("t x"), 30);
+        assert!(e.history_heat("同行(tong xing)", 30) > 0.9);
+    }
+
+    #[test]
+    fn heat_moved_to_the_wrong_reading_by_older_versions_is_ignored() {
+        // 0.7.16–0.7.18：升级后头一回在 huo 里点到「和」，用 he 攒的热度全算给了 huo（w 和|huo），
+        // 之后「和」就一直排在「或」前面。读这样的 history.tsv：按字的总数算回 he，huo 不受影响
+        let e = engine("he\t和\t6252031\nhe\t何\t900000\nhuo\t或\t8967870\nhuo\t活\t1317244\nhuo\t和\t4126\n");
+        let dir = std::env::temp_dir().join(format!("wowtype-old-reading-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.tsv");
+        let now = now_ms();
+        let text = format!(
+            "# wowtype 用户输入习惯 v1\nw\t和\t60\t{now}\nw\t和|\t60\t{now}\nw\t和|huo\t59\t{now}\nw\t和|he\t1\t{now}\nw\t或\t3\t{now}\n"
+        );
+        std::fs::write(&path, text).unwrap();
+        e.load_history(&path).unwrap();
+        let texts = |raw: &str| e.input(raw).into_iter().map(|c| c.text).collect::<Vec<_>>();
+        assert_eq!(texts("huo")[..3], ["或", "活", "和"], "{:?}", texts("huo"));
+        assert_eq!(texts("he")[0], "和");
+        e.save_history(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains('|'), "旧写法的不再存");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn common_readings_do_not_rewrite_the_user_dictionary() {
+        // 「还」hai、huan 词库里都比学到的频次高：收进用户词库不会更靠前，还要每次换读音重建词典
+        let e = engine("hai\t还\t6776145\nhuan\t还\t406569\nhuan\t换\t996459\nhuo\t和\t4126\nhe\t和\t6252031\n");
+        for t in 0..6 {
+            e.record_selection_with_pinyin_at("还", Some("hai"), t);
+            e.record_selection_with_pinyin_at("还", Some("huan"), t);
+        }
+        assert!(e.lexicon().entry("还").is_none());
+        // 在 huo 里误点一次「和」：看的是这种读音选过几次，不因为 he 选得多就收
+        for t in 0..20 {
+            e.record_selection_with_pinyin_at("和", Some("he"), t);
+        }
+        e.record_selection_with_pinyin_at("和", Some("huo"), 30);
+        assert!(e.lexicon().entry("和").is_none());
     }
 
     #[test]
@@ -6699,7 +7202,7 @@ mod tests {
         let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, ["谁嗨哟", "谁还要", "谁"]);
 
-        // 用户选过的纠错词不挪、不占名额
+        // 名额先给用户选过的
         let mut list = vec![
             ranked("你是", "ni shi", 0.0, 5),
             ranked("即使", "ji shi", 1.0, 5),
@@ -6712,7 +7215,19 @@ mod tests {
         list[4].features.history_use_count = 2.0;
         settle_corrections(&mut list, 5);
         let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(texts, ["你是", "即使", "笔试", "及时", "迷失", "你", "技师"]);
+        assert_eq!(texts, ["你是", "即使", "笔试", "迷失", "你", "及时", "技师"]);
+
+        // 选过的再多，留在原位的也只有三个（选得最多的）：ming 里的「经、惊、竟、静」
+        let mut list = vec![ranked("明", "ming", 0.0, 4)];
+        for (word, heat) in [("经", 9.0), ("惊", 1.0), ("竟", 5.0), ("静", 3.0), ("径", 0.0)] {
+            let mut c = ranked(word, "jing", 1.0, 4);
+            c.features.history_use_count = heat;
+            list.push(c);
+        }
+        list.push(ranked("铭", "ming", 0.0, 4));
+        settle_corrections(&mut list, 4);
+        let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["明", "经", "竟", "静", "铭", "惊", "径"]);
     }
 
     #[test]
