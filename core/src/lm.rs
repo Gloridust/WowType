@@ -16,6 +16,12 @@ pub trait LanguageModel: Send + Sync {
     /// 返回 ln P(cur | prev)。prev 为 None 表示句首。
     fn score(&self, prev: Option<&str>, cur: &str) -> f64;
 
+    /// 同 [`LanguageModel::score`]，但知道 cur 是按 pinyin 打出来的（音节用空格隔开）。语料里没有读音，
+    /// 一般的模型照旧只看字；学到的搭配按读音分开（[`crate::learn::LearnedLm`]）。
+    fn score_reading(&self, prev: Option<&str>, cur: &str, _pinyin: &str) -> f64 {
+        self.score(prev, cur)
+    }
+
     /// 是否存在「显式」的二元组。上下文打分只认这个，
     /// 避免回退到一元概率时用错分布（例如从二元计数反推的一元）。
     fn has_bigram(&self, _prev: &str, _cur: &str) -> bool {

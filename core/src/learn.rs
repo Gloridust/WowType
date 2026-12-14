@@ -8,6 +8,8 @@
 //!   最后一个词 -> 这次的第一个词）。束搜索给这些搭配加分，所以 `fagei` 选过一次
 //!   「发给」以后，`wofageini` 出「我发给你」而不是「我发个你」。
 //!
+//! 两样都按读音分开（[`entry_for_reading`]）：用 `he` 打的「和」学到的，不算到 `huo` 的「和」上。
+//!
 //! 都存在 `history.tsv`（和用户词库放一起），重启输入法不会丢。
 //!
 //! 存盘时淘汰一些（[`save_history`]）：只用过一次、又很久没再用的不存；条数超过上限时不存最冷的。
@@ -19,6 +21,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::lm::LanguageModel;
+use crate::readings::{Reading, Readings};
 use crate::HistoryEntry;
 
 /// 半衰期：30 天（毫秒）。
@@ -190,6 +193,9 @@ impl Journal {
 }
 
 /// 用户学到的词搭配：前一个词 -> 后一个词 -> 次数与上次使用时间。
+///
+/// 后一个词不是按它最常用的读音打的时，另有一条键是 [`reading_key`] 的（我 → `和(huo)`），和选词热度一样，
+/// 见 [`entry_for_reading`]。
 #[derive(Default, Debug, Clone)]
 pub struct UserPairs {
     map: HashMap<String, HashMap<String, HistoryEntry>>,
@@ -211,6 +217,15 @@ impl UserPairs {
             before,
             after: Some(after),
         })
+    }
+
+    /// 记一次 prev -> cur，cur 是按 `reading` 这种读音打的：总数加一次，不是最常用的读音另外再记一条。
+    pub fn learn_reading(&mut self, prev: &str, cur: &str, reading: &Reading, at_ms: u64) -> Vec<Change> {
+        let mut changes: Vec<Change> = self.learn(prev, cur, at_ms).into_iter().collect();
+        if let Some(other) = &reading.other {
+            changes.extend(self.learn(prev, &reading_key(cur, other), at_ms));
+        }
+        changes
     }
 
     /// 改成 entry（None 是去掉这一条），撤销用。
@@ -235,6 +250,8 @@ impl UserPairs {
             .get(prev)
             .map(|next| {
                 next.iter()
+                    // 按读音另记的那些，总数里都有了
+                    .filter(|(cur, _)| split_reading(cur).is_none())
                     .map(|(cur, entry)| (cur.clone(), decayed(*entry, at_ms)))
                     .collect()
             })
@@ -247,12 +264,18 @@ impl UserPairs {
         self.map.get(prev).and_then(|next| next.get(cur)).copied()
     }
 
-    /// 这个搭配的加分（没学过是 0）。
+    /// 这个搭配的加分（没学过是 0），不管 cur 是哪种读音。
     pub fn bonus(&self, prev: &str, cur: &str, at_ms: u64) -> f64 {
-        match self.get(prev, cur) {
-            Some(entry) => (PAIR_WEIGHT * (1.0 + decayed(entry, at_ms)).ln()).min(PAIR_BONUS_CAP),
-            None => 0.0,
-        }
+        self.get(prev, cur).map_or(0.0, |entry| pair_bonus(entry, at_ms))
+    }
+
+    /// cur 按 pinyin 打出来时这个搭配的加分：只算按这种读音学到的。
+    pub fn bonus_for(&self, prev: &str, cur: &str, pinyin: &str, readings: &Readings, at_ms: u64) -> f64 {
+        // 绝大多数没学过：先按字查总数，有了才去查读音
+        let Some(next) = self.map.get(prev).filter(|next| next.contains_key(cur)) else {
+            return 0.0;
+        };
+        entry_for_reading(next, cur, &readings.of(cur, pinyin)).map_or(0.0, |entry| pair_bonus(entry, at_ms))
     }
 
     /// 有没有 word 在前的搭配（查一次表；它在后的要扫一遍全部，见 [`UserPairs::remove_word`]）。
@@ -264,7 +287,9 @@ impl UserPairs {
     pub fn remove_word(&mut self, word: &str) -> usize {
         let mut removed = self.map.remove(word).map_or(0, |next| next.len());
         for next in self.map.values_mut() {
-            removed += usize::from(next.remove(word).is_some());
+            let before = next.len();
+            next.retain(|cur, _| base_word(cur) != word);
+            removed += before - next.len();
         }
         self.map.retain(|_, next| !next.is_empty());
         removed
@@ -302,27 +327,47 @@ impl UserPairs {
     }
 }
 
+fn pair_bonus(entry: HistoryEntry, at_ms: u64) -> f64 {
+    (PAIR_WEIGHT * (1.0 + decayed(entry, at_ms)).ln()).min(PAIR_BONUS_CAP)
+}
+
 /// 基础语言模型 + 用户学到的搭配。束搜索用它打分。
 ///
 /// `start` 是光标前最后一个词（上一次上屏的），句首的第一个词用它查搭配。
 pub struct LearnedLm<'a> {
     pub base: &'a dyn LanguageModel,
     pub pairs: &'a UserPairs,
+    /// 搭配只算按同一种读音学到的，要查词的读音。
+    pub readings: &'a Readings,
     pub start: Option<&'a str>,
     pub at_ms: u64,
     /// 光标前已经有字（接着前文打）：第一个词不是句首，不加基础模型的句首分。
     pub mid_sentence: bool,
 }
 
-impl LanguageModel for LearnedLm<'_> {
-    fn score(&self, prev: Option<&str>, cur: &str) -> f64 {
-        let base = if prev.is_none() && self.mid_sentence {
+impl LearnedLm<'_> {
+    fn base_score(&self, prev: Option<&str>, cur: &str) -> f64 {
+        if prev.is_none() && self.mid_sentence {
             0.0
         } else {
             self.base.score(prev, cur)
-        };
+        }
+    }
+}
+
+impl LanguageModel for LearnedLm<'_> {
+    fn score(&self, prev: Option<&str>, cur: &str) -> f64 {
+        let base = self.base_score(prev, cur);
         match prev.or(self.start) {
             Some(prev) => base + self.pairs.bonus(prev, cur, self.at_ms),
+            None => base,
+        }
+    }
+
+    fn score_reading(&self, prev: Option<&str>, cur: &str, pinyin: &str) -> f64 {
+        let base = self.base_score(prev, cur);
+        match prev.or(self.start) {
+            Some(prev) => base + self.pairs.bonus_for(prev, cur, pinyin, self.readings, self.at_ms),
             None => base,
         }
     }
@@ -383,6 +428,7 @@ fn plain_ascii(text: &str) -> bool {
 /// 热度是上次使用时衰减过的次数，可以带小数（最多三位；旧版本只写整数，读得进来）。
 /// now_ms 时热度已经低于 [`PRUNE_HEAT`] 的、过了 [`NEW_WORD_TTL_MS`] 的候选新词不写；
 /// 超过 [`MAX_WORDS`] / [`MAX_PAIRS`] / [`MAX_ENGLISH`] 的不写最冷的。内存里的不动（这次会话里排序不变）。
+/// `w` 的词、`p` 的后一个词可以带读音（`和(huo)`，[`reading_key`]）：不是按最常用的读音打的，另记的一条。
 /// `w` / `p` / `n` 里没有一个非 ASCII 字符的词（回车上屏的原始字母串、英文词）不写也不载入，
 /// 见 [`plain_ascii`]；用户主动选过的英文原串走 `e` 行，和 `w` 互不影响。
 pub fn history_text(
@@ -501,50 +547,63 @@ pub fn history_text_with(
     out
 }
 
-/// 单字按读音另记的热度（`w` 行的键是 `和|he`、`和|huo`），再加一个 `和|` 表示「这个字已经按读音记了」。
+/// 不是按最常用的读音打的（[`Reading::other`]）另记一条时用的键：`和(huo)`、`同行(tong xing)`。
 ///
-/// 选词热度本来只按字记：用 he 天天打的「和」，打 huo 时也带着那么高的热度，被当成「最近常选的字」
-/// 顶到「或」前面，「或」选多少次都翻不过来（#318）。`了`（le / liao）、`还`（hai / huan）也一样。
-/// 记过读音的单字排序时只看这个读音的；还没记过的（升级前学的）照旧按字。词（两个字以上）照旧按字记。
+/// `w` 行和 `p` 行的后一个词都这么写。旧版本读进来只是多几个永远对不上候选的键，原样存回去。
 pub fn reading_key(word: &str, reading: &str) -> String {
-    format!("{word}|{reading}")
+    format!("{word}({reading})")
 }
 
-/// [`reading_key`] 的标记：有这一项，这个字就只看按读音记的热度。
-/// （`w` 行原样存；旧版本读进来也只是多几个永远对不上候选的键。）
-pub fn reading_marker(word: &str) -> String {
-    format!("{word}|")
+/// [`reading_key`] 的键拆成（词, 读音）；普通的词是 None。
+fn split_reading(key: &str) -> Option<(&str, &str)> {
+    let inner = key.strip_suffix(')')?;
+    let at = inner.rfind('(')?;
+    let (word, reading) = (&inner[..at], &inner[at + 1..]);
+    (!word.is_empty() && !reading.is_empty() && reading.split(' ').all(crate::syllable::is_valid))
+        .then_some((word, reading))
 }
 
-/// 单字和它这次的读音（一个完整的全拼音节）：按读音记热度的只有这种；只打了声母（l）、别的返回 None，
-/// 照旧按字（「最近常选的字只打声母时也排第一」不变）。
-pub fn single_reading<'a>(word: &str, pinyin: &'a str) -> Option<&'a str> {
-    let pinyin = pinyin.trim();
-    let mut chars = word.chars();
-    let one_char = chars.next().is_some_and(|c| !c.is_ascii()) && chars.next().is_none();
-    (one_char && crate::syllable::syllable_from_bytes(pinyin.as_bytes()).is_some()).then_some(pinyin)
-}
-
-/// 排序用的选词记录：单字记过读音（有 [`reading_marker`]）时只看这个读音的，没记过的按字。
-pub fn entry_for_reading(
-    words: &HashMap<String, HistoryEntry>,
-    word: &str,
-    reading: Option<&str>,
-) -> Option<HistoryEntry> {
-    if let Some(reading) = reading.and_then(|r| single_reading(word, r)) {
-        if words.contains_key(&reading_marker(word)) {
-            return words.get(&reading_key(word, reading)).copied();
-        }
-    }
-    words.get(word).copied()
-}
-
-/// 按读音记的键（`和|he`、`和|`）是哪个字的；别的键原样返回。忘掉一个字时连它按读音记的一起去掉。
+/// 键说的是哪个词：`和(huo)` 是「和」，别的就是它自己。忘掉一个词时连它按读音另记的一起去掉。
 pub fn base_word(key: &str) -> &str {
-    match key.split_once('|') {
-        Some((word, _)) if word.chars().count() == 1 => word,
-        _ => key,
+    split_reading(key).map_or(key, |(word, _)| word)
+}
+
+/// 0.7.16 到 0.7.18 按读音记的热度（单字的 `和|he`、`和|huo`，和表示「记过读音」的 `和|`）：不读了。
+///
+/// 那时一个字第一次按读音记的时候，以前按字攒下的热度全算给当时打的那个读音：升级后头一回恰好在 `huo` 里
+/// 点到「和」（它那时正错排在第一），用 `he` 攒了几个月的热度就都成了 `huo` 的，要好几个月才退得下去。
+/// 这些数分不出真假；按字记的总数还在，照 [`entry_for_reading`] 算在最常用的读音上就对了。
+fn is_old_reading_key(key: &str) -> bool {
+    key.split_once('|').is_some_and(|(word, reading)| {
+        word.chars().count() == 1 && (reading.is_empty() || crate::syllable::is_valid(reading))
+    })
+}
+
+/// `map`（选词热度，或者接在某个词后面的搭配）里，`word` 按 `reading` 这种读音学到的。
+///
+/// 选词热度本来只按字记：用 `he` 天天打的「和」，打 `huo` 时也带着那么高的热度，被当成「最近常选的字」顶到
+/// 「或」前面，「或」选多少次都翻不过来（#318）；接在「我」后面打过几次的「和」，`huo` 也会因为「我 → 和」的搭配
+/// 排上来。了（le / liao）、的（de / di）、还（hai / huan）、同行（tong hang / tong xing）都一样。
+///
+/// 现在词本身的那条是总数（每选一次都加，不管哪种读音），不是最常用的读音另有一条（[`reading_key`]）。
+/// 最常用的读音 = 总数 − 别的读音：没写明读音的（以前学的、看不出读音的）都算在它上面，不会漏到冷读音上。
+pub fn entry_for_reading(
+    map: &HashMap<String, HistoryEntry>,
+    word: &str,
+    reading: &Reading,
+) -> Option<HistoryEntry> {
+    let total = *map.get(word)?;
+    if let Some(other) = &reading.other {
+        return map.get(&reading_key(word, other)).copied();
     }
+    let others: f64 = reading
+        .others()
+        .filter_map(|r| map.get(&reading_key(word, r)))
+        .map(|e| decayed(*e, total.last_used_ms))
+        .sum();
+    let count = total.count - others;
+    // 存盘只留三位小数，相减剩下的一丁点不算
+    (count >= PRUNE_HEAT).then_some(HistoryEntry { count, ..total })
 }
 
 /// 把忘掉的词用到学到的东西上：在忘掉之前（`last_used_ms` 不比忘掉的时间晚）学到的这个词的热度、
@@ -562,7 +621,7 @@ pub fn apply_forgotten(
     forgotten.retain(|word, at| words.get(word).map_or(true, |e| e.last_used_ms <= *at));
     let before = |word: &str, ms: u64| forgotten.get(word).is_some_and(|at| ms <= *at);
     words.retain(|word, e| !before(base_word(word), e.last_used_ms));
-    pairs.retain(|prev, cur, e| !before(prev, e.last_used_ms) && !before(cur, e.last_used_ms));
+    pairs.retain(|prev, cur, e| !before(prev, e.last_used_ms) && !before(base_word(cur), e.last_used_ms));
     new_words.retain(|word, n| !before(word, n.at_ms));
 }
 
@@ -633,6 +692,7 @@ pub fn load_history_with<P: AsRef<Path>>(
             })
         };
         match parts.as_slice() {
+            ["w", word, ..] if is_old_reading_key(word) => {}
             ["w", word, count, last] if !word.is_empty() && !plain_ascii(word) => {
                 if let Some(e) = entry(count, last) {
                     let newer = words.get(*word).map_or(true, |old| e.last_used_ms > old.last_used_ms);
@@ -892,9 +952,11 @@ mod tests {
         let mut pairs = UserPairs::default();
         pairs.learn("发", "给", 1000);
         let base = BigramLm::default();
+        let readings = Readings::new(std::sync::Arc::new(crate::MemoryLexicon::new()));
         let lm = LearnedLm {
             base: &base,
             pairs: &pairs,
+            readings: &readings,
             start: Some("发"),
             at_ms: 1000,
             mid_sentence: false,

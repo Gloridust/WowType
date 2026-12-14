@@ -342,7 +342,7 @@ pub fn beam_search(
                 }
                 let (lm_raw, covered) = if word.known {
                     (
-                        lm.score(prev_text.as_deref(), &word.text),
+                        lm.score_reading(prev_text.as_deref(), &word.text, &word.pinyin),
                         word.syllable_count,
                     )
                 } else {
