@@ -39,6 +39,12 @@
 //!   和光标前的字拼得成词、词里就这么读（「归」后面的「还」）。见 [`rare_readings`]。
 //! - **learned-other-reading**：按一种读音选过的字、词，打它别的读音时不比没选过时靠前（天天用 `he` 打「和」，
 //!   `huo` 里的「和」一位都不能往前挪）。见 [`learned_readings`]。
+//!
+//! 最后一条把英文词表里的词小写打一遍：
+//!
+//! - **english-behind-junk**：排第一的中文是几个词硬凑的、纠错出来的，英文词要排在它前面（`reporter` 不能先出
+//!   「热破如图二」）。候选里有照打全的词（`she`、`change` 的「嫦娥」、`danger` 的「单个儿」）时可以靠后，
+//!   但要在第一页。见 [`english_words`]。
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -700,6 +706,36 @@ fn rare_readings(
     queries
 }
 
+/// 英文词表里的词小写打出来排第几，见文件开头的 english-behind-junk。`engine` 已经设好上文和模型。
+fn english_words(engine: &Engine, words: &[String], mut report: impl FnMut(&str, String)) {
+    for input in words {
+        let cands = engine.input(input);
+        let at = cands.iter().position(|c| c.text.eq_ignore_ascii_case(input));
+        let show = || format!("候选 {}", brief(&cands, input.len(), 7));
+        if at.is_none_or(|i| i >= PAGE) {
+            report(input, format!("英文词不在第一页；{}", show()));
+            continue;
+        }
+        let Some(top) = cands.first().filter(|_| at != Some(0)) else {
+            continue;
+        };
+        // 有一个照打全的词就行，排第几都算（和引擎的 english_position 一样：插英文词时后面的步骤还没排过）
+        let word = |c: &Candidate| {
+            let f = &c.features;
+            f.coverage_score >= 1.0
+                && f.prefix_completion == 0.0
+                && f.full_jianpin == 0.0
+                && c.words.len() == 1
+                && c.words[0].known
+                && !typo(c)
+        };
+        if (typo(top) || top.words.len() >= 2) && !cands.iter().any(word) {
+            let how = if typo(top) { "纠错出来的" } else { "几个词凑的" };
+            report(input, format!("英文词排在{how}「{}」后面；{}", top.text, show()));
+        }
+    }
+}
+
 /// 词库里有几种读音的字和两个字的词，各取最常用的那些。每种读音都是全拼，最常用的在前。
 fn polyphones(lexicon: &dyn Lexicon) -> Vec<(String, Vec<String>)> {
     let name = |id: usize| syllable::SYLLABLES[id];
@@ -1048,6 +1084,25 @@ pub fn run(
             });
         }
     }
+    let mut english: Vec<String> = engine.english_words().keys().cloned().collect();
+    english.sort_unstable();
+    for &m in modes {
+        engine.set_nnlm(if m { nnlm.clone() } else { None });
+        for context in std::iter::once("").chain(opts.contexts.iter().map(String::as_str)) {
+            engine.set_context(context);
+            queries += english.len();
+            english_words(engine, &english, |input, detail| {
+                violations.push(Violation {
+                    rule: "english-behind-junk",
+                    input: input.to_string(),
+                    context: context.to_string(),
+                    nnlm: m,
+                    learned: false,
+                    detail,
+                });
+            });
+        }
+    }
     let words = polyphones(lexicon);
     eprintln!(
         "按读音：{} 段上文 × 全部音节，{} 个多音字、多音词",
@@ -1127,6 +1182,7 @@ pub fn run(
         "learned-typo-first",
         "rare-reading-first",
         "learned-other-reading",
+        "english-behind-junk",
     ];
     println!("== 不变量");
     for rule in rules {

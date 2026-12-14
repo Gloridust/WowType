@@ -1060,6 +1060,11 @@ impl Engine {
         self.english.read().map(|m| m.len()).unwrap_or(0)
     }
 
+    /// 英文词表：小写 -> 上屏的写法。
+    pub fn english_words(&self) -> Arc<HashMap<String, String>> {
+        self.english.read().map(|m| m.clone()).unwrap_or_default()
+    }
+
     pub fn load_conversion<P: AsRef<std::path::Path>>(&self, path: P) -> Result<usize> {
         let conv = Converter::from_tsv_path(path)?;
         let len = conv.len();
@@ -2045,11 +2050,11 @@ impl Engine {
     /// 英文/未登录输入：保证原始输入本身可以作为候选上屏。
     ///
     /// 放在第几位：
-    /// - 拼音完整、没纠错的中文排前面，原始串垫底（she -> 社 设 ……）；
-    /// - 输入是已知英文词，而中文要靠纠错才凑得出来：英文排第一
-    ///   （hello、github、python 不该被改成乱码中文）；中文只差最后一个音节没打完
-    ///   （bug、diy）时排第二；拼音本身就完整（she、long）时排第六；
-    /// - 不认识的串：中文全是未登录兜底时排第一，中文纠了 2 处以上排第二，其余垫底。
+    /// - 特意打成大写的（[`deliberate_case`]：AI、PDF、T 恤的 T；词表里的 MySQL、OpenAI）排第一，
+    ///   不管能不能读成拼音；
+    /// - 认识的英文词看前面的中文是怎么来的（[`english_position`]）：硬凑的（hello、github、reporter）
+    ///   英文排第一，没打完的（bug、diy）排第二，本来就是这么拼的（she、long）排第六；
+    /// - 不认识的串：拼音完整就不出，中文全是未登录兜底时排第一，中文纠了 2 处以上排第二，其余垫底。
     ///
     /// 原始串一定留在列表里，不会被截断挤掉。
     fn append_raw_candidate(&self, display: &str, candidates: &mut Vec<Candidate>) {
@@ -2078,13 +2083,16 @@ impl Engine {
             Some(word) if display.bytes().all(|b| !b.is_ascii_uppercase()) => word.clone(),
             _ => display.to_string(),
         };
-        if candidates
+        let deliberate = deliberate_case(display, english.is_some());
+        if deliberate {
+            candidates.retain(|c| c.text != text);
+        } else if candidates
             .iter()
             .any(|c| c.text.eq_ignore_ascii_case(&text))
         {
             return;
         }
-        // 输入本身是不是一串完整的拼音（she、me、long），或者已经有不靠纠错和
+        // 不认识的串才用：输入本身是不是一串完整的拼音（nihao），或者已经有不靠纠错和
         // 补全的完整中文候选（双拼下只能看后者）
         // 全拼混简拼（he l l o -> 合理了哦）是硬凑出来的，不算
         let exact = self.is_plain_pinyin(display)
@@ -2095,11 +2103,6 @@ impl Engine {
                     && !c.words.iter().any(|w| !w.known)
                     && !is_mixed_jianpin(c)
             });
-        // 第一个中文候选在中间就有只打了声母的音节（hello -> he l l o）：
-        // 不像是还在打拼音，英文排第一
-        let inner_abbrev = candidates
-            .first()
-            .is_some_and(|c| is_mixed_jianpin(c) && abbrev_before_last(c));
         // 打了大写（Hello、Verah）却只能凑成混简拼（he l l o -> 合理了哦）、靠纠错
         // （Verah -> ve'ra'h -> 个大和）或未登录单字：要的是原样上屏。
         // 有靠纠错才凑出来的词时中文排第二也容易误按空格，所以只要纠了错就算。
@@ -2117,30 +2120,19 @@ impl Engine {
             .first()
             .map(|c| c.words.iter().any(|w| w.known))
             .unwrap_or(false);
-        // 第一名是几个词凑的整句（ok -> 哦 | 可）：不是「一个词还没打完」
-        let top_sentence = candidates.first().is_some_and(is_sentence);
-        let position = if learned {
+        let usual = if learned {
             // 用户自己从候选框里选够次数收下的（Verah）：打 verah 就是要它，
-            // 除非本身还是完整的拼音（long、she），中文照旧排前面
-            if exact {
-                Some(5)
-            } else {
-                Some(0)
-            }
+            // 除非排第一的就是照打全的词（long -> 龙、she -> 社），中文照旧排前面
+            let chinese = candidates.first().is_some_and(is_typed_word);
+            Some(if chinese { BEHIND_CHINESE } else { 0 })
         } else if english.is_some() {
-            if exact {
-                // 本身就是拼音的英文词（fan、long、she）：前 5 个留给中文
-                Some(5)
-            } else if top_typos == 0.0 && has_known_word && !inner_abbrev && !top_sentence {
-                // 中文只是最后一个音节没打完（bug -> 不过、diy -> 第一），
-                // 用户多半还在打拼音，英文排第二
-                Some(1)
-            } else {
-                Some(0)
-            }
+            Some(english_position(candidates, self.config.shuangpin))
         } else if exact {
             // 拼音完整的中文，原始拼音串没必要出现
-            return;
+            if !deliberate {
+                return;
+            }
+            None
         } else if !has_known_word {
             Some(0)
         } else if literal {
@@ -2150,6 +2142,7 @@ impl Engine {
         } else {
             None
         };
+        let position = if deliberate { Some(0) } else { usual };
         let max = self.config.max_candidates.max(1);
         let at = position.unwrap_or(candidates.len()).min(candidates.len());
         // 分数夹在前后两个候选之间，后面无论怎么重新排序（繁体转换会重排）位置都不变
@@ -2164,7 +2157,13 @@ impl Engine {
         };
         let raw = Candidate {
             text,
-            pinyin: display.to_ascii_lowercase(),
+            // 只是因为打了大写才排第一的不记选词（没有拼音就当原样上屏，见 session.rs 的 commit_with）：
+            // 打了几次 BUG，说明不了小写的 bug 也不是「不过」
+            pinyin: if usual == position {
+                display.to_ascii_lowercase()
+            } else {
+                String::new()
+            },
             score,
             features: Feature::default(),
             words: vec![CandidateWord {
@@ -3880,6 +3879,72 @@ fn abbrev_before_last(c: &Candidate) -> bool {
         && syllables[..syllables.len() - 1]
             .iter()
             .any(|s| crate::syllable::is_abbrev_syllable(s))
+}
+
+/// [`english_position`]：前几个留给中文。
+const BEHIND_CHINESE: usize = 5;
+
+/// 照打全的一个词：用完整个输入，没纠错，不是模糊音兜底猜的，每个音节都打全了（she -> 社、change -> 嫦娥）。
+/// 不看词频，够常用的见 [`is_exact_frequent_word`]。
+fn is_typed_word(c: &Candidate) -> bool {
+    let f = &c.features;
+    c.words.len() == 1
+        && c.words[0].known
+        && f.coverage_score >= 1.0
+        && f.typo_count == 0.0
+        && f.prefix_completion == 0.0
+        && f.full_jianpin == 0.0
+        && !f.fuzzy
+}
+
+/// 认识的英文词小写打出来（reporter）放在第几位，看中文是怎么来的：
+///
+/// - 词库里有照这个拼音打全的词（[`is_typed_word`]：she、long、change -> 嫦娥），词冷僻（danger -> 单个儿）也一样；
+///   或者排第一的是只打声母的简拼（by -> 不要、pdf -> 破大防）：前 5 个留给中文；
+/// - 排第一的是一个词，最后一个音节没打完（bug -> 不过）：多半还在打拼音，英文排第二。
+///   双拼里音节都打全的短语也是（小鹤的 bungle -> 不能了）；
+/// - 排第一的是几个词硬凑的（reporter -> 热破如图二、mysql -> 没有失去了）、中间就有只打了声母的音节
+///   （hello -> he l l o）、靠纠错或模糊音猜的（chance -> 敞车）、没有认识的词的：英文排第一。
+///
+/// 以前只看整串字母能不能切成拼音，能切就把前 5 个全留给中文，凑出来的是什么不管：全拼下雾凇词库里
+/// 一千四百多个英文词排在第 6，前面全是「热破如图二」这种。
+fn english_position(candidates: &[Candidate], shuangpin: bool) -> usize {
+    let Some(first) = candidates.first() else {
+        return 0;
+    };
+    let f = &first.features;
+    let jianpin = f.full_jianpin > 0.0 && !is_mixed_jianpin(first);
+    if candidates.iter().any(is_typed_word) {
+        BEHIND_CHINESE
+    } else if f.typo_count > 0.0
+        || f.fuzzy
+        || !first.words.iter().any(|w| w.known)
+        || (is_mixed_jianpin(first) && abbrev_before_last(first))
+    {
+        0
+    } else if is_sentence(first) {
+        let typed_out = f.full_jianpin == 0.0 && f.prefix_completion == 0.0;
+        usize::from(shuangpin && typed_out)
+    } else if jianpin {
+        BEHIND_CHINESE
+    } else {
+        1
+    }
+}
+
+/// 大小写是特意打成这样的，要的就是原样上屏：字母全是大写（AI、PDF、T 恤的 T），或者小写后面又有大写、
+/// 而且是词表里的英文词（MySQL、OpenAI）。拼音没人这么打：开着大写锁定时字母直接交给应用，到不了这里，
+/// 只能是一直按着 Shift 打的。以前不看这个，能读成拼音就当拼音：PDF 第一个是「破大防」，AI 是「爱」，
+/// HR、PM 连原样的候选都没有。
+///
+/// 只有开头大写的不算（Nihao、Wang）：打完「（」Shift 松得慢一点，接着的拼音就带上了大写。
+/// 不是英文词的混写（woyongAI）也不算，多半是一句话里夹着缩写。
+fn deliberate_case(display: &str, known_english: bool) -> bool {
+    let letters = || display.bytes().filter(u8::is_ascii_alphabetic);
+    if letters().all(|b| b.is_ascii_uppercase()) {
+        return letters().next().is_some();
+    }
+    known_english && letters().skip_while(u8::is_ascii_uppercase).any(|b| b.is_ascii_uppercase())
 }
 
 /// 原始串 / 英文候选（append_raw_candidate 插进来的）。
@@ -5958,6 +6023,38 @@ mod tests {
         );
     }
 
+    /// 一直按着 Shift 打的缩写、词表里大小写混写的英文词：原样排第一，能读成拼音也一样。
+    #[test]
+    fn deliberate_uppercase_comes_first_even_if_it_reads_as_pinyin() {
+        let e = engine(concat!(
+            "ai\t爱\t900000\na\t啊\t500000\npi\t屁\t1000\nren\t人\t900000\nhao\t好\t900000\n",
+            "ta\t他\t900000\nni\t你\t900000\nni hao\t你好\t900000\nhu ran\t忽然\t300000\n",
+            "wo\t我\t900000\nyong\t用\t900000\nwo yong\t我用\t900000\n",
+            "ou\t欧\t1000\npen\t喷\t1000\no\t哦\t1000\n",
+        ));
+        assert_eq!(e.load_english_str("ai\tAI\nopenai\tOpenAI\n"), 2);
+        let texts =
+            |input: &str| -> Vec<String> { e.input(input).into_iter().map(|c| c.text).collect() };
+        // 词表里有的、没有的、只打了一个字母的
+        for raw in ["AI", "API", "HR", "T", "OpenAI"] {
+            let got = texts(raw);
+            assert_eq!(got[0], raw, "{got:?}");
+            assert_eq!(got.iter().filter(|t| *t == raw).count(), 1, "{got:?}");
+            assert!(got.len() > 1, "中文候选还在，排在后面：{got:?}");
+        }
+        // 学过也一样：平时用 ai 选「爱」，打 AI 还是要 AI
+        for _ in 0..20 {
+            e.record_selection_with_pinyin("爱", Some("ai"));
+        }
+        assert_eq!(texts("AI")[0], "AI");
+        assert_eq!(texts("ai")[0], "爱");
+        // 只有开头大写、一句话里夹着大写：照旧出中文
+        assert_eq!(texts("Nihao")[0], "你好");
+        assert_eq!(texts("NIhao")[0], "你好");
+        assert_eq!(texts("Ai")[0], "爱");
+        assert_eq!(texts("woyongAI")[0], "我用爱");
+    }
+
     #[test]
     fn selected_english_original_is_learned_after_threshold() {
         let e = engine("ge\t个\t1000\nda\t大\t1000\nhe\t和\t1000\n");
@@ -6039,6 +6136,64 @@ mod tests {
         let bug = texts("bug");
         assert_eq!(bug.first().map(String::as_str), Some("不过"), "{bug:?}");
         assert_eq!(bug.get(1).map(String::as_str), Some("bug"), "{bug:?}");
+    }
+
+    /// 词表里的英文词小写打出来排第几，看中文是怎么来的（[`english_position`]）。
+    #[test]
+    fn known_english_word_position_depends_on_where_the_chinese_comes_from() {
+        let e = engine(concat!(
+            "hu\t呼\t90000\nman\t满\t90000\ndang\t当\t900000\ner\t二\t900000\ndan ger\t单个儿\t100\n",
+            "chang e\t嫦娥\t90000\nchang\t长\t900000\ne\t饿\t90000\n",
+            "chan\t产\t90000\nce\t测\t90000\nchang che\t敞车\t9000000\n",
+            "po da fang\t破大防\t90000\nbu yao\t不要\t900000\nbu guo\t不过\t900000\nbu\t不\t900000\n",
+        ));
+        let words = ["human", "danger", "change", "chance", "pdf", "by", "bug"];
+        assert_eq!(e.load_english_str(&words.join("\n")), words.len());
+        let texts =
+            |input: &str| -> Vec<String> { e.input(input).into_iter().map(|c| c.text).collect() };
+        let top = |input: &str| -> Vec<String> { texts(input).into_iter().take(2).collect() };
+        // 没有这个读音的词，中文是几个字硬凑的、靠模糊音猜的：英文第一，中文跟在后面
+        assert_eq!(top("human"), ["human", "呼满"]);
+        assert_eq!(top("chance"), ["chance", "敞车"]);
+        // 词库里有照着打全的词、简拼的词：前 5 个留给中文（这里的词库小，凑不满 5 个）。
+        // 词很冷僻、排第一的是硬凑的也一样
+        for (input, first, word) in [
+            ("change", "嫦娥", "嫦娥"),
+            ("danger", "当二", "单个儿"),
+            ("by", "不要", "不要"),
+            ("pdf", "破大防", "破大防"),
+        ] {
+            let got = texts(input);
+            let at = |text: &str| got.iter().position(|t| t == text).expect(text);
+            assert_eq!(got[0], first, "{got:?}");
+            assert!(at(word) < at(input) && at(input) <= 5, "{got:?}");
+        }
+        // 一个词还没打完：英文第二
+        assert_eq!(top("bug"), ["不过", "bug"]);
+        // 选够次数收下了：简拼的也排第一，照着打全的词照旧排在前面
+        for word in ["pdf", "change"] {
+            (0..3).for_each(|_| _ = e.record_english_selection_at(word, 1_000_000));
+        }
+        assert_eq!(top("pdf"), ["pdf", "破大防"]);
+        assert_eq!(texts("change")[0], "嫦娥");
+    }
+
+    /// 双拼每两键一个音节，几个词拼的短语也是照着打全的，多半就是要它：英文排第二，不排第一。
+    #[test]
+    fn known_english_word_follows_a_typed_out_double_pinyin_phrase() {
+        let lexicon = "bu neng\t不能\t900000\nle\t了\t9000000\nbu\t不\t900000\nneng\t能\t900000\n";
+        let e = engine(lexicon).with_config(EngineConfig {
+            shuangpin: true,
+            shuangpin_scheme: crate::shuangpin::Scheme::Xiaohe,
+            ..EngineConfig::default()
+        });
+        e.load_english_str("bungle\n");
+        let got: Vec<String> = e.input("bungle").into_iter().take(2).map(|c| c.text).collect();
+        assert_eq!(got, ["不能了", "bungle"]);
+        // 全拼里同样的字母只能硬凑（bun g le），英文第一
+        let e = engine(lexicon);
+        e.load_english_str("bungle\n");
+        assert_eq!(e.input("bungle")[0].text, "bungle");
     }
 
     #[test]

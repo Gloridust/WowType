@@ -34,6 +34,15 @@ tongde	通的		before-single
 # 英文原词：放在第 6 个（前面是中文词）
 like	like		at=6
 danger	danger		at=6
+# 没有这个读音的词、中文是几个词硬凑的（热破如图二、呼满）：英文排第一
+reporter	reporter
+human	human
+# 特意打成大写的：能读成拼音也排第一（以前先出「破大防」「爱」「忽然」）
+PDF	PDF
+AI	AI
+HR	HR
+# 只有开头大写的照旧出中文
+Nihao	你好
 # 只出英文的输入
 iphone	iPhone
 hello	hello

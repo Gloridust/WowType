@@ -3407,6 +3407,34 @@ fn selected_english_original_is_learned() {
     assert_eq!(texts(&mut session)[0], "个大和");
 }
 
+/// 全大写（BUG）只是因为打了大写才排第一：空格选了几次也不算学会，小写的 bug 照旧是「不过」在前。
+/// 本来就该排第一的（VERAH，拼音读不出像样的中文）照常学。
+#[test]
+fn uppercase_original_taken_by_space_does_not_change_lowercase() {
+    let lexicon: Arc<dyn Lexicon> = Arc::new(
+        MemoryLexicon::from_tsv_str("bu guo\t不过\t500000\nbu\t不\t1000000\nhe\t和\t1000\n").unwrap(),
+    );
+    let engine = Engine::new(lexicon, Arc::new(BigramLm::default()));
+    engine.load_english_str("bug\n");
+    let first_two = |input: &str| -> Vec<String> {
+        let mut session = with_engine(&engine);
+        type_keys(&mut session, input);
+        texts(&mut session).into_iter().take(2).collect()
+    };
+    assert_eq!(first_two("bug"), ["不过", "bug"]);
+    for raw in ["BUG", "VERAH"] {
+        for _ in 0..5 {
+            let mut session = with_engine(&engine);
+            let frame = type_keys(&mut session, &format!("{raw}<sp>"));
+            assert_eq!(frame.commit.as_deref(), Some(raw));
+        }
+    }
+    assert_eq!(engine.learned_english("bug"), None);
+    assert_eq!(first_two("bug"), ["不过", "bug"]);
+    assert_eq!(first_two("BUG")[0], "BUG");
+    assert_eq!(engine.learned_english("verah").as_deref(), Some("VERAH"));
+}
+
 /// 还没选词的部分有长度上限：超出的键吃掉，不进编辑区，也不漏给应用。
 #[test]
 fn pending_input_is_capped() {
