@@ -1,6 +1,7 @@
 // 在 node 里跑 Worker：假的 Durable Object 存储 + 命名空间，再包一层本机 HTTP。
 // `node test/harness.mjs [端口] [口令]` 起一个本机的中转服务（Rust 那边的测试也用它），打印 `listening <端口>`。
 import http from "node:http";
+import { pathToFileURL } from "node:url";
 import worker, { Relay } from "../src/index.js";
 
 /// 内存里的 Durable Object 存储（只有 Worker 用到的那几个方法）
@@ -61,7 +62,7 @@ export function serve(env, port = 0) {
   return new Promise((resolve) => server.listen(port, "127.0.0.1", () => resolve(server)));
 }
 
-if (import.meta.url === new URL(process.argv[1], "file:").href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const server = await serve(makeEnv(process.argv[3] || "secret"), Number(process.argv[2] || 0));
   console.log("listening " + server.address().port);
 }

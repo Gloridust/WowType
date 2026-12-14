@@ -84,15 +84,19 @@ export class Relay {
     this.storage = state.storage;
     /// 正在等新消息的请求：有新的就叫醒
     this.waiters = new Set();
+    this.notificationVersion = 0;
   }
 
   wake() {
+    this.notificationVersion++;
     for (const resolve of this.waiters) resolve();
     this.waiters.clear();
   }
 
   /// 等到有新消息或者到时间
-  sleep(seconds) {
+  sleep(seconds, version) {
+    // 读取期间若有消息写入，立即重读，避免错过已经发出的通知。
+    if (this.notificationVersion !== version) return Promise.resolve();
     return new Promise((resolve) => {
       const done = () => {
         clearTimeout(timer);
@@ -145,10 +149,11 @@ export class Relay {
     if (!Number.isInteger(after) || after < 0) return json({ error: "after 要是整数" }, 400);
     // 存储被清过（seq 从头来了）：客户端手里的 seq 比这里大，从头给
     if (after > seq) after = 0;
+    const version = this.notificationVersion;
     let items = (await this.items()).filter((item) => item.seq > after);
     const wait = waitSeconds(url);
     if (items.length === 0 && wait > 0) {
-      await this.sleep(wait);
+      await this.sleep(wait, version);
       items = (await this.items()).filter((item) => item.seq > after);
     }
     return json({ seq: (await this.storage.get("seq")) || 0, items: items.map((item) => item.data) });
@@ -173,10 +178,11 @@ export class Relay {
       return json({});
     }
     if (request.method === "GET") {
+      const version = this.notificationVersion;
       let message = await this.take(inbox);
       const wait = waitSeconds(url);
       if (message === null && wait > 0) {
-        await this.sleep(wait);
+        await this.sleep(wait, version);
         message = await this.take(inbox);
       }
       return message === null ? new Response(null, { status: 204 }) : json({ message });
