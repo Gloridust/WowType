@@ -660,6 +660,11 @@ private:
     void onGridUiEvent(fcitx::Event &event);
     /// 在会话总线上登记 org.wowtype.Input（外部命令切模式）。
     void setupControl();
+    /// 界面插件换了人（classicui / kimpanel / 虚拟键盘之间）：记一行日志，把最近用过的输入框的
+    /// 候选框和编辑区重画一遍（#386）。
+    void onUiChanged();
+    /// 输入法模式停在「虚拟键盘」时按物理键切回物理键盘（#386）。fcitx5 5.1 起才有这套 API。
+    void restorePhysicalKeyboard();
     /// 扩展在跑、而且没被认定画不出来（#170）：语音提示交给浮条。
     bool voiceOverlay() const { return !overlayOwner_.empty() && !overlayBroken_; }
     void sendVoiceOverlay(fcitx::InputContext *ic, uint32_t state, const std::string &label,
@@ -858,6 +863,16 @@ private:
     // 外部命令切模式：单独一条会话总线连接。control_ 要先于总线析构，所以排在后面
     std::unique_ptr<fcitx::dbus::Bus> controlBus_;
     std::unique_ptr<WowtypeControl> control_;
+
+    // 界面插件（#386）：盯着 UIChanged。fcitx5 在没有界面插件时把面板更新直接丢掉（flush 里 ui_ 是空的），
+    // 界面插件回来以后也不重发，候选框就一直不出现，只有应用自己画的拼音。这里记着上一次看到的名字，
+    // 换了人就重画一次。
+    std::unique_ptr<fcitx::HandlerTableEntry<std::function<void(fcitx::Event &)>>> uiWatcher_;
+    std::string uiName_;
+    /// 说过「模式停在虚拟键盘、已经切回物理键盘」了：一个进程只说一次，免得每次按键刷日志。
+    bool modeRestoredLogged_ = false;
+    /// 说过「一个能画候选框的界面插件都没有」了。
+    bool noUiLogged_ = false;
 
 public:
     /// 现在的模式：zh / en / translate。

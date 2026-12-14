@@ -4503,6 +4503,58 @@ void runClipboardCase() {
     std::filesystem::remove_all(dir);
 }
 
+/// #386：候选框消失，只有应用里自己画的拼音，空格、数字照常选词。
+/// 两条能自己救回来的路：
+/// 1. 界面插件换了人 / 挂上了：fcitx5 在没有界面插件时把面板更新丢掉，classicui 的 resume() 也不重画，
+///    这里发一个 UIChanged 看插件会不会自己把候选框重新交上去；
+/// 2. 模式停在虚拟键盘（OnScreenKeyboard）：界面插件按模式挑，classicui 轮不上，按物理键要切回物理键盘。
+void runCandidateWindowCase(Instance &instance) {
+    auto ic = std::make_unique<HarnessInputContext>(instance.inputContextManager());
+    ic->focusIn();
+    instance.setCurrentInputMethod(ic.get(), "wowtype", true);
+    fresh(ic.get());
+
+    type(ic.get(), "nihao");
+    const auto before = page(ic.get());
+    const std::string shown = preedit(ic.get());
+    check(!before.empty() && !shown.empty(), "候选框恢复：先出候选，实际 " + join(before) + " / " + shown);
+
+    // 面板被丢掉（界面插件挂上之前那次更新没人补），之后来一个 UIChanged：插件要自己重画
+    ic->inputPanel().reset();
+    check(page(ic.get()).empty() && preedit(ic.get()).empty(), "候选框恢复：模拟面板丢掉，现在什么都没有");
+    instance.postEvent(UIChangedEvent());
+    check(page(ic.get()) == before && preedit(ic.get()) == shown,
+          "界面插件换了人，候选框自己回来：" + join(page(ic.get())) + " / " + preedit(ic.get()));
+
+    // 没东西要画的时候不重画（上屏以后来一个 UIChanged，面板还是空的）
+    fresh(ic.get());
+    instance.postEvent(UIChangedEvent());
+    check(page(ic.get()).empty() && preedit(ic.get()).empty(), "没在打字时 UIChanged 不用重画面板");
+
+#ifdef WOWTYPE_HAVE_INPUT_METHOD_MODE
+    // 模式停在虚拟键盘：界面插件轮到虚拟键盘，classicui 不再画；物理键按下要切回来
+    fresh(ic.get());
+    instance.setInputMethodMode(InputMethodMode::OnScreenKeyboard);
+    type(ic.get(), "nihao");
+    check(instance.inputMethodMode() == InputMethodMode::PhysicalKeyboard,
+          "物理键按下，模式从虚拟键盘切回物理键盘");
+    check(page(ic.get()) == before && preedit(ic.get()) == shown,
+          "切回物理键盘以后候选框还在：" + join(page(ic.get())) + " / " + preedit(ic.get()));
+
+    // 虚拟键盘发来的键不算（那是用户在按屏幕键盘，别把他的键盘抢掉）
+    fresh(ic.get());
+    instance.setInputMethodMode(InputMethodMode::OnScreenKeyboard);
+    KeyEvent virtualPress(ic.get(), Key(static_cast<KeySym>('n'), KeyState::Virtual), false);
+    ic->keyEvent(virtualPress);
+    check(instance.inputMethodMode() == InputMethodMode::OnScreenKeyboard,
+          "虚拟键盘来的键不改模式");
+    instance.setInputMethodMode(InputMethodMode::PhysicalKeyboard);
+#endif
+
+    fresh(ic.get());
+    ic->focusOut();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -4527,6 +4579,7 @@ int main(int argc, char **argv) {
         runCases(instance);
         runDataFileCase();
         runClipboardCase();
+        runCandidateWindowCase(instance);
         runModeCase(instance, [&instance]() {
         runTranslateCase(instance, [&instance]() {
             runVoiceNoModelCase(instance, [&instance]() {

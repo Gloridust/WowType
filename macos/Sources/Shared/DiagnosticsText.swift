@@ -47,6 +47,23 @@ public enum DiagnosticsText {
         return String(chars[..<schemeEnd]) + "://" + host + "/…"
     }
 
+    /// ioreg 输出里 WindowServer 记的安全输入持有者 PID（"kCGSSessionSecureInputPID"=1234）；没有是 nil。
+    /// 诊断信息用它在 ps 里找是谁开的（#302）。
+    public static func secureInputPID(_ ioregOutput: String) -> Int? {
+        for line in ioregOutput.split(whereSeparator: \.isNewline) {
+            guard let range = line.range(of: "\"kCGSSessionSecureInputPID\"=") else { continue }
+            var digits = ""
+            for ch in line[range.upperBound...] {
+                guard ch.isNumber else { break }
+                digits.append(ch)
+            }
+            if let pid = Int(digits) {
+                return pid
+            }
+        }
+        return nil
+    }
+
     private static func looksSecret(_ key: String) -> Bool {
         let lower = Array(key.lowercased())
         return ["key", "token", "secret", "password"].contains { word in
