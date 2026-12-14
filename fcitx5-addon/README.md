@@ -155,6 +155,20 @@ bigram 格式（可选）：
 | `WOWTYPE_NO_UPDATE_CHECK` | 设了就不在后台检查更新 |
 | `WOWTYPE_TRANSLATE` / `WOWTYPE_TRANSLATE_URL` / `WOWTYPE_TRANSLATE_MODEL` / `WOWTYPE_TRANSLATE_TARGET` | 互译开关、服务地址、模型、语言 |
 | `WOWTYPE_TRANSLATE_KEY_FILE` | 互译 Key 文件，默认 `$XDG_CONFIG_HOME/wowtype/translate.key` |
+| `WOWTYPE_DATASYNC` | `0` 关掉词库 WebDAV 自动同步（默认开：引擎起来时后台跑一次 `wowtype-sync webdav-dict-sync --startup`，以后每 30 分钟一次 `--periodic`；同不同步由命令行按 `webdav.json` 判断） |
+| `WOWTYPE_SYNC_BIN` | `wowtype-sync` 的路径。设了就只用它（不存在也不再兜底，测试靠这个模拟没装命令行）；不设时先找插件同目录的，再找 `/usr/bin/wowtype-sync` |
+
+## 词库 WebDAV 同步（Linux 定时器）
+
+插件不自己联网：`startDataSync()` 在引擎启动时起一个分离的线程，只负责按时间 `posix_spawn`
+`wowtype-sync webdav-dict-sync --startup/--periodic --state ~/.config/wowtype/webdav.json --data-dir <user.tsv 所在目录> --conf ~/.config/fcitx5/conf/wowtype.conf`，
+子进程自己决定这次同不同步（`--startup`/`--periodic` 看 `next_due_ms`）。找不到命令行时只记一次日志、不起线程；
+引擎析构时置位停止标志，线程不碰已经析构的引擎。
+
+保存 `user.tsv`/`history.tsv` 之前会看它们的修改时间（大小 + `last_write_time`）和上次载入/写完时记下的时间：
+不一样就先调 `wowtype_engine_load_user_dict` / `wowtype_engine_load_history` 把外面的改动合并进来再存。
+修改时间只在后台存盘确认写完（`wowtype_engine_save_wait` 返回 0）以后才更新，自己的存盘不会触发多余的合并。
+v1 限制：合并把覆盖窗口缩窄了，但没有和同步进程共用的按文件锁；同步恰好落在“读回来”和“后台写完”之间时仍可能被存盘盖掉（设计 §12.3）。
 
 ## 交互行为
 

@@ -23,6 +23,8 @@ FLAGS=(-std=c++17 -O1 -Wall -Wextra -Icore/include -Iwindows/src/common)
 "$CXX" "${FLAGS[@]}" windows/src/common/config.cpp windows/src/common/keys.cpp windows/src/common/look.cpp \
   windows/src/common/translate_engine.cpp windows/tests/config_dump.cpp \
   -o "$OUT/wowtype-windows-config-dump"
+"$CXX" "${FLAGS[@]}" windows/src/common/config.cpp windows/src/common/keys.cpp windows/src/common/data_sync.cpp \
+  windows/tests/data_sync_test.cpp -o "$OUT/wowtype-windows-data-sync-test"
 
 # 设置窗口下载的语音包（地址、大小、MD5）和核心的 voice/src/wtlocal/pack.rs 一样
 for c in URL SIZE MD5; do
@@ -40,4 +42,21 @@ for c in LOCAL_MODEL_SHA256 LLAMA_BUILD; do
 done
 
 "$OUT/wowtype-windows-harness" "$@"
+"$OUT/wowtype-windows-data-sync-test"
+
+# 设置窗口 / 后台代理里真正接上了 WebDAV 同步（Windows 专用代码在 Linux 上编不了，这里只查关键调用在）。
+# 纯逻辑（启动条件、命令行参数、webdav.json）由上面的 data-sync-test 测。
+for needle in 'datasync::dataSyncEnabled' 'buildDataSyncCommand' 'SetTimer(hwnd, kTimerDataSync' 'wowtype-sync.exe' \
+              'agent.listening' 'title == L"同步"'; do
+  grep -q -- "$needle" windows/src/settings/settings_app.cpp \
+    || { echo "FAIL settings_app.cpp 里找不到：$needle"; exit 1; }
+done
+# 剪贴板同步关着时不读剪贴板内容（只开 WebDAV 自动同步的用户不该被读到剪贴板）。
+grep -A4 'case WM_CLIPBOARDUPDATE' windows/src/settings/settings_app.cpp | grep -q 'syncAgent->clipboard' \
+  || { echo "FAIL WM_CLIPBOARDUPDATE 没有按 ClipboardSync 开关拦住"; exit 1; }
+# 代理启停只按已保存的设置（base_），不能用可能没保存的控件值。
+if grep -q 'updateAgentFromConfig(fromControls())' windows/src/settings/settings_app.cpp; then
+  echo "FAIL 代理启停用了没保存的控件值（fromControls）"
+  exit 1
+fi
 python3 scripts/test-config-contract.py --windows "$OUT/wowtype-windows-config-dump"

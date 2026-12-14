@@ -59,7 +59,7 @@ CI 每次都在 runner 上静默装一遍、建一个文本服务对象、在 DL
 发版时 x64 的安装程序进 Release（ARM64 的在 `windows-arm64` artifact 里，没有在真机上试过，不进 Release）。
 
 **用 zip**（开发、试用）：CI 每次跑完都有一个 `windows-x64` 的 artifact，里面是 `WowType-<版本>-windows-x64.zip`
-（`windows/package.sh` 打的：`wowtype.dll`、`data\` 下的词库和许可证、`install.ps1`）。解开以后，以管理员身份打开 PowerShell，进到解开的目录：
+（`windows/package.sh` 打的：`wowtype.dll`、`wowtype-sync.exe`（WebDAV 数据同步的辅助程序）、`data\` 下的词库和许可证、`install.ps1`）。解开以后，以管理员身份打开 PowerShell，进到解开的目录：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1             # 装到 %ProgramFiles%\WowType 并注册

@@ -28,13 +28,18 @@ done
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 bins=()
+helpers=()
 for arch in $ARCHS; do
   case $arch in
     arm64) rust=aarch64-apple-darwin ;;
     x86_64) rust=x86_64-apple-darwin ;;
     *) echo "不认识的架构 $arch" >&2; exit 1 ;;
   esac
-  cargo build --release --locked -q -p wowtype-core --target "$rust" --target-dir "$TARGET_DIR"
+  cargo build --release --locked -q -p wowtype-core --lib --bin wowtype-sync --target "$rust" --target-dir "$TARGET_DIR"
+  # WebDAV 数据同步的辅助程序（core 的 wowtype-sync，默认特性 sync 带出来的 bin）
+  helper="$TARGET_DIR/$rust/release/wowtype-sync"
+  [[ -f "$helper" ]] || { echo "没有构建出 $arch 的 wowtype-sync：$helper" >&2; exit 1; }
+  helpers+=("$helper")
   swiftc -O -target "$arch-apple-macos$MACOSX_DEPLOYMENT_TARGET" -module-name WowType -I macos/CWowtype \
     macos/Sources/Shared/*.swift macos/Sources/App/*.swift \
     "$TARGET_DIR/$rust/release/libwowtype_core.a" \
@@ -46,8 +51,12 @@ done
 
 app="$OUT/WowType.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers"
 lipo -create "${bins[@]}" -output "$app/Contents/MacOS/WowType"
+# 同步辅助程序：输入法进程和设置窗口按 Contents/Helpers/wowtype-sync 找它（path(forAuxiliaryExecutable:) 只找 Contents/MacOS）。
+lipo -create "${helpers[@]}" -output "$app/Contents/Helpers/wowtype-sync"
+chmod +x "$app/Contents/Helpers/wowtype-sync"
+[[ -f "$app/Contents/Helpers/wowtype-sync" ]] || { echo "安装包里没有 Contents/Helpers/wowtype-sync" >&2; exit 1; }
 sed "s/@VERSION@/$VERSION/g" macos/Resources/Info.plist > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
@@ -98,6 +107,7 @@ fi
 # 拷进来的文件可能带扩展属性（浏览器下载的数据带隔离标记 com.apple.quarantine）：pkg 会把它们一起装上，
 # 带隔离标记的输入法系统不让跑。签名前全部清掉
 xattr -cr "$app"
+codesign --force --sign - --timestamp=none "$app/Contents/Helpers/wowtype-sync"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict --verbose=1 "$app"
 mkdir -p "$OUT"

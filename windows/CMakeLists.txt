@@ -70,6 +70,7 @@ add_library(wowtype_common STATIC
   src/common/app_update.cpp
   src/common/composer.cpp
   src/common/config.cpp
+  src/common/data_sync.cpp
   src/common/keys.cpp
   src/common/look.cpp
   src/common/custom_words.cpp
@@ -109,6 +110,9 @@ if(WOWTYPE_WINDOWS_TESTS)
   target_link_libraries(wowtype-windows-harness PRIVATE wowtype_common "${WOWTYPE_CORE_LIB}" ${CORE_SYSTEM_LIBS})
   add_executable(wowtype-windows-config-dump tests/config_dump.cpp)
   target_link_libraries(wowtype-windows-config-dump PRIVATE wowtype_common)
+  # WebDAV 数据同步的代理启动条件、命令行参数、webdav.json 读写（和 Linux 上的 windows/test.sh 同一份）
+  add_executable(wowtype-windows-data-sync-test tests/data_sync_test.cpp)
+  target_link_libraries(wowtype-windows-data-sync-test PRIVATE wowtype_common)
   # 端到端打字测试：要先装好输入法（CI 装完安装程序以后跑）
   add_executable(wowtype-windows-typing-test tests/typing_test.cpp)
   target_link_libraries(wowtype-windows-typing-test PRIVATE ole32 uuid user32)

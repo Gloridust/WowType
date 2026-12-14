@@ -116,11 +116,14 @@ OnlyOnTheseArchitectures=这个安装程序只能装在这些处理器的 Window
 ; 以前升级时换下来的旧文件：现在没人用了就删掉（还被用着的删不掉，留到下一次）
 Type: files; Name: "{app}\wowtype.dll.old-*"
 Type: files; Name: "{app}\wowtype-settings.exe.old-*"
+Type: files; Name: "{app}\wowtype-sync.exe.old-*"
 
 [Files]
 ; regserver：装好后调 DllRegisterServer（COM 类、简体中文的输入法配置、能力类别），卸载时先注销
 Source: "{#SourceDir}\wowtype.dll"; DestDir: "{app}"; Flags: ignoreversion regserver uninsrestartdelete
 Source: "{#SourceDir}\wowtype-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
+; WebDAV 数据同步的辅助程序：设置窗口和引擎按“和自己同一个目录”找它
+Source: "{#SourceDir}\wowtype-sync.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs
 
@@ -139,6 +142,7 @@ Filename: "{app}\wowtype-settings.exe"; Parameters: "--disable-input"; RunOnceId
 [UninstallDelete]
 Type: files; Name: "{app}\wowtype.dll.old-*"
 Type: files; Name: "{app}\wowtype-settings.exe.old-*"
+Type: files; Name: "{app}\wowtype-sync.exe.old-*"
 
 [Code]
 // 正在用着输入法的应用锁着旧的 wowtype.dll：不能覆盖，但能改名。改了名，新的照样装上，
@@ -163,5 +167,6 @@ begin
   begin
     MoveAside('wowtype.dll');
     MoveAside('wowtype-settings.exe');
+    MoveAside('wowtype-sync.exe');
   end;
 end;

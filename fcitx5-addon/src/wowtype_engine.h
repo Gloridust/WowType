@@ -29,7 +29,12 @@
 #include <fcitx-utils/keysym.h>
 #include <fcitx-utils/trackableobject.h>
 
+#include "data_sync.h"
 #include "wowtype_core.h"
+
+namespace wowtype::datasync {
+struct State;
+} // namespace wowtype::datasync
 
 namespace fcitx {
 class Instance;
@@ -423,6 +428,9 @@ struct WowtypeLoaded {
     WowtypeEngineHandle *core = nullptr;
     bool userDictUnread = false;
     bool historyUnread = false;
+    /// 载入完成时 user.tsv / history.tsv 的 (大小, 修改时间)
+    std::pair<std::uintmax_t, long long> userDictStamp{0, 0};
+    std::pair<std::uintmax_t, long long> historyStamp{0, 0};
     /// 载入的整句增强模型（路径 + 大小 + 修改时间，没载入是空），reloadConfig 按它认模型换没换
     std::string nnlmStamp;
 };
@@ -626,7 +634,17 @@ private:
     /// 攒够上屏次数（force 时不管次数）就在后台存用户词库和输入习惯（按键的线程上不等磁盘）。
     /// wait：等后台写完再返回（析构、换词库前：新引擎要读这些文件）。
     void maybeSaveUserDict(bool force, bool wait = false);
+    /// 存之前：user.tsv / history.tsv 被外部（WebDAV 同步）改过的话先读回来合并，
+    /// 免得把刚同步下来的词覆盖掉。比较上次 load/save 记下的修改时间。
+    void mergeChangedUserFiles(const std::string &userDict, const std::string &history);
+    /// 后台存盘排上以后，等它真的写完再记文件修改时间：排队时就记的话读到的是旧文件，
+    /// 下次存会误以为被外面改过、白合并一次。
+    void scheduleSaveStampUpdate();
+    void pollSaveStamps(fcitx::EventSourceTime *source);
     std::string userDictPath() const;
+    /// 起后台定时线程调用 wowtype-sync（启动一次 --startup，以后每 30 分钟 --periodic）。
+    /// 找不到命令行、或者 WOWTYPE_DATASYNC=0 时什么都不做。
+    void startDataSync();
 
     // 语音输入：按住（或点一下）热键说话，识别结果上屏
     /// 处理了这个键（热键本身，或录音时的 Esc）就返回 true。
@@ -676,6 +694,14 @@ private:
     /// <原名>.bad-<时间戳> 留着（maybeSaveUserDict），不然会被只有这次运行里学到的内容盖掉。
     bool userDictUnread_ = false;
     bool historyUnread_ = false;
+    /// 上次载入/保存时 user.tsv、history.tsv 的 (大小, 修改时间)：存之前文件变了（别的进程，
+    /// 比如 wowtype-sync 刚同步好）就先读回来合并。后台存盘写完才更新（排队时文件还是旧的）。
+    wowtype::datasync::SaveStamp userDictStamp_;
+    wowtype::datasync::SaveStamp historyStamp_;
+    /// 轮询后台存盘完没完（写完就记修改时间）；没事时一分钟醒一次。
+    std::unique_ptr<fcitx::EventSourceTime> saveStampTimer_;
+    /// 后台定时同步（wowtype-sync 子进程）的停止标志和线程句柄。
+    std::shared_ptr<wowtype::datasync::State> dataSync_;
     /// 正在用的整句增强模型（WowtypeLoaded::nnlmStamp）
     std::string nnlmStamp_;
     /// core_ / loading_ 用的词库文件，和配置要的词库文件（不一样就该换了）。

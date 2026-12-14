@@ -618,8 +618,34 @@ pub fn load_history_with<P: AsRef<Path>>(
     let path = path.as_ref();
     let (lines, _bad) = crate::fsutil::read_lines_lossy(path)
         .with_context(|| format!("读取 {}", path.display()))?;
+    let loaded = load_history_lines(
+        lines.iter().map(String::as_str),
+        words,
+        pairs,
+        new_words,
+        forgotten,
+        english,
+    );
+    apply_forgotten(forgotten, words, pairs, new_words);
+    Ok(loaded)
+}
+
+/// 把 [`history_text_with`] 格式的行合并进内存里的 map，返回读到的条数。
+///
+/// 同一个词、同一个搭配留最近用过的那份（`last_used_ms` 大的），新词留先记下的那份（`n` 行），
+/// 忘掉的词留晚的那次（`f` 行）；坏行（列数不对、数字解析不了）跳过。
+/// 文件载入（[`load_history_with`]）和跨设备快照合并（[`crate::datasync::merge::merge_history`]）
+/// 共用这一份解析逻辑。
+pub fn load_history_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    words: &mut HashMap<String, HistoryEntry>,
+    pairs: &mut UserPairs,
+    new_words: &mut HashMap<String, NewWord>,
+    forgotten: &mut Forgotten,
+    english: &mut HashMap<String, EnglishWord>,
+) -> usize {
     let mut loaded = 0usize;
-    for line in &lines {
+    for line in lines {
         if line.starts_with('#') || line.trim().is_empty() {
             continue;
         }
@@ -706,8 +732,7 @@ pub fn load_history_with<P: AsRef<Path>>(
         let at = forgotten.get(&word.text).or_else(|| forgotten.get(key.as_str()));
         at.map_or(true, |at| word.entry.last_used_ms > *at)
     });
-    apply_forgotten(forgotten, words, pairs, new_words);
-    Ok(loaded)
+    loaded
 }
 
 #[cfg(test)]
