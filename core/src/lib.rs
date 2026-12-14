@@ -5225,6 +5225,28 @@ mod tests {
     }
 
     #[test]
+    fn shuangpin_xiaohe_ng_keeps_both_readings() {
+        use crate::shuangpin::Scheme;
+        let mut e = engine("neng\t能\t90000\nneng\t螚\t5000\nng\t嗯\t20000\n");
+        e.set_shuangpin(true);
+        for scheme in [Scheme::Xiaohe, Scheme::Ziranma] {
+            e.set_shuangpin_scheme(scheme);
+            let candidates = e.input("ng");
+            let neng: Vec<_> = candidates
+                .iter()
+                .filter(|c| c.pinyin == "neng")
+                .map(|c| (c.text.as_str(), c.consumed))
+                .collect();
+            assert_eq!(neng, [("能", 2), ("螚", 2)], "{scheme:?}");
+            let ng = candidates
+                .iter()
+                .find(|c| c.text == "嗯")
+                .map(|c| (c.pinyin.as_str(), c.consumed));
+            assert_eq!(ng, (scheme == Scheme::Xiaohe).then_some(("ng", 2)));
+        }
+    }
+
+    #[test]
     fn shuangpin_colliding_readings_rank_together() {
         use crate::shuangpin::Scheme;
         let lexicon: Arc<dyn Lexicon> = Arc::new(

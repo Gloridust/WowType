@@ -436,6 +436,10 @@ pub fn encode(scheme: Scheme, syllable: &str) -> Vec<[u8; 2]> {
     let Some((initial, final_)) = split(syllable) else {
         return out;
     };
+    // 小鹤的「嗯」照打 ng，与 neng 重码。
+    if scheme == Scheme::Xiaohe && (initial, final_) == ("", "ng") {
+        return vec![*b"ng"];
+    }
     let layout = scheme.layout();
     let keys = final_keys(layout, final_);
     let f = final_.as_bytes();
@@ -446,7 +450,7 @@ pub fn encode(scheme: Scheme, syllable: &str) -> Vec<[u8; 2]> {
     };
     if initial.is_empty() {
         if !matches!(f.first(), Some(b'a' | b'o' | b'e')) {
-            return out; // ng、hm 这类没有双拼打法
+            return out; // 其余非元音开头的零声母音节没有双拼打法
         }
         if layout.zero == Zero::Natural && f.len() <= 2 {
             push(if f.len() == 1 {
@@ -939,14 +943,20 @@ mod tests {
 
     #[test]
     fn common_reading_of_colliding_keys_comes_first() {
-        // 各方案里唯一的重码是 lo / luo：常用的 luo 排前面，编辑区显示 luo'ji 而不是 lo'ji（#226）
+        // 常用的 luo 排在 lo 前面（#226）；小鹤的 neng 也排在 ng 前面（#390）。
         for s in SCHEMES {
             for (code, list) in table(s) {
                 if list.len() > 1 {
-                    assert_eq!(list.as_slice(), &["luo", "lo"], "{s:?} {code:?}");
+                    let expected = if s == Scheme::Xiaohe && code == b"ng" {
+                        &["neng", "ng"]
+                    } else {
+                        &["luo", "lo"]
+                    };
+                    assert_eq!(list.as_slice(), expected, "{s:?} {code:?}");
                 }
             }
         }
+        assert_eq!(display(Scheme::Xiaohe, "ng"), "neng");
         assert_eq!(display(Scheme::Ziranma, "loji"), "luo'ji");
         let d = decode(Scheme::Xiaohe, "loji");
         assert_eq!(d.len(), 2);
