@@ -459,6 +459,8 @@ vim.api.nvim_create_autocmd("InsertEnter", { callback = function() vim.fn.system
 
 翻译要等服务回话，挑又小又快的模型（各家的 mini、flash、turbo 版）；设置里的「测试连接」会显示一次要多久。详见 [docs/CONFIG.md](docs/CONFIG.md#互译)。
 
+Linux 上还可以在「翻译」页打开「**整理模式**」：「译」变成「整」，说话或打字后把口语整理成书面文字（去掉嗯、那个，补标点、分段，不回答也不翻译），配合语音输入用。要配一个通用的指令模型（比如本地的 Qwen3.5-4B），见 [docs/CONFIG.md](docs/CONFIG.md#整理模式)。
+
 不想联网，可以用「翻译」页默认的「本地翻译（离线）」：点「下载」获取 Hy-MT3 1.8B（1.35 GB），跑模型用的 llama-server 系统里没有时会一起下载（约 22 MB），不用另外装东西。
 第一次翻译时才载入，闲置 5 分钟释放内存。模型是 Apache-2.0 许可，WowType 不分发它；以前下载过上一代 HY-MT 1.5 的照旧能用，设置里可以升级，见 [本地模型](docs/CONFIG.md#本地模型离线)。
 
