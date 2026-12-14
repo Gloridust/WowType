@@ -242,9 +242,6 @@ pub enum ShiftToggle {
 struct ShiftTap {
     /// 按下的是哪个 Shift（keysym）、按键码、什么时候按下的。
     down: Option<(u32, u32, u64)>,
-    /// 等着看是不是双击（[`Config::shift_double_tap`]）：上一下单按松开的时刻，这一下还没切。
-    /// 只在打字途中、「译」里攒着原文时这样等：那时切了撤不回去（切英文会把打的字母上屏）。
-    pending: Option<u64>,
     /// 没在打字时单按立刻就切了（提示马上出来，#310），间隔以内又单按一下就切回去：松开的时刻、切之前的模式。
     switched: Option<(u64, Mode)>,
 }
@@ -252,6 +249,7 @@ struct ShiftTap {
 /// 双击 Shift 的间隔（毫秒，[`Config::shift_double_tap`]）：单按松开以后这么久以内又按下 Shift、
 /// 再单按一下，两下都不算（JetBrains 的双击 Shift 是「到处搜索」，#253）。系统的双击间隔多在 300–500。
 /// 没在打字时第一下立刻就切、第二下切回去（[`ShiftTap::switched`]），提示不用等这么久（#310）。
+/// 打字途中不等这个间隔：切了撤不回去（切英文会把打的字母上屏），等窗口只会让上屏变慢，所以直接切。
 pub const SHIFT_DOUBLE_TAP_MS: u64 = 350;
 
 impl Key {
@@ -373,8 +371,7 @@ pub struct Frame {
     pub learned: bool,
     /// 这次调用以后的输入模式。
     pub mode: Mode,
-    /// 这次调用切换了输入模式（单按 Shift、set_mode）：外壳更新状态栏、提示。开着
-    /// [`Config::shift_double_tap`] 时等着双击的那一下单按在 tick、别的键（OBSERVE 也算）里切。
+    /// 这次调用切换了输入模式（单按 Shift、set_mode）：外壳更新状态栏、提示。
     pub mode_changed: bool,
     /// 互译中（「译」、有翻译器、输入框能翻译）：外壳画原文、译文、提示。
     pub translate: Option<TranslateView>,
@@ -536,9 +533,9 @@ pub struct Config {
     pub shift_tap_ms: u32,
     /// 双击 Shift 不切换（#253，JetBrains 的双击 Shift 是「到处搜索」）：[`SHIFT_DOUBLE_TAP_MS`]
     /// 以内又单按一下就两下都不算，模式回到第一下之前。没在打字时第一下立刻就切（提示马上出来，#310），
-    /// 第二下切回去；打字途中（切了撤不回去）第一下先不切，等：按了别的键（这个键照切了以后的模式处理）、
-    /// 到了时间（[`Session::tick`]）、第二下没算成单按时才切。外壳要会按 frame 的 `wake_after_ms` 调 tick，并且跟着 tick、
-    /// OBSERVE、Shift 的 frame 里的 `mode_changed`，所以默认关（C 接口里旧外壳没给这一项时也是关）。
+    /// 第二下切回去。打字途中（切了撤不回去：切英文会把打的字母上屏）不等这个间隔，松开就直接切，
+    /// 免得上屏变慢；所以双击保护只在没在打字时有效。
+    /// 外壳要按 Shift 的 frame 里的 `mode_changed` 跟上模式，所以默认关（旧 C 接口外壳没给时也是关）。
     /// 按键没带时刻（`time_ms` 为 0）时照旧立刻切。
     pub shift_double_tap: bool,
     /// 有「译」（外壳配好了翻译服务才开）：单按 Shift 的循环里有它（中 → 英 → 译 → 中），
@@ -548,7 +545,7 @@ pub struct Config {
     /// （在「译」里单按回中文），不再绕到「译」。
     pub translate_key: bool,
     /// 互译只翻一句（#191，有「译」时才起作用）：单按 Shift 只在中 ↔ 英之间切；开着
-    /// [`Config::shift_double_tap`] 时双击 Shift 不再两下都不算，而是进「译」（打到一半的拼音带进去）。
+    /// [`Config::shift_double_tap`] 时空闲双击 Shift 进出「译」。
     /// 怎么进的「译」（双击、[`KeyAction::ToggleTranslate`]、[`Session::set_mode`]）都只翻一句：译文上屏
     /// （按过回车、译好了才上屏的在 [`Session::tick`] 里）、Esc、Shift+回车、单按 Shift、在「译」里再双击 /
     /// 按互译键都回到进来前的模式（中或英），frame 里带 `mode_changed`。默认关，关着时和以前一样。
@@ -1555,11 +1552,6 @@ impl<'e> Session<'e> {
     pub fn tick(&mut self, now_ms: u64) -> Frame {
         self.last_choice = None;
         self.now_ms = now_ms;
-        // 单按 Shift 等双击等到了时间：切（第二下正按着时等它松开再说）
-        let due = self.shift.pending.is_some_and(|at| now_ms.saturating_sub(at) >= SHIFT_DOUBLE_TAP_MS);
-        if due && self.shift.down.is_none() {
-            self.flush_shift_tap();
-        }
         self.poll_translation();
         self.frame(true)
     }
@@ -2144,8 +2136,7 @@ impl<'e> Session<'e> {
     pub fn set_mode(&mut self, mode: Mode) -> Frame {
         self.last_choice = None;
         self.trace_via("mode");
-        // 外面直接定了模式：还在等双击的那一下单按不再切，先切了的那一下也不再撤
-        self.shift.pending = None;
+        // 外面直接定了模式：先切了的那一下不再撤
         self.shift.switched = None;
         self.switch_mode(mode);
         self.frame(true)
@@ -2220,15 +2211,14 @@ impl<'e> Session<'e> {
     /// 按住不放的自动重复不重新计时；松开时按键码认（没有键码时按符号）；
     /// 按下以后按了别的键（按下或松开）就不算；按住超过 shift_tap_ms 不算。
     ///
-    /// 开着 [`Config::shift_double_tap`] 时单按先记下不切：别的键（OBSERVE 也算）、不算单按的
-    /// Shift、过了双击间隔才按下的 Shift 都让它先切（这个键照切了以后的模式接着处理）；
-    /// 间隔以内又单按一下，两下都不算。
+    /// 单按在松开时切换。开着 [`Config::shift_double_tap`] 时，空闲单按后记住原模式，
+    /// 间隔以内又单按一下就恢复原模式（互译只翻一句时接着进出「译」）。
     fn shift_key(&mut self, key: &Key) -> Option<bool> {
         let sym = key.keysym;
         let is_shift = sym == keysym::SHIFT_L || sym == keysym::SHIFT_R;
         if !is_shift {
-            // 别的键：等双击的那一下单按不等了，先切
-            self.flush_shift_tap();
+            // 两次单按之间有别的键：不算双击。
+            self.shift.switched = None;
         }
         if !key.release {
             if !is_shift {
@@ -2246,20 +2236,19 @@ impl<'e> Session<'e> {
             if wanted && !other && !panel {
                 let held = matches!(self.shift.down, Some((s, _, _)) if s == sym) && key.repeat;
                 if !held {
-                    // 过了双击间隔才按下：上一下单按照切（先切了的不再撤），这一下重新算。
+                    // 过了双击间隔才按下：不再撤回上一下。
                     // 时刻比上一下还早（外壳换了时钟）也不算双击
                     let late = |at: u64| key.time_ms < at || key.time_ms - at > SHIFT_DOUBLE_TAP_MS;
                     if key.time_ms != 0
-                        && (self.shift.pending.is_some_and(late)
-                            || self.shift.switched.is_some_and(|(at, _)| late(at)))
+                        && self.shift.switched.is_some_and(|(at, _)| late(at))
                     {
-                        self.flush_shift_tap();
+                        self.shift.switched = None;
                     }
                     self.shift.down = Some((sym, key.code, key.time_ms));
                 }
             } else {
                 self.shift.down = None;
-                self.flush_shift_tap();
+                self.shift.switched = None;
             }
             return None;
         }
@@ -2281,8 +2270,8 @@ impl<'e> Session<'e> {
         self.shift.down = None;
         let held_ms = key.time_ms.saturating_sub(down_at);
         if key.time_ms != 0 && down_at != 0 && held_ms > u64::from(self.config.shift_tap_ms) {
-            // 第二下按太久不算单按：第一下照切
-            self.flush_shift_tap();
+            // 第二下按太久不算单按：保留第一下的切换
+            self.shift.switched = None;
             return Some(false);
         }
         if let Some((_, before)) = self.shift.switched.take() {
@@ -2293,46 +2282,17 @@ impl<'e> Session<'e> {
             }
             return Some(true);
         }
-        if self.shift.pending.take().is_some() {
-            // 双击：第二下在间隔以内按下（晚了的在按下时已经切过了），两下都不算。
-            // 互译只翻一句（#191）时双击是进出「译」：和互译键一样，打到一半的拼音带进去；进不了时两下都不算
-            if self.one_shot() {
-                return Some(self.toggle_translate());
-            }
-            return Some(false);
-        }
-        if self.config.shift_double_tap && key.time_ms != 0 {
-            if !self.composing() && self.translation.source.is_empty() {
-                // 没在打字：切了撤得回去，立刻切，提示马上出来（#310）；间隔以内的第二下再切回去
-                let before = self.mode;
-                self.toggle_mode();
-                self.shift.switched = Some((key.time_ms, before));
-                return Some(true);
-            }
-            // 打字途中：先不切，等等看有没有第二下（frame 的 wake_after_ms 叫外壳到时间调 tick）
-            self.shift.pending = Some(key.time_ms);
-            return Some(false);
-        }
+        // 松开就切。有待上屏内容时，这次切换可能提交文本，无法撤回。
+        let reversible = self.config.shift_double_tap
+            && key.time_ms != 0
+            && !self.composing()
+            && self.translation.source.is_empty();
+        let before = self.mode;
         self.toggle_mode();
+        if reversible {
+            self.shift.switched = Some((key.time_ms, before));
+        }
         Some(true)
-    }
-
-    /// 还在等双击的那一下单按：现在切（没等来第二下）；先切了的那一下不再撤。
-    fn flush_shift_tap(&mut self) {
-        self.shift.switched = None;
-        if self.shift.pending.take().is_some() {
-            self.toggle_mode();
-        }
-    }
-
-    /// 等双击时外壳过多久调 tick；不在等是 0。第二下正按着时不用叫：松开时就知道了。
-    fn shift_wake_ms(&self) -> u32 {
-        match self.shift.pending {
-            Some(at) if self.shift.down.is_none() => {
-                (at + SHIFT_DOUBLE_TAP_MS).saturating_sub(self.now_ms).clamp(1, SHIFT_DOUBLE_TAP_MS) as u32
-            }
-            _ => 0,
-        }
     }
 
     /// 英文模式、没在打字：按键交给应用；汉字后面打字母、数字要补空格时自己连空格一起上屏。
@@ -3204,7 +3164,7 @@ impl<'e> Session<'e> {
             mode: self.mode,
             mode_changed: std::mem::take(&mut self.mode_changed),
             translate: None,
-            wake_after_ms: self.shift_wake_ms(),
+            wake_after_ms: 0,
             aux: String::new(),
             preedit_cursor,
             preedit,

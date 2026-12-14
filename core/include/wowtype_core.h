@@ -530,7 +530,7 @@ typedef struct {
     size_t cand_count;     /* 候选框里显示几个（一页，或展开面板的一屏）；用 wowtype_session_candidate 取 */
     int cand_cursor;       /* 光标在显示的这些里的位置；-1 不在这一页上（翻页按钮翻走以后） */
     int has_prev, has_next; /* 前面 / 后面还有一页（展开面板是一屏） */
-    uint32_t wake_after_ms; /* >0：这么久后调 wowtype_session_tick（互译等译文；1.14 起单按 Shift 等双击） */
+    uint32_t wake_after_ms; /* >0：这么久后调 wowtype_session_tick（互译等译文） */
     int forgot;             /* 1.7 起：这次按键（Ctrl+Delete）让引擎忘掉了一个学过的词，
                              * 外壳该马上存用户词库和输入习惯（和上屏后存的一样） */
     int learned;            /* 1.10 起：这次上屏里有引擎学到的选词（选了引擎的候选、原样上屏输入），

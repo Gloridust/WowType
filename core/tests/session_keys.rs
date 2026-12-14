@@ -1946,24 +1946,20 @@ fn shift_double_tap_single_tap_toggles_at_once() {
     // 再单按一下回中文，也是马上
     let (_, back) = tap_shift(&mut session, 6000);
     assert!(back.mode_changed && back.mode == Mode::Chinese);
-    // 打到一半单按：切了撤不回去（字母会上屏），照旧先等，叫外壳到时间调 tick
+    // 打到一半单按：切了撤不回去（字母会上屏），不等双击，松开就直接切、上屏
     let mut session = double_tap_session();
     type_keys(&mut session, "nihao");
     let (_, release) = tap_shift(&mut session, 1000);
-    assert!(!release.mode_changed && release.mode == Mode::Chinese);
-    assert_eq!(u64::from(release.wake_after_ms), SHIFT_DOUBLE_TAP_MS);
-    let early = session.tick(1080 + 100);
-    assert!(!early.mode_changed && early.mode == Mode::Chinese, "还没到时间");
-    assert_eq!(u64::from(early.wake_after_ms), SHIFT_DOUBLE_TAP_MS - 100);
-    let due = session.tick(1080 + SHIFT_DOUBLE_TAP_MS);
-    assert!(due.mode_changed && due.mode == Mode::English, "到时间切英文");
-    assert_eq!(due.commit.as_deref(), Some("nihao"));
-    assert_eq!(due.wake_after_ms, 0);
+    assert!(release.mode_changed && release.mode == Mode::English, "松开就切");
+    assert_eq!(release.commit.as_deref(), Some("nihao"), "字母原样上屏");
+    assert_eq!(release.wake_after_ms, 0, "不用叫 tick");
+    assert!(!session.composing());
+    assert!(!session.tick(9000).mode_changed, "已经切过了");
 }
 
 #[test]
 fn shift_double_tap_next_key_toggles_first() {
-    use wowtype_core::session::{KeyAction, Mode};
+    use wowtype_core::session::Mode;
     // 单按以后紧接着打字：这个键照切了以后的模式处理，第一下不再撤
     let mut session = double_tap_session();
     tap_shift(&mut session, 1000);
@@ -1972,20 +1968,12 @@ fn shift_double_tap_next_key_toggles_first() {
     assert!(!session.tick(9000).mode_changed, "已经切过了");
     let (_, again) = tap_shift(&mut session, 1250);
     assert!(again.mode_changed && again.mode == Mode::Chinese, "中间打过字，再单按是切回中文，不是双击");
-    // 打到一半时等着的那一下，被外壳自己处理掉的键（OBSERVE）打断也先切，frame 里带着 mode_changed
-    let mut session = double_tap_session();
-    type_keys(&mut session, "ni");
-    tap_shift(&mut session, 1000);
-    let observed = session.key(&Key { keysym: u32::from(b'1'), action: KeyAction::Observe, ..Key::default() });
-    assert!(observed.mode_changed && observed.mode == Mode::English);
-    // 打到一半单按：等的时候编辑区留着，切的时候字母原样上屏
+    // 打到一半单按：松开就切，字母原样上屏
     let mut session = double_tap_session();
     type_keys(&mut session, "nihao");
     let (_, release) = tap_shift(&mut session, 1000);
-    assert!(release.commit.is_none() && session.composing(), "等双击时拼音还在");
-    let due = session.tick(2000);
-    assert!(due.mode_changed && due.mode == Mode::English);
-    assert_eq!(due.commit.as_deref(), Some("nihao"));
+    assert!(release.mode_changed && release.mode == Mode::English, "松开就切");
+    assert_eq!(release.commit.as_deref(), Some("nihao"), "字母原样上屏");
     assert!(!session.composing());
     // Shift+字母（单按以后又按住 Shift 打大写）：第二下不是单按，第一下照切，A 在英文里交给应用
     let mut session = double_tap_session();
@@ -2011,15 +1999,16 @@ fn shift_double_tap_cancels_toggle() {
     let later = session.tick(1360 + SHIFT_DOUBLE_TAP_MS * 3);
     assert!(!later.mode_changed && later.mode == Mode::Chinese, "过了时间也不切");
     assert!(type_keys(&mut session, "a").handled, "还是中文");
-    // 打到一半双击：拼音留着，什么也不上屏
+    // 打到一半双击：打字途中不等双击，第一下松开就切、字母上屏，第二下切回中文
     let mut session = double_tap_session();
     type_keys(&mut session, "nihao");
     let (_, first) = tap_shift(&mut session, 1000);
-    let (_, second) = tap_shift(&mut session, 1250);
-    assert!(first.commit.is_none() && second.commit.is_none() && !second.mode_changed);
-    assert!(session.composing());
+    assert!(first.mode_changed && first.mode == Mode::English, "第一下松开就切");
+    assert_eq!(first.commit.as_deref(), Some("nihao"), "字母原样上屏");
+    let (_, second) = tap_shift(&mut session, 1080 + 30);
+    assert!(second.mode_changed && second.mode == Mode::Chinese, "第二下切回中文");
+    assert!(!session.composing());
     assert!(!session.tick(5000).mode_changed);
-    assert_eq!(type_keys(&mut session, "<sp>").commit.as_deref(), Some("你好"));
     // 有「译」的循环（中 → 英 → 译）里双击也不动
     let mut session = double_tap_session();
     session.configure(Config { translate_mode: true, shift_double_tap: true, ..Config::default() });
@@ -2045,16 +2034,14 @@ fn shift_double_tap_slow_second_tap_toggles_again() {
     assert_eq!(session.mode(), Mode::English);
     let (_, second) = tap_shift(&mut session, 1080 + SHIFT_DOUBLE_TAP_MS + 50);
     assert!(second.mode_changed && second.mode == Mode::Chinese);
-    // 打到一半、定时器没来（或者晚了）：过了间隔才按下的第二下先让第一下切（字母上屏），
-    // 这时已经没在打字了，第二下松开就切
+    // 打到一半：第一下松开就切了（字母上屏），这时已经没在打字，第二下松开也切
     let mut session = double_tap_session();
     type_keys(&mut session, "ni");
-    tap_shift(&mut session, 1000);
-    let late = 1080 + SHIFT_DOUBLE_TAP_MS + 1;
-    let press = session.key(&shift(keysym::SHIFT_L, false, late));
-    assert!(press.mode_changed && press.mode == Mode::English, "按下时第一下切");
-    let release = session.key(&shift(keysym::SHIFT_L, true, late + 80));
-    assert!(release.mode_changed && release.mode == Mode::Chinese && release.wake_after_ms == 0);
+    let (_, first) = tap_shift(&mut session, 1000);
+    assert!(first.mode_changed && first.mode == Mode::English, "第一下松开就切");
+    assert_eq!(first.commit.as_deref(), Some("ni"), "字母原样上屏");
+    let (_, second) = tap_shift(&mut session, 1200);
+    assert!(second.mode_changed && second.mode == Mode::Chinese && second.wake_after_ms == 0);
     // 第二下按在间隔里、按太久（不算单按）：第一下不撤，第二下不切
     let mut session = double_tap_session();
     tap_shift(&mut session, 1000);
@@ -2062,14 +2049,14 @@ fn shift_double_tap_slow_second_tap_toggles_again() {
     let held = session.key(&shift(keysym::SHIFT_L, true, 1900));
     assert!(!held.mode_changed && held.mode == Mode::English);
     assert!(!session.tick(9000).mode_changed);
-    // 打到一半时也一样，第二下按着时不切，等它松开
+    // 打到一半时也一样：第一下松开就切了，第二下按太久不算单按，不切
     let mut session = double_tap_session();
     type_keys(&mut session, "ni");
-    tap_shift(&mut session, 1000);
+    let (_, first) = tap_shift(&mut session, 1000);
+    assert!(first.mode_changed && first.mode == Mode::English, "第一下松开就切");
     session.key(&shift(keysym::SHIFT_L, false, 1200));
-    assert!(!session.tick(1080 + SHIFT_DOUBLE_TAP_MS + 10).mode_changed, "第二下按着时不切，等它松开");
     let held = session.key(&shift(keysym::SHIFT_L, true, 1900));
-    assert!(held.mode_changed && held.mode == Mode::English);
+    assert!(!held.mode_changed && held.mode == Mode::English, "第二下按太久不算单按，不切");
     assert!(!session.tick(9000).mode_changed);
 }
 
@@ -4294,14 +4281,16 @@ fn one_shot_abandon_returns() {
     let frame = session.key(&shift_enter);
     assert_eq!(frame.commit.as_deref(), Some("你好"));
     assert!(frame.mode_changed && frame.mode == Mode::Chinese);
-    // 单按 Shift：不翻了，回原模式（英文），原文原样上屏（和离开「译」一样）
+    // 单按 Shift：不翻了，回原模式（英文），原文原样上屏（和离开「译」一样）。
+    // 「译」里攒着原文时不等双击，松开就切
     let mut session = one_shot_session(t, true);
     session.set_mode(Mode::English);
     double_tap(&mut session, 1000);
     type_keys(&mut session, "nihao<sp>");
-    let frame = single_tap(&mut session, 5000);
-    assert!(frame.mode_changed);
-    assert_eq!((frame.mode, frame.commit.as_deref()), (Mode::English, Some("你好")));
+    let (_, release) = tap_shift(&mut session, 5000);
+    assert!(release.mode_changed, "松开就切，不用等 tick");
+    assert_eq!((release.mode, release.commit.as_deref()), (Mode::English, Some("你好")));
+    assert!(!session.tick(9000).mode_changed, "已经切过了");
     // 「译」里再双击：一样回去，接着单按照常切中英
     let mut session = one_shot_session(t, true);
     double_tap(&mut session, 1000);
@@ -4311,25 +4300,19 @@ fn one_shot_abandon_returns() {
 }
 
 #[test]
-fn one_shot_double_tap_carries_pinyin_into_translate() {
+fn one_shot_composing_single_tap_commits_and_switches() {
     use wowtype_core::session::Mode;
     let t: &'static FakeTranslator = Box::leak(Box::default());
+    // 打字途中单按：不等双击，松开就切英文、字母原样上屏（不再带进「译」）
     let mut session = one_shot_session(t, true);
     type_keys(&mut session, "nihao");
     let (_, first) = tap_shift(&mut session, 1000);
-    assert!(first.commit.is_none() && !first.mode_changed, "第一下先等着，拼音不上屏");
-    let (_, second) = tap_shift(&mut session, 1250);
-    assert!(second.mode_changed && second.mode == Mode::Translate);
-    assert_eq!(second.commit, None, "什么都不上屏");
-    assert!(session.composing(), "拼音带进「译」接着打");
-    assert!(second.cand_count > 0, "接着出候选");
-    type_keys(&mut session, "<sp>");
-    assert_eq!(session.translate_source(), "你好");
-    // 单按（没等来第二下）：和以前一样切英文，字母原样上屏
-    let mut session = one_shot_session(t, true);
-    type_keys(&mut session, "nihao");
-    let frame = single_tap(&mut session, 1000);
-    assert_eq!((frame.mode, frame.commit.as_deref()), (Mode::English, Some("nihao")));
+    assert!(first.mode_changed && first.mode == Mode::English, "打字途中不等双击，松开就切");
+    assert_eq!(first.commit.as_deref(), Some("nihao"), "字母原样上屏");
+    assert!(!session.composing());
+    // 没在打字时单按：照旧立刻切（one_shot 只在中英之间切）
+    let frame = single_tap(&mut session, 5000);
+    assert_eq!(frame.mode, Mode::Chinese);
 }
 
 #[test]
