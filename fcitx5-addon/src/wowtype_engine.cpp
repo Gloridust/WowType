@@ -1464,6 +1464,7 @@ void WowtypeEngine::applyConfig() {
         autoSpaceFlags_ = static_cast<int>(std::strtol(env, nullptr, 0)) & 3;
     }
     autoPairPunct_ = envOr("WOWTYPE_AUTO_PAIR_PUNCT", *config_.autoPairPunct);
+    slashToDunhao_ = envOr("WOWTYPE_SLASH_TO_DUNHAO", *config_.slashToDunhao);
     typo_ = envOr("WOWTYPE_TYPO", *config_.typo);
     rareExt_ = envOr("WOWTYPE_RARE_EXT", *config_.rareExt);
     inlineSpace_ = *config_.inlineSpace;
@@ -1899,6 +1900,7 @@ void WowtypeEngine::syncSession(WowtypeState *state) {
     config.wubi_hint = *config_.wubiHint ? 1 : 0;
     config.association = association_ ? 1 : 0;
     config.auto_pair_punct = autoPairPunct_ ? 1 : 0;
+    config.slash_to_dunhao = slashToDunhao_ ? 1 : 0;
     // 等双击的单按在定时器（tickTranslate）、别的键的 OBSERVE（handleShiftKey）、重置（reset）里切，三处都跟上
     config.shift_double_tap = shiftDoubleTap_ ? 1 : 0;
     wowtype_session_configure(state->session_, &config);

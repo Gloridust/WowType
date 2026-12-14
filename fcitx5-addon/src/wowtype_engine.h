@@ -287,6 +287,8 @@ FCITX_CONFIGURATION(
     fcitx::Option<bool> autoPairPunct{this, "AutoPairPunct",
                                       "中文标点自动配对（输入左标点自动补全右标点并移到中间）",
                                       false};
+    fcitx::Option<bool> slashToDunhao{this, "SlashToDunhao",
+                                      "中文标点下「/」键输入顿号「、」", false};
     fcitx::Option<bool> voice{this, "Voice", "语音输入", true};
     fcitx::Option<fcitx::Key, fcitx::KeyConstrain> voiceKey{
         this, "VoiceKey", "语音输入键（按住说话，或点一下开始）", fcitx::Key(FcitxKey_Alt_R),
@@ -719,6 +721,8 @@ private:
     int autoSpaceFlags_ = 0;
     /// 中文标点自动配对（AutoPairPunct）。
     bool autoPairPunct_ = false;
+    /// 全角中文标点下，「/」键输入顿号「、」（SlashToDunhao）。
+    bool slashToDunhao_ = false;
     bool shuangpin_ = false;
     /// 五笔（设置里选了五笔；码表在 applyCoreSettings 里载入，没载入时会话照全拼打并提示）。
     bool wubi_ = false;

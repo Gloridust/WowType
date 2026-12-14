@@ -397,6 +397,7 @@ DEFAULTS = {
     "AutoSpaceLetters": "True",
     "AutoSpaceDigits": "True",
     "AutoPairPunct": "False",
+    "SlashToDunhao": "False",
     "Voice": "True",
     "VoiceCopy": "False",
     "VoiceKey": "Alt_R",
@@ -6706,6 +6707,10 @@ class SettingsWindow(Adw.ApplicationWindow):
                                  "里面空着时按退格，两个一起删。按了方向键、回车，或者点到别处以后照常打字。"
                                  "数字后面的括号照常是英文的。")
         pinyin.add(auto_pair)
+        slash_dunhao = self.make_switch("SlashToDunhao", "「/」键输入顿号「、」", "中文标点下按「? /」键输出顿号「、」")
+        self.add_info(slash_dunhao, "中文标点下，按「? /」键直接输出顿号「、」，原有的「\\」键仍照常输出顿号；"
+                                    "小键盘「/」和半角标点不受影响。")
+        pinyin.add(slash_dunhao)
         page.add(pinyin)
 
         extras = Adw.PreferencesGroup(title="快捷输入")

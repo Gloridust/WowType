@@ -4705,3 +4705,41 @@ fn keypad_decimal_and_operators_stay_halfwidth() {
     assert_eq!(session.frame(false).preedit, "v1+2.5");
     assert_eq!(texts(&mut session)[0], "3.5");
 }
+
+#[test]
+fn slash_to_dunhao_in_fullwidth() {
+    // 默认关闭时 / 原样透传；打字中先上屏候选再上屏 /
+    let mut session = with(engine());
+    assert!(!session.key(&Key::char('/')).handled);
+    assert_eq!(type_keys(&mut session, "nihao/").commit.as_deref(), Some("你好/"));
+
+    // 开启且全角中文标点下：主键盘 / 输出顿号「、」
+    let mut session = with(engine());
+    session.configure(Config { slash_to_dunhao: true, ..Config::default() });
+    assert_eq!(session.key(&Key::char('/')).commit.as_deref(), Some("、"));
+    assert_eq!(type_keys(&mut session, "nihao/").commit.as_deref(), Some("你好、"));
+    assert_eq!(type_with_prev(&mut session, "/", Some('1')).commit.as_deref(), Some("、"));
+
+    // ? 仍输出 ？，\ 仍输出 、
+    assert_eq!(session.key(&Key::char('?')).commit.as_deref(), Some("？"));
+    assert_eq!(session.key(&Key::char('\\')).commit.as_deref(), Some("、"));
+
+    // 小键盘 / 保持半角透传
+    assert!(!session.key(&Key::press(keysym::KP_DIVIDE)).handled);
+
+    // 半角标点样式下 / 保持原样
+    session.configure(Config {
+        slash_to_dunhao: true,
+        punct_style: PunctStyle::Halfwidth,
+        ..Config::default()
+    });
+    assert!(!session.key(&Key::char('/')).handled);
+
+    // 五笔且全角中文标点下同样生效
+    session.configure(Config {
+        slash_to_dunhao: true,
+        wubi: true,
+        ..Config::default()
+    });
+    assert_eq!(session.key(&Key::char('/')).commit.as_deref(), Some("、"));
+}
