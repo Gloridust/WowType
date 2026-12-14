@@ -23,6 +23,18 @@ namespace wowtype::tsf {
 
 namespace {
 
+bool isAppContainer() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    DWORD appContainer = 0;
+    DWORD size = 0;
+    const BOOL ok = GetTokenInformation(token, TokenIsAppContainer, &appContainer, sizeof appContainer, &size);
+    CloseHandle(token);
+    return ok && appContainer != 0;
+}
+
 /// 输入框所在的顶层窗口（WindowMode 看换没换窗口）：先问文档的视图，问不到看这个线程的键盘焦点。
 HWND topLevelWindow(ITfDocumentMgr *focus) {
     HWND window = nullptr;
@@ -225,9 +237,15 @@ STDMETHODIMP TextService::Activate(ITfThreadMgr *threadMgr, TfClientId clientId)
     return ActivateEx(threadMgr, clientId, 0);
 }
 
-STDMETHODIMP TextService::ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientId, DWORD) {
+STDMETHODIMP TextService::ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientId, DWORD flags) {
     threadMgr_ = threadMgr;
     clientId_ = clientId;
+    ComPtr<ITfThreadMgrEx> extended;
+    DWORD activeFlags = 0;
+    if (SUCCEEDED(threadMgr_.As(&extended))) {
+        extended->GetActiveFlags(&activeFlags);
+    }
+    immersive_ = ((flags | activeFlags) & TF_TMF_IMMERSIVEMODE) != 0 || isAppContainer();
     auto &host = EngineHost::instance();
     std::lock_guard<std::recursive_mutex> lock(host.mutex());
     host.ensureLoading();
@@ -246,7 +264,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientI
         categories->RegisterGUID(kGuidDisplayAttributeInput, &inputAttribute_);
     }
 
-    window_ = std::make_unique<CandidateWindow>();
+    window_ = std::make_unique<CandidateWindow>(immersive_);
     window_->onSelect = [this](int index) {
         std::lock_guard<std::recursive_mutex> inner(EngineHost::instance().mutex());
         if (composer_) {
@@ -364,6 +382,8 @@ STDMETHODIMP TextService::Deactivate() {
     composer_.reset();
     window_.reset();
     page_.reset();
+    candidateOwner_ = nullptr;
+    anchor_ = {};
     focusContext_.Reset();
     threadMgr_.Reset();
     clientId_ = TF_CLIENTID_NULL;
@@ -1052,9 +1072,20 @@ void TextService::updateWindow(TfEditCookie ec, ITfContext *context) {
         range = selectionRange(ec, context);
     }
     ComPtr<ITfContextView> view;
+    context->GetActiveView(&view);
+    if (immersive_) {
+        HWND owner = nullptr;
+        if (view) {
+            view->GetWnd(&owner);
+        }
+        if (!owner) {
+            owner = GetFocus();
+        }
+        candidateOwner_ = owner ? GetAncestor(owner, GA_ROOT) : lastWindow_;
+    }
     RECT rect{};
     BOOL clipped = FALSE;
-    if (range && SUCCEEDED(context->GetActiveView(&view)) && view &&
+    if (range && view &&
         SUCCEEDED(view->GetTextExt(ec, range.Get(), &rect, &clipped)) && (rect.bottom > rect.top || rect.right > rect.left)) {
         anchor_ = rect;
     } else {
@@ -1067,9 +1098,11 @@ void TextService::updateWindow(TfEditCookie ec, ITfContext *context) {
             ClientToScreen(info.hwndCaret, &topLeft);
             ClientToScreen(info.hwndCaret, &bottomRight);
             anchor_ = RECT{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
+        } else if (immersive_ && view && SUCCEEDED(view->GetScreenExt(&rect)) && !IsRectEmpty(&rect)) {
+            anchor_ = RECT{rect.left, rect.top, rect.left, rect.top};
         }
     }
-    window_->show(*page_, anchor_, EngineHost::instance().config().candidateFontSize());
+    window_->show(*page_, anchor_, EngineHost::instance().config().candidateFontSize(), candidateOwner_);
 }
 
 // ---------------------------------------------------------------- 组字被打断、换输入框
@@ -1111,6 +1144,7 @@ void TextService::endComposition() {
         window_->hide();
     }
     page_.reset();
+    candidateOwner_ = nullptr;
 }
 
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr *focus, ITfDocumentMgr *) {
@@ -1164,7 +1198,7 @@ STDMETHODIMP TextService::OnSetThreadFocus() {
         noteWindow(topLevelWindow(focus.Get()), true);
     }
     if (window_ && page_ && composer_ && composer_->hasPendingText()) {
-        window_->show(*page_, anchor_, EngineHost::instance().config().candidateFontSize());
+        window_->show(*page_, anchor_, EngineHost::instance().config().candidateFontSize(), candidateOwner_);
     }
     return S_OK;
 }
