@@ -1309,7 +1309,7 @@ std::vector<TextService::MenuItem> TextService::menuItems() {
     std::vector<MenuItem> items;
     if (update) {
         // 新版本在设置窗口「常规」页下载安装（不在输入法所在的应用进程里装）
-        items.push_back({kMenuUpdate, 0, L"有新版本 " + widen(*update) + L"，下载并安装…"});
+        items.push_back({kMenuUpdate, 0, L"更新到 " + widen(*update) + L"…"});
         items.push_back({0, TF_LBMENUF_SEPARATOR, L""});
     }
     std::vector<MenuItem> rest = {

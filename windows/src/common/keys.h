@@ -136,6 +136,9 @@ bool isModifierKey(uint32_t virtualKey);
 std::optional<KeyInput> translateVirtualKey(uint32_t virtualKey, char32_t character, uint32_t modifiers,
                                             bool extended);
 
+/// 用于界面显示的键名及组合键。
+std::string displayShortcut(std::string_view key);
+
 /// 快捷键（设置里的 EmojiKey、ToggleKey、TranslateModeKey）。键名和 fcitx5 一样：修饰键 + 键，用 + 连起来，
 /// 比如 Control+period、Control+Shift+E、Alt+semicolon。键只能是可见的 ASCII 字符（X keysym 名字，或者字符本身）。
 ///

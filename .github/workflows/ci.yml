@@ -46,6 +46,35 @@ jobs:
       # 设置契约：spec/ 自检 + 设置界面对照（fcitx5 插件在「插件」任务的 addon-test.sh 里对照，macOS 在 macos/test.sh 里）
       - run: python3 scripts/test-config-contract.py
 
+  settings-frontend:
+    name: 共享设置前端构建
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 检查共享设置前端清单和锁文件
+        if: ${{ hashFiles('settings-ui/package.json') != '' || hashFiles('settings-ui/package-lock.json') != '' }}
+        run: |
+          test -f settings-ui/package.json || { echo '共享设置前端缺少 package.json' >&2; exit 1; }
+          test -f settings-ui/package-lock.json || { echo '共享设置前端缺少 package-lock.json' >&2; exit 1; }
+      - uses: actions/setup-node@v4
+        if: ${{ hashFiles('settings-ui/package.json') != '' && hashFiles('settings-ui/package-lock.json') != '' }}
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: settings-ui/package-lock.json
+      - name: 构建共享设置前端（存在时）
+        if: ${{ hashFiles('settings-ui/package.json') != '' && hashFiles('settings-ui/package-lock.json') != '' }}
+        working-directory: settings-ui
+        run: |
+          npm ci
+          npm run build
+      - uses: actions/upload-artifact@v4
+        if: ${{ hashFiles('settings-ui/src-tauri/Cargo.toml') != '' }}
+        with:
+          name: shared-settings-frontend
+          path: settings-ui/dist/
+          if-no-files-found: error
+
   core:
     name: Rust 核心测试
     runs-on: ubuntu-24.04
@@ -55,6 +84,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libx11-dev libxkbcommon-dev
+      - name: 共享设置中心系统依赖
+        if: ${{ hashFiles('settings-ui/package-lock.json') != '' }}
+        run: sudo apt-get install -y --no-install-recommends build-essential curl file libdbus-1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev patchelf wget
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
@@ -98,7 +130,7 @@ jobs:
     # 用安装脚本真装一遍（regsvr32 注册、建一个文本服务对象）再卸载。
     # x64 的安装程序（WowType-<版本>-windows-x64-setup.exe）随发版进 Release（artifact 叫 pkg-windows-x64）。
     name: Windows 输入法（x64）
-    needs: data
+    needs: [data, settings-frontend]
     runs-on: windows-latest
     defaults:
       run:
@@ -109,6 +141,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: 核心测试
         run: cargo test -p wowtype-core --locked
+      - name: 共享设置后端测试（存在时）
+        if: ${{ hashFiles('settings-ui/src-tauri/Cargo.toml') != '' }}
+        run: cargo test -p wowtype-settings-ui --locked
       - name: 编核心静态库（带语音，静态 C 运行库）
         env:
           RUSTFLAGS: -C target-feature=+crt-static
@@ -117,6 +152,16 @@ jobs:
         run: |
           cmake -S windows -B build/windows -A x64 -DWOWTYPE_CORE_LIB="$(pwd -W)/target/windows/release/wowtype_core.lib"
           cmake --build build/windows --config Release
+      - uses: actions/download-artifact@v4
+        if: ${{ hashFiles('settings-ui/src-tauri/Cargo.toml') != '' }}
+        with:
+          name: shared-settings-frontend
+          path: settings-ui/dist/
+      - name: 编统一设置中心预览版
+        if: ${{ hashFiles('settings-ui/src-tauri/Cargo.toml') != '' }}
+        run: |
+          cargo build --target-dir target/settings-windows --release --locked -p wowtype-settings-ui --features tauri/custom-protocol
+          cp target/settings-windows/release/wowtype-settings-ui.exe build/windows/Release/
       - uses: actions/download-artifact@v4
         with:
           name: data
@@ -138,6 +183,11 @@ jobs:
           & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:SIGN_PASSWORD `
             build/windows/Release/wowtype.dll build/windows/Release/wowtype-settings.exe
           if ($LASTEXITCODE -ne 0) { throw "签名失败：$LASTEXITCODE" }
+          $preview = 'build/windows/Release/wowtype-settings-ui.exe'
+          if (Test-Path -LiteralPath $preview) {
+            & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:SIGN_PASSWORD $preview
+            if ($LASTEXITCODE -ne 0) { throw "统一设置中心签名失败：$LASTEXITCODE" }
+          }
       - name: 按键测试（和 macOS、fcitx5 的同名用例一样；小词库 + 真实词库）
         run: |
           build/windows/Release/wowtype-windows-harness.exe
@@ -196,6 +246,25 @@ jobs:
           Get-ChildItem -Recurse $tip | Select-Object -ExpandProperty Name
           $link = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WowType 设置.lnk'
           if (-not (Test-Path -LiteralPath $link)) { throw '开始菜单里没有「WowType 设置」' }
+          $previewLink = Join-Path (Split-Path $link) 'WowType 统一设置（预览）.lnk'
+          $preview = Join-Path $target 'wowtype-settings-ui.exe'
+          if (Test-Path -LiteralPath (Join-Path $pkg 'wowtype-settings-ui.exe')) {
+            if (-not (Test-Path -LiteralPath $preview -PathType Leaf)) { throw "没有安装统一设置中心：$preview" }
+            if (-not (Test-Path -LiteralPath $previewLink -PathType Leaf)) { throw "开始菜单没有预览入口：$previewLink" }
+            # WScript can return an empty target when opening a non-ASCII .lnk path
+            # on runners with a different system code page. Inspect the same link bytes.
+            $asciiLink = Join-Path (Split-Path $previewLink) ("WowType-verify-" + [guid]::NewGuid().ToString('N') + '.lnk')
+            try {
+              Copy-Item -LiteralPath $previewLink -Destination $asciiLink
+              $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($asciiLink)
+              $actual = [Environment]::ExpandEnvironmentVariables($shortcut.TargetPath)
+            } finally {
+              Remove-Item -LiteralPath $asciiLink -ErrorAction SilentlyContinue
+            }
+            if (-not $actual -or (Get-Item -LiteralPath $actual -ErrorAction Stop).FullName -ne (Get-Item -LiteralPath $preview).FullName) {
+              throw "预览入口应指向 $preview，实际指向 $actual"
+            }
+          }
           # 类工厂和 QueryInterface：建一个文本服务对象（不激活）
           $service = [Activator]::CreateInstance([type]::GetTypeFromCLSID([guid]'A895B83F-8F60-4990-A48F-17821E3BC14A'))
           if ($null -eq $service) { throw '建不了文本服务对象' }
@@ -207,6 +276,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "卸载失败：$LASTEXITCODE" }
           if (Test-Path $clsid) { throw '卸载以后 CLSID 还在' }
           if (Test-Path -LiteralPath $link) { throw '卸载以后开始菜单里还有快捷方式' }
+          if ((Test-Path -LiteralPath $previewLink) -or (Test-Path -LiteralPath $preview)) {
+            throw '卸载以后统一设置中心预览版仍在'
+          }
           if (Test-Path "$tip\LanguageProfile\0x00000804\{8106DB80-2DC6-4558-B368-86D26F78EC68}") { throw '卸载以后 TSF 里还有这个输入法' }
       - name: 编安装程序（Inno Setup）
         shell: pwsh
@@ -234,6 +306,8 @@ jobs:
           $tipProfile = 'HKLM:\SOFTWARE\Microsoft\CTF\TIP\{A895B83F-8F60-4990-A48F-17821E3BC14A}\LanguageProfile\0x00000804\{8106DB80-2DC6-4558-B368-86D26F78EC68}'
           $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8AF92801-E722-42A0-A358-07EFD5436DF4}_is1'
           $link = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WowType 设置.lnk'
+          $previewLink = Join-Path (Split-Path $link) 'WowType 统一设置（预览）.lnk'
+          $preview = Join-Path $app 'wowtype-settings-ui.exe'
           function Invoke-Setup([string]$log) {
             $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
             if ($p.ExitCode -ne 0) { Get-Content $log -ErrorAction SilentlyContinue; throw "安装程序失败：$($p.ExitCode)" }
@@ -242,6 +316,23 @@ jobs:
           if ((Get-ItemProperty "$clsid\InprocServer32").'(default)' -ne $dll) { throw 'InprocServer32 不对' }
           if (-not (Test-Path $tipProfile)) { throw '没注册到 TSF' }
           if (-not (Test-Path -LiteralPath $link)) { throw '开始菜单里没有「WowType 设置」' }
+          if (Test-Path -LiteralPath 'build/windows/Release/wowtype-settings-ui.exe') {
+            if (-not (Test-Path -LiteralPath $preview -PathType Leaf)) { throw "图形安装器没有安装统一设置中心：$preview" }
+            if (-not (Test-Path -LiteralPath $previewLink -PathType Leaf)) { throw "图形安装器没有创建预览入口：$previewLink" }
+            # WScript can return an empty target when opening a non-ASCII .lnk path
+            # on runners with a different system code page. Inspect the same link bytes.
+            $asciiLink = Join-Path (Split-Path $previewLink) ("WowType-verify-" + [guid]::NewGuid().ToString('N') + '.lnk')
+            try {
+              Copy-Item -LiteralPath $previewLink -Destination $asciiLink
+              $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($asciiLink)
+              $actual = [Environment]::ExpandEnvironmentVariables($shortcut.TargetPath)
+            } finally {
+              Remove-Item -LiteralPath $asciiLink -ErrorAction SilentlyContinue
+            }
+            if (-not $actual -or (Get-Item -LiteralPath $actual -ErrorAction Stop).FullName -ne (Get-Item -LiteralPath $preview).FullName) {
+              throw "图形安装器的预览入口应指向 $preview，实际指向 $actual"
+            }
+          }
           if (-not (Test-Path $uninstallKey)) { throw '「设置 → 应用」里没有卸载项' }
           if (-not (Test-Path (Join-Path $app 'data\lexicon.tsv'))) { throw '没装词库' }
           (Get-ItemProperty $uninstallKey).DisplayName
@@ -309,6 +400,9 @@ jobs:
           if (Test-Path $clsid) { throw '卸载以后 CLSID 还在' }
           if (Test-Path $tipProfile) { throw '卸载以后 TSF 里还有这个输入法' }
           if (Test-Path -LiteralPath $link) { throw '卸载以后开始菜单里还有快捷方式' }
+          if ((Test-Path -LiteralPath $previewLink) -or (Test-Path -LiteralPath $preview)) {
+            throw '图形卸载以后统一设置中心预览版仍在'
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -867,7 +961,7 @@ jobs:
   release:
     name: 发布
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [installer, core, data, data-wanxiang, addon, arch, fedora, nix, macos-app, windows]
+    needs: [installer, core, settings-frontend, data, data-wanxiang, addon, arch, fedora, nix, macos-app, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

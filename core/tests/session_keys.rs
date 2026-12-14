@@ -2242,7 +2242,7 @@ fn translate_enter_before_done_commits_when_ready() {
     type_keys(&mut session, "nihao<sp>");
     let frame = session.key(&Key::press(keysym::RETURN));
     assert_eq!(frame.commit, None);
-    assert_eq!(frame.translate.unwrap().status, "翻译中…好了就上屏");
+    assert_eq!(frame.translate.unwrap().status, "正在翻译，完成后自动插入译文");
     assert_eq!(*t.started.borrow(), ["你好"], "回车立刻发请求");
     t.set(JobState::Done, "Hello");
     assert_eq!(session.tick(5000).commit.as_deref(), Some("Hello"));
@@ -2388,7 +2388,7 @@ fn v_space_opens_toolbar() {
     let mut session = with(engine());
     let frame = type_keys(&mut session, "v<sp>");
     assert_eq!(frame.panel, Panel::Tool);
-    assert_eq!(frame.aux, "工具栏：数字键选择，Esc 关闭");
+    assert_eq!(frame.aux, if cfg!(target_os = "macos") { "工具栏：数字键选择，按 ⎋ 关闭" } else { "工具栏：数字键选择，按 Esc 关闭" });
     assert_eq!(shown_texts(&mut session), ["剪贴板", "常用语", "符号", "表情"]);
     // 菜单第 3 项「符号」：符号面板（网格），不搜索时列全部符号
     let frame = type_keys(&mut session, "3");
@@ -2418,7 +2418,7 @@ fn toolbar_clipboard_and_back() {
     let mut session = with(engine());
     type_keys(&mut session, "v<sp>1");
     assert_eq!(session.open_panel(), Some(Tool::Clipboard));
-    assert_eq!(session.frame(false).aux, "剪贴板：没打开，在设置里打开「记录剪贴板历史」");
+    assert_eq!(session.frame(false).aux, "剪贴板历史已关闭。可在设置中开启。");
     // 退格回菜单，菜单里退格关上
     type_keys(&mut session, "<bs>");
     assert_eq!(session.open_panel(), Some(Tool::Menu));
@@ -3594,7 +3594,7 @@ fn association_after_choosing_a_word() {
     let frame = type_keys(&mut session, "nihao<sp>");
     assert_eq!(frame.commit.as_deref(), Some("你好"));
     assert_eq!(frame.panel, Panel::Association);
-    assert_eq!(frame.aux, "联想：Tab 选词");
+    assert_eq!(frame.aux, if cfg!(target_os = "macos") { "联想：⇥ 选词" } else { "联想：Tab 选词" });
     assert_eq!(frame.cand_cursor, None, "没进联想行：不画光标");
     assert!(frame.preedit.is_empty());
     assert!(!session.composing());
@@ -3705,7 +3705,7 @@ fn tab_enters_the_association_row() {
     assert!(frame.handled);
     assert_eq!(frame.panel, Panel::Association);
     assert_eq!(frame.cand_cursor, Some(0));
-    assert_eq!(frame.aux, "联想：空格或数字上屏，Esc 退出");
+    assert_eq!(frame.aux, if cfg!(target_os = "macos") { "联想：按 ␣ 或数字键上屏，按 ⎋ 退出" } else { "联想：按 Space 或数字键上屏，按 Esc 退出" });
     assert_eq!(type_keys(&mut session, "<right>").cand_cursor, Some(1));
     assert_eq!(type_keys(&mut session, "<right>").cand_cursor, Some(1), "到头停住");
     assert_eq!(type_keys(&mut session, "<left>").cand_cursor, Some(0));
@@ -4657,7 +4657,7 @@ fn toolbar_empty_page_still_swallows_keys() {
     type_keys(&mut session, "v<sp>");
     let frame = type_keys(&mut session, "2");
     assert!(frame.handled);
-    assert_eq!(frame.aux, "常用语：还没有，在设置的「自定义词」里添加");
+    assert_eq!(frame.aux, "常用语：暂无记录。可在词库管理中添加。");
     for key in ["1", "d", "3"] {
         let frame = type_keys(&mut session, key);
         assert!(frame.handled, "{key} 漏给了应用");

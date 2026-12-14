@@ -399,7 +399,7 @@ void CandidateWindow::showForgetMenu(LPARAM lParam) {
         return;
     }
     // 字样和 Linux、macOS 一样；Tab 后面是右对齐的快捷键提示
-    const std::wstring title = widen(Composer::forgetMenuTitle) + L"\tCtrl+Delete";
+    const std::wstring title = widen(Composer::forgetMenuTitle) + L"\t" + widen(displayShortcut("Control+Delete"));
     constexpr UINT kForget = 1;
     AppendMenuW(menu, MF_STRING, kForget, title.c_str());
     POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};

@@ -1574,7 +1574,7 @@ void runCases(Instance &instance) {
     // 换行显示成 ⏎、上屏时是真的换行
     fresh(ic.get());
     type(ic.get(), "v<sp>1");
-    check(ic->inputPanel().auxUp().toString().find("还没有记录") != std::string::npos,
+    check(ic->inputPanel().auxUp().toString().find("暂无记录") != std::string::npos,
           "空剪贴板提示：" + ic->inputPanel().auxUp().toString());
     type(ic.get(), "<cr>");
     check(ic->inputPanel().auxUp().empty() && ic->committed.empty(), "空列表回车关闭");
@@ -1824,7 +1824,7 @@ void runCases(Instance &instance) {
     // 剪贴板历史默认关：关掉时清空，工具栏里提示去哪打开
     type(ic.get(), "v<sp>1");
     check(page(ic.get()).empty() &&
-              ic->inputPanel().auxUp().toString().find("没打开") != std::string::npos,
+              ic->inputPanel().auxUp().toString().find("剪贴板历史已关闭") != std::string::npos,
           "默认不记剪贴板，关掉时清空：" + ic->inputPanel().auxUp().toString() + " | " +
               join(page(ic.get())));
     fresh(ic.get());
@@ -2945,7 +2945,7 @@ void runTranslateCase(Instance &instance, std::function<void()> done) {
     s.push_back({"停一下译文就写在输入框里（只有一种，没有候选）", nullptr,
                  [](HarnessInputContext *ic) {
                      return inlineText(ic) == "EN:你好" && page(ic).empty() &&
-                            auxDown(ic).find("回车上屏") != std::string::npos;
+                            auxDown(ic).find("Enter 插入译文") != std::string::npos;
                  }});
     s.push_back({"回车上屏译文", [](HarnessInputContext *ic) { type(ic, "<cr>"); },
                  [](HarnessInputContext *ic) {
@@ -2988,8 +2988,8 @@ void runTranslateCase(Instance &instance, std::function<void()> done) {
                      type(ic, "zhongguo<sp>");
                      *source = preedit(ic);
                      type(ic, "<cr>");
-                     check(ic->committed.empty() && auxDown(ic).find("好了就上屏") != std::string::npos,
-                           "互译：先提示「好了就上屏」，实际 " + auxDown(ic));
+                     check(ic->committed.empty() && auxDown(ic).find("完成后自动插入译文") != std::string::npos,
+                           "互译：先提示「完成后自动插入译文」，实际 " + auxDown(ic));
                  },
                  [source](HarnessInputContext *ic) { return ic->committed == "EN:" + *source; }});
     s.push_back({"Shift+回车上屏原文",

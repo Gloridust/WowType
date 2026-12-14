@@ -24,6 +24,17 @@ import urllib.parse
 import urllib.request
 
 
+def key_label(key):
+    """配置键名对应的界面标签。"""
+    names = {"control": "Ctrl", "ctrl": "Ctrl", "space": "Space", "super": "Super",
+             "alt": "Alt", "shift": "Shift", "return": "Enter", "enter": "Enter",
+             "escape": "Esc", "esc": "Esc", "tab": "Tab", "backspace": "Backspace",
+             "delete": "Delete", "period": ".", "semicolon": ";", "comma": ",",
+             "alt_r": "右 Alt", "control_r": "右 Ctrl"}
+    parts = (part.strip() for part in key.split("+"))
+    return " + ".join(names.get(part.lower(), part.upper() if len(part) == 1 else part) for part in parts)
+
+
 def missing_gui_libraries(error):
     """PyGObject / GTK 4 / libadwaita 没装全（--no-install-recommends、手动删了包）：告诉用户缺什么、怎么装，
     不要静默退出（从应用菜单点「WowType 设置」会毫无反应）。有终端就打印；没有终端时用 zenity、kdialog、
@@ -130,7 +141,7 @@ DEVLOG_WARNING = (
     "密码框里的不记；但终端里的密码提示这类没有标成密码框的地方，在中文模式下打的密码会被记下来。\n\n"
     "记录只存在本机，不上传，「导出日志」也不带它。调试完请关掉，并清空记录。")
 DEVLOG_INFO = (
-    "调排序用：记下每次上屏打的拼音、当时的候选和选了第几个，放弃的、上屏后马上退格的也记。"
+    f"用于排查候选排序。记录输入的拼音、候选和选词位置，也记录放弃输入及上屏后立即按 {key_label('Backspace')} 的操作。"
     "用 tools/devlog.py 看汇总、转成评测用例。默认关，记录是明文的。")
 VOICE_MODEL_DIR = os.environ.get("WOWTYPE_VOICE_MODEL_DIR") or os.path.join(DATA_DIR, "wtlocal")
 STATE_DIR = os.path.join(_xdg("XDG_STATE_HOME", "~/.local/state"), "wowtype")
@@ -596,33 +607,18 @@ ENUMS = {
     "SettingsAccent": tuple(value for _label, value, *_colors in SETTINGS_ACCENTS),
 }
 
-# 设置窗口的样式（照微信输入法：强调色渐变的侧栏、强调色的选中块、圆角卡片）。
+# 设置窗口使用 libadwaita 原生导航、行和控件；卡片、字重、尺寸与强调色在这里统一适配主题。
 #
 # 底色和文字一律用 libadwaita 的颜色（{window_bg}、{card_fg} 这些，见 theme_css），成对跟着主题走。以前内容区、卡片的
 # 底色写死成浅色或深色、文字却跟着系统主题：KDE 把深色配色写进 ~/.config/gtk-4.0/gtk.css，libadwaita 又认成浅色时，
-# 浅色的字画在写死的浅色底上，整页淡得看不清（#255）。侧栏只在窗口底色上叠一层半透明的强调色，文字照样是窗口的字色。
+# 浅色的字画在写死的浅色底上，整页淡得看不清（#255）。侧栏和卡片使用系统语义底色，选中态才使用强调色。
 # 次要文字（行的副标题、dim-label、统计的说明）的透明度从 libadwaita 的 55% 提到 75%（侧栏 80%）：浅色下和卡片的对比度
 # 约 5.7:1（原来约 3.2:1），深色下约 7.7:1，都过 WCAG AA 的 4.5:1。
 STYLE = """
-.wt-sidebar {
-  background-color: {window_bg};
-  background-image: linear-gradient(180deg, alpha({accent}, 0.16) 0%, alpha({accent}, 0.08) 40%, alpha({accent}, 0.02) 100%);
-  color: {window_fg};
-}
-.wt-sidebar headerbar { background: transparent; box-shadow: none; }
-.wt-brand { margin: 0 0 0 16px; }
+.wt-brand { margin: 0 0 0 18px; }
 .wt-side-top { min-height: 47px; }
-.wt-brand-name { font-weight: 800; font-size: 12.5pt; }
-.wt-nav { margin-top: 6px; }
-.wt-header-title { font-weight: 700; }
-.wt-nav, .wt-nav row { background: transparent; color: inherit; }
-.wt-nav row { border-radius: 10px; margin: 2px 12px; padding: 9px 12px; }
-.wt-nav row:hover { background: alpha({accent}, 0.14); }
-.wt-nav row:selected { background: {strong}; color: #ffffff; }
-.wt-nav row:selected image, .wt-nav row:selected label { color: #ffffff; }
-.wt-content, .wt-content headerbar { background: {window_bg}; color: {window_fg}; box-shadow: none; }
-.wt-content list.boxed-list { border-radius: 12px; }
-.wt-content preferencesgroup > box > box > label.heading { opacity: 0.8; }
+.wt-brand-name { font-weight: 650; font-size: 12pt; }
+.wt-header-title { font-weight: 600; font-size: 12pt; }
 .wt-stats-page { background-color: {window_bg}; color: {window_fg}; }
 .wt-stats-page stackswitcher button:checked { color: {accent_text}; }
 .wt-stats-page stackswitcher button { min-width: 0; padding-left: 14px; padding-right: 14px; }
@@ -757,7 +753,7 @@ STATS_SPECIAL_NAMES = {
     "ArrowLeft": "左箭头", "ArrowRight": "右箭头", "ArrowUp": "上箭头", "ArrowDown": "下箭头",
     "Home": "Home", "End": "End", "PageUp": "Page Up", "PageDown": "Page Down",
     "Insert": "Insert", "Delete": "Delete", "NumLock": "Num Lock",
-    "NumpadEnter": "小键盘回车", "NumpadAdd": "小键盘 +", "NumpadSubtract": "小键盘 -",
+    "NumpadEnter": "小键盘 Enter", "NumpadAdd": "小键盘 +", "NumpadSubtract": "小键盘 -",
     "NumpadMultiply": "小键盘 *", "NumpadDivide": "小键盘 /", "NumpadDecimal": "小键盘 .",
     "Fn": "Fn", "IntlBackslash": "ISO \\", "IntlRo": "ろ", "IntlYen": "¥",
 }
@@ -1154,8 +1150,8 @@ VOICE_KEYS = [
     ("F10", "F10"),
 ]
 
-# 「停顿多久自动结束」（VoiceSilenceTimeout，毫秒）：名字、选项、说明和 macOS、Windows 的设置一样（spec/config.json）
-VOICE_SILENCE_TITLE = "停顿多久自动结束"
+# 「静音超时时间」（VoiceSilenceTimeout，毫秒）：名字、选项、说明和 macOS、Windows 的设置一样（spec/config.json）
+VOICE_SILENCE_TITLE = "静音超时时间"
 VOICE_SILENCE_INFO = ("点按说话时没声音多久就自动结束；选「不自动结束」时再点一下语音键结束。"
                       "一次最长录 2 分钟，到了也会结束。长按说话松开就结束，不受这一项影响。")
 VOICE_SILENCE_TIMEOUTS = [
@@ -1177,20 +1173,20 @@ def voice_silence_options(current):
 
 
 EMOJI_KEYS = [
-    ("Super + .", "Super+period"),
-    ("Ctrl + ;", "Control+semicolon"),
-    ("Ctrl + Shift + E", "Control+Shift+E"),
+    (key_label("Super+period"), "Super+period"),
+    (key_label("Control+semicolon"), "Control+semicolon"),
+    (key_label("Control+Shift+E"), "Control+Shift+E"),
     ("不用快捷键", ""),
 ]
-# 另设的切换中 / 英文、进出互译的快捷键（#143、#87）。只放 fcitx5 默认没占的键（Ctrl+空格是它切换
+# 另设的切换中 / 英文、进出互译的快捷键（#143、#87）。只放 fcitx5 默认没占的键（Ctrl + Space是它切换
 # 启用/禁用输入法的键）；文件里写了别的键也认，下拉框里多一项「其他」
 TOGGLE_KEYS = [
     ("不用（单按 Shift 照常）", ""),
-    ("Ctrl + Shift + 空格", "Control+Shift+space"),
+    (key_label("Control+Shift+space"), "Control+Shift+space"),
 ]
 TRANSLATE_MODE_KEYS = [
     ("不用", ""),
-    ("Ctrl + Shift + Y", "Control+Shift+Y"),
+    (key_label("Control+Shift+Y"), "Control+Shift+Y"),
 ]
 # 两个快捷键行的说明（和 macOS 设置的一样）
 TOGGLE_KEY_INFO = "按它在中文、英文之间切（在「译」里按回到中文）。单按 Shift 照常能用。"
@@ -1198,7 +1194,7 @@ TRANSLATE_MODE_KEY_INFO = ("按它进「译」，在「译」里再按回到原�
                            "要先在「翻译」页打开互译；没打开、密码框里这个键交给应用。")
 # 「翻译」页「双击 Shift 单次互译」的说明（和 macOS 设置的一样，#191）
 ONE_SHOT_INFO = ("打开后单按 Shift 只在中文、英文之间切；很快连按两下 Shift（或按互译的快捷键）进「译」，只翻这一句："
-                 "译文上屏、Esc、Shift+回车或单按 Shift 放弃以后，回到原来的中文或英文。拼音打到一半时连按两下，打的拼音带进「译」接着打。\n\n"
+                 "译文上屏、Esc、Shift + Enter或单按 Shift 放弃以后，回到原来的中文或英文。拼音打到一半时连按两下，打的拼音带进「译」接着打。\n\n"
                  "关着时和以前一样：单按 Shift 在 中 → 英 → 译 之间切，连按两下 Shift 不切换。")
 
 # 合法拼音音节（和 core/src/syllable.rs 的 SYLLABLES 一致，核心的测试会比对；macOS 设置直接用核心的）
@@ -1775,11 +1771,6 @@ def shift_side_names(conflicts):
     return "、".join(SHIFT_NAMES[s] for s in ("Shift_L", "Shift_R") if s in sides)
 
 
-def key_label(key):
-    """fcitx5 的按键名 → 给人看的（Control+space → Ctrl+空格）。"""
-    names = {"Control": "Ctrl", "space": "空格", "Super": "Super", "Alt": "Alt"}
-    return "+".join(names.get(part, part) for part in key.split("+"))
-
 
 def same_key(a, b):
     """两个 fcitx5 键名是不是同一个键（修饰键顺序、大小写不算；Ctrl 和 Control 一样）。"""
@@ -2346,7 +2337,7 @@ def free_left_shift_first_time(running, say=print):
     if ["AltTriggerKeys", "Shift_L"] not in freed:
         update_state(fcitx_shift_freed=freed + [["AltTriggerKeys", "Shift_L"]])
     log("第一次配置 fcitx5：把「临时切换输入法」的左 Shift 让给 WowType")
-    say("左 Shift 让给了 WowType（单按切中英文），切换输入法用 Ctrl+空格；"
+    say("左 Shift 让给了 WowType（单按切中英文），切换输入法用 Ctrl + Space；"
         "想还给 fcitx5，到「WowType 设置」的「输入」页关掉")
     return True
 
@@ -2813,6 +2804,20 @@ DATA_VERSION_FILE = "/usr/share/doc/wowtype/DATA-VERSION"
 CHECK_INTERVAL = 55 * 60
 
 
+def settings_update_info(action):
+    """设置中心查询，复用本机包识别、发布说明和安装计划。"""
+    manager, _, _, _ = update_platform()
+    installed = package_version(manager) or (None if VERSION.startswith("@") else VERSION)
+    if action == "version":
+        print(installed or "")
+        return
+    release = fetch_latest(action == "beta")
+    newer = bool(installed and not development_build() and parse_version(release["version"]) > parse_version(installed))
+    files, _ = plan_update(release) if newer else ([], "")
+    print(installed or "", release["version"], int(release["prerelease"]),
+          int(newer), int(bool(files)), release_highlights(release["notes"])[:6000], sep="\n")
+
+
 def current_version():
     return VERSION if not VERSION.startswith("@") else "0"
 
@@ -2862,6 +2867,7 @@ def read_os_release():
 
 def update_platform(info=None, machine=None, immutable=None):
     """返回（包管理器、发布包发行版、架构、手动更新说明）。"""
+    nix_install = info is None and os.path.realpath(__file__).startswith("/nix/store/")
     info = read_os_release() if info is None else info
     machine = os.uname().machine if machine is None else machine
     immutable = os.path.exists("/run/ostree-booted") if immutable is None else immutable
@@ -2870,8 +2876,8 @@ def update_platform(info=None, machine=None, immutable=None):
     family = set(info.get("ID_LIKE", "").lower().split()) | {distro}
     variant = info.get("VARIANT_ID", "").lower()
     guide = f"安装说明：{INSTALL_GUIDE}"
-    if "nixos" in family:
-        return "", "", "", "NixOS 请更新 flake 输入后运行 nixos-rebuild switch；" + guide
+    if nix_install or "nixos" in family:
+        return "", "", "", "请通过 Nix 更新 WowType。NixOS 用户可更新 flake 输入后运行 nixos-rebuild switch。" + guide
     # deepin 25 的磐石系统基于 OSTree，但 apt-get install 照常能用，要在「不可变系统」之前认出来
     if distro == "deepin":
         codename = info.get("VERSION_CODENAME", "").lower()
@@ -5370,6 +5376,10 @@ class _AlertDialog:
         self.heading, self.body = heading, body
         self.responses, self.styles, self.handlers = [], {}, []
         self.dialog = None
+        self.close_response = "cancel"
+
+    def set_close_response(self, response_id):
+        self.close_response = response_id
 
     def add_response(self, response_id, label):
         self.responses.append((response_id, label))
@@ -5392,7 +5402,7 @@ class _AlertDialog:
         def answered(dialog, index):
             dialog.destroy()
             ok = 0 <= index < len(self.responses)
-            answer = self.responses[index][0] if ok else "cancel"
+            answer = self.responses[index][0] if ok else self.close_response
             for handler in self.handlers:
                 handler(self, answer)
         dialog.connect("response", answered)
@@ -5404,19 +5414,6 @@ class _AlertDialog:
         dialog, self.dialog = self.dialog, None
         if dialog is not None:
             dialog.response(Gtk.ResponseType.DELETE_EVENT)
-
-
-class _AboutDialog:
-    """Adw.AboutDialog（1.5）换成 Gtk.AboutDialog。"""
-
-    def __init__(self, application_name="", application_icon="", developer_name="", version="",
-                 website="", issue_url="", license_type=Gtk.License.UNKNOWN, license="", comments=""):
-        self.props = dict(program_name=application_name, logo_icon_name=application_icon,
-                          authors=[developer_name], version=version, website=website,
-                          license_type=license_type, license=license, comments=comments)
-
-    def present(self, parent):
-        Gtk.AboutDialog(transient_for=parent, modal=True, **self.props).present()
 
 
 _open_choosers = set()  # 原生文件对话框没人引用会被回收，开着的时候留在这里
@@ -5479,7 +5476,6 @@ PasswordEntryRow = getattr(Adw, "PasswordEntryRow", _PasswordEntryRow)
 # libadwaita 1.2–1.4 有 ResponseAppearance 但没有 AlertDialog：两个要配套
 AlertDialog, ResponseAppearance = ((Adw.AlertDialog, Adw.ResponseAppearance) if hasattr(Adw, "AlertDialog")
                                    else (_AlertDialog, _ResponseAppearance))
-AboutDialog = getattr(Adw, "AboutDialog", _AboutDialog)
 FileDialog = getattr(Gtk, "FileDialog", _FileDialog)
 
 
@@ -5513,12 +5509,15 @@ class SettingsWindow(Adw.ApplicationWindow):
         )
         self.switches = {}
         self.quiet_switch = False
+        self.nav_split = None
         self.nav = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
-        self.nav.add_css_class("wt-nav")
+        self.nav.add_css_class("navigation-sidebar")
         self.nav_rows = {}
         for name, title, icon, build in pages:
             self.building_title = title
-            self.stack.add_titled(build(), name, title)
+            page_widget = build()
+            self.align_settings_controls(page_widget)
+            self.stack.add_titled(page_widget, name, title)
             box = Gtk.Box(spacing=12)
             box.append(Gtk.Image(icon_name=icon))
             box.append(Gtk.Label(label=title, xalign=0))
@@ -5527,6 +5526,8 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.nav.append(row)
             self.nav_rows[name] = row
         self.nav.connect("row-selected", self.on_nav_selected)
+        self.nav.set_activate_on_single_click(True)
+        self.nav.connect("row-activated", self.on_nav_selected)
         self.stack.connect("notify::visible-child-name", self.on_page_changed)
 
         # 左边：顶栏放图标和名字（和右边的窗口按钮在同一行，不单独占一条），下面是导航
@@ -5548,7 +5549,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         sidebar.add_css_class("wt-sidebar")
         sidebar.add_top_bar(side_header)
         sidebar.set_content(side_box)
-        sidebar.set_size_request(210, -1)
+        sidebar.set_size_request(190, -1)
 
         # 右边：顶栏是这一页的标题、菜单和窗口按钮（和 GNOME 设置一样，标题和按钮在同一行，不单独占一条）
         header = Adw.HeaderBar(show_start_title_buttons=False)
@@ -5557,7 +5558,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         header.set_title_widget(self.header_title)
         menu = Gio.Menu()
         menu.append("用文本编辑器打开自定义词", "win.open-custom")
-        menu.append("导出日志…", "win.export-log")
+        menu.append("导出日志", "win.export-log")
         menu.append("恢复默认设置", "win.reset")
         menu.append("关于 WowType", "win.about")
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
@@ -5575,12 +5576,27 @@ class SettingsWindow(Adw.ApplicationWindow):
         content.set_content(self.toasts)
         content.set_hexpand(True)
 
-        split = Gtk.Box()
-        split.append(sidebar)
-        split.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
-        split.append(content)
+        if hasattr(Adw, "NavigationSplitView") and hasattr(Adw, "NavigationPage"):
+            # libadwaita 1.4+：宽窗是 GNOME 式分栏，窄窗自动折叠成原生导航栈。
+            split = Adw.NavigationSplitView()
+            split.set_min_sidebar_width(190)
+            split.set_max_sidebar_width(230)
+            split.set_sidebar_width_fraction(0.24)
+            split.set_sidebar(Adw.NavigationPage.new(sidebar, "设置导航"))
+            split.set_content(Adw.NavigationPage.new(content, "WowType 设置"))
+            split.add_css_class("wt-navigation-split")
+            self.nav_split = split
+            breakpoint = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 700px"))
+            breakpoint.add_setter(split, "collapsed", True)
+            self.add_breakpoint(breakpoint)
+        else:
+            # libadwaita 1.1–1.3 保留分栏导航；控件、卡片和主题仍使用同一套 GTK 样式。
+            split = Gtk.Box()
+            split.append(sidebar)
+            split.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+            split.append(content)
         self.set_content(split)
-        self.set_size_request(640, 460)
+        self.set_size_request(600, 460)
         self.show_page(page or "general")
 
         self.refresh_status()
@@ -5590,7 +5606,34 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.refresh_shift_conflict()
         self.release = None
         self.update_files = []
-        self.on_check_update()
+        if page == "update" or self.values.get("CheckUpdate") == "True":
+            self.on_check_update()
+
+    def align_settings_controls(self, widget):
+        """旧版 libadwaita 的 SpinRow 后缀也靠右；新版本控件使用原生行布局。"""
+        if isinstance(widget, Adw.PreferencesGroup):
+            widget.set_margin_top(6)
+            widget.set_margin_bottom(6)
+        if hasattr(Adw, "SpinRow") and isinstance(widget, Adw.SpinRow):
+            # SpinRow 默认不扩展。让原生行与标题容器填满整行，数字控件才会落在最右侧。
+            widget.set_hexpand(True)
+            header = widget.get_first_child()
+            if isinstance(header, Gtk.Box):
+                header.set_hexpand(True)
+                child = header.get_first_child()
+                while child is not None:
+                    if "title" in child.get_css_classes():
+                        child.set_hexpand(True)
+                    child = child.get_next_sibling()
+        if isinstance(widget, (Gtk.SpinButton, Gtk.DropDown, Gtk.Switch)):
+            widget.set_valign(Gtk.Align.CENTER)
+            widget.set_hexpand(False)
+            widget.set_halign(Gtk.Align.END)
+        child = widget.get_first_child()
+        while child is not None:
+            sibling = child.get_next_sibling()
+            self.align_settings_controls(child)
+            child = sibling
 
     def new_page(self):
         """设置页。页面标题在顶栏（on_page_changed 换），页面里不再放一遍。
@@ -5603,11 +5646,15 @@ class SettingsWindow(Adw.ApplicationWindow):
         if name not in self.nav_rows:
             name = "general"
         self.stack.set_visible_child_name(name)
+        if self.nav_split is not None and self.nav_split.get_collapsed():
+            self.nav_split.set_show_content(True)
         self.on_page_changed()
 
     def on_nav_selected(self, _box, row):
         if row is not None and self.stack.get_visible_child_name() != row.page_name:
             self.stack.set_visible_child_name(row.page_name)
+        if row is not None and self.nav_split is not None and self.nav_split.get_collapsed():
+            self.nav_split.set_show_content(True)
 
     def on_page_changed(self, *_args):
         name = self.stack.get_visible_child_name()
@@ -5642,7 +5689,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
                        margin_top=30, margin_bottom=30, margin_start=30, margin_end=30)
         group = Adw.PreferencesGroup()
-        self.stats_row = self.make_switch("TypingStats", "记录打字统计",
+        self.stats_row = self.make_switch("TypingStats", "输入统计",
                                           "默认关；只在本机记每天的计数，不记打的内容")
         self.add_info(self.stats_row, STATS_PRIVACY)
         self.stats_row.connect("notify::active", lambda _r, _p: GLib.idle_add(self.stats_render))
@@ -5693,7 +5740,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             # 关着：输入法什么都不记。说清楚开了以后记什么、不记什么；以前记下的还能清除
             card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
             card.add_css_class("wt-stats-card")
-            card.append(self.stats_heading("打字统计关着"))
+            card.append(self.stats_heading("输入统计已关闭"))
             for text in ("关着时 WowType 什么都不记：不计数，也不建统计文件。",
                          STATS_PRIVACY,
                          f"文件在 {STATS_FILE}，随时可以在上面清除。"):
@@ -5836,7 +5883,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         note.add_css_class("wt-stats-note")
         if total == 0:
             card.append(note)
-            card.append(self.stats_empty("还没有按键记录。用 WowType 打几个字，再回来看。"))
+            card.append(self.stats_empty("暂无按键统计。使用 WowType 输入后将在此显示。"))
             page.append(card)
             return
         card.append(note)
@@ -6018,7 +6065,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         total = sum(ranks) + scope["beyond"]
         page.append(self.stats_heading("候选命中位置"))
         if total == 0:
-            page.append(self.stats_empty("还没有候选记录。选几次候选再回来看看。"))
+            page.append(self.stats_empty("暂无候选词统计。选择候选词后将在此显示。"))
             return
         hit = f"首选命中 {ranks[0] / total:.0%}" if total else ""
         note = Gtk.Label(label=f"{hit} · 共 {total:,} 次上屏", xalign=0)
@@ -6086,7 +6133,7 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def stats_clear(self, _button):
         dialog = AlertDialog(
-            heading="清除打字统计？",
+            heading="清除输入统计？",
             body="已经记下的每天的字数、按键次数和候选位置都会删掉，不能恢复。开关保持现在的位置。")
         dialog.add_response("cancel", "取消")
         dialog.add_response("clear", "清除")
@@ -6102,7 +6149,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         except OSError as error:
             self.toast(f"清除失败：{error}")
             return
-        self.toast("已清除打字统计")
+        self.toast("输入统计已清除")
         self.stats_render()
 
     # ---------------- 常规
@@ -6144,7 +6191,7 @@ class SettingsWindow(Adw.ApplicationWindow):
                                       model=Gtk.StringList.new([label for label, _ in ARROW_KEYS]))
         self.add_info(self.arrow_row,
                       "选「左右键移动光标」时，← → 把光标移进打了一半的拼音，打的字母插在光标处，"
-                      "退格删光标前一个，Home、End、Delete 也管用；↑ ↓ 选词，到了一页的两头接着翻页。"
+                      "Backspace 删除光标前一个字符，Home、End、Delete 也管用；↑ ↓ 选词，到了一页的两头接着翻页。"
                       "翻页用 Page Up / Page Down 或下面的翻页键。「译」里没有光标。")
         current = self.values.get("ArrowKeys", DEFAULTS["ArrowKeys"])
         self.arrow_row.set_selected(self.arrow_names.index(current) if current in self.arrow_names else 0)
@@ -6166,7 +6213,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             ("PageKeysMinusEqual", "- 和 =", None),
             ("PageKeysBracket", "[ 和 ]", "打字途中不再出【】"),
             ("PageKeysCommaPeriod", ", 和 .", "打字途中要先选词再打标点"),
-            ("PageKeysTab", "Shift+Tab 和 Tab", None),
+            ("PageKeysTab", "Shift + Tab 和 Tab", None),
         ):
             page_keys.add_row(self.make_switch(key, title, subtitle))
         cands.add(page_keys)
@@ -6211,14 +6258,14 @@ class SettingsWindow(Adw.ApplicationWindow):
         for title, subtitle in (
             ("简拼", "bjdx → 北京大学，zhch → 支持"),
             ("长句分段选", "先选开头的词，剩下的接着选"),
-            ("忘掉学错的词", "光标移到候选上，按 Ctrl+Delete"),
+            ("忘掉学错的词", "光标移到候选上，按 Ctrl + Delete"),
             ("搜符号", "表情面板里打 gou → ✓、youjiantou → →"),
             ("互译", "单按 Shift 切到「译」，打中文出外文"),
         ):
             tips.add_row(Adw.ActionRow(title=title, subtitle=subtitle))
         help_group.add(tips)
         export_row = Adw.ActionRow(title="导出日志", subtitle="不含打过的字和自定义词")
-        export_button = Gtk.Button(label="导出…", valign=Gtk.Align.CENTER)
+        export_button = Gtk.Button(label="导出日志", valign=Gtk.Align.CENTER)
         export_button.connect("clicked", self.on_export_log)
         export_row.add_suffix(export_button)
         export_row.set_activatable_widget(export_button)
@@ -6243,7 +6290,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.devmode_row.connect("notify::active", self.on_developer_mode)
         dev_group.add(self.devmode_row)
         self.devlog_row = Adw.ActionRow(title="打字记录")
-        self.devlog_export = Gtk.Button(label="导出…", valign=Gtk.Align.CENTER)
+        self.devlog_export = Gtk.Button(label="导出输入记录", valign=Gtk.Align.CENTER)
         self.devlog_export.connect("clicked", self.on_devlog_export)
         self.devlog_row.add_suffix(self.devlog_export)
         self.devlog_clear = Gtk.Button(label="清空", valign=Gtk.Align.CENTER)
@@ -6390,7 +6437,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         # 整句增强模型：安装包自带 WowType 的 nnlm.bin；微信输入法的（腾讯的，不随 WowType 分发）
         # 用户下载微信输入法的安装包后在这里导入，导入了就先用它。删除按钮只删导入的那份
         self.nnlm_row = Adw.ActionRow(title="整句增强模型")
-        self.nnlm_import = Gtk.Button(label="导入…", valign=Gtk.Align.CENTER,
+        self.nnlm_import = Gtk.Button(label="导入整句增强模型", valign=Gtk.Align.CENTER,
                                       tooltip_text="选下载好的微信输入法 macOS 版安装包（.zip）")
         self.nnlm_import.connect("clicked", self.on_nnlm_import)
         self.nnlm_row.add_suffix(self.nnlm_import)
@@ -6520,7 +6567,7 @@ class SettingsWindow(Adw.ApplicationWindow):
     def refresh_nnlm(self):
         have = os.path.isfile(NNLM_FILE)  # 导入的那份（删除按钮只删它）
         self.nnlm_row.set_subtitle(nnlm_subtitle(active_nnlm()[0]))
-        self.nnlm_import.set_label("重新导入…" if have else "导入…")
+        self.nnlm_import.set_label("替换整句增强模型" if have else "导入整句增强模型")
         self.nnlm_delete.set_visible(have)
 
     def on_nnlm_import(self, _button):
@@ -6654,7 +6701,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.shift_names.index(current) if current in self.shift_names else 0)
         self.shift_row.connect("notify::selected", self.on_shift_toggle_changed)
         switch.add(self.shift_row)
-        fcitx_note = "\n\nfcitx5 自己的快捷键（比如 Ctrl+空格）先处理，设成它们 WowType 收不到，这一行会提示。"
+        fcitx_note = "\n\nfcitx5 自己的快捷键（比如 Ctrl + Space）先处理，设成它们 WowType 收不到，这一行会提示。"
         self.key_rows = {
             "ToggleKey": self.make_key_row("ToggleKey", "另设一个切换键", TOGGLE_KEYS, TOGGLE_KEY_INFO + fcitx_note),
             "TranslateModeKey": self.make_key_row("TranslateModeKey", "互译的快捷键", TRANSLATE_MODE_KEYS,
@@ -6703,7 +6750,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         auto_pair = self.make_switch("AutoPairPunct", "中文标点自动配对", "打（【《「“‘ 时自动补上右半边")
         self.add_info(auto_pair, "中文标点下打左括号、左引号，上屏成对的，光标放到中间；"
                                  "在里面打完再按右半边，跳过补好的那个，不会多出一个。"
-                                 "里面空着时按退格，两个一起删。按了方向键、回车，或者点到别处以后照常打字。"
+                                 "里面空着时按 Backspace，两个一起删。按了方向键、Enter，或者点到别处以后照常打字。"
                                  "数字后面的括号照常是英文的。")
         pinyin.add(auto_pair)
         page.add(pinyin)
@@ -6730,8 +6777,8 @@ class SettingsWindow(Adw.ApplicationWindow):
         extras.add(self.select_row)
         extras.add(self.make_switch("PickChar", "以词定字", "按 [ 取第一个字，按 ] 取最后一个字"))
         association = self.make_switch("Association", "联想", "上屏以后给出常跟在后面的词，按 Tab 选")
-        self.add_info(association, "联想出来以后接着打字、数字、标点、空格、回车都照常，不会选到联想；"
-                                   "按 Tab 进联想行，再用空格、回车或数字上屏，Esc 退出，也可以用鼠标点。"
+        self.add_info(association, "联想出来以后接着打字、数字、标点、Space、Enter都照常，不会选到联想；"
+                                   "按 Tab 进联想行，再用Space、Enter或数字上屏，Esc 退出，也可以用鼠标点。"
                                    "五笔、互译和密码框里不出。")
         extras.add(association)
         auto_space = Adw.ExpanderRow(
@@ -6754,7 +6801,7 @@ class SettingsWindow(Adw.ApplicationWindow):
     def build_sync(self):
         group = Adw.PreferencesGroup(title="跨设备复制粘贴")
         group.set_header_suffix(self.info_button(
-            "一台电脑上复制的文字，在另一台装了 WowType 的电脑上直接粘贴：按 Ctrl+V，"
+            "一台电脑上复制的文字，在另一台装了 WowType 的电脑上直接粘贴：按 Ctrl + V，"
             "或者打 v 再按空格，在「剪贴板」里选。只传文字（最多 16 KB），不传图片和文件。\n\n"
             "没有账号，也不经过 WowType 的服务器。两台设备用 6 位配对码配一次对，之后的内容都在设备上加密，"
             "只有配过对的设备解得开。\n\n"
@@ -6779,7 +6826,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.sync_pair_row.add_suffix(self.sync_unpair_button)
         group.add(self.sync_pair_row)
 
-        self.sync_code_row = EntryRow(title="输入另一台设备上显示的配对码", show_apply_button=False)
+        self.sync_code_row = EntryRow(title="另一台设备的配对码", show_apply_button=False)
         self.sync_code_row.set_input_purpose(Gtk.InputPurpose.DIGITS)
         self.sync_code_row.connect("entry-activated", self.on_sync_join)
         self.sync_join_button = Gtk.Button(label="配对", valign=Gtk.Align.CENTER)
@@ -6788,14 +6835,14 @@ class SettingsWindow(Adw.ApplicationWindow):
         group.add(self.sync_code_row)
 
         more = Adw.ExpanderRow(title="更多选项")
-        more.add_row(self.make_switch("ClipboardSyncLan", "同一个局域网里直接传", None))
-        self.sync_relay_row = EntryRow(title="中转服务地址（https://…，不用就留空）",
+        more.add_row(self.make_switch("ClipboardSyncLan", "局域网直连", None))
+        self.sync_relay_row = EntryRow(title="中转服务地址（可选）",
                                        show_apply_button=False)
         self.sync_relay_row.set_text(self.values["ClipboardSyncRelayUrl"])
         self.sync_relay_row.connect("changed", lambda row: self.set_value(
             "ClipboardSyncRelayUrl", row.get_text().strip()))
         more.add_row(self.sync_relay_row)
-        self.sync_token_row = PasswordEntryRow(title="中转服务的访问口令")
+        self.sync_token_row = PasswordEntryRow(title="中转服务访问口令")
         self.sync_token_row.set_text(read_translate_key(SYNC_RELAY_KEY_FILE))
         self.sync_token_row.connect("changed", self.on_sync_token_changed)
         more.add_row(self.sync_token_row)
@@ -6809,8 +6856,8 @@ class SettingsWindow(Adw.ApplicationWindow):
         name.connect("changed", lambda row: self.set_value(
             "ClipboardSyncDeviceName", row.get_text().strip()))
         more.add_row(name)
-        more.add_row(self.make_switch("ClipboardSyncPaste", "收到的放进系统剪贴板",
-                                      "关掉以后只出现在 v + 空格的「剪贴板」里"))
+        more.add_row(self.make_switch("ClipboardSyncPaste", "将收到的内容加入系统剪贴板",
+                                      "关闭后，收到的内容仍可在 WowType 工具栏的剪贴板中查看。"))
         group.add(more)
         self.sync_more = more
         self.sync_host = None       # 正在显示配对码时的 wowtype-sync 进程
@@ -6836,7 +6883,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         elif paired:
             text = "已经配对"
         else:
-            text = "还没有配对：在一台设备上显示配对码，在另一台上输入"
+            text = "尚无已配对设备。请在另一台设备上输入配对码。"
         self.sync_pair_row.set_subtitle(GLib.markup_escape_text(text))
         self.sync_host_button.set_label("取消" if hosting else "显示配对码")
         self.sync_host_button.set_sensitive(bool(tool) and not self.sync_busy)
@@ -6958,7 +7005,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         dialog = AlertDialog(
             heading="取消配对？",
             body="这台设备不再收到别的设备复制的内容，也不再把这里复制的发出去。"
-                 "别的设备之间不受影响；以后想恢复，重新配一次对就行。")
+                 "其他设备之间仍可同步。如需让此设备重新加入，请再次配对。")
         dialog.add_response("cancel", "不取消")
         dialog.add_response("unpair", "取消配对")
         dialog.set_response_appearance("unpair", ResponseAppearance.DESTRUCTIVE)
@@ -7027,7 +7074,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.emoji_key_row = Adw.ComboRow(title="表情面板快捷键", model=Gtk.StringList.new(labels))
         self.add_info(self.emoji_key_row,
                       "按快捷键打开表情面板，打拼音或英文搜 emoji 和符号（xiao、pizza、youjiantou），"
-                      "方向键挑，空格或回车上屏，Esc 关闭。打了一半的拼音再按快捷键，直接拿它来搜。\n\n"
+                      "方向键挑，Space 或 Enter上屏，Esc 关闭。打了一半的拼音再按快捷键，直接拿它来搜。\n\n"
                       "Super 就是 Windows 键。")
         self.emoji_key_row.set_selected(self.emoji_keys.index(current))
         self.emoji_key_row.connect("notify::selected", lambda row, _p: self.set_value(
@@ -7191,7 +7238,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.refresh_translate_status()
 
     def refresh_key_hints(self):
-        """快捷键也是 fcitx5 的全局快捷键时（Ctrl+空格默认就是）说一声：fcitx5 先拿走，WowType 收不到。
+        """快捷键也是 fcitx5 的全局快捷键时（Ctrl + Space默认就是）说一声：fcitx5 先拿走，WowType 收不到。
         互译键设了、互译却没开时也说一声。"""
         for key, row in self.key_rows.items():
             value = self.values.get(key, "")
@@ -7347,10 +7394,10 @@ class SettingsWindow(Adw.ApplicationWindow):
             group, _layout, items = info
             if any(name == "wowtype" for name, _ in items):
                 self.status_row.set_title("WowType 已在输入法列表里")
-                self.status_row.set_subtitle("用 Ctrl+空格（或你设的快捷键）切换到 WowType")
+                self.status_row.set_subtitle("用 Ctrl + Space（或你设的快捷键）切换到 WowType")
                 self.status_button.set_visible(False)
             else:
-                self.status_row.set_title("WowType 还没加到输入法列表")
+                self.status_row.set_title("WowType 尚未添加到输入法列表")
                 self.status_row.set_subtitle(
                     GLib.markup_escape_text(f"加到「{group}」里就能切换过去用"))
                 self.status_button.set_label("添加")
@@ -7364,7 +7411,7 @@ class SettingsWindow(Adw.ApplicationWindow):
                 self.fcitx.group_info(got_group)
                 return
             if action == "restart":
-                self.status_row.set_title("fcitx5 还没载入 WowType")
+                self.status_row.set_title("Fcitx 5 尚未加载 WowType")
                 subtitle = "刚装完要重启一次 fcitx5 才能用"
                 label = "重启并添加"
             else:
@@ -7647,18 +7694,18 @@ class SettingsWindow(Adw.ApplicationWindow):
         intro = Adw.PreferencesGroup(title="互译")
         intro.set_header_suffix(self.info_button(
             "单按 Shift 切到「译」，照常打中文，停一下就翻成外文。"
-            "回车用译文，Shift+回车用原文，Esc 取消。打的是外文就翻成中文。"))
+            "Enter 插入译文，Shift + Enter用原文，Esc 取消。打的是外文就翻成中文。"))
         self.translate_row = self.make_switch("Translate", "互译", None)
         self.translate_row.connect("notify::active", self.on_translate_toggled)
         intro.add(self.translate_row)
         self.one_shot_row = self.make_switch(
-            "TranslateOneShot", "双击 Shift 单次互译", "单按 Shift 只切中英，翻完一句自动回来")
+            "TranslateOneShot", "仅翻译一句", "提交一句译文后恢复原输入状态。")
         self.add_info(self.one_shot_row, ONE_SHOT_INFO)
         self.one_shot_row.connect("notify::active", lambda *_a: self.refresh_translate_status())
         intro.add(self.one_shot_row)
         self.target_codes = [code for _, code, _ in TRANSLATE_LANGUAGES]
         self.target_row = Adw.ComboRow(
-            title="翻译成", model=Gtk.StringList.new([label for label, _, _ in TRANSLATE_LANGUAGES]))
+            title="目标语言", model=Gtk.StringList.new([label for label, _, _ in TRANSLATE_LANGUAGES]))
         self.add_info(self.target_row, "中文翻成这种语言；这种语言（和别的外文）翻成中文。")
         current = self.values.get("TranslateTarget", "en")
         self.target_row.set_selected(
@@ -7666,7 +7713,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.target_row.connect("notify::selected", lambda row, _p: self.set_value(
             "TranslateTarget", self.target_codes[row.get_selected()]))
         intro.add(self.target_row)
-        intro.add(self.make_switch("TranslateFormal", "正式语气", "默认是聊天的口吻"))
+        intro.add(self.make_switch("TranslateFormal", "使用正式语气", "关闭时使用日常语气。"))
         page.add(intro)
 
         service = Adw.PreferencesGroup(title="翻译服务")
@@ -7729,7 +7776,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         return page
 
     def make_test_row(self):
-        row = Adw.ActionRow(title="测试连接", subtitle="用「你好」试一下")
+        row = Adw.ActionRow(title="测试连接", subtitle="发送「你好」以测试翻译服务。")
         button = Gtk.Button(label="测试", valign=Gtk.Align.CENTER)
         button.connect("clicked", self.on_test_translate)
         row.add_suffix(button)
@@ -7806,6 +7853,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.local_model_row.add_suffix(self.local_delete)
         group.add(self.local_model_row)
         self.local_cancel = None
+        self.local_download_prompt = None
         self.local_stage = "model"
         # 新模型已经在了、上一代的还留着（上次升级到一半关了窗口）：补删，腾出 1 GB 多
         if not self.values["TranslateLocalModel"] and (freed := remove_legacy_model()):
@@ -7905,30 +7953,50 @@ class SettingsWindow(Adw.ApplicationWindow):
         if self.local_cancel is not None:
             self.local_cancel.set()
             return
-        # 模型能用、只差 llama-server 时先把它补上；都齐了、还在用上一代模型，点的就是「升级」
+        if self.local_download_prompt is not None:
+            return
+
         want_model, want_llama, size = self.local_missing()
         upgrade = not want_model and not want_llama and bool(legacy_model_path(self.values))
         if upgrade:
             want_model, want_llama, size = self.local_missing(upgrade=True)
         if not want_model or os.path.exists(local_model_dest(self.values) + ".part"):
-            # 只差 llama-server，或者模型下到一半（开始下时已经确认过）：不用再确认，接着下（和 macOS 一样）
             self.start_local_download(upgrade)
             return
-        extra = ("同时下载运行模型的程序 llama-server（llama.cpp 官方发布，MIT 许可）。"
-                 if want_llama else "")
+
+        details = [
+            "模型：腾讯混元 Hy-MT3 1.8B",
+            "来源：Hugging Face",
+            "许可证：Apache-2.0",
+            f"下载大小：{human_size(size)}",
+            f"请预留至少 {human_size(size)} 的可用空间。",
+        ]
+        if want_llama:
+            details.append("同时从 GitHub 下载 llama-server（MIT 许可证），另需预留解包空间。")
         if upgrade:
-            extra = f"下好以后删掉上一代的 {LEGACY_MODEL_NAME}，下载期间照旧用它翻译。"
+            details.append(f"新模型校验通过后替换 {LEGACY_MODEL_NAME}。")
         dialog = AlertDialog(
-            heading="升级离线翻译模型？" if upgrade else "下载离线翻译模型？",
-            body=f"一共 {human_size(size)}，下载完会校验文件。{extra}\n\n{LOCAL_MODEL_TERMS}")
+            heading="升级翻译模型" if upgrade else "下载翻译模型",
+            body="\n".join(details))
         dialog.add_response("cancel", "取消")
         dialog.add_response("accept", "升级" if upgrade else "下载")
+        dialog.set_close_response("cancel")
         dialog.set_response_appearance("accept", ResponseAppearance.SUGGESTED)
 
-        def answered(_dialog, response):
+        def closed(prompt):
+            if self.local_download_prompt is prompt:
+                self.local_download_prompt = None
+
+        def answered(prompt, response):
+            closed(prompt)
             if response == "accept":
                 self.start_local_download(upgrade)
+
         dialog.connect("response", answered)
+        if not isinstance(dialog, _AlertDialog):
+            # libadwaita 1.5 的程序化关闭可能只发 closed 信号。
+            dialog.connect("closed", closed)
+        self.local_download_prompt = dialog
         dialog.present(self)
 
     def start_local_download(self, upgrade=False):
@@ -8350,7 +8418,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.list_group.set_title(f"已添加（{len(self.words)}）" if self.words else "已添加")
         self.search.set_visible(len(self.words) > 8)
         if not shown:
-            empty = Adw.ActionRow(title="还没有自定义词" if not self.words else "没找到")
+            empty = Adw.ActionRow(title="暂无自定义词条" if not self.words else "没有匹配的词条")
             empty.add_css_class("dim-label")
             self.word_box.append(empty)
             return
@@ -8469,6 +8537,8 @@ class SettingsWindow(Adw.ApplicationWindow):
         return page
 
     def on_check_update(self, *_args):
+        if not self.check_button.get_sensitive():
+            return
         self.check_button.set_sensitive(False)
         self.latest_row.set_title("正在检查更新…")
         self.latest_row.set_subtitle("")
@@ -8693,19 +8763,24 @@ class SettingsWindow(Adw.ApplicationWindow):
         dialog.present(self)
 
     def on_about(self, *_args):
-        about = AboutDialog(
-            application_name="WowType",
-            application_icon="wowtype",
-            developer_name="Gloridust",
-            version=VERSION if not VERSION.startswith("@") else "dev",
-            website=HOMEPAGE,
-            issue_url=HOMEPAGE + "/issues",
-            license_type=Gtk.License.CUSTOM,
-            license="代码按 MIT 或 Apache-2.0 双许可证发布。\n"
-                    "词库数据来自 rime-ice（GPL-3.0）。\n"
-                    "语音模型属于腾讯微信输入法，在设置的「语音」页从腾讯服务器下载，不随 WowType 分发。",
-            comments="好用的拼音输入法：整句、简拼、按错键纠正、语音输入。")
-        about.present(self)
+        version = VERSION if not VERSION.startswith("@") else "开发版本"
+        dialog = AlertDialog(
+            heading="关于 WowType",
+            body=f"版本 {version}\n开发者 Gloridust\n\n"
+                 "许可证\nWowType 采用 MIT 或 Apache-2.0 许可证。"
+                 "雾凇拼音词库采用 GPL-3.0 许可证。"
+                 "语音模型由腾讯微信输入法提供。")
+        dialog.add_response("close", "关闭")
+        dialog.add_response("website", "项目主页")
+        dialog.add_response("issue", "报告问题")
+
+        def answered(_dialog, response):
+            if response == "website":
+                self.open_url(HOMEPAGE)
+            elif response == "issue":
+                self.open_url(HOMEPAGE + "/issues")
+        dialog.connect("response", answered)
+        dialog.present(self)
 
 
 def gui_supported():
@@ -8758,7 +8833,7 @@ class SettingsApp(Adw.Application):
         settings = Gtk.Settings.get_default()
         settings.connect("notify::gtk-font-name", lambda *_: self.update_font_css())
         self.update_font_css()
-        # 微信输入法风格的配色；主题、强调色在「常规 → 设置窗口」里改（SettingsTheme、SettingsAccent）
+        # 主题和强调色可在「常规 → 设置窗口」里配置（SettingsTheme、SettingsAccent）；默认跟随系统。
         self.style_css = Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), self.style_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -8820,6 +8895,15 @@ class SettingsApp(Adw.Application):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--settings-update-info"]:
+        action = sys.argv[2:3]
+        if not action or action[0] not in ("version", "stable", "beta"):
+            sys.exit(2)
+        try:
+            settings_update_info(action[0])
+        except (OSError, ValueError, RuntimeError):
+            sys.exit(1)
+        sys.exit(0)
     if "--startup" in sys.argv:
         sys.exit(startup_tasks())
     if "--check-update" in sys.argv:  # 旧版插件叫的是这个
@@ -8903,7 +8987,7 @@ if __name__ == "__main__":
                                                   "TriggerKeys": ["Control+space"]}
         assert shift_side_names(shift_conflicts(both, "Both")) == "左右 Shift"
         assert shift_side_names(taken) == "左 Shift"
-        assert key_label("Control+space") == "Ctrl+空格"
+        assert key_label("Control+space") == "Ctrl + Space"
         assert key_list({"1": "b", "0": "a", "x": ""}) == ["a", "b"]
         assert normalize_pinyin("Ni Hǎo") == "ni hao"
         assert normalize_pinyin("nihao") == "ni hao"

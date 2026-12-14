@@ -204,7 +204,7 @@ FCITX_CONFIGURATION(
     fcitx::Option<bool> pageKeysMinus{this, "PageKeysMinusEqual", "翻页键：- =", true};
     fcitx::Option<bool> pageKeysBracket{this, "PageKeysBracket", "翻页键：[ ]", false};
     fcitx::Option<bool> pageKeysComma{this, "PageKeysCommaPeriod", "翻页键：, .", false};
-    fcitx::Option<bool> pageKeysTab{this, "PageKeysTab", "翻页键：Shift+Tab Tab", false};
+    fcitx::Option<bool> pageKeysTab{this, "PageKeysTab", "翻页键：Shift + Tab、Tab", false};
     fcitx::Option<bool> fuzzy{this, "Fuzzy", "模糊音（下面几组分别开关）", false};
     fcitx::Option<bool> fuzzyZh{this, "FuzzyZh", "模糊音：z = zh", true};
     fcitx::Option<bool> fuzzyCh{this, "FuzzyCh", "模糊音：c = ch", true};
@@ -280,7 +280,7 @@ FCITX_CONFIGURATION(
         this, "ClipboardSyncDeviceName", "跨设备复制粘贴：这台设备的名字（留空用主机名）", ""};
     fcitx::Option<bool> clipboardSyncPaste{
         this, "ClipboardSyncPaste",
-        "跨设备复制粘贴：收到的也放进系统剪贴板（能直接 Ctrl+V）", true};
+        "跨设备复制粘贴：收到的也放进系统剪贴板（能直接 Ctrl + V）", true};
     fcitx::Option<bool> autoSpace{this, "AutoSpace", "汉字和英文、数字之间自动加空格", false};
     fcitx::Option<bool> autoSpaceLetters{this, "AutoSpaceLetters", "汉字和英文字母之间", true};
     fcitx::Option<bool> autoSpaceDigits{this, "AutoSpaceDigits", "汉字和数字之间", true};
@@ -328,11 +328,11 @@ FCITX_CONFIGURATION(
                                                 "翻译服务地址（OpenAI 格式，如 https://api.openai.com/v1）",
                                                 ""};
     fcitx::Option<std::string> translateModel{this, "TranslateModel", "翻译用的模型", ""};
-    fcitx::Option<bool> translateFormal{this, "TranslateFormal", "译文用正式语气（默认聊天口吻）",
+    fcitx::Option<bool> translateFormal{this, "TranslateFormal", "使用正式语气",
                                         false};
     // 互译只翻一句（#191），默认关：关着时 Shift 照旧 中 → 英 → 译 → 中，双击 Shift 不切换
     fcitx::Option<bool> translateOneShot{
-        this, "TranslateOneShot", "双击 Shift 单次互译（单按 Shift 只切中英，翻完一句自动回来）", false};
+        this, "TranslateOneShot", "仅翻译一句（完成后恢复原输入状态）", false};
     // 本地模型（腾讯混元 Hy-MT3 1.8B）：第一次翻译时起 llama-server，闲置后停掉。
     // 默认用本地模型；旧配置文件里没写这一项时见 loadWowtypeConfig
     fcitx::Option<bool> translateLocal{this, "TranslateLocal", "用本地模型翻译（HY-MT，离线）",

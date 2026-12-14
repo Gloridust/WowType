@@ -17,6 +17,7 @@ pub mod emoji;
 pub mod ffi;
 pub mod fsutil;
 pub mod graph;
+pub mod key_display;
 pub mod learn;
 pub mod lexicon;
 mod lexstore;

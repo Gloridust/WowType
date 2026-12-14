@@ -133,6 +133,26 @@ std::optional<KeyInput> translateVirtualKey(uint32_t v, char32_t character, uint
     return KeyInput{static_cast<uint32_t>(character), modifiers};
 }
 
+std::string displayShortcut(std::string_view key) {
+    std::string display;
+    while (!key.empty()) {
+        const auto split = key.find('+');
+        const auto part = trimSpaces(key.substr(0, split));
+        const auto name = lower(part);
+        if (!display.empty()) display += " + ";
+        if (name == "control" || name == "ctrl") display += "Ctrl";
+        else if (name == "space") display += "Space";
+        else if (name == "escape") display += "Esc";
+        else if (name == "return") display += "Enter";
+        else if (const auto symbol = keysymNamed(part); symbol && *symbol > 0x20 && *symbol < 0x7f)
+            display.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(*symbol))));
+        else display += part;
+        if (split == std::string_view::npos) break;
+        key.remove_prefix(split + 1);
+    }
+    return display;
+}
+
 Shortcut Shortcut::make(uint32_t sym, uint32_t modifiers) {
     return Shortcut{fold(sym), modifiers & (mod::shift | mod::control | mod::alt)};
 }

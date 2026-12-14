@@ -285,6 +285,23 @@ if arguments.count > 1 {
         let result = Installer.uninstall(supportDir: AppState.shared.supportDir)
         print(result.message)
         ok = result.ok
+    case "--settings-update-info":
+        let action = arguments.count == 3 ? arguments[2] : ""
+        if action == "version" {
+            print(appVersion)
+            ok = true
+        } else if action == "stable" || action == "beta",
+                  let release = try? UpdateInstaller.fetchLatest(supportDir: AppState.shared.supportDir, beta: action == "beta"),
+                  let version = AppUpdate.version(tag: release.tag) {
+            let newer = AppUpdate.isNewer(version, than: appVersion)
+            let available = newer && release.assets[AppUpdate.packageName(version: version)] != nil
+                && release.assets[LexiconPack.checksumFile] != nil
+            let notes = newer ? String(AppUpdate.highlights(release.notes).prefix(6000)) : ""
+            print(appVersion, version, release.prerelease ? 1 : 0, newer ? 1 : 0, available ? 1 : 0, notes, separator: "\n")
+            ok = true
+        } else {
+            ok = false
+        }
     case "--version":
         print(appVersion)
         ok = true

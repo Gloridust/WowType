@@ -1,0 +1,2 @@
+Material Symbols Rounded is an official Google Fonts v390 WOFF2 subset for the symbols used by the settings center. Its optical size is 20, its weight is 400, and its fill axis is retained. The font is bundled for offline use under Apache License 2.0. See LICENSE-MaterialSymbols.txt and https://developers.google.com/fonts/docs/material_symbols.
+Inter Variable is bundled for consistent Latin typography under the SIL Open Font License; see OFL-Inter.txt.

@@ -13,6 +13,7 @@ DATA=${1:?用法：windows/package.sh <数据目录> <wowtype.dll> [输出目录
 DLL=${2:?用法：windows/package.sh <数据目录> <wowtype.dll> [输出目录]}
 # 设置窗口和 DLL 在同一个目录（CMake 一起编出来的）
 SETTINGS=$(dirname "$DLL")/wowtype-settings.exe
+SHARED_SETTINGS=$(dirname "$DLL")/wowtype-settings-ui.exe
 OUT=${3:-dist/windows}
 VERSION=${WOWTYPE_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)}
 # x64 或 arm64（DLL 要和应用进程一样的架构）
@@ -28,6 +29,10 @@ rm -rf "$pkg" "$OUT/$name.zip"
 mkdir -p "$pkg/data"
 cp "$DLL" "$pkg/wowtype.dll"
 if [[ -f "$SETTINGS" ]]; then cp "$SETTINGS" "$pkg/"; fi
+if [[ -f "$SHARED_SETTINGS" ]]; then
+  [[ -f "$SETTINGS" ]] || { echo "统一设置中心需要原生设置程序来提供更新入口" >&2; exit 1; }
+  cp "$SHARED_SETTINGS" "$pkg/"
+fi
 cp windows/install.ps1 "$pkg/"
 cp "$DATA/lexicon.tsv" "$DATA/english.txt" "$DATA/wubi86.tsv" "$pkg/data/"
 for f in words.lm nnlm.bin; do
@@ -56,7 +61,7 @@ WowType ${VERSION}（Windows ${ARCH}，开发中的第一阶段，没有在很�
 EOF
 
 # 安装包里只能有这些文件
-allowed='^(wowtype\.dll|wowtype-settings\.exe|install\.ps1|README\.txt|data|data/(lexicon\.tsv|english\.txt|words\.lm|nnlm\.bin|s2t\.tsv|wubi86\.tsv|OPENCC-LICENSE|DATA-LICENSE|DATA-SOURCE\.txt|DATA-VERSION|DATA-MANIFEST|DATA-WUBI-LICENSE|DATA-WUBI-AUTHORS|DATA-WUBI-SOURCE\.txt))$'
+allowed='^(wowtype\.dll|wowtype-settings(-ui)?\.exe|install\.ps1|README\.txt|data|data/(lexicon\.tsv|english\.txt|words\.lm|nnlm\.bin|s2t\.tsv|wubi86\.tsv|OPENCC-LICENSE|DATA-LICENSE|DATA-SOURCE\.txt|DATA-VERSION|DATA-MANIFEST|DATA-WUBI-LICENSE|DATA-WUBI-AUTHORS|DATA-WUBI-SOURCE\.txt))$'
 bad=$(cd "$pkg" && find . -mindepth 1 | sed 's#^\./##' | grep -Ev "$allowed" || true)
 if [[ -n "$bad" ]]; then
   echo "安装包里有不该带的文件：" >&2

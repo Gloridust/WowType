@@ -174,6 +174,19 @@ public func translateKeyDown(keyCode: UInt16, characters: String?, charactersIgn
 /// Control+Shift+E、Alt+semicolon。键只能是可见的 ASCII 字符（X keysym 名字，或者字符本身）。
 ///
 /// macOS 上 Command 组合键多半被应用的菜单先拿走，到不了输入法，所以 Super（Linux 上的 Windows 键）
+/// 仅用于用户界面的标签，配置和键盘事件仍使用既有键名。
+public enum KeyDisplay {
+    public enum Key: String {
+        case enter = "↩", backspace = "⌫", delete = "⌦", escape = "⎋"
+        case shift = "⇧", control = "⌃", option = "⌥", command = "⌘", tab = "⇥", space = "␣"
+        case home = "↖", end = "↘", pageUp = "⇞", pageDown = "⇟"
+    }
+
+    public static func label(_ key: Key) -> String { key.rawValue }
+
+    public static func shortcut(_ keys: Key...) -> String { keys.map(label).joined() }
+}
+
 /// 当 Control：Linux 的默认值 Super+period 拷过来就是 Control+.，和 macOS 的默认值一样。
 public struct Shortcut: Equatable, Sendable {
     /// 可见 ASCII；字母存小写
@@ -225,14 +238,14 @@ public struct Shortcut: Equatable, Sendable {
         return parts.joined(separator: "+")
     }
 
-    /// 设置窗口里给人看的叫法（Mac 键盘上的名字）：Control + .、Option + X、Control + Shift + 空格。
+    /// 设置窗口使用 macOS 的修饰键符号和顺序。
     public var label: String {
-        var parts: [String] = []
-        if modifiers.contains(.control) { parts.append("Control") }
-        if modifiers.contains(.option) { parts.append("Option") }
-        if modifiers.contains(.shift) { parts.append("Shift") }
-        let key = keysym == 0x20 ? "空格" : UnicodeScalar(keysym).map { String($0).uppercased() } ?? "?"
-        return (parts + [key]).joined(separator: " + ")
+        var prefix = ""
+        if modifiers.contains(.control) { prefix += KeyDisplay.label(.control) }
+        if modifiers.contains(.option) { prefix += KeyDisplay.label(.option) }
+        if modifiers.contains(.shift) { prefix += KeyDisplay.label(.shift) }
+        let key = keysym == 0x20 ? KeyDisplay.label(.space) : UnicodeScalar(keysym).map { String($0).uppercased() } ?? "?"
+        return prefix + key
     }
 
     /// 这次按键是不是这个快捷键。CapsLock 不算；字母不分大小写（按着 Shift 时 macOS 给的是大写）。
