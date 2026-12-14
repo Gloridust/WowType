@@ -166,6 +166,7 @@ private:
     DWORD threadMgrSinkCookie_ = TF_INVALID_COOKIE;
     DWORD threadFocusSinkCookie_ = TF_INVALID_COOKIE;
     bool keySinkAdvised_ = false;
+    bool immersive_ = false;
     TfGuidAtom inputAttribute_ = TF_INVALID_GUIDATOM;
 
     Microsoft::WRL::ComPtr<ITfComposition> composition_;
@@ -186,6 +187,7 @@ private:
     bool pageDirty_ = false;
     bool modeHint_ = false;
     RECT anchor_{};
+    HWND candidateOwner_ = nullptr;
     Surroundings around_;
     /// 最近上屏或交给应用的最后一个字。读不到光标前的字时用它兜底（和 macOS 一样）。
     uint32_t lastInserted_ = 0;

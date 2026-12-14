@@ -3439,9 +3439,8 @@ fn fewest_exact_syllables(candidates: &[Candidate]) -> Option<usize> {
 
 /// 用户在设置里加的自定义词排最前（语言模型不认识它们，光靠词频排不上来）。
 ///
-/// 纠错读出来的不提（#269）：导入的自定义词里常有词库本来就有的常用词（ji shi 及时），
-/// 打 `nishi` 时 n 当成按错的 j 读出「及时」，以前也被提到第一，把照着打的「你是」顶下去了。
-/// 纠错只能加候选，不能盖过照着打的（docs/ENGINE-INVARIANTS.md）。
+/// 纠错（#269）和末音节补全（#373）读出来的不提，简拼照常：导入的自定义词里常有词库本来就有的常用词，
+/// 打 `nishi` 时，纠错的「及时」不能顶掉「你是」；打 `zhongdi` 时，补全的「重点」不能顶掉「种地」。
 ///
 /// 读音也要是自定义词写的那种：加的是「同行 tong hang」，打 `tongxing` 时「同行」不提到「通行」前面。
 impl Engine {
@@ -3449,6 +3448,7 @@ impl Engine {
         let custom = |c: &Candidate| {
             c.words.len() == 1
                 && c.features.typo_count == 0.0
+                && c.features.prefix_completion == 0.0
                 && self.lexicon.is_custom_reading(&c.text, &c.pinyin)
         };
         if candidates.iter().any(custom) {
@@ -5237,6 +5237,41 @@ mod tests {
     }
 
     #[test]
+    fn custom_word_matched_by_prefix_completion_is_not_promoted() {
+        let e = engine(concat!(
+            "zhong di\t种地\t25085\n",
+            "zhong dian\t重点\t500988\n",
+            "zhong dian\t重典\t900000\n",
+        ));
+        assert_eq!(e.input("zhongdi")[0].text, "种地");
+        assert_eq!(e.input("zd")[0].text, "重典");
+
+        e.lexicon().set_custom_tsv("zhong dian\t重点\t500988\n");
+        assert_eq!(e.input("zhongdian")[0].text, "重点");
+        let shorthand = e.input("zd");
+        assert_eq!(shorthand[0].text, "重点");
+        assert_eq!(shorthand[0].features.full_jianpin, 1.0);
+
+        let candidates = e.input("zhongdi");
+        assert!(candidates.iter().any(|c| {
+            c.text == "重点" && c.features.typo_count == 0.0 && c.features.prefix_completion > 0.0
+        }));
+        assert_eq!(candidates[0].text, "种地");
+    }
+
+    #[test]
+    fn reported_custom_word_typo_does_not_displace_exact_word() {
+        let e = engine("sheng yu\t剩余\t100000\nsheng yi\t生意\t900000\n");
+        e.lexicon().set_custom_tsv("sheng yi\t生意\n");
+        let candidates = e.input("shengyu");
+        assert_eq!(candidates[0].text, "剩余");
+        assert!(candidates
+            .iter()
+            .skip(1)
+            .any(|c| c.text == "生意" && c.features.typo_count > 0.0));
+    }
+
+    #[test]
     fn custom_codes_and_newlines() {
         let e = default_engine();
         e.lexicon().set_custom_tsv(
@@ -5622,6 +5657,28 @@ mod tests {
         assert!(c.iter().take(2).any(|x| x.text == "中国"), "{c:?}");
         // zh 键只当 zh：不会拆成 z、h 两个音节
         assert!(c.iter().all(|x| x.pinyin.split_whitespace().count() <= 2), "{c:?}");
+    }
+
+    #[test]
+    fn shuangpin_xiaohe_ng_keeps_both_readings() {
+        use crate::shuangpin::Scheme;
+        let mut e = engine("neng\t能\t90000\nneng\t螚\t5000\nng\t嗯\t20000\n");
+        e.set_shuangpin(true);
+        for scheme in [Scheme::Xiaohe, Scheme::Ziranma] {
+            e.set_shuangpin_scheme(scheme);
+            let candidates = e.input("ng");
+            let neng: Vec<_> = candidates
+                .iter()
+                .filter(|c| c.pinyin == "neng")
+                .map(|c| (c.text.as_str(), c.consumed))
+                .collect();
+            assert_eq!(neng, [("能", 2), ("螚", 2)], "{scheme:?}");
+            let ng = candidates
+                .iter()
+                .find(|c| c.text == "嗯")
+                .map(|c| (c.pinyin.as_str(), c.consumed));
+            assert_eq!(ng, (scheme == Scheme::Xiaohe).then_some(("ng", 2)));
+        }
     }
 
     #[test]

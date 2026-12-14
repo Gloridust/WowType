@@ -363,7 +363,7 @@ install_packages() {
   [[ -n "${WOWTYPE_YES:-}" ]] && yes=(--noconfirm)
   case "$manager" in
     apt-get)
-      local -a extra
+      local -a extra apt_update=(apt-get update -qq)
       case "$distro" in
         # 22.04 没有 fcitx5-frontend-all
         ubuntu22.04) extra=(fcitx5-config-qt fcitx5-frontend-gtk3 fcitx5-frontend-gtk4 fcitx5-frontend-qt5 im-config) ;;
@@ -371,7 +371,14 @@ install_packages() {
         deepin*) extra=(fcitx5-frontend-all) ;;
         *) extra=(fcitx5-config-qt fcitx5-frontend-all im-config) ;;
       esac
-      "${SUDO[@]}" apt-get update -qq || warn "apt-get update 失败，接着用现有的软件源列表安装"
+      if [[ "${WOWTYPE_APT_STRICT_UPDATE:-}" == 1 ]]; then
+        apt_update+=(-o Acquire::http::No-Cache=true -o Acquire::https::No-Cache=true -o APT::Update::Error-Mode=any)
+      fi
+      if ! "${SUDO[@]}" "${apt_update[@]}"; then
+        # CI 要求使用本次刷新的索引，普通安装仍可使用本机已有索引。
+        [[ "${WOWTYPE_APT_STRICT_UPDATE:-}" != 1 ]] || die "无法刷新 APT 软件包索引，请稍后重试"
+        warn "apt-get update 失败，接着用现有的软件源列表安装"
+      fi
       "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y "${paths[@]}" \
         "${extra[@]}" python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1
       ;;

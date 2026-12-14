@@ -660,6 +660,11 @@ private:
     void onGridUiEvent(fcitx::Event &event);
     /// 在会话总线上登记 org.wowtype.Input（外部命令切模式）。
     void setupControl();
+    /// 界面插件换了人（classicui / kimpanel / 虚拟键盘之间）：记一行日志，把最近用过的输入框的
+    /// 候选框和编辑区重画一遍（#386）。
+    void onUiChanged();
+    /// 输入法模式停在「虚拟键盘」时按物理键切回物理键盘（#386）。fcitx5 5.1 起才有这套 API。
+    void restorePhysicalKeyboard();
     /// 扩展在跑、而且没被认定画不出来（#170）：语音提示交给浮条。
     bool voiceOverlay() const { return !overlayOwner_.empty() && !overlayBroken_; }
     void sendVoiceOverlay(fcitx::InputContext *ic, uint32_t state, const std::string &label,
@@ -803,6 +808,10 @@ private:
     fcitx::TrackableObjectReference<fcitx::InputContext> cursorTarget_;
     /// 还没发的光标挪动（负数左移），几次的加在一起。
     int pendingCursorDelta_ = 0;
+    /// 上屏后允许发送光标挪动的最早时刻（单调时钟，微秒），0 表示无需再等。
+    uint64_t cursorReadyAtUsec_ = 0;
+    /// 物理 Shift 键是否还按着：按着时发 Left/Right 会变成 Shift+方向键选中刚补全的右标点。
+    bool shiftHeld_ = false;
     std::unique_ptr<fcitx::EventSourceTime> cursorTimer_;
     /// 上次自己给应用发键的输入框和时刻（单调时钟，微秒）：GTK 挪光标、删字时会重置输入法，
     /// 紧跟着自己发的键来的重置不算用户点了别处
@@ -810,8 +819,10 @@ private:
     uint64_t appKeysAtUsec_ = 0;
     /// 这次按键开头刚把攒着的光标挪动发出去：应用报的周围文字还是挪之前的，不能拿来核对
     bool surroundingStale_ = false;
-    /// frame 要挪光标就攒上；afterCommit：这次上屏了字，等上屏落到应用再发，不然（前面没有攒着的时）马上发。
+    /// frame 要挪光标就攒上；afterCommit：这次上屏了字，等上屏落到应用再发，不然（前面没有攒着的、也没按着 Shift 时）马上发。
     void applyCursorDelta(fcitx::InputContext *ic, const WowtypeFrame *frame, bool afterCommit);
+    /// 安排 delayUsec 微秒后发送攒着的光标挪动。
+    void scheduleCursorFlush(uint64_t delayUsec);
     /// 把攒着的光标挪动发出去。发了返回 true。
     bool flushCursorDelta();
     /// 不发攒着的光标挪动（应用重置了输入法、失去焦点：光标已经在别处）。
@@ -858,6 +869,16 @@ private:
     // 外部命令切模式：单独一条会话总线连接。control_ 要先于总线析构，所以排在后面
     std::unique_ptr<fcitx::dbus::Bus> controlBus_;
     std::unique_ptr<WowtypeControl> control_;
+
+    // 界面插件（#386）：盯着 UIChanged。fcitx5 在没有界面插件时把面板更新直接丢掉（flush 里 ui_ 是空的），
+    // 界面插件回来以后也不重发，候选框就一直不出现，只有应用自己画的拼音。这里记着上一次看到的名字，
+    // 换了人就重画一次。
+    std::unique_ptr<fcitx::HandlerTableEntry<std::function<void(fcitx::Event &)>>> uiWatcher_;
+    std::string uiName_;
+    /// 说过「模式停在虚拟键盘、已经切回物理键盘」了：一个进程只说一次，免得每次按键刷日志。
+    bool modeRestoredLogged_ = false;
+    /// 说过「一个能画候选框的界面插件都没有」了。
+    bool noUiLogged_ = false;
 
 public:
     /// 现在的模式：zh / en / translate。

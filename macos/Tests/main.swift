@@ -2886,6 +2886,16 @@ do {
           "网址只留协议和主机")
 }
 
+do {
+    // ioreg -l 的输出格式：`    | "kCGSSessionSecureInputPID"=405`（根对象上没有空格前缀、行里混着别的键值）
+    let sample = "  \"IOConsoleUsers\" = ({\"kCGSSessionOnConsoleKey\"=Yes,\"kCGSSessionSecureInputPID\"=405})\n"
+        + "    | \"kCGSSessionSecureInputPID\"=405\n"
+    check(DiagnosticsText.secureInputPID(sample) == 405, "安全输入：ioreg 里读出持有者 PID")
+    check(DiagnosticsText.secureInputPID("nothing here\n") == nil
+          && DiagnosticsText.secureInputPID("\"kCGSSessionSecureInputPID\"=\"405\"") == nil,
+          "安全输入：没有这一行 / 值不是数字时是 nil")
+}
+
 // MARK: 设置契约（spec/config.json、spec/lexicon-pack.json；Linux 两端在 scripts/test-config-contract.py 对照）
 
 
