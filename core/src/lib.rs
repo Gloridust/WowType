@@ -3271,13 +3271,15 @@ fn fewest_exact_syllables(candidates: &[Candidate]) -> Option<usize> {
 
 /// 用户在设置里加的自定义词排最前（语言模型不认识它们，光靠词频排不上来）。
 ///
-/// 纠错读出来的不提（#269）：导入的自定义词里常有词库本来就有的常用词（ji shi 及时），
-/// 打 `nishi` 时 n 当成按错的 j 读出「及时」，以前也被提到第一，把照着打的「你是」顶下去了。
-/// 纠错只能加候选，不能盖过照着打的（docs/ENGINE-INVARIANTS.md）。
+/// 纠错（#269）和末音节补全（#373）读出来的不提，简拼照常。
+/// 打 `nishi` 时，纠错的「及时」不能顶掉「你是」；打 `zhongdi` 时，补全的「重点」不能顶掉「种地」。
 impl Engine {
     fn promote_custom(&self, candidates: &mut [Candidate]) {
         let custom = |c: &Candidate| {
-            c.words.len() == 1 && c.features.typo_count == 0.0 && self.lexicon.is_custom(&c.text)
+            c.words.len() == 1
+                && c.features.typo_count == 0.0
+                && c.features.prefix_completion == 0.0
+                && self.lexicon.is_custom(&c.text)
         };
         if candidates.iter().any(custom) {
             // 稳定排序：自定义词之间、其余候选之间都保持原来的顺序
@@ -4834,6 +4836,41 @@ mod tests {
         assert_eq!(texts[0], "你是", "{texts:?}");
         // 照着打就是自定义词时照常排第一
         assert_eq!(e.input("jishi")[0].text, "及时");
+    }
+
+    #[test]
+    fn custom_word_matched_by_prefix_completion_is_not_promoted() {
+        let e = engine(concat!(
+            "zhong di\t种地\t25085\n",
+            "zhong dian\t重点\t500988\n",
+            "zhong dian\t重典\t900000\n",
+        ));
+        assert_eq!(e.input("zhongdi")[0].text, "种地");
+        assert_eq!(e.input("zd")[0].text, "重典");
+
+        e.lexicon().set_custom_tsv("zhong dian\t重点\t500988\n");
+        assert_eq!(e.input("zhongdian")[0].text, "重点");
+        let shorthand = e.input("zd");
+        assert_eq!(shorthand[0].text, "重点");
+        assert_eq!(shorthand[0].features.full_jianpin, 1.0);
+
+        let candidates = e.input("zhongdi");
+        assert!(candidates.iter().any(|c| {
+            c.text == "重点" && c.features.typo_count == 0.0 && c.features.prefix_completion > 0.0
+        }));
+        assert_eq!(candidates[0].text, "种地");
+    }
+
+    #[test]
+    fn reported_custom_word_typo_does_not_displace_exact_word() {
+        let e = engine("sheng yu\t剩余\t100000\nsheng yi\t生意\t900000\n");
+        e.lexicon().set_custom_tsv("sheng yi\t生意\n");
+        let candidates = e.input("shengyu");
+        assert_eq!(candidates[0].text, "剩余");
+        assert!(candidates
+            .iter()
+            .skip(1)
+            .any(|c| c.text == "生意" && c.features.typo_count > 0.0));
     }
 
     #[test]
