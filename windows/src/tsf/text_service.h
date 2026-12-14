@@ -31,6 +31,7 @@ class TextService final : public ITfTextInputProcessorEx,
                           public ITfKeyEventSink,
                           public ITfCompositionSink,
                           public ITfThreadFocusSink,
+                          public ITfCompartmentEventSink,
                           public ITfDisplayAttributeProvider,
                           public TextClient,
                           public VoiceHost {
@@ -71,6 +72,9 @@ public:
     // ITfThreadFocusSink
     STDMETHODIMP OnSetThreadFocus() override;
     STDMETHODIMP OnKillThreadFocus() override;
+
+    // ITfCompartmentEventSink：监听「输入法开 / 关」（Ctrl+Space 是系统直接改这个隔间）
+    STDMETHODIMP OnChange(REFGUID guid) override;
 
     // ITfDisplayAttributeProvider
     STDMETHODIMP EnumDisplayAttributeInfo(IEnumTfDisplayAttributeInfo **enumInfo) override;
@@ -158,6 +162,9 @@ private:
     void setKeyboardOpen(bool open);
     void setConversionMode();
     void adviseKeyEventSink();
+    /// 监听 GUID_COMPARTMENT_KEYBOARD_OPENCLOSE（Ctrl+Space 系统开关输入法时这里收到变化）
+    void adviseOpenCloseSink();
+    void unadviseOpenCloseSink();
     ITfContext *currentContext();
 
     LONG refs_ = 1;
@@ -165,6 +172,7 @@ private:
     TfClientId clientId_ = TF_CLIENTID_NULL;
     DWORD threadMgrSinkCookie_ = TF_INVALID_COOKIE;
     DWORD threadFocusSinkCookie_ = TF_INVALID_COOKIE;
+    DWORD openCloseSinkCookie_ = TF_INVALID_COOKIE;
     bool keySinkAdvised_ = false;
     TfGuidAtom inputAttribute_ = TF_INVALID_GUIDATOM;
 

@@ -28,13 +28,25 @@ function Invoke-Regsvr32([string[]]$arguments) {
     if ($p.ExitCode -ne 0) { throw "regsvr32 $($arguments -join ' ') 失败：$($p.ExitCode)" }
 }
 
+# 32 位进程（x64 系统里很多）只能载入 32 位输入法：用 SysWOW64 的 regsvr32 注册（写 Wow6432Node）
+function Invoke-Regsvr32Wow([string[]]$arguments) {
+    $exe = Join-Path $env:SystemRoot 'SysWOW64\regsvr32.exe'
+    if (-not (Test-Path $exe)) { return } # 32 位系统没有 SysWOW64，也没有 32 位/64 位之分
+    $p = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "regsvr32(x86) $($arguments -join ' ') 失败：$($p.ExitCode)" }
+}
+
 $dll = Join-Path $Target 'wowtype.dll'
+$x86 = Join-Path $Target 'wowtype-x86.dll'
 $startMenuLink = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WowType 设置.lnk'
 
 if ($Uninstall) {
     $settings = Join-Path $Target 'wowtype-settings.exe'
     if (Test-Path $settings) {
         Start-Process $settings -ArgumentList '--disable-input' -Wait
+    }
+    if (Test-Path $x86) {
+        Invoke-Regsvr32Wow @('/u', '/s', "`"$x86`"")
     }
     if (Test-Path $dll) {
         Invoke-Regsvr32 @('/u', '/s', "`"$dll`"")
@@ -55,7 +67,7 @@ foreach ($f in @('wowtype.dll', 'data\lexicon.tsv', 'data\english.txt')) {
 
 New-Item -ItemType Directory -Force -Path (Join-Path $Target 'data') | Out-Null
 # 上次换下来的旧 DLL：现在没人用了就删掉
-Get-ChildItem -Path $Target -Filter 'wowtype.dll.old-*' -ErrorAction SilentlyContinue | ForEach-Object {
+Get-ChildItem -Path $Target -Filter 'wowtype*.dll.old-*' -ErrorAction SilentlyContinue | ForEach-Object {
     try { Remove-Item -Force $_.FullName } catch {}
 }
 if (Test-Path $dll) {
@@ -63,12 +75,22 @@ if (Test-Path $dll) {
     Rename-Item -Path $dll -NewName ("wowtype.dll.old-" + (Get-Date -Format 'yyyyMMddHHmmss'))
 }
 Copy-Item -Force (Join-Path $source 'wowtype.dll') $dll
+# 32 位输入法（x64 系统里 32 位程序用）
+if (Test-Path (Join-Path $source 'wowtype-x86.dll')) {
+    if (Test-Path $x86) {
+        Rename-Item -Path $x86 -NewName ("wowtype-x86.dll.old-" + (Get-Date -Format 'yyyyMMddHHmmss'))
+    }
+    Copy-Item -Force (Join-Path $source 'wowtype-x86.dll') $x86
+}
 Copy-Item -Force -Recurse (Join-Path $source 'data\*') (Join-Path $Target 'data')
 foreach ($f in @('wowtype-settings.exe', 'install.ps1', 'LICENSE', 'README.txt')) {
     if (Test-Path (Join-Path $source $f)) { Copy-Item -Force (Join-Path $source $f) $Target }
 }
 
 Invoke-Regsvr32 @('/s', "`"$dll`"")
+if (Test-Path $x86) {
+    Invoke-Regsvr32Wow @('/s', "`"$x86`"")
+}
 # 加进当前用户的键盘列表（和安装程序一样）
 $settings = Join-Path $Target 'wowtype-settings.exe'
 if (Test-Path $settings) {

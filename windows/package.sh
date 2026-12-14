@@ -9,11 +9,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DATA=${1:?用法：windows/package.sh <数据目录> <wowtype.dll> [输出目录]}
-DLL=${2:?用法：windows/package.sh <数据目录> <wowtype.dll> [输出目录]}
+DATA=${1:?用法：windows/package.sh <数据目录> <wowtype.dll> [输出目录] [wowtype-x86.dll]}
+DLL=${2:?用法：windows/package.sh <数据目录> <wowtype.dll> [输出目录] [wowtype-x86.dll]}
 # 设置窗口和 DLL 在同一个目录（CMake 一起编出来的）
 SETTINGS=$(dirname "$DLL")/wowtype-settings.exe
 OUT=${3:-dist/windows}
+# 可选：32 位输入法 DLL（x64 系统里 32 位程序要用）。只有 x64 包带它
+X86_DLL=${4:-}
 VERSION=${WOWTYPE_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)}
 # x64 或 arm64（DLL 要和应用进程一样的架构）
 ARCH=${WOWTYPE_WINDOWS_ARCH:-x64}
@@ -27,6 +29,7 @@ pkg=$OUT/$name
 rm -rf "$pkg" "$OUT/$name.zip"
 mkdir -p "$pkg/data"
 cp "$DLL" "$pkg/wowtype.dll"
+if [[ -n "$X86_DLL" && -f "$X86_DLL" ]]; then cp "$X86_DLL" "$pkg/wowtype-x86.dll"; fi
 if [[ -f "$SETTINGS" ]]; then cp "$SETTINGS" "$pkg/"; fi
 cp windows/install.ps1 "$pkg/"
 cp "$DATA/lexicon.tsv" "$DATA/english.txt" "$DATA/wubi86.tsv" "$pkg/data/"
@@ -56,7 +59,7 @@ WowType ${VERSION}（Windows ${ARCH}，开发中的第一阶段，没有在很�
 EOF
 
 # 安装包里只能有这些文件
-allowed='^(wowtype\.dll|wowtype-settings\.exe|install\.ps1|README\.txt|data|data/(lexicon\.tsv|english\.txt|words\.lm|nnlm\.bin|s2t\.tsv|wubi86\.tsv|OPENCC-LICENSE|DATA-LICENSE|DATA-SOURCE\.txt|DATA-VERSION|DATA-MANIFEST|DATA-WUBI-LICENSE|DATA-WUBI-AUTHORS|DATA-WUBI-SOURCE\.txt))$'
+allowed='^(wowtype\.dll|wowtype-x86\.dll|wowtype-settings\.exe|install\.ps1|README\.txt|data|data/(lexicon\.tsv|english\.txt|words\.lm|nnlm\.bin|s2t\.tsv|wubi86\.tsv|OPENCC-LICENSE|DATA-LICENSE|DATA-SOURCE\.txt|DATA-VERSION|DATA-MANIFEST|DATA-WUBI-LICENSE|DATA-WUBI-AUTHORS|DATA-WUBI-SOURCE\.txt))$'
 bad=$(cd "$pkg" && find . -mindepth 1 | sed 's#^\./##' | grep -Ev "$allowed" || true)
 if [[ -n "$bad" ]]; then
   echo "安装包里有不该带的文件：" >&2
