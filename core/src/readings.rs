@@ -343,6 +343,14 @@ fn fits_syllable(typed: &str, reading: &str, fuzzy: bool) -> bool {
         }
 }
 
+/// 候选上的拼音 `typed`（音节用空格隔开，可以只打了声母）是不是 `reading` 这种读音。模糊音对得上的也算；
+/// 音节数不一样（儿化、拼音写得不一样）时看不出来，当成是。
+pub(crate) fn same_reading(typed: &str, reading: &str) -> bool {
+    let typed: Vec<&str> = typed.split_whitespace().collect();
+    let reading: Vec<&str> = reading.split_whitespace().collect();
+    typed.len() != reading.len() || typed.iter().zip(&reading).all(|(t, r)| fits_syllable(t, r, true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +390,15 @@ mod tests {
         assert_eq!(r.share("长", "zhang"), 0.5);
         // 词库自己那一条的频次照实给
         assert_eq!(r.lexicon_freq("长", "zhang"), Some(100.0));
+    }
+
+    #[test]
+    fn same_reading_allows_abbreviations_and_fuzzy_sounds() {
+        assert!(same_reading("tong hang", "tong hang"));
+        assert!(same_reading("tong h", "tong hang") && same_reading("t h", "tong hang"));
+        assert!(!same_reading("tong xing", "tong hang") && !same_reading("t x", "tong hang"));
+        assert!(same_reading("zong", "zhong"), "模糊音");
+        assert!(same_reading("wanr", "wan er"), "对不齐的看不出来");
     }
 
     #[test]

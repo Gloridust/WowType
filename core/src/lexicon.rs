@@ -2039,6 +2039,14 @@ impl UserLexicon {
             .unwrap_or(false)
     }
 
+    /// 设置里添加的自定义词里有没有这个词、而且就是这么读的。`pinyin` 是候选上的拼音，可以只打了声母。
+    pub fn is_custom_reading(&self, word: &str, pinyin: &str) -> bool {
+        self.custom
+            .read()
+            .map(|c| c.iter().any(|(p, w, _)| w == word && crate::readings::same_reading(pinyin, p)))
+            .unwrap_or(false)
+    }
+
     /// 自定义编码对应的词（按文件里的顺序）。code 不分大小写、忽略隔音符。
     pub fn custom_code_words(&self, code: &str) -> Vec<String> {
         let code: String = code

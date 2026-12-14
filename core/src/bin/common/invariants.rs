@@ -6,7 +6,8 @@
 //! 规则的来历和成熟输入法（librime、libime、libpinyin）的做法见 `docs/ENGINE-INVARIANTS.md`。
 //!
 //! 每个前缀（`c`、`ce`、`ceh`……）在几种条件下各查一次：没有上文、用例自带的上文、`--inv-context`
-//! 给的上文；给了 `--nnlm` 时每种再带上神经语言模型查一次。规则：
+//! 给的上文；给了 `--nnlm` 时每种再带上神经语言模型查一次。最后换一个把全部用例学过 [`LEARN_ROUNDS`] 遍的引擎，
+//! 没有上文再查一遍：真实用户的引擎都是学过的，选过的词加分、豁免，没学过时成立的规矩学过以后可能就破了。规则：
 //!
 //! - **typed-first**：输入能整个切成完整音节（不靠纠错、补全）时，第一个候选不是纠错出来的。
 //!   例外和 `typed_reading_first` 一样：纠错以后音节更少（`shijain` 照字母读是 shi jia in，纠一处是「时间」）。
@@ -21,15 +22,19 @@
 //!   至少还有一个照着打的整句（拼法可以换：晚 | 事儿 → 碗 | 事儿）。
 //! - **no-duplicates**：候选里没有字和用掉的键都一样的两条。
 //! - **completion-outranks-word**：打全了、整个输入正好是一个常用词（词频 1000 以上、读音一点不差）时，补全出来的
-//!   候选不排在它前面。
+//!   候选不排在它前面（用户选过的补全除外：打 `zhenxia` 时常选的「真相」多半就是还没打完）。
 //! - **typo / fuzzy / jianpin-only-adds**、**-outranks-typed**：按错键纠错、模糊音兜底、简拼只能**加**候选，不能替换：
 //!   把它关掉再查一次，关掉时第一页的候选开着时都还在，关掉时排第一的不排在它加进来的候选后面
 //!   （纠错以后音节更少的例外，同 typed-first）。见 [`only_adds`]。
 //!
+//! - **learned-typo-first**：没学过时第一个是照着字母读的（全拼，末音节可以没打完，不是几个单字硬凑的），学过以后
+//!   不能变成纠错出来的：常选「我」说明不了 `wol` 的 l 是按错的。别的规则里「纠错以后音节更少」的例外会把这种
+//!   放过去（「我」一个音节，`wo l…` 两个），所以单查一条。
+//!
 //! 还有两条不看用例，把词库里的音节、多音字挨个打一遍。词库的单字、模型的分数、学到的习惯都认字不认读音，
 //! 哪一处漏了按读音分开算，`huo` 第一个就会出「和」（见 [`wowtype_core::readings`]）：
 //!
-//! - **rare-reading-first**：打全了一个音节，第一个候选不是「平时不这么读」的字（`huo` 的「和」、`kuai` 的「会」）。
+//! - **rare-reading-first**：打全了一个音节，排最前的单字不是「平时不这么读」的字（`huo` 的「和」、`kuai` 的「会」）。
 //!   每个音节没有上文、接着 [`READING_CONTEXTS`] 段上文各查一次。例外：没有比它更常用、平时就这么读的字；
 //!   和光标前的字拼得成词、词里就这么读（「归」后面的「还」）。见 [`rare_readings`]。
 //! - **learned-other-reading**：按一种读音选过的字、词，打它别的读音时不比没选过时靠前（天天用 `he` 打「和」，
@@ -43,7 +48,7 @@ use wowtype_core::nnlm::Nnlm;
 use wowtype_core::readings::Readings;
 use wowtype_core::syllable::{self, parse};
 use wowtype_core::{
-    Candidate, EdgeKind, Engine, GraphMode, GraphOptions, Lexicon, Syllable, SyllableGraph,
+    Candidate, CandidateWord, EdgeKind, Engine, GraphMode, GraphOptions, Lexicon, Syllable, SyllableGraph,
     SyllableQuery,
 };
 
@@ -57,6 +62,8 @@ const EXACT_WORD_FREQ: f64 = 1000.0;
 const READING_CONTEXTS: usize = 60;
 /// rare-reading-first：读音不到最常用读音的这么多倍，算平时不这么读（和引擎的 `RARE_READING` 一样）。
 const RARE_READING: f64 = 0.1;
+/// 学过东西的引擎：全部用例各打一遍、选中正确答案，这么多遍（够收进用户词库）。
+const LEARN_ROUNDS: usize = 3;
 /// learned-other-reading：查最常用的这么多个多音字、多音词。
 const LEARNED_CHARS: usize = 600;
 const LEARNED_WORDS: usize = 300;
@@ -254,6 +261,8 @@ struct Violation {
     input: String,
     context: String,
     nnlm: bool,
+    /// 在学过东西的引擎上查出来的。
+    learned: bool,
     detail: String,
 }
 
@@ -286,7 +295,8 @@ fn char_count(lexicon: &dyn Lexicon, cache: &mut HashMap<String, usize>, syllabl
                     lexicon
                         .lookup_common(&q)
                         .iter()
-                        .filter(|w| w.word.chars().count() == 1)
+                        // 扩展 B 区以后的字默认不出（字体不带，显示成方块），万象词库把它们也记成普通单字
+                        .filter(|w| w.word.chars().count() == 1 && !w.is_ext_char())
                         .count()
                 })
                 .max()
@@ -345,7 +355,9 @@ fn check_one(
         None => shape.first.iter().collect(),
     };
     for s in wanted {
-        if char_count(lexicon, chars, s) == 0 {
+        // 没有韵母的叹词音节（hm、ng）照字母读也成立，可是 hmy 打的是「还没有」的声母，不是「噷」
+        let interjection = !s.contains(['a', 'e', 'i', 'o', 'u', 'v']);
+        if interjection || char_count(lexicon, chars, s) == 0 {
             continue;
         }
         let found = cands
@@ -375,7 +387,7 @@ fn check_one(
         if let Some(at) = word_at {
             let ahead: Vec<&str> = cands[..at]
                 .iter()
-                .filter(|c| c.features.prefix_completion > 0.0)
+                .filter(|c| c.features.prefix_completion > 0.0 && c.features.history_use_count == 0.0)
                 .map(|c| c.text.as_str())
                 .collect();
             if !ahead.is_empty() {
@@ -655,11 +667,12 @@ fn rare_readings(
         }
         let cands = engine.input(input);
         queries += 1;
-        let Some(top) = cands.iter().find(|c| !is_raw(c)) else {
+        let own = |c: &&Candidate| !typo(c) && c.pinyin == input && c.text.chars().count() == 1;
+        let Some(top) = cands.iter().find(own) else {
             continue;
         };
         let rare = |word: &str| readings.in_context(context, word, input) < RARE_READING;
-        if typo(top) || top.pinyin != input || top.text.chars().count() != 1 || !rare(&top.text) {
+        if !rare(&top.text) {
             continue;
         }
         // 平时就这么读、词库里又不比它少见的字
@@ -676,7 +689,7 @@ fn rare_readings(
             report(
                 input,
                 format!(
-                    "第一个是「{}」，它平时不读 {input}（只有最常用读音的 {:.1}%），「{}」平时就这么读、词库里也更常用",
+                    "单字里排最前的是「{}」，它平时不读 {input}（只有最常用读音的 {:.1}%），「{}」平时就这么读、词库里也更常用",
                     top.text,
                     share * 100.0,
                     usual.0
@@ -793,13 +806,35 @@ fn learned_readings(
     queries
 }
 
+/// 一条用例：输入、上文、想要的结果。
+pub struct Case {
+    pub input: String,
+    pub context: String,
+    pub expected: String,
+}
+
+/// 把全部用例各打一遍，候选里有正确答案的就选它：热度、搭配都学上，常用词还会收进用户词库。
+fn learn(engine: &Engine, cases: &[Case]) {
+    for _ in 0..LEARN_ROUNDS {
+        for case in cases {
+            engine.set_context(&case.context);
+            let cands = engine.input(&case.input);
+            let want = |c: &&Candidate| c.text == case.expected && c.consumed >= case.input.len();
+            if let Some(c) = cands.iter().find(want) {
+                engine.record_selection_with_pinyin(&c.text, Some(&c.pinyin));
+            }
+        }
+    }
+    engine.set_context("");
+}
+
 /// 跑全部检查，返回是不是有没列进清单的违反。`fresh` 建一个没学过东西、别的都和 `engine` 一样的引擎。
 pub fn run(
     engine: &mut Engine,
     fresh: &dyn Fn() -> Engine,
     lexicon: Arc<dyn Lexicon>,
     nnlm: Option<Arc<Nnlm>>,
-    cases: &[(String, String)],
+    cases: &[Case],
     opts: &Options,
 ) -> bool {
     // 逐键：每个用例的每个前缀；上文：没有、用例自带的、--inv-context 的
@@ -807,7 +842,7 @@ pub fn run(
     let mut seen_prefix = HashSet::new();
     let mut with_context: Vec<(String, String)> = Vec::new();
     let mut seen_ctx = HashSet::new();
-    for (input, context) in cases {
+    for Case { input, context, .. } in cases {
         let letters: Vec<usize> = input
             .char_indices()
             .map(|(i, ch)| i + ch.len_utf8())
@@ -850,6 +885,8 @@ pub fn run(
     let mut shapes: HashMap<String, Option<Shape>> = HashMap::new();
     // 没有上文、不带模型时照着打的读法
     let mut typed: HashMap<String, (String, bool)> = HashMap::new();
+    // 没有上文、没学过时，第一个是照着字母读的（输入，带不带模型）
+    let mut typed_top: HashSet<(String, bool)> = HashSet::new();
     let mut queries = 0usize;
 
     let mut run_condition =
@@ -857,6 +894,7 @@ pub fn run(
          input: &str,
          context: &str,
          with_nnlm: bool,
+         learned: bool,
          violations: &mut Vec<Violation>,
          typed: &mut HashMap<String, (String, bool)>| {
             engine.set_context(context);
@@ -869,6 +907,9 @@ pub fn run(
             let Some(shape) = shape.as_ref() else {
                 return;
             };
+            // 学过的整句会收进用户词库，成了一个词：学过的引擎要拿它自己的词库（系统 + 用户）认照着打的读法
+            let own = learned.then(|| engine.lexicon().clone());
+            let lexicon: &dyn Lexicon = own.as_ref().map_or(lexicon, |l| l.as_ref());
             let mut found: Vec<(&'static str, String)> = Vec::new();
             check_one(input, shape, &cands, lexicon, &mut chars, |rule, detail| {
                 found.push((rule, detail))
@@ -921,12 +962,34 @@ pub fn run(
                     ));
                 }
             }
+            if context.is_empty() {
+                let key = (input.to_string(), with_nnlm);
+                let spelled = |c: &Candidate| {
+                    let single = |w: &CandidateWord| w.pinyin.split_whitespace().count() == 1;
+                    !typo(c)
+                        && c.features.full_jianpin == 0.0
+                        && !c.features.fuzzy
+                        && c.words.iter().all(|w| w.known)
+                        && !(c.words.len() >= 2 && c.words.iter().all(single))
+                };
+                match cands.iter().find(|c| !is_raw(c)) {
+                    Some(top) if spelled(top) && !learned => {
+                        typed_top.insert(key);
+                    }
+                    Some(top) if typo(top) && learned && typed_top.contains(&key) => found.push((
+                        "learned-typo-first",
+                        format!("没学过时第一个是照着打的，学过以后纠错出来的「{}」排到了第一", top.text),
+                    )),
+                    _ => {}
+                }
+            }
             for (rule, detail) in found {
                 violations.push(Violation {
                     rule,
                     input: input.to_string(),
                     context: context.to_string(),
                     nnlm: with_nnlm,
+                    learned,
                     detail: format!("{detail}；候选 {}", brief(&cands, input.len(), 9)),
                 });
             }
@@ -939,19 +1002,27 @@ pub fn run(
     };
     for &m in modes {
         for p in &prefixes {
-            run_condition(&mut *engine, p, "", m, &mut violations, &mut typed);
+            run_condition(&mut *engine, p, "", m, false, &mut violations, &mut typed);
         }
     }
     for &m in modes {
         for (p, c) in &with_context {
-            run_condition(&mut *engine, p, c, m, &mut violations, &mut typed);
+            run_condition(&mut *engine, p, c, m, false, &mut violations, &mut typed);
+        }
+    }
+    // 学过东西的引擎再查一遍（学的时候不带模型，免得太慢）
+    let mut learned = fresh();
+    learn(&learned, cases);
+    for &m in modes {
+        for p in &prefixes {
+            run_condition(&mut learned, p, "", m, true, &mut violations, &mut typed);
         }
     }
 
     // 每个音节 × 几十段上文：用例里的均匀取一些，固定加的都算上
     let mut contexts: Vec<&str> = cases
         .iter()
-        .map(|c| c.1.as_str())
+        .map(|c| c.context.as_str())
         .filter(|c| !c.is_empty())
         .collect();
     contexts.sort_unstable();
@@ -971,6 +1042,7 @@ pub fn run(
                     input: input.to_string(),
                     context: context.to_string(),
                     nnlm: m,
+                    learned: false,
                     detail,
                 });
             });
@@ -994,6 +1066,7 @@ pub fn run(
                 input: input.to_string(),
                 context: context.to_string(),
                 nnlm: m,
+                learned: true,
                 detail,
             });
         });
@@ -1051,6 +1124,7 @@ pub fn run(
         "fuzzy-outranks-word",
         "jianpin-only-adds",
         "jianpin-outranks-typed",
+        "learned-typo-first",
         "rare-reading-first",
         "learned-other-reading",
     ];
@@ -1123,6 +1197,9 @@ fn line(v: &Violation) -> String {
     }
     if v.nnlm {
         s.push_str("（带模型）");
+    }
+    if v.learned {
+        s.push_str("（学过以后）");
     }
     let _ = write!(s, "：{}", v.detail);
     s

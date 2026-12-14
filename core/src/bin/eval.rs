@@ -519,7 +519,7 @@ fn main() {
     }
 
     if invariants_mode {
-        let mut cases: Vec<(String, String)> = Vec::new();
+        let mut cases: Vec<invariants::Case> = Vec::new();
         for eval_path in &eval_paths {
             let data = std::fs::read_to_string(eval_path)
                 .unwrap_or_else(|e| fail(&format!("读取用例 {eval_path} 失败: {e}")));
@@ -533,7 +533,11 @@ fn main() {
                 } else {
                     preset::context_tail(&case.context).to_string()
                 };
-                cases.push((case.input, context));
+                cases.push(invariants::Case {
+                    input: case.input,
+                    context,
+                    expected: case.accepted.into_iter().next().unwrap_or_default(),
+                });
             }
         }
         let opts = invariants::Options {

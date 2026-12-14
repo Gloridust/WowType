@@ -475,6 +475,7 @@ pub fn first_words(
         (s.word, cost)
     })
     .collect();
+    drop_corrected_twins(&mut words);
     words.sort_by(|a, b| {
         b.0.end
             .cmp(&a.0.end)
@@ -541,6 +542,7 @@ pub fn all_first_words(
         (s.word, cost)
     })
     .collect();
+    drop_corrected_twins(&mut words);
     words.sort_by(|a, b| {
         b.0.end
             .cmp(&a.0.end)
@@ -548,6 +550,23 @@ pub fn all_first_words(
             .then_with(|| a.0.text.cmp(&b.0.text))
     });
     words
+}
+
+/// 同一个词既有照着打的、又有纠错出来的时，只留照着打的。
+///
+/// `tebieeli` 的「特别」：照着打用掉 tebie，后面的 eli 留着接着打；把 e 当成多按的键也读得出「特别」，用掉 tebiee。
+/// 列表里同字的只留一条，以前按「用掉的字母多的在前」留了纠错的那条：照着打的「特别」没了，选它还会吞掉一个 e。
+fn drop_corrected_twins(words: &mut Vec<(BeamWord, f64)>) {
+    if words.iter().all(|(w, _)| w.typos == 0) {
+        return;
+    }
+    let keep: Vec<bool> = {
+        let typed: HashSet<&str> =
+            words.iter().filter(|(w, _)| w.typos == 0).map(|(w, _)| w.text.as_str()).collect();
+        words.iter().map(|(w, _)| w.typos == 0 || !typed.contains(w.text.as_str())).collect()
+    };
+    let mut keep = keep.into_iter();
+    words.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// 从 pos 出发的所有候选词：词典命中（按结束位置分组，各取代价最低的若干个）

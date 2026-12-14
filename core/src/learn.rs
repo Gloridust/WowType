@@ -353,6 +353,19 @@ impl LearnedLm<'_> {
             self.base.score(prev, cur)
         }
     }
+
+    /// 这几个词（词、拼音）连着打，学过的搭配一共加了多少分，不含基础模型的。第一个词接着上一次上屏的词算。
+    pub fn learned_bonus<'w>(&self, words: impl Iterator<Item = (&'w str, &'w str)>) -> f64 {
+        let mut prev = self.start;
+        let mut sum = 0.0;
+        for (word, pinyin) in words {
+            if let Some(prev) = prev {
+                sum += self.pairs.bonus_for(prev, word, pinyin, self.readings, self.at_ms);
+            }
+            prev = Some(word);
+        }
+        sum
+    }
 }
 
 impl LanguageModel for LearnedLm<'_> {
