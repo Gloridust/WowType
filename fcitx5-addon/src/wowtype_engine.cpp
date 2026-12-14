@@ -1898,7 +1898,7 @@ void WowtypeEngine::finishCommit(fcitx::InputContext *ic, WowtypeState *state,
     if (ic && !text.empty()) {
         // 会话已经补好了空格；互译时攒原文也是会话做的，这里上屏的是译文、原文或不在互译时的字
         recordStats(ic, text, frame);
-        ic->commitString(text);
+        ic->commitString(pairCommitText(ic, frame, text));
     }
     // 会话上屏时已经清好了它上屏的那部分，这里从不 reset 会话（reset 会把还在打的丢掉）：只丢掉抄的候选，
     // 会话还在打字就重新抄（五笔顶字：首选上屏，新打的字母开始下一个码；离开「译」：拼音留着接着打）
@@ -1981,7 +1981,7 @@ const WowtypeFrame *WowtypeEngine::sessionKey(fcitx::InputContext *ic, WowtypeSt
         hints |= WOWTYPE_KEY_HINT_NO_TRANSLATE | WOWTYPE_KEY_HINT_NO_LEARN;
     }
     // 读得到周围文字时会话拿光标前的字核对自己记的上文（在应用里删过、改过就作废），
-    // 自动配对拿光标后的字核对补好的右标点还在不在。这次按键开头刚挪过光标时，报来的还是挪之前的，不带
+    // 自动配对拿光标后的字核对补好的右标点还在不在。这次按键开头刚挪过光标、右标点还没补上时，报来的对不上，不带
     const auto prev = surroundingStale_ ? std::nullopt : prevChar(ic);
     if (prev) {
         hints |= WOWTYPE_KEY_HINT_SURROUNDING;
@@ -2070,6 +2070,60 @@ constexpr uint64_t kCursorDelayUsec = 15000;
 constexpr uint64_t kShiftReleaseDelayUsec = 5000;
 /// 自己给应用发键以后多久内来的重置算是应用对这几下键的反应。
 constexpr uint64_t kOwnKeysResetUsec = 300000;
+
+/// frame 要光标挪几格（负数左移）。
+int frameCursorDelta(const WowtypeFrame *frame) {
+    if (!frame || frame->size < offsetof(WowtypeFrame, cursor_delta) + sizeof(frame->cursor_delta)) {
+        return 0;
+    }
+    return frame->cursor_delta;
+}
+
+/// 从 text 开头取走 count 个字（不够就全取走）。
+std::string takeChars(std::string &text, size_t count) {
+    const auto chars = std::min(count, fcitx::utf8::length(text));
+    const auto bytes = fcitx::utf8::ncharByteLength(text.begin(), chars);
+    std::string head = text.substr(0, bytes);
+    text.erase(0, bytes);
+    return head;
+}
+
+/// 发给应用的键带着自己的修饰键，按着 Shift 也是普通的方向键：GTK、Qt 的输入法模块和 XIM。
+/// Wayland、GNOME（ibus）的键从合成器走，应用看的是真键盘的 Shift。
+bool sendsOwnModifiers(const fcitx::InputContext *ic) {
+    const std::string_view frontend = ic->frontend();
+    return frontend == "dbus" || frontend == "fcitx4" || frontend == "xim";
+}
+
+/// 应用报了光标后面的字，而且正好是 text 开头。
+bool followedBy(const fcitx::InputContext *ic, const std::string &text) {
+    const auto &around = ic->surroundingText();
+    if (text.empty() || !ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText) || !around.isValid() ||
+        around.cursor() != around.anchor() || around.cursor() > fcitx::utf8::length(around.text())) {
+        return false;
+    }
+    const auto offset = fcitx::utf8::ncharByteLength(around.text().begin(), around.cursor());
+    return around.text().compare(offset, text.size(), text) == 0;
+}
+
+/// 交给应用的键按了以后，光标还在补好的一对中间：打出字来的键、Esc、退格、修饰键。别的键（方向键、回车、Tab、
+/// 带 Ctrl 的快捷键……）光标可能挪走了。要和会话分得一样（core/src/session.rs 的 pair_key_passed），
+/// 不然一边以为配对还在、另一边以为没了，会多补或少补一个右标点。
+bool keepsPair(const fcitx::Key &key) {
+    const auto sym = static_cast<uint32_t>(key.sym());
+    if ((sym >= 0xffe1 && sym <= 0xffee) || (sym >= 0xfe01 && sym <= 0xfe13)) {
+        return true; // 修饰键、锁定键
+    }
+    if (key.states().testAny(fcitx::KeyStates{fcitx::KeyState::Ctrl, fcitx::KeyState::Alt, fcitx::KeyState::Super})) {
+        return false;
+    }
+    if (sym == FcitxKey_BackSpace) {
+        return !key.states().test(fcitx::KeyState::Shift);
+    }
+    return (sym >= FcitxKey_space && sym <= FcitxKey_asciitilde) || (sym >= FcitxKey_KP_0 && sym <= FcitxKey_KP_9) ||
+           sym == FcitxKey_KP_Multiply || sym == FcitxKey_KP_Add || sym == FcitxKey_KP_Subtract ||
+           sym == FcitxKey_KP_Decimal || sym == FcitxKey_KP_Divide || sym == FcitxKey_Escape;
+}
 } // namespace
 
 void WowtypeEngine::sendAppKeys(fcitx::InputContext *ic, fcitx::KeySym sym, int count) {
@@ -2100,11 +2154,14 @@ bool WowtypeEngine::flushCursorDelta() {
         cursorTimer_->setEnabled(false);
     }
     cursorReadyAtUsec_ = 0;
+    skippedClosers_.clear();
     const int delta = std::exchange(pendingCursorDelta_, 0);
+    const int extra = std::exchange(extraClosers_, 0);
     auto *target = cursorTarget_.get();
-    if (!target || delta == 0) {
+    if (!target || (delta == 0 && extra == 0)) {
         return false;
     }
+    sendAppKeys(target, FcitxKey_Delete, extra); // 多出来的就在光标后面，先删再挪
     sendAppKeys(target, delta < 0 ? FcitxKey_Left : FcitxKey_Right, delta < 0 ? -delta : delta);
     return true;
 }
@@ -2118,6 +2175,70 @@ void WowtypeEngine::dropCursorDelta(fcitx::InputContext *ic) {
     }
     pendingCursorDelta_ = 0;
     cursorReadyAtUsec_ = 0;
+    heldClosers_.clear();
+    appClosers_.clear();
+    skippedClosers_.clear();
+    extraClosers_ = 0;
+}
+
+void WowtypeEngine::targetCursor(fcitx::InputContext *ic) {
+    if (cursorTarget_.get() == ic) {
+        return;
+    }
+    flushCursorDelta(); // 别的输入框攒着的先发掉
+    heldClosers_.clear();
+    appClosers_.clear();
+    cursorTarget_ = ic->watch();
+}
+
+std::string WowtypeEngine::pairCommitText(fcitx::InputContext *ic, const WowtypeFrame *frame, std::string text) {
+    const std::string skipped = retypeSkipped(ic);
+    if (const int delta = frameCursorDelta(frame); delta < 0) {
+        // 会话把一对一起上屏，右标点在最后。外面那层还没上屏时里面这层也等着：要补就一起补，先后才对
+        targetCursor(ic);
+        const auto chars = fcitx::utf8::length(text);
+        const auto open = chars - std::min<size_t>(chars, static_cast<size_t>(-delta));
+        const auto keep = fcitx::utf8::ncharByteLength(text.begin(), open);
+        const bool hold = shiftHeld_ || !heldClosers_.empty();
+        (hold ? heldClosers_ : appClosers_).insert(0, text.substr(keep));
+        if (hold) {
+            text.resize(keep);
+        }
+    }
+    return skipped + text;
+}
+
+std::string WowtypeEngine::retypeSkipped(fcitx::InputContext *ic) {
+    if (!shiftHeld_ || pendingCursorDelta_ <= 0 || cursorTarget_.get() != ic ||
+        fcitx::utf8::length(skippedClosers_) != static_cast<size_t>(pendingCursorDelta_)) {
+        return {};
+    }
+    extraClosers_ += std::exchange(pendingCursorDelta_, 0);
+    return std::exchange(skippedClosers_, {});
+}
+
+bool WowtypeEngine::returnClosers(fcitx::InputContext *ic) {
+    if (heldClosers_.empty() || cursorTarget_.get() != ic) {
+        return false;
+    }
+    const std::string closers = std::exchange(heldClosers_, {});
+    ic->commitString(closers);
+    appClosers_.insert(0, closers);
+    pendingCursorDelta_ -= static_cast<int>(fcitx::utf8::length(closers));
+    cursorReadyAtUsec_ = fcitx::now(CLOCK_MONOTONIC) + kCursorDelayUsec;
+    return true;
+}
+
+void WowtypeEngine::settlePairs(fcitx::InputContext *ic, WowtypeState *state, uint64_t delayUsec) {
+    if (shiftHeld_ || cursorTarget_.get() != ic || state->composing()) {
+        return;
+    }
+    returnClosers(ic);
+    if (pendingCursorDelta_ == 0 && extraClosers_ == 0) {
+        return;
+    }
+    const uint64_t now = fcitx::now(CLOCK_MONOTONIC);
+    scheduleCursorFlush(std::max(delayUsec, cursorReadyAtUsec_ > now ? cursorReadyAtUsec_ - now : 0));
 }
 
 void WowtypeEngine::scheduleCursorFlush(uint64_t delayUsec) {
@@ -2125,10 +2246,11 @@ void WowtypeEngine::scheduleCursorFlush(uint64_t delayUsec) {
         cursorTimer_ = instance_->eventLoop().addTimeEvent(
             CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + delayUsec, kTimerAccuracyUsec,
             [this](fcitx::EventSourceTime *, uint64_t) {
-                if (shiftHeld_) {
-                    return true;
+                // 又按下了 Shift、又开始组字：等松开、组完（settlePairs 会重新定时）
+                auto *target = cursorTarget_.get();
+                if (!target || !(shiftHeld_ || target->propertyFor(&factory_)->composing())) {
+                    flushCursorDelta();
                 }
-                flushCursorDelta();
                 return true;
             });
     } else {
@@ -2139,16 +2261,25 @@ void WowtypeEngine::scheduleCursorFlush(uint64_t delayUsec) {
 
 void WowtypeEngine::applyCursorDelta(fcitx::InputContext *ic, const WowtypeFrame *frame,
                                      bool afterCommit) {
-    if (!ic || !frame ||
-        frame->size < offsetof(WowtypeFrame, cursor_delta) + sizeof(frame->cursor_delta) ||
-        frame->cursor_delta == 0) {
+    int delta = frameCursorDelta(frame);
+    if (!ic || delta == 0) {
         return;
     }
-    if (cursorTarget_.get() != ic) {
-        flushCursorDelta(); // 别的输入框攒着的先发掉
+    targetCursor(ic);
+    if (delta > 0) {
+        // 跳过右标点：还没上屏的，上屏就是跳过了
+        if (const std::string typed = takeChars(heldClosers_, static_cast<size_t>(delta)); !typed.empty()) {
+            ic->commitString(typed);
+            delta -= static_cast<int>(fcitx::utf8::length(typed));
+        }
+        skippedClosers_ += takeChars(appClosers_, static_cast<size_t>(delta));
+    } else if (!heldClosers_.empty()) {
+        return; // 右标点没上屏（pairCommitText），光标就在中间
     }
-    cursorTarget_ = ic->watch();
-    pendingCursorDelta_ += frame->cursor_delta;
+    if (delta == 0) {
+        return;
+    }
+    pendingCursorDelta_ += delta;
     if (afterCommit) {
         cursorReadyAtUsec_ = fcitx::now(CLOCK_MONOTONIC) + kCursorDelayUsec;
     }
@@ -2171,13 +2302,56 @@ bool WowtypeEngine::pairDelete(fcitx::InputContext *ic, const WowtypeFrame *fram
         !frame->delete_next) {
         return false;
     }
+    if (shiftHeld_) {
+        // 按着 Shift 不能自己发键（Shift+Delete 在很多应用里是剪切）：左半边让这一下退格删；
+        // 右半边没上屏的不补了，已经在应用里的松开再删
+        if (takeChars(heldClosers_, 1).empty()) {
+            takeChars(appClosers_, 1);
+            ++extraClosers_;
+        }
+        return true;
+    }
     // 退格自己发，不放行：放行的退格和发的 Delete 在有的前端走两条路，先后说不准。
     // 都从 sendAppKeys 发，前面攒着的挪光标（按键开头已经发了）也在它前面
     event.filterAndAccept();
     flushCursorDelta();
+    takeChars(appClosers_, 1);
     sendAppKeys(ic, FcitxKey_Delete, 1);
     sendAppKeys(ic, FcitxKey_BackSpace, 1);
     return true;
+}
+
+bool WowtypeEngine::typeAfterSkipped(fcitx::InputContext *ic, const fcitx::Key &key) {
+    const bool backspace = key.sym() == FcitxKey_BackSpace;
+    if (!keepsPair(key) || !(backspace || key.isSimple())) {
+        return false;
+    }
+    std::string text = retypeSkipped(ic);
+    if (text.empty()) {
+        return false;
+    }
+    if (backspace) {
+        // 要删的就是刚跳过的那个：不再上屏它，原来的松开 Shift 以后删
+        text.resize(fcitx::utf8::ncharByteLength(text.begin(), fcitx::utf8::length(text) - 1));
+    } else {
+        text += fcitx::Key::keySymToUTF8(key.sym());
+    }
+    if (!text.empty()) {
+        ic->commitString(text);
+    }
+    return true;
+}
+
+void WowtypeEngine::leavePairs(fcitx::InputContext *ic) {
+    // 跳过了右标点、光标还在它前面，换行、粘贴、选字却要从它后面算起。先上屏一遍、松开再删多出来的那个不行：那时光标
+    // 可能到了别处（表格里 Shift + 回车是上一格，Delete 会把那一格清空）。应用报了光标后面的字，就现在按字删
+    if (followedBy(ic, skippedClosers_)) {
+        if (const std::string closers = retypeSkipped(ic); !closers.empty()) {
+            ic->deleteSurroundingText(0, static_cast<unsigned>(fcitx::utf8::length(closers)));
+            ic->commitString(closers);
+        }
+    }
+    dropCursorDelta(ic); // 没补的右标点也不补了，补在别处更糟
 }
 
 bool WowtypeEngine::resetFromOwnKeys(fcitx::InputContext *ic) const {
@@ -2220,6 +2394,9 @@ void WowtypeEngine::applySessionFrame(fcitx::InputContext *ic, WowtypeState *sta
         }
         applyCursorDelta(ic, frame, false);
         return;
+    }
+    if (const std::string skipped = retypeSkipped(ic); !skipped.empty()) {
+        ic->commitString(skipped); // 编辑区要出现在刚跳过的右标点后面
     }
     const bool wasExpanded = state->expanded_;
     const bool recopied = syncView(state);
@@ -2788,6 +2965,7 @@ void WowtypeEngine::commitCandidate(fcitx::InputContext *ic,
         }
     }
     updateInputPanel(ic, state);
+    settlePairs(ic, state, 0);
 }
 
 void WowtypeEngine::commitCurrent(fcitx::InputContext *ic, WowtypeState *state) {
@@ -2831,41 +3009,52 @@ void WowtypeEngine::keyEvent(const fcitx::InputMethodEntry & /*entry*/,
         }
     }
     // 上屏后还没发的挪光标（自动配对）先发：应用要先把光标放好，再收到这个键或这个键上屏的字。
-    // 如果物理 Shift 还按着，不能发方向键（否则应用会当成 Shift+Left 选中刚补全的右标点），
-    // 等 Shift 松开后再由定时器延后发出。
-    surroundingStale_ = false;
-    const bool isShift = sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R;
-    if (event.isRelease()) {
-        if (isShift) {
-            shiftHeld_ = false;
-            if (pendingCursorDelta_ != 0) {
-                const uint64_t now = fcitx::now(CLOCK_MONOTONIC);
-                const uint64_t wait = cursorReadyAtUsec_ > now
-                                          ? std::max(cursorReadyAtUsec_ - now, kShiftReleaseDelayUsec)
-                                          : kShiftReleaseDelayUsec;
-                scheduleCursorFlush(wait);
-            }
-        } else if (!shiftHeld_) {
-            surroundingStale_ = flushCursorDelta();
+    // 按着 Shift 时不能发、也不用发（见头文件里 heldClosers_ 那一段），松开再收拾；发的键不受 Shift 影响的不用等。
+    // 松开时按键码认：xkb 选项（grp:shifts_toggle）会把松开那一下翻成别的符号（和 handleShiftKey 一样）
+    const bool waitShift = !sendsOwnModifiers(ic);
+    const int code = event.origKey().code();
+    if (!event.isRelease() && (sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R)) {
+        if (!shiftHeld_ && !state->composing()) {
+            flushCursorDelta(); // 应用还没收到 Shift
         }
+        shiftHeld_ = waitShift;
+        shiftCode_ = code;
+    } else if (event.isRelease() &&
+               (sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R || (shiftCode_ != 0 && code == shiftCode_))) {
+        shiftHeld_ = false;
+        shiftCode_ = 0;
+        settlePairs(ic, state, kShiftReleaseDelayUsec);
     } else {
-        if (isShift) {
-            shiftHeld_ = true;
-        } else {
+        if (!event.isRelease()) {
             shiftHeld_ =
-                (event.rawKey().states() | event.origKey().states()).test(fcitx::KeyState::Shift);
+                waitShift && (event.rawKey().states() | event.origKey().states()).test(fcitx::KeyState::Shift);
+        }
+        // 松开键时不急：刚上屏的可能还没落到应用（( 常常和 Shift 一起松开，右括号才补上），没到时间就等定时器
+        const bool due = !event.isRelease() || fcitx::now(CLOCK_MONOTONIC) >= cursorReadyAtUsec_;
+        surroundingStale_ = false;
+        if (!shiftHeld_ && !state->composing() && due) {
+            returnClosers(ic);
             surroundingStale_ = flushCursorDelta();
         }
+        surroundingStale_ =
+            surroundingStale_ || pendingCursorDelta_ != 0 || extraClosers_ != 0 || !heldClosers_.empty();
     }
     // 联想开着时按了别的键：会话关掉了联想、键交给了应用（没有 frame 要画）时，候选框上的联想也收起来。
     // 放在最后（各条路都处理完、frame 用完以后）
     struct AfterKey {
         std::function<void()> done;
         ~AfterKey() { done(); }
-    } afterKey{[this, ic, state] {
+    } afterKey{[this, ic, state, key, &event] {
         if (state->associationShown_ && !state->associating()) {
             updateInputPanel(ic, state);
         }
+        if (event.isRelease()) {
+            return;
+        }
+        if (!event.accepted() && !keepsPair(key)) {
+            leavePairs(ic); // 光标可能挪走
+        }
+        settlePairs(ic, state, 0);
     }};
 
     // 按键热力图：所有按键都经过这里（输入法消费掉的、还给应用的都算），松开也传，
@@ -3005,8 +3194,8 @@ void WowtypeEngine::keyEvent(const fcitx::InputMethodEntry & /*entry*/,
     if (const WowtypeFrame *frame = sessionKey(ic, state, key); frame && frame->handled) {
         applySessionFrame(ic, state, frame);
         event.filterAndAccept();
-    } else {
-        pairDelete(ic, frame, event); // 自动配对：空的一对按退格，两个一起删
+    } else if (!pairDelete(ic, frame, event) && typeAfterSkipped(ic, key)) {
+        event.filterAndAccept();
     }
 }
 
@@ -3079,6 +3268,7 @@ void WowtypeEngine::deactivate(const fcitx::InputMethodEntry &entry,
         auto *state = ic->propertyFor(&factory_);
         // 互译时拼音先进原文，攒着的原文再原样上屏（会话做）
         finishCommit(ic, state, wowtype_session_reset(state->session_, 1));
+        returnClosers(ic); // 自动配对没补的右标点补上（光标不挪了）
     }
     if (voiceActive() && voiceIc_.get() == event.inputContext()) {
         cancelVoice();
@@ -3087,6 +3277,7 @@ void WowtypeEngine::deactivate(const fcitx::InputMethodEntry &entry,
     // 会被当成还按着时的自动重复吃掉，没有反应
     voiceKeyDown_ = false;
     shiftHeld_ = false;
+    shiftCode_ = 0;
     reset(entry, event);
     maybeSaveUserDict(true);
     flushStats();
