@@ -2670,6 +2670,29 @@ void runCases(Instance &instance) {
           "光标后面不是补好的右括号：不跳：" + pairReport());
     ic->surroundingText().invalidate();
     ic->setCapabilityFlags(CapabilityFlags{});
+
+    // 真实 Shift 时序：按住 Shift 按 (，松开 ( 时 Shift 仍按着，不能提前发 Left（否则变成 Shift+Left 选中右括号）；
+    // 等 Shift 松开并接着按下一个键时，Left 先发出来
+    pairFresh();
+    {
+        const Key shiftKey(FcitxKey_Shift_L);
+        const Key openParen(FcitxKey_parenleft, KeyState::Shift);
+        KeyEvent shiftPress(ic.get(), shiftKey, false);
+        ic->keyEvent(shiftPress);
+        KeyEvent parenPress(ic.get(), openParen, false);
+        ic->keyEvent(parenPress);
+        KeyEvent parenRelease(ic.get(), openParen, true);
+        ic->keyEvent(parenRelease);
+        check(ic->committed == "（）" && ic->forwarded.empty(),
+              "按住 Shift 松开 ( 时不提前发 Left：" + pairReport());
+        KeyEvent shiftRelease(ic.get(), shiftKey, true);
+        ic->keyEvent(shiftRelease);
+        check(ic->forwarded.empty(), "Shift 松开当次 keyEvent 内不同步发 Left：" + pairReport());
+        type(ic.get(), "n");
+        check(ic->forwarded == "Left ", "Shift 松开后按下一个键时先发 Left：" + pairReport());
+        type(ic.get(), "<esc>");
+    }
+
     std::filesystem::remove(configDir + "/wowtype.conf");
     addon->reloadConfig();
     pairFresh();
