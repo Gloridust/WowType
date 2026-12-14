@@ -785,8 +785,9 @@ public final class Composer {
         raw.time_ms = UInt64(max(clock(), 0) * 1000)
         if client?.allowsTranslation != true {
             // 密码框（安全输入）：「译」里也照常上屏、不往外发，进出「译」的键进不去。
-            // 不带 NO_LEARN（「确定是密码框」）：真的密码框里系统换成英文键盘，按键根本到不了输入法；
-            // 安全输入开着还能打中文的是终端的「安全键盘输入」、没关掉安全输入的密码管理器，在那里照常学词
+            // 不带 NO_LEARN（「确定是密码框」）：真的密码框里系统换成英文键盘，按键根本到不了输入法。
+            // 终端开着「安全键盘输入」时也到不了（27.2.1 上装在 ~/Library/Input Methods 的整个被系统停用，#379）。
+            // 还到得了的是安全输入没人关、这里又不是密码框的时候，照常学词
             raw.hints |= WOWTYPE_KEY_HINT_NO_TRANSLATE
         }
         keyNextCharacter = nil
