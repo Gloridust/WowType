@@ -85,6 +85,9 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var translateKeySet = false
     /// 万象词库：装好的版本（没装 nil）、最新发布页（查过才有）、正在下载 / 安装时的进度
     @Published private(set) var wanxiangVersion: String?
+    /// 五笔码表：默认自带；导入后保存在用户数据目录，应用更新不会覆盖。
+    @Published private(set) var wubiTableAvailable = false
+    @Published private(set) var hasCustomWubiTable = false
     @Published private(set) var release: LexiconPackInstaller.Release?
     @Published private(set) var releaseError: String?
     @Published private(set) var lexiconProgress: String?
@@ -92,8 +95,7 @@ final class SettingsModel: ObservableObject {
     private var releaseChecking = false
     /// 安装包里的雾凇词库（猜拼音用；设置里换了词库就用换的那个）
     private let bundledLexicon: String?
-    /// 安装包里有五笔码表（wubi86.tsv）：没有时「五笔输入」灰掉，说为什么（和 Linux 设置一样）
-    let wubiTableAvailable: Bool
+    /// 没有用户导入或应用自带的码表时，「五笔输入」灰掉并说明原因。
     /// 「输入」页的整句增强模型、「常规」页的更新（SettingsExtras.swift）
     let nnlm: NnlmModel
     let updater: UpdateModel
@@ -119,7 +121,10 @@ final class SettingsModel: ObservableObject {
         translateKeySet = !TranslateKeyFile.read(state.translateKeyPath).isEmpty
         wanxiangVersion = LexiconPack.installedVersion(folder: LexiconPackInstaller.folder(in: state.supportDir).path)
         bundledLexicon = state.resource("lexicon.tsv")
-        wubiTableAvailable = state.resource("wubi86.tsv") != nil
+        let userWubi = state.supportDir.appendingPathComponent("wubi86.tsv").path
+        let hasUserWubi = FileManager.default.fileExists(atPath: userWubi)
+        hasCustomWubiTable = hasUserWubi
+        wubiTableAvailable = hasUserWubi || state.resource("wubi86.tsv") != nil
         nnlm = NnlmModel(supportDir: state.supportDir, bundled: state.resource("nnlm.bin"))
         updater = UpdateModel(supportDir: state.supportDir)
         configStamp = FileStamp(state.configPath)
@@ -359,6 +364,107 @@ final class SettingsModel: ObservableObject {
             guard let self, let url else { return }
             self.config.lexicon = (url.path as NSString).abbreviatingWithTildeInPath
             self.showToast("已切到自定义词库，几秒后生效")
+        }
+    }
+
+    func importWubiTable() {
+        let panel = NSOpenPanel()
+        panel.title = "导入五笔码表"
+        panel.message = "UTF-8 TSV：每行 码<TAB>词<TAB>频次；编码为 1–4 个 a–y 字母。"
+        panel.prompt = "导入"
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        present(panel) { [weak self] url in
+            guard let self, let url else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url), var text = String(data: data, encoding: .utf8) else {
+                self.showToast("读不了这个文件（需要 UTF-8 TSV）")
+                return
+            }
+            if text.hasPrefix("\u{feff}") { text.removeFirst() }
+            var valid = 0
+            var invalid = 0
+            for (index, raw) in text.split(whereSeparator: \.isNewline).enumerated() {
+                let line = String(raw).trimmingCharacters(in: .newlines)
+                if line.isEmpty || line.hasPrefix("#") { continue }
+                let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
+                let code = fields.first.map(String.init) ?? ""
+                let word = fields.count > 1 ? String(fields[1]) : ""
+                let weight = fields.count > 2 ? UInt64(fields[2]) : nil
+                if (1...4).contains(code.utf8.count), code.utf8.allSatisfy({ (97...121).contains($0) }),
+                   !word.isEmpty, weight != nil, fields.count == 3 {
+                    valid += 1
+                } else {
+                    invalid += 1
+                    if invalid == 1 { NSLog("WowType: 五笔码表第 %d 行格式不正确", index + 1) }
+                }
+            }
+            // 先校验整份文件再替换，避免格式错误的行造成现有码表被部分覆盖。
+            guard valid > 0, invalid == 0 else {
+                self.showToast(valid == 0
+                    ? "文件里没有可用的五笔词条"
+                    : "有 \(invalid) 行格式不正确；请修正后再导入")
+                return
+            }
+            let destination = self.supportDir.appendingPathComponent("wubi86.tsv")
+            do {
+                try FileManager.default.createDirectory(at: self.supportDir, withIntermediateDirectories: true)
+                if self.hasCustomWubiTable {
+                    // 覆盖用户码表前先留存带时间戳的副本，方便恢复。
+                    let formatter = DateFormatter()
+                    formatter.dateFormat = "yyyyMMdd-HHmmss"
+                    let backup = self.supportDir.appendingPathComponent(
+                        "wubi86.tsv.backup-\(formatter.string(from: Date()))")
+                    try FileManager.default.copyItem(at: destination, to: backup)
+                }
+                try Data(text.utf8).write(to: destination, options: .atomic)
+                self.hasCustomWubiTable = true
+                self.wubiTableAvailable = true
+                self.showToast("已导入五笔码表，共 \(valid) 条；下次输入时生效，应用更新会保留")
+            } catch {
+                self.showToast("五笔码表没能保存：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func exportWubiTable() {
+        let panel = NSSavePanel()
+        panel.title = "备份当前五笔码表"
+        panel.nameFieldStringValue = "wubi86-backup.tsv"
+        panel.prompt = "导出"
+        present(panel) { [weak self] url in
+            guard let self, let url else { return }
+            let source = self.supportDir.appendingPathComponent("wubi86.tsv")
+            let bundled = Bundle.main.resourceURL?.appendingPathComponent("wubi86.tsv")
+            // 与运行时读取顺序一致：优先导出用户码表，否则导出内置码表。
+            let current = FileManager.default.fileExists(atPath: source.path) ? source : bundled
+            guard let current, let data = try? Data(contentsOf: current) else {
+                self.showToast("读不到当前五笔码表")
+                return
+            }
+            do {
+                try data.write(to: url, options: .atomic)
+                self.showToast("已备份五笔码表到 \((url.path as NSString).abbreviatingWithTildeInPath)")
+            } catch {
+                self.showToast("备份失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func resetWubiTable() {
+        let path = supportDir.appendingPathComponent("wubi86.tsv").path
+        do {
+            // 删除用户覆盖文件后，运行时会自动回退到应用内置码表。
+            if FileManager.default.fileExists(atPath: path) {
+                try FileManager.default.removeItem(atPath: path)
+            }
+            hasCustomWubiTable = false
+            let bundled = Bundle.main.resourceURL?.appendingPathComponent("wubi86.tsv").path ?? ""
+            wubiTableAvailable = FileManager.default.fileExists(atPath: bundled)
+            showToast("已恢复 WowType 自带五笔码表，下次输入时生效")
+        } catch {
+            showToast("恢复默认码表失败：\(error.localizedDescription)")
         }
     }
 
