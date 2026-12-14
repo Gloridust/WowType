@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -79,6 +80,95 @@ public:
 };
 
 
+/// 假的文本框，照 Wayland 上的样子：输入法发来的键走虚拟键盘，修饰键看的是真键盘，按着 Shift 时方向键变成选字。
+/// 用它直接比最后的文字和光标在哪，不用管中间发了哪些键。
+class FakeEditor {
+public:
+    /// 真键盘上 Shift 按着没有。
+    bool shift = false;
+    /// 发来的键带着自己的修饰键（GTK、Qt 的输入法模块、XIM），不看真键盘。
+    bool ownModifiers = false;
+    /// 把光标前后的文字报给输入法。
+    bool surrounding = false;
+    /// 按着 Shift 时收到了输入法发来的键（方向键会选中字、Shift+Delete 在很多应用里是剪切）。
+    bool shiftedKeys = false;
+    /// 收到几下带 Ctrl 的快捷键。
+    int shortcuts = 0;
+
+    void insert(const std::string &utf8) {
+        erase();
+        for (const uint32_t ch : utf8::MakeUTF8CharRange(utf8)) {
+            text_.insert(text_.begin() + static_cast<long>(cursor_++), ch);
+        }
+        anchor_ = cursor_;
+    }
+    /// 一下编辑键；sent：输入法发来的。
+    void key(KeySym sym, bool sent) {
+        const bool select = shift && !(sent && ownModifiers);
+        shiftedKeys = shiftedKeys || (sent && select);
+        if (sym == FcitxKey_Left || sym == FcitxKey_Right) {
+            if (cursor_ != anchor_ && !select) {
+                cursor_ = sym == FcitxKey_Left ? std::min(cursor_, anchor_) : std::max(cursor_, anchor_);
+            } else if (sym == FcitxKey_Left) {
+                cursor_ -= cursor_ > 0 ? 1 : 0;
+            } else {
+                cursor_ += cursor_ < text_.size() ? 1 : 0;
+            }
+            anchor_ = select ? anchor_ : cursor_;
+        } else if (sym == FcitxKey_Return) {
+            insert("\n");
+        } else if (sym == FcitxKey_BackSpace || sym == FcitxKey_Delete) {
+            if (cursor_ == anchor_) {
+                if (sym == FcitxKey_BackSpace) {
+                    anchor_ -= anchor_ > 0 ? 1 : 0;
+                } else {
+                    anchor_ += anchor_ < text_.size() ? 1 : 0;
+                }
+            }
+            erase();
+        }
+    }
+    /// 删掉光标后面 count 个字。
+    void deleteAfter(size_t count) {
+        text_.erase(text_.begin() + static_cast<long>(cursor_),
+                    text_.begin() + static_cast<long>(std::min(cursor_ + count, text_.size())));
+        anchor_ = cursor_;
+    }
+    void report(InputContext *ic) const {
+        std::string text;
+        for (const uint32_t ch : text_) {
+            text += utf8::UCS4ToUTF8(ch);
+        }
+        ic->surroundingText().setText(text, cursor_, anchor_);
+        ic->updateSurroundingText();
+    }
+    /// 光标写成 |，选中的字写在 [ ] 里。
+    std::string show() const {
+        std::string out;
+        for (size_t i = 0; i <= text_.size(); ++i) {
+            if (cursor_ == anchor_) {
+                out += i == cursor_ ? "|" : "";
+            } else {
+                out += i == std::max(cursor_, anchor_) ? "]" : "";
+                out += i == std::min(cursor_, anchor_) ? "[" : "";
+            }
+            out += i < text_.size() ? utf8::UCS4ToUTF8(text_[i]) : "";
+        }
+        return out;
+    }
+
+private:
+    void erase() {
+        const auto from = std::min(cursor_, anchor_);
+        text_.erase(text_.begin() + static_cast<long>(from), text_.begin() + static_cast<long>(std::max(cursor_, anchor_)));
+        cursor_ = anchor_ = from;
+    }
+
+    std::vector<uint32_t> text_;
+    size_t cursor_ = 0;
+    size_t anchor_ = 0;
+};
+
 class HarnessInputContext : public InputContext {
 public:
     explicit HarnessInputContext(InputContextManager &manager)
@@ -87,12 +177,24 @@ public:
     }
     ~HarnessInputContext() override { destroy(); }
 
-    const char *frontend() const override { return "wowtype-harness"; }
-    void commitStringImpl(const std::string &text) override { committed += text; }
-    void deleteSurroundingTextImpl(int, unsigned int) override {}
+    const char *frontend() const override { return editor && editor->ownModifiers ? "dbus" : "wowtype-harness"; }
+    void commitStringImpl(const std::string &text) override {
+        committed += text;
+        if (editor) {
+            editor->insert(text);
+        }
+    }
+    void deleteSurroundingTextImpl(int offset, unsigned int size) override {
+        if (editor && offset == 0) {
+            editor->deleteAfter(size);
+        }
+    }
     void forwardKeyImpl(const ForwardKeyEvent &event) override {
         if (!event.isRelease()) {
             forwarded += Key::keySymToString(event.rawKey().sym()) + " ";
+            if (editor) {
+                editor->key(event.rawKey().sym(), true);
+            }
         }
     }
     void updatePreeditImpl() override {}
@@ -102,6 +204,8 @@ public:
     std::string forwarded;
     /// 输入法没接的键（直接交给应用的）
     std::string passed;
+    /// 给了就把上屏的字、发来的键也写进这个假文本框
+    FakeEditor *editor = nullptr;
 };
 
 int failures = 0;
@@ -115,15 +219,77 @@ void check(bool ok, const std::string &what) {
     }
 }
 
+/// 按下到松开隔多久（毫秒）。测自动配对时给上：上屏后要过 15 毫秒才挪光标。
+int keyHoldMs = 0;
+
 bool send(HarnessInputContext *ic, Key key) {
     KeyEvent press(ic, key, false);
     const bool handled = ic->keyEvent(press);
+    if (keyHoldMs > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(keyHoldMs));
+    }
     KeyEvent release(ic, key, true);
     ic->keyEvent(release);
     if (!handled && key.isSimple()) {
         ic->passed += Key::keySymToUTF8(key.sym());
     }
     return handled;
+}
+
+/// 照真键盘的先后按一串键：{ 按下 Shift、} 松开，中间的键都带着 Shift；<left> <cr> <bs> <esc> <sp> <ctrl+v>
+/// 是特殊键，其余是按出来的字符。输入法没接的键交给 editor。最后补一下别的键的松开，让攒着的挪光标发出来
+/// （真用时是定时器发的，测试里没跑事件循环）。
+void typeInto(HarnessInputContext *ic, FakeEditor &editor, const std::string &keys) {
+    const std::map<std::string, KeySym> named = {{"left", FcitxKey_Left},       {"cr", FcitxKey_Return},
+                                                 {"bs", FcitxKey_BackSpace},    {"esc", FcitxKey_Escape},
+                                                 {"sp", FcitxKey_space}};
+    ic->editor = &editor;
+    ic->setCapabilityFlags(editor.surrounding ? CapabilityFlags{CapabilityFlag::SurroundingText} : CapabilityFlags{});
+    const auto send = [&](KeySym sym, bool release, KeyStates extra = {}) {
+        if (editor.surrounding) {
+            editor.report(ic);
+        }
+        KeyEvent event(ic, Key(sym, KeyStates(editor.shift ? KeyState::Shift : KeyState::NoState) | extra), release);
+        const bool handled = ic->keyEvent(event);
+        if (sym == FcitxKey_Shift_L) {
+            editor.shift = !release; // 应用在输入法处理完以后才收到
+        } else if (extra) {
+            editor.shortcuts += !handled && !release ? 1 : 0;
+        } else if (!handled && !release) {
+            if (sym >= FcitxKey_space && sym <= FcitxKey_asciitilde) {
+                editor.insert(Key::keySymToUTF8(sym));
+            } else {
+                editor.key(sym, false);
+            }
+        }
+    };
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (keys[i] == '{' || keys[i] == '}') {
+            send(FcitxKey_Shift_L, keys[i] == '}');
+            continue;
+        }
+        if (keys.compare(i, 8, "<ctrl+v>") == 0) {
+            send(editor.shift ? FcitxKey_V : FcitxKey_v, false, KeyState::Ctrl);
+            send(editor.shift ? FcitxKey_V : FcitxKey_v, true, KeyState::Ctrl);
+            i += 7;
+            continue;
+        }
+        KeySym sym = static_cast<KeySym>(static_cast<unsigned char>(keys[i]));
+        if (keys[i] == '<' && keys.find('>', i) != std::string::npos) {
+            const auto end = keys.find('>', i);
+            if (const auto it = named.find(keys.substr(i + 1, end - i - 1)); it != named.end()) {
+                sym = it->second;
+                i = end;
+            }
+        }
+        send(sym, false);
+        send(sym, true);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    send(FcitxKey_F35, true);
+    ic->surroundingText().invalidate();
+    ic->setCapabilityFlags(CapabilityFlags{});
+    ic->editor = nullptr;
 }
 
 /// 按一串键。<sp> <bs> <cr> <esc> <down> <right> <pgdn> 是特殊键，其余按字符。
@@ -2609,6 +2775,7 @@ void runCases(Instance &instance) {
     const auto pairReport = [&ic] {
         return "上屏「" + ic->committed + "」交给应用「" + ic->passed + "」发的键「" + ic->forwarded + "」";
     };
+    keyHoldMs = 20;
     pairFresh();
     type(ic.get(), "(");
     check(ic->committed == "（）" && ic->forwarded == "Left ", "( 上屏（），再发左键：" + pairReport());
@@ -2671,8 +2838,8 @@ void runCases(Instance &instance) {
     ic->surroundingText().invalidate();
     ic->setCapabilityFlags(CapabilityFlags{});
 
-    // 真实 Shift 时序：按住 Shift 按 (，松开 ( 时 Shift 仍按着，不能提前发 Left（否则变成 Shift+Left 选中右括号）；
-    // 等 Shift 松开并接着按下一个键时，Left 先发出来
+    // 真实 Shift 时序：按住 Shift 按 (，松开 ( 时 Shift 仍按着，不能提前发 Left（否则变成 Shift+Left 选中右括号）：
+    // 先只上屏（，松开 Shift 再补），接着按下一个键时，Left 先发出来
     pairFresh();
     {
         const Key shiftKey(FcitxKey_Shift_L);
@@ -2683,14 +2850,68 @@ void runCases(Instance &instance) {
         ic->keyEvent(parenPress);
         KeyEvent parenRelease(ic.get(), openParen, true);
         ic->keyEvent(parenRelease);
-        check(ic->committed == "（）" && ic->forwarded.empty(),
-              "按住 Shift 松开 ( 时不提前发 Left：" + pairReport());
+        check(ic->committed == "（" && ic->forwarded.empty(),
+              "按住 Shift 松开 ( 时只上屏左括号、不发 Left：" + pairReport());
         KeyEvent shiftRelease(ic.get(), shiftKey, true);
         ic->keyEvent(shiftRelease);
-        check(ic->forwarded.empty(), "Shift 松开当次 keyEvent 内不同步发 Left：" + pairReport());
+        check(ic->committed == "（）" && ic->forwarded.empty(),
+              "松开 Shift 补上右括号，当次 keyEvent 内不同步发 Left：" + pairReport());
+        KeyEvent otherRelease(ic.get(), Key(FcitxKey_9), true);
+        ic->keyEvent(otherRelease);
+        check(ic->forwarded.empty(), "紧接着松开别的键也不提前发 Left，等上屏落到应用：" + pairReport());
         type(ic.get(), "n");
         check(ic->forwarded == "Left ", "Shift 松开后按下一个键时先发 Left：" + pairReport());
         type(ic.get(), "<esc>");
+    }
+
+    // 按着 Shift 不松开接着打：只看最后文本框里是什么、光标在哪。三种应用：发来的键看真键盘的 Shift（Wayland、GNOME）；
+    // 同上、还报光标前后的文字；发来的键带着自己的修饰键（GTK、Qt 的输入法模块、XIM）。后两种和第一种不一样时单写
+    struct ShiftCase {
+        std::string keys, what, want, wantSurrounding, wantOwn;
+    };
+    const std::vector<ShiftCase> shiftCases = {
+        {"{(}nihao<sp>{)}", "每次都松开 Shift", "（你好）|", "", ""},
+        {"{()}", "按着 Shift 打完一对", "（）|", "", ""},
+        {"{(API}<cr>", "按着 Shift 接着打大写字母，右括号还在", "（API|）", "", ""},
+        {"{(KTV)}", "打完大写字母接着按 )", "（KTV）|", "", ""},
+        {"{(A}<esc>", "大写字母按 Esc 不要了，右括号照样补上", "（|）", "", ""},
+        {"{(<}", "按着 Shift 连打两种左标点", "（《|》）", "", ""},
+        {"{(())}", "按着 Shift 打两层", "（（））|", "", ""},
+        {"{(}3{)(}4{)}", "按着 Shift 打 )( ：前一个右括号不丢、不多", "（3）（4）|", "", ""},
+        {"{(}3{)()(}4", "按着 Shift 打 )()(", "（3）（）（4|）", "", ""},
+        {"{((}3{)()}", "里外两层、里面又开一对", "（（3）（）|）", "", ""},
+        {"{(}3{)B}<cr>", "按着 Shift 打 ) 再打大写字母", "（3）B|", "", ""},
+        {"{(@}x<esc>", "接着打应用自己上屏的符号", "（@|）", "", ""},
+        {"{(}3{)@}", "跳过右括号再打应用自己上屏的符号，先后不乱", "（3）@|", "", ""},
+        {"{(}<left>{)}", "按了方向键，) 照常上屏", "）|（）", "", ""},
+        {"{(<left>}", "按着 Shift 又选字：不补右括号，选中的字不能被替换掉", "[（]", "", "[（]）"},
+        {"{(<bs>}", "按着 Shift 退格：左括号删掉，不留右括号", "|", "", ""},
+        {"{(}{<bs>}", "补好的空括号，按着 Shift 退格也两个一起删", "|", "", ""},
+        {"{(}3{)<bs>}", "刚跳过右括号就按着 Shift 退格，删的是右括号", "（3|", "", ""},
+        {"{(}3{)(<bs>}", "后一个空括号退掉，前一个右括号还在", "（3）|", "", ""},
+        {"{((}3{))<bs>}", "连着跳过两层再退格，只删外面那个", "（（3）|", "", ""},
+        {"[3]", "不用 Shift 的标点照旧", "【3】|", "", ""},
+        {"[{(A}<cr>", "方括号里按着 Shift 打括号和大写字母", "【（A|）】", "", ""},
+        {"[{(KTV)}]", "再把两层都跳过", "【（KTV）】|", "", ""},
+        // 第一种应用里这几个键只能放行，光标还在右括号前面；字一个都不能丢、不能多
+        {"{(}3{)<cr>}", "跳过右括号，按着 Shift 回车换行", "（3\n|）", "（3）\n|", "（3）\n|"},
+        {"{(}3{)<left>}", "跳过右括号，按着 Shift 往左选字", "（[3]）", "（3[）]", "（3[）]"},
+        {"{(}3{)<ctrl+v>}", "跳过右括号时按快捷键，不能当成打字", "（3|）", "（3）|", "（3）|"},
+    };
+    for (const std::string app : {"Wayland", "Wayland，报周围文字", "输入法模块"}) {
+        for (const ShiftCase &one : shiftCases) {
+            pairFresh();
+            FakeEditor editor;
+            editor.ownModifiers = app == "输入法模块";
+            editor.surrounding = app == "Wayland，报周围文字";
+            const std::string &other = editor.ownModifiers ? one.wantOwn : editor.surrounding ? one.wantSurrounding : "";
+            const std::string &want = other.empty() ? one.want : other;
+            typeInto(ic.get(), editor, one.keys);
+            check(editor.show() == want && !editor.shiftedKeys &&
+                      (editor.shortcuts == 1) == (one.keys.find("<ctrl+") != std::string::npos),
+                  "自动配对（" + app + "）" + one.what + "：" + one.keys + " → " + editor.show() +
+                      (editor.shiftedKeys ? "，按着 Shift 时发了键" : "") + "，应是 " + want);
+        }
     }
 
     std::filesystem::remove(configDir + "/wowtype.conf");
@@ -2699,6 +2920,7 @@ void runCases(Instance &instance) {
     type(ic.get(), "(");
     check(ic->committed == "（" && ic->forwarded.empty(), "默认不配对：" + pairReport());
     pairFresh();
+    keyHoldMs = 0;
 
     // 打字统计（TypingStats）：默认关，打了字、失焦也不建 stats.json；打开以后只记计数（不记打的字），
     // 密码框里的上屏不算；写文件在核心的后台线程，这里等一会儿再看

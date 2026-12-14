@@ -804,28 +804,60 @@ private:
 
     // 自动配对（AutoPairPunct）要发给应用的键：挪光标（frame->cursor_delta）和成对删（frame->delete_next）。
     // 都走 sendAppKeys 一条路按顺序发；上屏后挪光标的那几下攒在 pendingCursorDelta_ 里，等上屏落到应用
-    // （kCursorDelayUsec 以后，或者下一个键来的时候先发）
+    // （kCursorDelayUsec 以后，或者下一个键来的时候先发）。
+    //
+    // Wayland、GNOME 上按着 Shift 时一下都不能发：发的键从合成器走，应用收到的是 Shift+Left、Shift+Right，会选中
+    // 右标点，接着打的字就把它替换掉了。偏偏括号、引号、书名号都要按着 Shift 打，所以按着时换一种做法：
+    // - 打左标点：只上屏左半边，右半边先记在 heldClosers_ 里，松开 Shift（在组字就等组完）再补上、挪回中间。
+    //   没松开就接着打（「（API）」「《“」）时，字直接打在左半边后面，光标不用挪；按右标点就是把记着的那个上屏
+    // - 跳过应用里已经有的右标点：先记着右移一格，松开再发。没松开又接着打（「（一）（」）时，把那个右标点再上屏一遍，
+    //   原来那个松开以后删掉
     fcitx::TrackableObjectReference<fcitx::InputContext> cursorTarget_;
     /// 还没发的光标挪动（负数左移），几次的加在一起。
     int pendingCursorDelta_ = 0;
     /// 上屏后允许发送光标挪动的最早时刻（单调时钟，微秒），0 表示无需再等。
     uint64_t cursorReadyAtUsec_ = 0;
-    /// 物理 Shift 键是否还按着：按着时发 Left/Right 会变成 Shift+方向键选中刚补全的右标点。
+    /// 物理 Shift 键是否还按着（发的键不受它影响的前端一直是 false），按下的那个的键码。
     bool shiftHeld_ = false;
+    int shiftCode_ = 0;
+    /// 补好了、还没上屏的右标点，从里到外。
+    std::string heldClosers_;
+    /// 应用里光标后面补好的右标点，从里到外（跳过时要知道跳过的是哪个）。
+    std::string appClosers_;
+    /// 记着要右移跳过、还没发的那几个右标点。
+    std::string skippedClosers_;
+    /// 光标后面多出来的右标点：已经在前面再上屏了一遍，松开 Shift 以后要删。
+    int extraClosers_ = 0;
     std::unique_ptr<fcitx::EventSourceTime> cursorTimer_;
     /// 上次自己给应用发键的输入框和时刻（单调时钟，微秒）：GTK 挪光标、删字时会重置输入法，
     /// 紧跟着自己发的键来的重置不算用户点了别处
     fcitx::TrackableObjectReference<fcitx::InputContext> appKeysTarget_;
     uint64_t appKeysAtUsec_ = 0;
-    /// 这次按键开头刚把攒着的光标挪动发出去：应用报的周围文字还是挪之前的，不能拿来核对
+    /// 这次按键开头刚把攒着的光标挪动发出去，或者右标点、光标还没收拾好：应用报的周围文字和会话以为的对不上，
+    /// 不能拿来核对
     bool surroundingStale_ = false;
+    /// 自动配对要挪的、要补的从现在起都算在 ic 头上；别的输入框攒着的先发掉。
+    void targetCursor(fcitx::InputContext *ic);
+    /// 要上屏的字按着 Shift 打时怎么改：右移还没发的先把右标点再打一遍，这次补的右标点先不上屏。
+    std::string pairCommitText(fcitx::InputContext *ic, const WowtypeFrame *frame, std::string text);
+    /// 按着 Shift 打的右标点还没跳过去，又要往后面打字：返回要再上屏一遍的右标点。
+    std::string retypeSkipped(fcitx::InputContext *ic);
+    /// 按着 Shift 跳过了右标点、光标还没挪过去，key 又是应用自己处理的字、退格（「（一）@」）：放行的话会落在
+    /// 右标点前面，所以替应用做了。做了返回 true。
+    bool typeAfterSkipped(fcitx::InputContext *ic, const fcitx::Key &key);
+    /// 要放行一个可能挪走光标的键（方向键、回车、快捷键……）：能先把光标放对就放对，其余攒着的都作废。
+    void leavePairs(fcitx::InputContext *ic);
+    /// 把按着 Shift 时没上屏的右标点补上，光标要左移的攒上。补了返回 true。
+    bool returnClosers(fcitx::InputContext *ic);
+    /// 松开 Shift、组完字以后：能补的补上，攒着的按 delayUsec（至少等到上屏落到应用）发。
+    void settlePairs(fcitx::InputContext *ic, WowtypeState *state, uint64_t delayUsec);
     /// frame 要挪光标就攒上；afterCommit：这次上屏了字，等上屏落到应用再发，不然（前面没有攒着的、也没按着 Shift 时）马上发。
     void applyCursorDelta(fcitx::InputContext *ic, const WowtypeFrame *frame, bool afterCommit);
     /// 安排 delayUsec 微秒后发送攒着的光标挪动。
     void scheduleCursorFlush(uint64_t delayUsec);
-    /// 把攒着的光标挪动发出去。发了返回 true。
+    /// 把攒着的光标挪动（和要删的右标点）发出去。发了返回 true。
     bool flushCursorDelta();
-    /// 不发攒着的光标挪动（应用重置了输入法、失去焦点：光标已经在别处）。
+    /// 不发攒着的光标挪动，也不再补右标点（应用重置了输入法、失去焦点、按了方向键：光标已经在别处）。
     void dropCursorDelta(fcitx::InputContext *ic);
     /// 给应用发 count 下 sym（按下、松开）。
     void sendAppKeys(fcitx::InputContext *ic, fcitx::KeySym sym, int count);
