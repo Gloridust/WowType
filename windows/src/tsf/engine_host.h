@@ -40,7 +40,10 @@ public:
 
     /// 看看设置文件、自定义词改了没有（按键时调，只比文件的修改时间）。改了 configGeneration 加一。
     void checkForChanges();
+    /// 在持有引擎锁时刷新设置，用于恢复焦点后的候选窗重绘。
+    void refreshConfig();
     const Config &config() const { return config_; }
+    bool candidateThemeNeedsApplicationContext() const { return candidateThemeNeedsApplicationContext_; }
     uint64_t configGeneration() const { return configGeneration_; }
 
     /// 语音输入（一个进程一个，麦克风也只开一个）：模型放在数据目录的 wtlocal\。
@@ -92,6 +95,7 @@ private:
     std::atomic<WowtypeEngineHandle *> engine_{nullptr};
     bool loading_ = false;
     Config config_;
+    bool candidateThemeNeedsApplicationContext_ = false;
     uint64_t configGeneration_ = 0;
     FILETIME configStamp_{};
     FILETIME customStamp_{};

@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstdio>
 
+#include "wowtype_core.h"
+
 namespace wowtype::look {
 
 const std::vector<Theme> &themes() {
@@ -42,6 +44,14 @@ bool dark(const std::string &theme, bool systemDark) {
         return true;
     }
     return systemDark;
+}
+
+bool candidateDark(const std::string &mode, const std::string &fallback,
+                   const std::string &overrides, const std::string &application,
+                   std::optional<bool> applicationDark, std::optional<bool> systemDark) {
+    const auto triState = [](std::optional<bool> value) { return value ? (*value ? 1 : 0) : -1; };
+    return wowtype_theme_candidate_dark(mode.c_str(), fallback.c_str(), overrides.c_str(), application.c_str(),
+                                        triState(applicationDark), triState(systemDark)) != 0;
 }
 
 uint32_t blend(uint32_t over, uint32_t under, double alpha) {

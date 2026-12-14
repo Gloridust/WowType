@@ -2506,11 +2506,28 @@ def notify_setup_cli():
     return 0
 
 
-def classicui_theme_values(on):
-    # fcitx5 经典界面（KDE、X11 等）：浅色/深色各一套，跟随系统深浅色
+def classicui_theme_values(on, mode="System"):
     if on:
-        return {"Theme": THEME_LIGHT, "DarkTheme": THEME_DARK, "UseDarkTheme": "True"}
+        return {"Theme": THEME_DARK if mode == "Dark" else THEME_LIGHT,
+                "DarkTheme": THEME_DARK, "UseDarkTheme": "True" if mode == "System" else "False"}
     return {"Theme": "default", "DarkTheme": "default-dark"}
+
+
+def classicui_theme_mode(config):
+    """Translate the applied Fcitx appearance into the corresponding settings choice."""
+    theme = config.get("Theme")
+    if theme not in (THEME_LIGHT, THEME_DARK) or config.get("DarkTheme") != THEME_DARK:
+        return None
+    if config.get("UseDarkTheme") == "True":
+        return "System" if theme == THEME_LIGHT else None
+    return "Dark" if theme == THEME_DARK else "Light"
+
+
+def candidate_theme_self_test():
+    for mode in ("System", "Light", "Dark"):
+        assert classicui_theme_mode(classicui_theme_values(True, mode)) == mode
+    assert classicui_theme_mode(classicui_theme_values(False)) is None
+    assert classicui_theme_mode({"Theme": THEME_LIGHT, "DarkTheme": "personal"}) is None
 
 
 def apply_gnome_theme(on):
@@ -6174,10 +6191,20 @@ class SettingsWindow(Adw.ApplicationWindow):
 
         look = Adw.PreferencesGroup(title="外观")
         self.theme_row = SwitchRow(
-            title="WowType 绿色主题", subtitle="选中的词是 WowType 绿，深色模式自动换深色版")
+            title="WowType 绿色主题", subtitle="使用 WowType 的候选词配色")
         self.theme_row.set_sensitive(False)  # 读到 fcitx5 的当前主题再打开
         self.theme_handler = self.theme_row.connect("notify::active", self.on_theme_toggled)
         look.add(self.theme_row)
+        self.candidate_theme_modes = ("System", "Light", "Dark")
+        self.candidate_theme_row = Adw.ComboRow(
+            title="候选窗主题", subtitle="适用于 Fcitx5 经典界面，影响使用该界面的输入法",
+            model=Gtk.StringList.new(["跟随系统", "浅色", "深色"]), visible=False)
+        self.candidate_theme_reset = Gtk.Button(label="恢复默认", valign=Gtk.Align.CENTER)
+        self.candidate_theme_reset.connect("clicked", lambda *_: self.candidate_theme_row.set_selected(0))
+        self.candidate_theme_row.add_suffix(self.candidate_theme_reset)
+        self.candidate_theme_handler = self.candidate_theme_row.connect(
+            "notify::selected", self.on_candidate_theme_changed)
+        look.add(self.candidate_theme_row)
         self.font_row = SpinRow.new_with_range(*FONT_SIZE_RANGE, 1)
         self.font_row.set_title("候选字号")
         self.font_row.set_sensitive(False)  # 读到现在的字号再打开
@@ -7091,9 +7118,12 @@ class SettingsWindow(Adw.ApplicationWindow):
     def refresh_theme(self):
         def done(config):
             if config is None:
-                self.theme_row.set_subtitle("没检测到 fcitx5，启动 fcitx5 后再来设置")
+                self.theme_row.set_subtitle("未连接到 Fcitx5。请启动 Fcitx5 后重试。")
+                self.theme_row.set_sensitive(False)
+                self.candidate_theme_row.set_visible(False)
                 return
-            active = config.get("Theme") == THEME_LIGHT
+            self.theme_row.set_subtitle("使用 WowType 的候选词配色")
+            active = config.get("Theme") in (THEME_LIGHT, THEME_DARK)
             shell = gnome_shell_settings()
             if shell is not None:
                 active = active or GNOME_THEME_EXT in shell.get_strv("enabled-extensions")
@@ -7101,7 +7131,32 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.theme_row.set_active(active)
             self.theme_row.handler_unblock(self.theme_handler)
             self.theme_row.set_sensitive(True)
+
+            mode = classicui_theme_mode(config)
+            self.candidate_theme_row.set_visible(mode is not None and not self.kimpanel_in_use())
+            if mode is not None:
+                self.candidate_theme_row.handler_block(self.candidate_theme_handler)
+                self.candidate_theme_row.set_selected(self.candidate_theme_modes.index(mode))
+                self.candidate_theme_row.handler_unblock(self.candidate_theme_handler)
+                self.candidate_theme_reset.set_sensitive(mode != "System")
+            self.candidate_theme_row.set_sensitive(True)
         self.fcitx.get_config(CLASSICUI_URI, done)
+
+    def on_candidate_theme_changed(self, row, _param):
+        selected = row.get_selected()
+        if not row.get_visible() or selected >= len(self.candidate_theme_modes):
+            return
+        row.set_sensitive(False)
+        self.theme_row.set_sensitive(False)
+
+        def done(ok):
+            if ok:
+                update_state(theme_default_done=True)
+            else:
+                self.toast("无法应用候选窗主题。请检查 Fcitx5 是否正在运行。")
+            self.refresh_theme()
+
+        self.fcitx.set_config(CLASSICUI_URI, classicui_theme_values(True, self.candidate_theme_modes[selected]), done)
 
     def kimpanel_in_use(self):
         """GNOME 上候选框是 Input Method Panel 扩展画的（扩展开着）。"""
@@ -7159,8 +7214,17 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def on_theme_toggled(self, row, _param):
         on = row.get_active()
-        self.fcitx.set_config(CLASSICUI_URI, classicui_theme_values(on))
-        update_state(theme_default_done=True)
+        self.theme_row.set_sensitive(False)
+        self.candidate_theme_row.set_sensitive(False)
+
+        def done(ok):
+            self.refresh_theme()
+            if ok:
+                update_state(theme_default_done=True)
+            else:
+                self.toast("无法应用候选窗主题。请检查 Fcitx5 是否正在运行。")
+
+        self.fcitx.set_config(CLASSICUI_URI, classicui_theme_values(on), done)
         log(f"用户{'打开' if on else '关掉'}了 WowType 主题")
         message = apply_gnome_theme(on)
         if message is None:
@@ -8869,6 +8933,7 @@ if __name__ == "__main__":
         assert font_with_size("Sans 10", 14) == "Sans 14"
         assert font_with_size("Noto Sans CJK SC Bold 12", 16) == "Noto Sans CJK SC Bold 16"
         assert font_with_size("", 13) == "Sans 13"
+        candidate_theme_self_test()
         download_self_test()
         llama_self_test()
         translate_engine_self_test()

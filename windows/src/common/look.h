@@ -8,6 +8,7 @@
 // 浅色背景上当字用也是它），light 是深色背景上当字用的颜色。不依赖 windows.h，Linux 上也编得过。
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,11 @@ const Accent &accent(const std::string &value);
 
 /// 设置窗口该不该用深色：Light、Dark 固定，别的（System、认不出的）跟着系统
 bool dark(const std::string &theme, bool systemDark);
+
+// 应用外观不能可靠取得时传 nullopt；仅在 Auto 下应用显式覆盖。
+bool candidateDark(const std::string &mode, const std::string &fallback,
+                   const std::string &overrides, const std::string &application,
+                   std::optional<bool> applicationDark, std::optional<bool> systemDark);
 
 /// over 以 alpha（0–1）的不透明度叠在 under 上，返回 0xRRGGBB
 uint32_t blend(uint32_t over, uint32_t under, double alpha);

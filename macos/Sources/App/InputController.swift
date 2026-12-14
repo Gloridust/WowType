@@ -28,6 +28,7 @@ class WowTypeInputController: IMKInputController {
     static let shiftBounce: TimeInterval = 0.05
     /// 照哪一版设置配的会话（AppState.configGeneration）
     private var configGeneration = -1
+    private var inputApplication = ""
     /// 互译：在等译文时每 50 毫秒取一次结果（主线程的 run loop 上，菜单打开时也走）
     private var translateTimer: Timer?
     static let translatePollInterval: TimeInterval = 0.05
@@ -241,6 +242,7 @@ class WowTypeInputController: IMKInputController {
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        inputApplication = textInput?.bundleIdentifier() ?? ""
         lastMarked = ("", 0)
         lastInserted = 0
         syncComposer(force: true)
@@ -261,7 +263,7 @@ class WowTypeInputController: IMKInputController {
         }
         AppState.shared.activeController = self
         // 开发者模式的记录里带上是在哪个应用里打的（关着时只是记个名字，什么都不写）
-        DevLog.setApp(textInput?.bundleIdentifier() ?? "")
+        DevLog.setApp(inputApplication)
         // 剪贴板历史（设置里打开时）：切换输入框时看一眼（和 Linux 一样，另外打开工具栏的剪贴板页时也看）
         AppState.shared.sampleClipboard()
         AppState.shared.touchClipboardSync()
@@ -272,8 +274,7 @@ class WowTypeInputController: IMKInputController {
     /// 现在用 WowType 的是哪个应用的哪个窗口（WindowMode）：应用的 bundle id + 它最前面的普通窗口的窗口号。
     /// 窗口号不要「屏幕录制」权限（只看窗口号和所属进程，不读标题）；问不到时只看应用。
     private func focusKey() -> String {
-        let app = textInput?.bundleIdentifier() ?? ""
-        return WindowFocus.key(app: app, window: Self.frontWindow(of: app))
+        WindowFocus.key(app: inputApplication, window: Self.frontWindow(of: inputApplication))
     }
 
     private static func frontWindow(of bundle: String) -> Int? {
@@ -424,7 +425,7 @@ extension WowTypeInputController: TextClient {
         panel.onForget = { [weak self] index in
             self?.mouseAction { $0.forget(index) }
         }
-        panel.show(page, below: line)
+        panel.show(page, below: line, config: AppState.shared.config, application: inputApplication)
     }
 
     /// 切到中 / 英 / 译以后在光标下面亮一下「中」「英」「译 中→英」，过一会儿收起；还有没上屏的字时不画

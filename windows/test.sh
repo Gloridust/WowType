@@ -22,7 +22,7 @@ FLAGS=(-std=c++17 -O1 -Wall -Wextra -Icore/include -Iwindows/src/common)
   -o "$OUT/wowtype-windows-harness"
 "$CXX" "${FLAGS[@]}" windows/src/common/config.cpp windows/src/common/keys.cpp windows/src/common/look.cpp \
   windows/src/common/translate_engine.cpp windows/tests/config_dump.cpp \
-  -o "$OUT/wowtype-windows-config-dump"
+  "$LIB" -lpthread -ldl -lm -o "$OUT/wowtype-windows-config-dump"
 
 # 设置窗口下载的语音包（地址、大小、MD5）和核心的 voice/src/wtlocal/pack.rs 一样
 for c in URL SIZE MD5; do

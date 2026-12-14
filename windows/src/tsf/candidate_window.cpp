@@ -4,8 +4,10 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <utility>
 
 #include "globals.h"
+#include "../common/look.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -34,13 +36,14 @@ Palette palette(bool dark) {
 }
 
 /// 系统的「应用模式」是深色时候选框也用深色。
-bool systemDark() {
+std::optional<bool> systemDark() {
     DWORD value = 1;
     DWORD size = sizeof value;
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                      L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS) {
-        return false;
+        return std::nullopt;
     }
+    if (value > 1) return std::nullopt;
     return value == 0;
 }
 
@@ -242,13 +245,23 @@ void CandidateWindow::layout() {
     height_ = y + kPad;
 }
 
-void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, int fontSize) {
+void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, const Config &config,
+                           const std::string &application, uint64_t configGeneration) {
     if (!ensureWindow()) {
         return;
     }
     page_ = page;
-    fontSize_ = std::clamp(fontSize, 10, 40);
-    dark_ = systemDark();
+    fontSize_ = std::clamp(config.candidateFontSize(), 10, 40);
+    // Windows 没有通用 API 能可靠读取任意宿主窗口的应用主题。
+    const auto system = systemDark();
+    if (!themeContext_ || themeContext_->configGeneration != configGeneration ||
+        themeContext_->application != application) {
+        themeContext_ = ThemeContext{configGeneration, application, config.value("CandidateTheme"),
+                                     config.value("CandidateThemeFallback"), config.value("CandidateThemeApps"), system};
+        refreshTheme(system);
+    } else if (themeContext_->systemDark != system) {
+        refreshTheme(system);
+    }
     if (!ensureResources()) {
         return;
     }
@@ -276,6 +289,14 @@ void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, int fo
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
     UpdateWindow(hwnd_);
+}
+
+void CandidateWindow::refreshTheme(std::optional<bool> system) {
+    if (!themeContext_) return;
+    auto &context = *themeContext_;
+    context.systemDark = system;
+    dark_ = look::candidateDark(context.mode, context.fallback, context.overrides,
+                                context.application, std::nullopt, system);
 }
 
 void CandidateWindow::hide() {
@@ -436,6 +457,14 @@ LRESULT CandidateWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_ERASEBKGND:
         return 1;
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+        if (visible()) {
+            const bool previousDark = dark_;
+            refreshTheme(systemDark());
+            if (dark_ != previousDark) InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        break;
     case WM_LBUTTONUP: {
         const UINT dpi = GetDpiForWindow(hwnd_) ? GetDpiForWindow(hwnd_) : 96;
         const float x = GET_X_LPARAM(lParam) * 96.0f / dpi;

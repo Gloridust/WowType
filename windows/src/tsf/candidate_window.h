@@ -12,11 +12,14 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "../common/composer.h"
+#include "../common/config.h"
 
 namespace wowtype::tsf {
 
@@ -35,7 +38,8 @@ public:
     std::function<void(UINT_PTR id)> onTimer;
 
     /// 画 page，放在 anchor（屏幕坐标里编辑区或光标的框）下面；放不下就放上面。
-    void show(const CandidatePage &page, const RECT &anchor, int fontSize);
+    void show(const CandidatePage &page, const RECT &anchor, const Config &config, const std::string &application,
+              uint64_t configGeneration);
     void hide();
     bool visible() const { return hwnd_ && IsWindowVisible(hwnd_); }
 
@@ -62,6 +66,7 @@ private:
     bool ensureResources();
     void layout();
     void paint();
+    void refreshTheme(std::optional<bool> system);
     float measure(const std::wstring &text, IDWriteTextFormat *format, float *height = nullptr) const;
     /// 客户区坐标（物理像素）下的候选；不在候选上是 nullptr。
     const Item *itemAt(LPARAM lParam) const;
@@ -86,6 +91,15 @@ private:
     D2D1_RECT_F prevArrow_{};
     D2D1_RECT_F nextArrow_{};
     bool hasArrows_ = false;
+    struct ThemeContext {
+        uint64_t configGeneration;
+        std::string application;
+        std::string mode;
+        std::string fallback;
+        std::string overrides;
+        std::optional<bool> systemDark;
+    };
+    std::optional<ThemeContext> themeContext_;
     float width_ = 0;
     float height_ = 0;
     float lineHeight_ = 0;
