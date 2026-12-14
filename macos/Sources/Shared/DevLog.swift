@@ -4,6 +4,11 @@
 // 这里不依赖 AppKit，Linux 上的按键测试也能编译。
 import Foundation
 import CWowtype
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
 
 public enum DevLog {
     public static let fileName = "devlog.jsonl"
@@ -34,21 +39,155 @@ public enum DevLog {
         wowtype_devlog_set_app(name)
     }
 
-    /// 记录文件，旧的在前（换下来的 .1、现在的）；只列存在的。
+    // 用 lstat 区分不存在、不可访问和悬空符号链接，避免静默丢掉一份记录。
+    private static func existingFiles(_ path: String) throws -> [String] {
+        var result: [String] = []
+        for file in [path + ".1", path] {
+            var info = stat()
+            if lstat(file, &info) == 0 {
+                result.append(file)
+            } else if errno != ENOENT {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+        return result
+    }
+
+    /// 记录文件，旧的在前（换下来的 .1、现在的）；只列存在的目录项。
     public static func files(_ path: String) -> [String] {
-        [path + ".1", path].filter { FileManager.default.fileExists(atPath: $0) }
+        (try? existingFiles(path)) ?? []
     }
 
     /// 有多少条（一行一条）、一共多大。
     public static func summary(_ path: String) -> (count: Int, bytes: Int) {
+        summaryWithCompleteness(path).result
+    }
+
+    private static func readLog(_ path: String, into output: FileHandle? = nil) throws -> (count: Int, bytes: Int) {
+        // 文件可能在枚举后被替换。在已打开的描述符上检查类型，避免等待 FIFO 写端。
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { _ = close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL))
+        }
+
+        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        // 读取打开时已有的字节。持续写入新日志不会延长本次请求。
+        var remaining = info.st_size
         var count = 0
         var bytes = 0
-        for file in files(path) {
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: file)) else { continue }
+        while remaining > 0 {
+            guard let data = try input.read(upToCount: Int(min(remaining, 64 * 1024))), !data.isEmpty else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+            }
+            try output?.write(contentsOf: data)
+            remaining -= off_t(data.count)
             bytes += data.count
             count += data.reduce(0) { $1 == 0x0a ? $0 + 1 : $0 }
         }
         return (count, bytes)
+    }
+
+    private static func summaryWithCompleteness(_ path: String) -> (result: (count: Int, bytes: Int), complete: Bool) {
+        var count = 0
+        var bytes = 0
+        var complete = true
+        guard let sources = try? existingFiles(path) else { return ((0, 0), false) }
+        for file in sources {
+            guard let result = try? readLog(file) else {
+                complete = false
+                continue
+            }
+            bytes += result.bytes
+            count += result.count
+        }
+        return ((count, bytes), complete)
+    }
+
+    /// 文件未变化时复用统计；读取期间文件变化则不缓存结果。
+    public struct SummaryCache: Sendable {
+        private struct Signature: Equatable, Sendable {
+            let path: String
+            let size: UInt64
+            let modified: Date
+            let inode: UInt64
+        }
+        private var signatures: [Signature]?
+        private var cachedPath: String?
+        private var cached = (count: 0, bytes: 0)
+
+        public init() {}
+
+        private func signature(_ path: String) -> [Signature]? {
+            var result: [Signature] = []
+            guard let sources = try? DevLog.existingFiles(path) else { return nil }
+            for file in sources {
+                let targetPath = URL(fileURLWithPath: file).resolvingSymlinksInPath().path
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: targetPath),
+                      attrs[.type] as? FileAttributeType == .typeRegular,
+                      let size = attrs[.size] as? NSNumber,
+                      let modified = attrs[.modificationDate] as? Date,
+                      let inode = attrs[.systemFileNumber] as? NSNumber else { return nil }
+                result.append(Signature(path: targetPath,
+                                       size: size.uint64Value,
+                                       modified: modified,
+                                       inode: inode.uint64Value))
+            }
+            return result
+        }
+
+        public mutating func summary(_ path: String) -> (count: Int, bytes: Int) {
+            summaryWithStatus(path).result
+        }
+
+        public mutating func summaryWithStatus(_ path: String) -> (result: (count: Int, bytes: Int), complete: Bool) {
+            let before = signature(path)
+            if let before, cachedPath == path, before == signatures { return (cached, true) }
+            let (result, complete) = DevLog.summaryWithCompleteness(path)
+            let after = signature(path)
+            if complete, let before, let after, before == after {
+                signatures = after
+                cachedPath = path
+                cached = result
+            } else {
+                signatures = nil
+                cachedPath = nil
+            }
+            return (result, complete)
+        }
+    }
+
+    public struct SummarySnapshot: Sendable {
+        public let count: Int
+        public let bytes: Int
+        public let hasFiles: Bool
+        public let complete: Bool
+    }
+
+    /// 统计、清空和导出在非主 actor 中串行执行。
+    public actor LogAccess {
+        private var cache = SummaryCache()
+
+        // 跨 actor 调用会离开主线程；在更新缓存期间不挂起，避免旧读取后返回覆盖新缓存。
+        public func read(_ path: String) -> SummarySnapshot {
+            let (summary, complete) = cache.summaryWithStatus(path)
+            return SummarySnapshot(count: summary.count, bytes: summary.bytes,
+                                   hasFiles: !DevLog.files(path).isEmpty,
+                                   complete: complete)
+        }
+
+        public func clear(_ path: String) -> Bool {
+            let cleared = DevLog.clear(path: path)
+            cache = SummaryCache()
+            return cleared
+        }
+
+        public func export(from path: String, to dest: String) throws -> Int {
+            try DevLog.export(from: path, to: dest)
+        }
     }
 
     /// 清空：删掉记录和换下来的旧文件（核心的 devlog::clear）。输入法开着关着都行。
@@ -56,16 +195,75 @@ public enum DevLog {
         wowtype_devlog_clear(path) == 0
     }
 
+    private enum ExportError: LocalizedError {
+        case logDestination
+
+        var errorDescription: String? {
+            "请选择其他文件名或保存位置。导出文件不能与打字记录共用位置。"
+        }
+    }
+
     /// 把记录（旧的在前）合成一个文件存到 dest，只有自己能读。返回条数。
     @discardableResult
     public static func export(from path: String, to dest: String) throws -> Int {
-        var all = Data()
-        for file in files(path) {
-            all.append(try Data(contentsOf: URL(fileURLWithPath: file)))
+        let sources = try existingFiles(path)
+        let destination = URL(fileURLWithPath: dest)
+        let directory = destination.deletingLastPathComponent()
+        let log = URL(fileURLWithPath: path)
+        let logDirectory = log.deletingLastPathComponent()
+        let logName = log.lastPathComponent
+
+        func checkDestination() throws {
+            let name = destination.lastPathComponent
+            if name.caseInsensitiveCompare(logName) == .orderedSame
+                || name.caseInsensitiveCompare(logName + ".1") == .orderedSame {
+                // 轮转前 .1 可能不存在，不能仅通过目标文件的 inode 判断。
+                var originalDirectory = stat()
+                var targetDirectory = stat()
+                if stat(logDirectory.path, &originalDirectory) == 0,
+                   stat(directory.path, &targetDirectory) == 0,
+                   originalDirectory.st_dev == targetDirectory.st_dev,
+                   originalDirectory.st_ino == targetDirectory.st_ino {
+                    throw ExportError.logDestination
+                }
+            }
+            var targetInfo = stat()
+            guard stat(dest, &targetInfo) == 0 else { return }
+            for file in [path, path + ".1"] {
+                var sourceInfo = stat()
+                if stat(file, &sourceInfo) == 0 && sourceInfo.st_dev == targetInfo.st_dev
+                    && sourceInfo.st_ino == targetInfo.st_ino {
+                    throw ExportError.logDestination
+                }
+            }
         }
-        try all.write(to: URL(fileURLWithPath: dest), options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest)
-        return all.reduce(0) { $1 == 0x0a ? $0 + 1 : $0 }
+        try checkDestination()
+        var template = Array(directory.appendingPathComponent(".wowtype-devlog-XXXXXX").path.utf8CString)
+        return try template.withUnsafeMutableBufferPointer { buffer in
+            guard let name = buffer.baseAddress else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)) }
+            let fd = mkstemp(name)
+            guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            var open = true
+            var published = false
+            defer {
+                if open { _ = close(fd) }
+                if !published { _ = unlink(name) }
+            }
+            guard fchmod(fd, 0o600) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            let output = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            var count = 0
+            for file in sources {
+                count += try readLog(file, into: output).count
+            }
+            open = false
+            guard close(fd) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            try checkDestination()
+            guard dest.withCString({ rename(name, $0) }) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            published = true
+            return count
+        }
     }
 
     public static func sizeText(_ bytes: Int) -> String {
@@ -76,7 +274,11 @@ public enum DevLog {
 
     /// 「打字记录」那一行的副标题。
     public static func statusText(path: String, enabled: Bool) -> String {
-        let (count, bytes) = summary(path)
+        statusText(summary: summary(path), enabled: enabled)
+    }
+
+    public static func statusText(summary: (count: Int, bytes: Int), enabled: Bool) -> String {
+        let (count, bytes) = summary
         if count > 0 {
             return "\(count) 条，\(sizeText(bytes))" + (enabled ? "" : "（开发者模式关着，不再记新的）")
         }
