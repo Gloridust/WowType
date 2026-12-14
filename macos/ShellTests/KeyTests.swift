@@ -344,9 +344,9 @@ func runKeyTests() {
         check(texts.first == "頭髮", "繁体 toufa → 頭髮", "\(texts.prefix(3))")
         press(c, .escape)
         type(c, "weilejiejue")
-        check(texts.first == "爲了解決", "繁体 weilejiejue → 爲了解決（OpenCC 的爲；不是瞭解）", "\(texts.prefix(3))")
+        check(texts.first == "為了解決", "繁体 weilejiejue → 為了解決（通用字形的為；不是瞭解）", "\(texts.prefix(3))")
         press(c, .space)
-        check(f.committed == "爲了解決", "繁体上屏", f.committed)
+        check(f.committed == "為了解決", "繁体上屏", f.committed)
     }
 
     // 模糊音
