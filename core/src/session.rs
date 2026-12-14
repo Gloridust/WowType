@@ -709,6 +709,8 @@ pub struct Session<'e> {
     cursor: usize,
     expanded: bool,
     grid_cursor: usize,
+    /// 主动浏览过当前这组候选，回车确认光标处的词。
+    candidate_navigated: bool,
     /// 这次调用要上屏的字（frame 取走）。
     pending: Option<String>,
     /// 这次调用上屏的字是选哪个候选来的；原样上屏输入时是 None。
@@ -808,6 +810,7 @@ impl Default for Session<'_> {
             cursor: 0,
             expanded: false,
             grid_cursor: 0,
+            candidate_navigated: false,
             pending: None,
             last_choice: None,
             last_choice_index: 0,
@@ -1755,7 +1758,7 @@ impl<'e> Session<'e> {
     }
 
     /// 表情面板快捷键：开着就关上。打了一半的拼音拿来当搜索词（xiao + 快捷键 → 笑相关的 emoji）；
-    /// 已经选了词的，先把打的原样上屏（和回车一样）。
+    /// 已经选了词的，先把打的原样上屏。
     pub fn toggle_emoji_panel(&mut self) -> Frame {
         self.last_choice = None;
         if matches!(self.open_panel(), Some(Tool::Emoji { .. })) {
@@ -2630,6 +2633,9 @@ impl<'e> Session<'e> {
                 return Some(true);
             }
             keysym::SPACE => return Some(self.commit_current()),
+            keysym::RETURN | keysym::KP_ENTER if self.candidate_navigated => {
+                return Some(self.commit_current());
+            }
             keysym::RETURN | keysym::KP_ENTER => {
                 // 回车：已选的词 + 原始字母上屏
                 self.commit_input_now();
@@ -2714,6 +2720,7 @@ impl<'e> Session<'e> {
             // 横排时下键展开候选面板（照微信输入法），光标停在当前选中的词上
             self.expanded = true;
             self.grid_cursor = self.cursor;
+            self.candidate_navigated = true;
             return Some(true);
         }
         if sym == prev_key {
@@ -2739,10 +2746,12 @@ impl<'e> Session<'e> {
         let (has_prev, has_next) = (self.has_prev_page(), self.has_next_page(n));
         if (sym == keysym::PAGE_UP || sym == prev_page_key || char_prev) && has_prev {
             self.prev_page();
+            self.candidate_navigated |= sym == prev_page_key;
             return Some(true);
         }
         if (sym == keysym::PAGE_DOWN || sym == next_page_key || char_next) && has_next {
             self.next_page();
+            self.candidate_navigated |= sym == next_page_key;
             return Some(true);
         }
         if (char_prev || char_next) && (has_prev || has_next) {
@@ -2877,6 +2886,7 @@ impl<'e> Session<'e> {
         if len == 0 {
             return;
         }
+        self.candidate_navigated = true;
         if self.cursor_on_page().is_none() {
             self.cursor = start + if prev { len - 1 } else { 0 };
             return;
@@ -2975,8 +2985,13 @@ impl<'e> Session<'e> {
             return;
         }
         self.forgot = true;
-        let (page, cursor, expanded, grid_cursor) =
-            (self.page, self.cursor, self.expanded, self.grid_cursor);
+        let (page, cursor, expanded, grid_cursor, candidate_navigated) = (
+            self.page,
+            self.cursor,
+            self.expanded,
+            self.grid_cursor,
+            self.candidate_navigated,
+        );
         self.fresh = false;
         let n = self.candidates().len();
         if n == 0 {
@@ -2987,6 +3002,7 @@ impl<'e> Session<'e> {
         self.cursor = cursor.min(n - 1);
         self.expanded = expanded && n > 1;
         self.grid_cursor = grid_cursor.min(n - 1);
+        self.candidate_navigated = candidate_navigated;
     }
 
     /// 以词定字的键：`[` 是 Some(false)（第一个字），`]` 是 Some(true)（最后一个字）。
@@ -3143,7 +3159,7 @@ impl<'e> Session<'e> {
     }
 
     /// 清空编辑区。commit_pending：把已选的词和还没选的原始输入上屏（切换输入法时），
-    /// 和回车一样也记一次选词；互译时拼音先进原文，原文再原样上屏。
+    /// 互译时拼音先进原文，原文再原样上屏。
     ///
     /// 不上屏是放弃（失去焦点、应用重置了输入框、换了词库）：打到一半的丢掉，会话记的光标前的字、
     /// 上文也不算数了（回来时光标可能在别处）。互译攒着的原文不动，要丢掉用 [`Session::clear_translation`]。
@@ -3425,6 +3441,7 @@ impl<'e> Session<'e> {
             self.cursor = 0;
             self.expanded = false;
             self.grid_cursor = 0;
+            self.candidate_navigated = false;
         }
         &self.candidates
     }
@@ -3784,7 +3801,7 @@ impl<'e> Session<'e> {
         true
     }
 
-    /// 上屏已选的词 + 还没选的原始输入（和回车、`reset(true)` 一样）。原始字母串不记选词。
+    /// 上屏已选的词 + 还没选的原始输入（和 `reset(true)` 一样）。原始字母串不记选词。
     pub fn commit_input(&mut self) -> Frame {
         self.last_choice = None;
         self.last_choice_index = 0;
