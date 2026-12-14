@@ -334,6 +334,65 @@ func runKeyTests() {
         check(texts != first, "竖排 → 翻页", "\(texts)")
     }
 
+    do {
+        let (c, f) = session(["CandidateLayout": "Vertical", "ArrowKeys": "Caret"])
+        // 无显示器时生产代码用原点为零的可见区域，测试仍可把光标放在底部。
+        let visible = NSScreen.main?.visibleFrame
+        f.caretLine.origin = NSPoint(x: visible?.midX ?? 200, y: (visible?.minY ?? 0) + 1)
+        type(c, "shi")
+        let page = texts
+        let cells = panel?.cells ?? []
+        check(cells.count == 9 && cells.first?.label == "1" && cells.last?.label == "9"
+              && zip(cells, cells.dropFirst()).allSatisfy { $0.frame.minY > $1.frame.maxY },
+              "光标上方竖排：首选贴近光标，编号从下往上")
+        if let layout = panel, let first = cells.first, let last = cells.last, let arrows = layout.arrows {
+            check(first.frame.maxY == layout.size.height - CandidateLayout.inset.height
+                  && arrows.next.maxY < last.frame.minY && arrows.prev.maxX == arrows.next.minX,
+                  "光标上方竖排：翻页按钮在候选上方，左侧上一页、右侧下一页")
+            let window = NSApp.windows.first { $0.contentView is CandidateView }
+            check(window?.frame.minY == f.caretLine.maxY + 4, "倒序候选面板贴着光标上方")
+        } else {
+            check(false, "光标上方竖排有候选和翻页按钮")
+        }
+        press(c, .up)
+        check(current == 1, "光标上方按 ↑ 选第 2 个候选")
+        press(c, .down)
+        check(current == 0, "光标上方按 ↓ 回到首选")
+        press(c, .pageDown)
+        check(texts != page && panel?.hasPrev == true, "倒序时 PageDown 仍翻下一页")
+        press(c, .pageUp)
+        check(texts == page, "倒序时 PageUp 仍翻回上一页")
+        press(c, .char("2"))
+        check(page.count > 1 && f.inserted.last == page[1], "倒序时数字 2 仍选第 2 个候选")
+
+        type(c, "shi")
+        if let view = NSApp.windows.compactMap({ $0.contentView as? CandidateView }).first {
+            func click(_ frame: NSRect) {
+                let point = view.convert(NSPoint(x: frame.midX, y: frame.midY), to: nil)
+                guard let event = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
+                                                     timestamp: 0, windowNumber: view.window?.windowNumber ?? 0,
+                                                     context: nil, eventNumber: 0, clickCount: 1, pressure: 0)
+                else { return }
+                view.mouseUp(with: event)
+            }
+            let before = texts
+            if let next = panel?.arrows?.next { click(next) }
+            check(texts != before && panel?.hasPrev == true, "右上方的箭头可翻到下一页")
+            if let prev = panel?.arrows?.prev { click(prev) }
+            check(texts == before, "左侧翻页箭头可翻回上一页")
+            if let second = panel?.cells.dropFirst().first { click(second.frame) }
+            check(before.count > 1 && f.inserted.last == before[1] && panel == nil, "点倒序后的第 2 候选仍选中对应的词")
+        } else {
+            check(false, "倒序候选的鼠标测试需要候选视图")
+        }
+
+        let (horizontal, client) = session()
+        client.caretLine = f.caretLine
+        type(horizontal, "shi")
+        press(horizontal, .down)
+        check(panel?.row != nil && panel?.reversedColumn == false, "光标上方横排仍可向下展开原有网格")
+    }
+
     wubiTests()
     shuangpinTests()
 

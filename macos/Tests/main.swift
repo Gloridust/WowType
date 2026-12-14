@@ -2846,7 +2846,7 @@ do {
     let visible = PanelRect(x: 0, y: 0, width: 1440, height: 875)
     let line = PanelRect(x: 100, y: 500, width: 0, height: 18)
     var p = PanelPlacement.origin(width: 300, height: 40, line: line, visible: visible, leading: 15, gap: 4)
-    check(p.x == 85 && p.y == 456, "候选框在光标这一行下面，序号对着编辑区", "\(p)")
+    check(p.x == 85 && p.y == 456 && !p.above, "候选框在光标这一行下面，序号对着编辑区", "\(p)")
     // 右边放不下往左挪，贴着屏幕右边
     let right = PanelRect(x: 1400, y: 500, width: 0, height: 18)
     p = PanelPlacement.origin(width: 300, height: 40, line: right, visible: visible, leading: 15, gap: 4)
@@ -2865,7 +2865,7 @@ do {
     // 下面放不下放到这一行上面；太高时顶上留在屏幕里
     p = PanelPlacement.origin(width: 300, height: 40, line: PanelRect(x: 100, y: 10, width: 0, height: 18),
                               visible: visible, leading: 15, gap: 4)
-    check(p.y == 32, "下面放不下放到这一行上面", "\(p)")
+    check(p.y == 32 && p.above, "下面放不下放到这一行上面", "\(p)")
     p = PanelPlacement.origin(width: 300, height: 1000, line: line, visible: visible, leading: 15, gap: 4)
     check(p.y + 1000 == 875, "太高时第一行留在屏幕里", "\(p)")
 }

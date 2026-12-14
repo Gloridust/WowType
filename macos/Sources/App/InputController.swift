@@ -157,7 +157,8 @@ class WowTypeInputController: IMKInputController {
                 composer.otherModifierChanged()
                 return composer.hasPendingText || composer.openPanel != nil
             }
-            let handled = composer.handle(key)
+            let reversedColumn = AppState.shared.candidatePanel.layout?.reversedColumn == true
+            let handled = composer.handle(key, reversedColumn: reversedColumn)
             if !handled {
                 // 交给应用的键也记下来（读不到光标前的字时，20:22 的冒号要知道前面是数字）；
                 // 功能键、快捷键之后就不知道光标前是什么了

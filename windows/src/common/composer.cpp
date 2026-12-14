@@ -139,7 +139,7 @@ void Composer::setTranslator(WowtypeTranslator *translator) {
 
 // ---------------------------------------------------------------- 按键
 
-bool Composer::handle(const KeyInput &key) {
+bool Composer::handle(const KeyInput &key, bool reversedColumn) {
     if (key.release) {
         return false;
     }
@@ -150,8 +150,17 @@ bool Composer::handle(const KeyInput &key) {
         toggleEmojiPanel();
         return true;
     }
+    // 倒序只影响在候选之间上下移动；快捷键和候选编号仍用原来的键。
+    KeyInput candidateKey = key;
+    if (reversedColumn && !key.hasShortcutModifier()) {
+        if (key.keysym == keysym::up) {
+            candidateKey.keysym = keysym::down;
+        } else if (key.keysym == keysym::down) {
+            candidateKey.keysym = keysym::up;
+        }
+    }
     if (openPanel() != Panel::None) {
-        return handleToolKey(key);
+        return handleToolKey(candidateKey);
     }
     if (const auto action = modeKeyAction(key)) {
         // 另设的切换键、进出「译」的键：会话切；进不了「译」时交给应用。翻译器可能刚配好：先跟上
@@ -177,9 +186,9 @@ bool Composer::handle(const KeyInput &key) {
         return sendToSession(key);
     }
     if (!composing) {
-        return handleIdle(key);
+        return handleIdle(candidateKey);
     }
-    return handleComposing(key);
+    return handleComposing(candidateKey);
 }
 
 bool Composer::shiftChanged(bool down, bool otherModifiers, uint64_t nowMs, bool right) {

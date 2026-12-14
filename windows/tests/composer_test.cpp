@@ -928,6 +928,19 @@ int main(int argc, char **argv) {
         }
     }
     {
+        Config config;
+        config.setValue("CandidateLayout", "Vertical");
+        auto [c, client] = fresh(config);
+        type(*c, "shi");
+        const auto page = client->texts();
+        c->handle(KeyInput::key(keysym::up, mod::numlock), true);
+        check(client->page && client->page->cursor == 1, "倒序竖排按上键选第二项");
+        c->handle(KeyInput::key(keysym::down), true);
+        check(client->page && client->page->cursor == 0, "倒序竖排按下键回到首选");
+        c->handle(KeyInput::character('2'), true);
+        check(page.size() > 1 && client->committed == page[1], "倒序竖排数字键仍按编号选词");
+    }
+    {
         // 横排时下键展开面板：一行 6 个，下键走一行，上键在第一行收起
         auto [c, client] = fresh();
         type(*c, "shi");
