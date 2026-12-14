@@ -39,7 +39,8 @@ dbus-send --session --dest=org.fcitx.Fcitx5 /controller \
 不想每次都 Shift 一路切过去、翻完再切回来，在「翻译」页打开「**双击 Shift 单次互译**」（`TranslateOneShot=True`，#191）：
 单按 Shift 只在中英之间切；0.35 秒内连按两下 Shift（或按互译的快捷键）进「译」，只翻这一句，
 译文上屏后自动回到原来的中文或英文（`Esc`、`Shift+回车`、单按 Shift 算放弃，一样回去；在「译」里再双击也回去）。
-拼音打到一半时双击，打的拼音会带进「译」接着打。关着（默认）时和以前一样：连按两下 Shift 不切换（JetBrains 的双击 Shift）。
+拼音打到一半时双击，打的拼音会带进「译」接着打；为了等这第二下，开着它时打到一半单按 Shift 要过 0.35 秒才切到英文。
+关着（默认）时和以前一样：连按两下 Shift 不切换（JetBrains 的双击 Shift），单按松开就切。
 左 Shift 被 fcitx5 拿去「临时切换输入法」时切不到「译」，用右 Shift，或在设置「输入」页打开「Shift 只给 WowType 用」。
 
 切到「译」后照常打中文，用起来和微信输入法的「中英互译」一样：打的字攒在候选框里（顶上写着「中→英 互译」），
@@ -244,14 +245,14 @@ Lexicon=
 | `ShuangpinScheme` | 双拼方案：`Ziranma` 自然码、`Xiaohe` 小鹤、`Microsoft` 微软、`Sogou` 搜狗、`ABC` 智能 ABC、`Ziguang` 紫光、`PinyinJiajia` 拼音加加 |
 | `ShuangpinShowKeys` | 双拼时编辑区显示打的键（`uivs`），不翻成全拼（`shi'zhong`），中英混打时看得出打了什么。默认 `False` |
 | `ShuangpinAbbrev` | 双拼的简拼（#268）：每个键都是声母时也当成只打了声母，`sm` 出「什么」（zh ch sh 用方案里的声母键，自然码、小鹤是 `v` `i` `u`；`s` 和全拼的简拼一样，s、sh 开头的都算）。同样的键按双拼也读得通、有词时（小鹤的 `zg` 是 zeng），双拼读出来的排在前面，简拼的词（词库里的整词）接在它的前五个后面，不顶掉双拼的字。默认 `True` |
-| `ShiftToggle` | 单按哪个 Shift 切中英文：`Both`、`Left`、`Right`、`Off`。0.35 秒以内连按两下（双击）两下都不算，JetBrains 的双击 Shift 不会切中英文（#253）；单按以后接着打字照切了以后的模式打，不接着打时 0.35 秒后才切、弹提示。fcitx5 自己的全局快捷键（「临时切换输入法」「切换输入法」「向前切换输入法」等任何一项）里用了同一个 Shift 时，fcitx5 先处理，WowType 收不到；设置界面「输入」页会提示，并能一键把 Shift 从 fcitx5 那边去掉（改的是 `~/.config/fcitx5/config`，关掉开关就还原；这个文件写不了时提示「只在这次有效」，NixOS 见[安装说明](INSTALL.md#单按-shift-在-nixos-上)） |
+| `ShiftToggle` | 单按哪个 Shift 切中英文：`Both`、`Left`、`Right`、`Off`。松开就切、弹提示，打到一半的字母原样上屏；0.35 秒以内又按一下（双击）就切回来，JetBrains 的双击 Shift 不会切中英文（#253；打到一半时双击，字母已经上屏了，收不回来）。fcitx5 自己的全局快捷键（「临时切换输入法」「切换输入法」「向前切换输入法」等任何一项）里用了同一个 Shift 时，fcitx5 先处理，WowType 收不到；设置界面「输入」页会提示，并能一键把 Shift 从 fcitx5 那边去掉（改的是 `~/.config/fcitx5/config`，关掉开关就还原；这个文件写不了时提示「只在这次有效」，NixOS 见[安装说明](INSTALL.md#单按-shift-在-nixos-上)） |
 | `InitialMode` | 从别的输入法切到 WowType、开机后第一次用时的模式：`Chinese`（默认）、`English`、`Last`（和上次切走时一样）。换窗口不算，中英文照旧全局保持（要换窗口也定一次，见 `WindowMode`）；关了 Shift 切换（`ShiftToggle=Off`）、也没另设切换键（`ToggleKey`）时总是中文（`TranslateModeKey` 只进出「译」，不算）。macOS 上每个应用记着自己的中英文：输入法停用以后系统现在用的不是 WowType（切到了别的输入法；密码框里系统临时换成英文键盘不算）就记一笔，之后每个应用第一次用到 WowType 时按这一项定一次，换应用、换窗口不动；`Last` 是每个应用和它上次一样 |
 | `WindowMode` | 换到新窗口、新应用时的默认中 / 英（#254）：`Same`（默认，保持当前模式，和以前一样：Linux 上所有窗口一个，macOS、Windows 上每个应用记着自己的）、`Chinese`、`English`。选了中 / 英以后，每次切到一个窗口、应用都先定成它；在窗口里用 Shift 切了只算这一次，切走再回来又按这一项定。从别的输入法切回来的那一下按 `InitialMode`。关了 Shift 切换、也没另设切换键时总是中文（同 `InitialMode`）。Linux 上是输入框获得焦点时；macOS 上看应用和它最前面的窗口换没换，同一个窗口里换输入框不算；Windows 上看输入框所在的顶层窗口换没换、应用从别处切回来，打到一半切走又切回来的接着打、不换。设置界面「输入 → 默认状态 → 默认中/英文」（Windows 设置窗口在「常规」页） |
 | `PunctuationStyle` | 标点样式，设置界面「输入 → 默认状态 → 默认全角/半角」：`Fullwidth` 全角中文标点（默认）、`Halfwidth` 半角英文标点 |
 | `VoiceKey` | fcitx5 的键名，如 `Alt_R`、`Control_R`、`Menu`、`F8` |
 | `ToggleKey` | 另设一个切换中 / 英文的快捷键（fcitx5 键名，如 `Control+Shift+space`），留空不用；单按 Shift 照常。在「译」里按回到中文。fcitx5 自己的全局快捷键先处理：`Control+space` 默认是 fcitx5「切换启用/禁用输入法」的键（macOS 上是系统「选择上一个输入法」的键），设成它 WowType 收不到，所以设置里不再列它；Linux 设置界面会提示被 fcitx5 占着的键 |
 | `TranslateModeKey` | 进出「译」的快捷键（如 `Control+Shift+Y`），留空不用：按它进「译」（打到一半的拼音带进去；开着 `TranslateOneShot` 时只翻一句），在「译」里再按回到进来前的模式；设了以后单按 Shift 只在中 ↔ 英之间切（在「译」里单按回中文）。互译没打开、翻译没配好、密码框里这个键交给应用。和 `ToggleKey` 设成同一个键时算这个 |
-| `TranslateOneShot` | 双击 Shift 单次互译（#191），默认 `False`：和以前一样，连按两下 Shift 不切换。`True`：单按 Shift 只在中 ↔ 英之间切，0.35 秒内连按两下 Shift 进「译」；双击、`TranslateModeKey` 进的「译」都只翻一句，译文上屏、`Esc`、`Shift+回车`、单按 Shift 以后回到进来前的模式。设置里在「翻译」页，三端一样 |
+| `TranslateOneShot` | 双击 Shift 单次互译（#191），默认 `False`：和以前一样，连按两下 Shift 不切换。`True`：单按 Shift 只在中 ↔ 英之间切，0.35 秒内连按两下 Shift 进「译」；双击、`TranslateModeKey` 进的「译」都只翻一句，译文上屏、`Esc`、`Shift+回车`、单按 Shift 以后回到进来前的模式。打到一半时双击会把拼音带进「译」，所以打到一半单按 Shift 要等 0.35 秒才切到英文。设置里在「翻译」页，三端一样 |
 | `EmojiKey` | 表情面板快捷键，fcitx5 的键名，如 `Super+period`、`Control+semicolon`；留空不用快捷键。macOS 上默认 `Control+period`，`Super` 当 `Control`（见 [macOS](#macos)） |
 | `TranslateTarget` | 互译语言：`en` 英、`ja` 日、`ko` 韩、`fr` 法、`de` 德、`es` 西、`ru` 俄、`pt` 葡、`it` 意、`vi` 越、`th` 泰、`id` 印尼、`ar` 阿 |
 | `TranslateBaseUrl`、`TranslateModel` | 翻译服务（OpenAI 格式）的地址和模型，见[互译](#互译)。地址是 `https://index-translate.bilibili.com/v1` 时是[哔哩哔哩](#哔哩哔哩index-translate)，模型可以空着（用 `Index-Translate-2B`）、不用 Key |

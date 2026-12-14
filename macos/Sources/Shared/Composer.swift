@@ -484,8 +484,9 @@ public final class Composer {
     /// right 是右 Shift（设置里 ShiftToggle 可以只用一边，或者不用 Shift 切换）。
     /// 判断在会话里（和 Linux 同一套规矩）：中间按了别的键、按住超过 0.5 秒、按下时带着别的修饰键、
     /// 工具栏或表情面板开着都不算。now 和 clock 是同一个时钟。
-    /// 单按先不切（双击 Shift 不切换，#253）：叫 onTranslatePoll 开始轮询，到时间没有第二下在
-    /// pollTranslation 里切；之前按了别的键时在那个键里先切（mode 变了，外壳照常弹提示）。
+    /// 单按松开就切，打到一半也一样（#399）；很快又按一下就切回去（双击 Shift 不切换，#253）。
+    /// 开着单次互译（TranslateOneShot）、打到一半时先不切（双击要把拼音带进「译」）：叫 onTranslatePoll 开始轮询，
+    /// 到时间没有第二下在 pollTranslation 里切；之前按了别的键时在那个键里先切（mode 变了，外壳照常弹提示）。
     @discardableResult
     public func shiftChanged(down: Bool, otherModifiers: Bool, now: Double, right: Bool = false) -> Bool {
         configure() // 翻译器可能刚配好（本地模型下载完）：「译」这一档跟着
@@ -497,7 +498,7 @@ public final class Composer {
         raw.time_ms = UInt64(max(now, 0) * 1000)
         guard let frame = wowtype_session_key(session, &raw) else { return false }
         if frame.pointee.wake_after_ms > 0 {
-            // 单按 Shift 等双击（#253）：到时间没有第二下，pollTranslation 里切
+            // 开着单次互译、打到一半：单按 Shift 等双击，到时间没有第二下，pollTranslation 里切
             onTranslatePoll?()
         }
         guard frame.pointee.mode_changed != 0 else { return false }
@@ -721,7 +722,8 @@ public final class Composer {
         // 自动配对要能挪应用里的光标：这个输入框现在不能时先不开（sendToSession 每个键看一眼，变了再配）
         pairing = settings.autoPairPunct && client?.canEditAroundCaret == true
         config.auto_pair_punct = pairing ? 1 : 0
-        // 双击 Shift 不切换（#253）：等着的单按在 pollTranslation、observe 的 frame 里切，都跟着 mode_changed
+        // 双击 Shift 不切换（#253）。开着单次互译、打到一半时单按先等双击：在 pollTranslation、observe 的 frame 里切，
+        // 都跟着 mode_changed
         config.shift_double_tap = 1
         wowtype_session_configure(session, &config)
         if isComposing {

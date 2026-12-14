@@ -171,7 +171,7 @@ void pairType(Composer &c, CaretClient &client, const std::string &keys) {
     }
 }
 
-/// 外壳的定时器在 at 毫秒时到了（单按 Shift 等双击，#253）：返回这一下切没切模式。
+/// 外壳的定时器在 at 毫秒时到了（开着单次互译、打到一半时单按 Shift 等双击）：返回这一下切没切模式。
 bool settleShift(Composer &c, uint64_t at) {
     const auto mode = c.mode();
     const auto clock = c.clock;
@@ -1020,10 +1020,10 @@ int main(int argc, char **argv) {
         auto [c, client] = fresh();
         type(*c, "ni");
         check(!c->shiftChanged(true, false, 1000, false), "按下 Shift 不切");
-        check(!c->shiftChanged(false, false, 1200, false) && c->isComposing(),
-              "0.2 秒内松开算单按：先等双击（#253），拼音还在");
-        check(settleShift(*c, 1600) && c->mode() == Composer::Mode::English && client->committed == "ni",
-              "没有第二下：到时间切英文并上屏 ni", client->committed);
+        check(c->shiftChanged(false, false, 1200, false) && c->mode() == Composer::Mode::English &&
+                  client->committed == "ni" && !c->isComposing(),
+              "0.2 秒内松开算单按：马上切英文并上屏 ni（#399）", client->committed);
+        check(!settleShift(*c, 1600) && c->mode() == Composer::Mode::English, "过了双击间隔也不再切");
         check(!c->handle(KeyInput::character('a')), "英文模式字母交给应用");
         c->shiftChanged(true, false, 2000, false);
         c->handle(KeyInput::character('A', mod::shift));
@@ -1040,30 +1040,27 @@ int main(int argc, char **argv) {
         check(!c->shiftChanged(false, false, 6100, true) && !settleShift(*c, 6500), "ShiftToggle=Left 时右 Shift 不切");
     }
     {
-        // #253：双击 Shift（JetBrains 的到处搜索）不切中英文。单按先等双击间隔，外壳排定时器
+        // #253：双击 Shift（JetBrains 的到处搜索）不切中英文：第一下松开就切，间隔以内的第二下切回来
         auto [c, client] = fresh();
         uint32_t polled = 0;
         c->onTranslatePoll = [&polled](uint32_t ms) { polled = ms; };
         type(*c, "ni");
         c->shiftChanged(true, false, 1000, false);
-        check(!c->shiftChanged(false, false, 1080, false) && polled > 0 && polled <= 400,
-              "单按以后叫外壳排定时器", std::to_string(polled));
+        check(c->shiftChanged(false, false, 1080, false) && polled == 0, "单按松开就切，不用排定时器",
+              std::to_string(polled));
         c->shiftChanged(true, false, 1250, false);
-        check(!c->shiftChanged(false, false, 1330, false), "间隔以内的第二下也不切");
-        check(!settleShift(*c, 3000) && c->mode() == Composer::Mode::Chinese && c->isComposing() &&
-                  client->committed.empty(),
-              "双击 Shift：过了时间也不切，拼音留着", client->committed);
-        // 单按以后接着按键：这个键之前先切（ni 原样上屏），键照英文交给应用
+        check(c->shiftChanged(false, false, 1330, false) && c->mode() == Composer::Mode::Chinese &&
+                  client->committed == "ni" && !c->isComposing(),
+              "打到一半双击：字母第一下就上屏了，第二下切回中文", client->committed);
+        check(!settleShift(*c, 3000) && c->mode() == Composer::Mode::Chinese, "双击 Shift：过了时间也不切");
+        // 单按以后接着按键：照英文交给应用；再单按一下是切回中文，不算双击
         c->shiftChanged(true, false, 5000, false);
         c->shiftChanged(false, false, 5080, false);
-        check(!c->handle(KeyInput::character('a')) && c->mode() == Composer::Mode::English &&
-                  client->committed == "ni",
-              "单按以后接着按键：先切英文，a 交给应用", client->committed);
-        // 按住 Shift 时按了 Ctrl（别的修饰键）：等着的那一下也先切
-        c->shiftChanged(true, false, 6000, false);
-        c->shiftChanged(false, false, 6080, false);
-        c->otherModifierChanged();
-        check(c->mode() == Composer::Mode::Chinese, "等双击时按了别的修饰键：先切回中文");
+        check(!c->handle(KeyInput::character('a')) && c->mode() == Composer::Mode::English,
+              "单按以后接着按键：a 交给应用", client->committed);
+        c->shiftChanged(true, false, 5200, false);
+        check(c->shiftChanged(false, false, 5280, false) && c->mode() == Composer::Mode::Chinese,
+              "中间按过键，间隔以内再单按也是切回中文");
         // 没在打字：单按松开马上切（#310）；过了间隔才按的第二下不算双击，松开再切回来
         c->shiftChanged(true, false, 7000, false);
         check(c->shiftChanged(false, false, 7080, false) && c->mode() == Composer::Mode::English,
@@ -1105,6 +1102,32 @@ int main(int argc, char **argv) {
               "#191：Esc 放弃，回到英文", client->committed);
         c->shiftChanged(true, false, 4000, false);
         check(c->shiftChanged(false, false, 4080, false) && c->mode() == M::Chinese, "#191：单按回中文（不经过「译」）");
+        // 打到一半单按：先等双击（双击要把拼音带进「译」），外壳排定时器，到时间才切英文
+        uint32_t polled = 0;
+        c->onTranslatePoll = [&polled](uint32_t ms) { polled = ms; };
+        type(*c, "ni");
+        c->shiftChanged(true, false, 4400, false);
+        check(!c->shiftChanged(false, false, 4480, false) && polled > 0 && polled <= 400 && c->isComposing(),
+              "#191：打到一半单按先等双击，叫外壳排定时器", std::to_string(polled));
+        check(settleShift(*c, 4900) && c->mode() == M::English && client->committed == "ni",
+              "#191：没有第二下：到时间切英文并上屏 ni", client->committed);
+        // 等的时候按了别的修饰键（按住 Shift 时按了 Ctrl）：不等了，先切
+        tapShift(*c);
+        check(c->mode() == M::Chinese, "#191：单按回中文");
+        client->committed.clear();
+        type(*c, "ni");
+        const uint64_t waitAt = shiftClock + 1000;
+        c->shiftChanged(true, false, waitAt, false);
+        c->shiftChanged(false, false, waitAt + 80, false);
+        c->otherModifierChanged();
+        check(c->mode() == M::English && client->committed == "ni", "#191：等双击时按了别的修饰键：先切英文",
+              client->committed);
+        c->onTranslatePoll = nullptr;
+        shiftClock = waitAt + 1000;
+        tapShift(*c);
+        check(c->mode() == M::Chinese, "#191：又单按回中文");
+        client->committed.clear();
+        seen.clear();
         // 打到一半双击：拼音带进「译」接着打；Shift+回车上屏原文，回到中文，照「译」记统计
         type(*c, "ni");
         check(doubleTap(5000) && c->mode() == M::Translate && c->isComposing() && client->committed.empty(),

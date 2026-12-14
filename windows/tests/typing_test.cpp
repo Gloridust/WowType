@@ -828,6 +828,23 @@ int main(int argc, char **argv) {
     pump(300);
     check(text() == L"你好", "双击 Shift 以后还是中文", text());
 
+    // 打到一半单按 Shift（#399）：松开就切英文、字母原样进输入框，不等双击的 0.35 秒
+    clear();
+    focus();
+    typeKeys("nihao");
+    pump(300);
+    tap(VK_LSHIFT);
+    pump(150);
+    check(text() == L"nihao" && langBarText() == L"英", "打到一半单按 Shift：马上切英文、字母原样上屏",
+          text() + L" " + langBarText());
+    pump(500);
+    typeKeys("ab");
+    pump(200);
+    check(text() == L"nihaoab", "接着打的字母照英文进输入框", text());
+    tap(VK_LSHIFT);
+    pump(500);
+    check(langBarText() == L"中", "再单按回中文", langBarText());
+
     // 打到一半点了别处（失去焦点）：打的字母原样上屏（和 macOS 一样）
     clear();
     focus();

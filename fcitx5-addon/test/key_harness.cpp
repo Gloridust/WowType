@@ -2067,9 +2067,9 @@ void runCases(Instance &instance) {
     }
     fresh(ic.get());
     {
-        // #253：JetBrains 的双击 Shift（到处搜索）不该切中英文。开着双击判断（插件默认，别的用例为了
-        // 连按不用等，用 WOWTYPE_SHIFT_DOUBLE_TAP=0 关着）：单按先等 0.35 秒，这么久以内又单按一下两下都不算。
-        // 这里事件循环不走、定时器不来：靠接着按的键让等着的那一下先切（定时器那条路在互译用例里测）
+        // #253：JetBrains 的双击 Shift（到处搜索）不该切中英文。开着双击判断（插件默认，别的用例要连按 Shift，
+        // 用 WOWTYPE_SHIFT_DOUBLE_TAP=0 关着）：单按松开就切，0.35 秒以内又单按一下就切回来，两下都不算。
+        // 开着单次互译时打到一半要先等双击，那条路（定时器、输入框重置）在互译用例里测
         ::unsetenv("WOWTYPE_SHIFT_DOUBLE_TAP");
         addon->reloadConfig();
         const auto label = [&]() { return instance.inputMethodLabel(ic.get()); };
@@ -2108,38 +2108,28 @@ void runCases(Instance &instance) {
         tapShift(FcitxKey_Shift_R);
         settle();
         check(label() == "中", "#253：再单按回中文：" + label());
-        // 打到一半单按先等着；等的时候输入框重置（点了别处、换窗口）：那一下照切
-        type(ic.get(), "ni");
-        tapShift(FcitxKey_Shift_R);
-        check(label() == "中", "#253：打到一半单按先等双击：" + label());
-        ic->focusOut();
-        ic->focusIn();
-        check(label() == "英", "#253：等双击时输入框重置，照切英文：" + label());
-        fresh(ic.get());
+        // 打到一半也一样（#399）：松开就切英文，字母原样上屏，接着按的键照英文交给应用
+        type(ic.get(), "nih");
+        check(tapShift(FcitxKey_Shift_R), "#399：打到一半松开 Shift，照常交给应用");
+        check(ic->committed == "nih" && preedit(ic.get()).empty() && label() == "英",
+              "#399：打到一半单按：松开就切英文、字母原样上屏，不等双击：" + ic->committed + "|" +
+                  preedit(ic.get()) + "|" + label());
         type(ic.get(), "b");
-        check(ic->passed == "b" && label() == "英", "#253：重置后是英文：" + ic->passed);
+        check(ic->passed == "b" && label() == "英", "#399：接着打的 b 交给应用：" + ic->passed);
         fresh(ic.get());
         tapShift(FcitxKey_Shift_R);
         type(ic.get(), "ni");
         check(label() == "中" && preedit(ic.get()) == "ni", "#253：单按回中文，接着打拼音：" + preedit(ic.get()));
-        // 打到一半双击：拼音留着，什么也不上屏
+        // 打到一半双击：字母第一下就上屏了，第二下切回来，接着打的还是中文
         tapShift(FcitxKey_Shift_R);
         tapShift(FcitxKey_Shift_R);
         settle();
-        check(ic->committed.empty() && preedit(ic.get()) == "ni" && label() == "中",
-              "#253：打到一半双击 Shift：拼音留着，不上屏：" + ic->committed + "|" + preedit(ic.get()));
-        type(ic.get(), "hao<sp>");
-        check(ic->committed == "你好", "#253：接着打完照常上屏：" + ic->committed);
-        // 打到一半单按：等的时候拼音还在，接着按键时字母原样上屏、切英文
+        check(ic->committed == "ni" && preedit(ic.get()).empty() && label() == "中",
+              "#253：打到一半双击 Shift：字母上屏，还是中文：" + ic->committed + "|" + preedit(ic.get()) + "|" +
+                  label());
+        type(ic.get(), "nihao<sp>");
+        check(ic->committed == "ni你好", "#253：接着打的是中文：" + ic->committed);
         fresh(ic.get());
-        type(ic.get(), "nih");
-        tapShift(FcitxKey_Shift_R);
-        check(ic->committed.empty() && preedit(ic.get()) == "ni'h" && label() == "中", "#253：打到一半单按：先不上屏：" + ic->committed + "|" + preedit(ic.get()) + "|" + label());
-        type(ic.get(), "a");
-        check(ic->committed == "nih" && ic->passed == "a" && label() == "英",
-              "#253：接着按键：字母原样上屏，切英文，a 交给应用：" + ic->committed + "|" + ic->passed);
-        fresh(ic.get());
-        tapShift(FcitxKey_Shift_R);
         ::setenv("WOWTYPE_SHIFT_DOUBLE_TAP", "0", 1);
         addon->reloadConfig();
         type(ic.get(), "nihao<sp>");
@@ -3280,7 +3270,7 @@ void runTranslateCase(Instance &instance, std::function<void()> done) {
                      type(ic, "nihao<sp>");
                  },
                  expectCommit("你好")});
-    // #253：单按 Shift 等双击，没有第二下、也没再按键时，到时间在插件的定时器里切（事件循环走着才测得到）
+    // #253：双击 Shift 不切；单按松开就切，事件循环走着、过了双击间隔也不再动
     auto label = [c](HarnessInputContext *ic) { return c->instance.inputMethodLabel(ic); };
     auto waitedFrom = std::make_shared<uint64_t>(0);
     auto tappedLabel = std::make_shared<std::string>();
@@ -3309,15 +3299,17 @@ void runTranslateCase(Instance &instance, std::function<void()> done) {
     s.push_back({"#253：再单按一下，马上切回中文",
                  [](HarnessInputContext *ic) { tapKey(ic, FcitxKey_Shift_R); },
                  [label](HarnessInputContext *ic) { return label(ic) == "中"; }});
-    s.push_back({"#253：打到一半单按先等，0.35 秒后定时器里切英文、字母原样上屏",
-                 [reset, label, tappedLabel](HarnessInputContext *ic) {
+    s.push_back({"#399：打到一半单按，松开就切英文、字母原样上屏",
+                 [reset, label, tappedLabel, waitedFrom](HarnessInputContext *ic) {
                      reset(ic);
                      type(ic, "ni");
                      tapKey(ic, FcitxKey_Shift_R);
-                     *tappedLabel = label(ic);
+                     *tappedLabel = label(ic) + "|" + ic->committed;
+                     *waitedFrom = now(CLOCK_MONOTONIC);
                  },
-                 [label, tappedLabel](HarnessInputContext *ic) {
-                     return *tappedLabel == "中" && label(ic) == "英" && ic->committed == "ni";
+                 [label, tappedLabel, waitedFrom](HarnessInputContext *ic) {
+                     return *tappedLabel == "英|ni" && label(ic) == "英" && ic->committed == "ni" &&
+                            now(CLOCK_MONOTONIC) - *waitedFrom > 450000;
                  }});
     s.push_back({"#253：单按回中文（等过双击间隔再接着测）",
                  [waitedFrom](HarnessInputContext *ic) {
@@ -3327,7 +3319,7 @@ void runTranslateCase(Instance &instance, std::function<void()> done) {
                  [label, waitedFrom](HarnessInputContext *ic) {
                      return label(ic) == "中" && now(CLOCK_MONOTONIC) - *waitedFrom > 450000;
                  }});
-    // #191：互译只翻一句（TranslateOneShot）。双击判断开着（上面 #253 的几步打开的），单按要等定时器切
+    // #191：互译只翻一句（TranslateOneShot）。双击判断开着（上面 #253 的几步打开的）
     auto oneShotConfig = [c, addon, url](bool on) {
         std::ofstream(c->configFile) << "Translate=True\nTranslateBaseUrl=" << url
                                      << "\nTranslateModel=mock\nTranslateTarget=en\nTranslateOneShot="
@@ -3408,9 +3400,45 @@ void runTranslateCase(Instance &instance, std::function<void()> done) {
                  [label](HarnessInputContext *ic) {
                      return ic->committed.empty() && preedit(ic) == "你好" && label(ic) == "译";
                  }});
-    s.push_back({"#191：「译」里单按 Shift 放弃：原文原样上屏，回到中文",
-                 [](HarnessInputContext *ic) { tapKey(ic, FcitxKey_Shift_R); },
-                 [label](HarnessInputContext *ic) { return ic->committed == "你好" && label(ic) == "中"; }});
+    s.push_back({"#191：「译」里单按 Shift 放弃：松开就回到中文，原文原样上屏",
+                 [label, tappedLabel](HarnessInputContext *ic) {
+                     tapKey(ic, FcitxKey_Shift_R);
+                     *tappedLabel = label(ic) + "|" + ic->committed;
+                 },
+                 [label, tappedLabel](HarnessInputContext *ic) {
+                     return *tappedLabel == "中|你好" && ic->committed == "你好" && label(ic) == "中";
+                 }});
+    // 双击要把打到一半的拼音带进「译」，所以开着单次互译、打到一半时单按先等，到时间在定时器里切
+    s.push_back({"#191：打到一半单按先等双击，0.35 秒后定时器里切英文、字母原样上屏",
+                 [reset, label, tappedLabel](HarnessInputContext *ic) {
+                     reset(ic);
+                     type(ic, "ni");
+                     tapKey(ic, FcitxKey_Shift_R);
+                     *tappedLabel = label(ic) + "|" + ic->committed;
+                 },
+                 [label, tappedLabel](HarnessInputContext *ic) {
+                     return *tappedLabel == "中|" && label(ic) == "英" && ic->committed == "ni";
+                 }});
+    s.push_back({"#191：等双击时输入框重置（点了别处、换窗口）：照切英文",
+                 [label, tappedLabel](HarnessInputContext *ic) {
+                     tapKey(ic, FcitxKey_Shift_R); // 回中文
+                     type(ic, "ni");
+                     tapKey(ic, FcitxKey_Shift_R);
+                     *tappedLabel = label(ic);
+                     ic->focusOut();
+                     ic->focusIn();
+                 },
+                 [label, tappedLabel](HarnessInputContext *ic) {
+                     return *tappedLabel == "中" && label(ic) == "英" && preedit(ic).empty();
+                 }});
+    s.push_back({"#191：单按回中文（等过双击间隔再接着测）",
+                 [waitedFrom](HarnessInputContext *ic) {
+                     tapKey(ic, FcitxKey_Shift_R);
+                     *waitedFrom = now(CLOCK_MONOTONIC);
+                 },
+                 [label, waitedFrom](HarnessInputContext *ic) {
+                     return label(ic) == "中" && now(CLOCK_MONOTONIC) - *waitedFrom > 450000;
+                 }});
     s.push_back({"#191：关着单次互译：双击 Shift 照旧不切，过了间隔也不切",
                  [reset, oneShotConfig, waitedFrom](HarnessInputContext *ic) {
                      oneShotConfig(false);
@@ -3422,7 +3450,7 @@ void runTranslateCase(Instance &instance, std::function<void()> done) {
                  [label, waitedFrom](HarnessInputContext *ic) {
                      return now(CLOCK_MONOTONIC) - *waitedFrom > 700000 && label(ic) == "中";
                  }});
-    s.push_back({"#253：测完关掉双击判断（别的用例连按不等）",
+    s.push_back({"#253：测完关掉双击判断（别的用例要连按）",
                  [addon, reset](HarnessInputContext *ic) {
                      ::setenv("WOWTYPE_SHIFT_DOUBLE_TAP", "0", 1);
                      addon->reloadConfig();
@@ -4587,7 +4615,7 @@ int main(int argc, char **argv) {
     char arg1[] = "--disable=all";
     char arg2[] = "--enable=wowtype,testim,clipboard";
     char *args[] = {arg0, arg1, arg2};
-    // 双击 Shift 不切换（#253）要等 0.35 秒才切：大多数用例连按 Shift、按完马上看模式，关着测；
+    // 双击 Shift 不切换（#253）：0.35 秒以内的第二下会切回来。大多数用例要连按 Shift、按一下切一次，关着测；
     // runCases 和互译用例里各有一段开着测
     ::setenv("WOWTYPE_SHIFT_DOUBLE_TAP", "0", 1);
     Instance instance(3, args);

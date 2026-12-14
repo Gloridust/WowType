@@ -23,7 +23,7 @@ class WowTypeInputController: IMKInputController {
     /// 上一次松开 Shift 那个事件的时刻（NSEvent.timestamp）
     private var lastShiftTap: TimeInterval = -.infinity
     /// 松开 Shift 以后这么久以内又「按下」的 Shift 不算：Electron 的应用有时把一次按下松开报成两遍
-    /// （或者晚一点重发原来的事件），人连按两下没有这么快。单按先等双击（#253）、松开时还没切，
+    /// （或者晚一点重发原来的事件），人连按两下没有这么快。0.35 秒以内的第二下会切回去（#253），
     /// 所以每次松开都记，不然重报的那一遍会被当成双击，单按就切不了
     static let shiftBounce: TimeInterval = 0.05
     /// 照哪一版设置配的会话（AppState.configGeneration）
@@ -64,7 +64,7 @@ class WowTypeInputController: IMKInputController {
             let mode = self.composer.mode
             let more = self.composer.pollTranslation()
             if self.composer.mode != mode {
-                // 单按 Shift 等双击等到了时间（#253）：这时才切，弹「中 / 英」提示
+                // 开着单次互译、打到一半：单按 Shift 等双击等到了时间，这时才切，弹「中 / 英」提示
                 self.showModeHint()
             }
             if !more {

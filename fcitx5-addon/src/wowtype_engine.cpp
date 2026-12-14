@@ -1543,8 +1543,8 @@ void WowtypeEngine::applyConfig() {
                        : name == "off" || name == "0" ? WowtypeShiftToggle::Off
                                                       : WowtypeShiftToggle::Both;
     }
-    // 双击 Shift 不切换（#253，JetBrains 的双击 Shift）：单按先等 0.35 秒再切。设成 0 立刻切
-    // （按键测试里大多数用例按这个测，见 key_harness）
+    // 双击 Shift 不切换（#253，JetBrains 的双击 Shift）：0.35 秒以内的第二下切回来。设成 0 不认双击，
+    // 按一下切一次（按键测试里大多数用例按这个测，见 key_harness）
     shiftDoubleTap_ = true;
     if (const char *env = std::getenv("WOWTYPE_SHIFT_DOUBLE_TAP"); env && *env) {
         const std::string value = env;
@@ -1959,7 +1959,8 @@ void WowtypeEngine::syncSession(WowtypeState *state) {
     config.wubi_hint = *config_.wubiHint ? 1 : 0;
     config.association = association_ ? 1 : 0;
     config.auto_pair_punct = autoPairPunct_ ? 1 : 0;
-    // 等双击的单按在定时器（tickTranslate）、别的键的 OBSERVE（handleShiftKey）、重置（reset）里切，三处都跟上
+    // 双击 Shift 不切换（#253）。开着单次互译、打到一半时单按先等双击：等着的那一下在定时器（tickTranslate）、
+    // 别的键的 OBSERVE（handleShiftKey）、重置（reset）里切，三处都跟上
     config.shift_double_tap = shiftDoubleTap_ ? 1 : 0;
     wowtype_session_configure(state->session_, &config);
 }
@@ -3184,7 +3185,7 @@ bool WowtypeEngine::handleShiftKey(fcitx::InputContext *ic, WowtypeState *state,
     const bool wasExpanded = state->expanded_;
     const WowtypeFrame *frame = wowtype_session_key(state->session_, &raw);
     if (isShift && frame && frame->wake_after_ms > 0) {
-        // 单按 Shift 等双击（#253）：到时间没有第二下就在 tickTranslate 里切
+        // 开着单次互译、打到一半：单按 Shift 等双击，到时间没有第二下就在 tickTranslate 里切
         scheduleTick(ic, frame->wake_after_ms);
     }
     if (!frame || !frame->mode_changed) {
