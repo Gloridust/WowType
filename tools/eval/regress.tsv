@@ -206,3 +206,7 @@ zidao	知道		top=2
 banman	帮忙		top=2
 shanjia	商家		top=2
 guangkou	关口		top=2
+# 没有上文时句首加分封顶：常放在句首的词只在词频差不多时排前面（「是哒」+1.78、「二是」+1.04、「音响」+1.30 以前压过常用两三倍以上的词）
+shida	十大
+ershi	而是
+yinxiang	印象

@@ -2,12 +2,12 @@
 # 改了排序、要更新它：scripts/eval.sh <数据目录> --update-baseline，提交说明里贴前后对比（见 tools/eval/README.md）。
 # 数据	2026.11.11.9	927e1cf1d3eeb9bf4be85e3f684dba4dd485b6f6
 # 组	用例	top1	top3	top9	通过
-regress	147	111	140	145	147
-common	1000	995	1000	1000	995
-mid	1000	980	999	1000	980
+regress	150	114	143	148	150
+common	1000	997	1000	1000	997
+mid	1000	981	999	1000	981
 rare	1000	888	985	1000	888
-jianpin	1000	820	953	972	820
-mixed	1000	970	991	995	970
+jianpin	1000	877	960	972	877
+mixed	1000	974	991	995	974
 trunc	1000	918	982	993	918
 trunc_exact	1000	999	1000	1000	999
 homophone2	300	300	300	300	300
