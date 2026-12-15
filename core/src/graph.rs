@@ -131,6 +131,11 @@ pub struct SyllableGraph {
     mode: GraphMode,
 }
 
+/// [`SyllableGraph::tail_initials`]：前面打全、最后两个字打首字母的读法最多几个字。用到它的只有词库里的词
+/// （[`crate::Engine`] 不加几个词拼的），常用词（词频 1000 以上）里超过八个字的雾凇不到两百个、万象只有一个；
+/// 长句打到一半就不用再多搜一遍（带神经语言模型时每键平均要多一毫秒）。
+pub const TAIL_WORD_MAX_SYLLABLES: usize = 8;
+
 impl SyllableGraph {
     /// 从输入串直接建图。
     pub fn from_str(
@@ -165,6 +170,70 @@ impl SyllableGraph {
             edges,
             mode: options.mode,
         }
+    }
+
+    /// 前面照着全拼打全、最后两个字母各当一个字的首字母的那张图（[`GraphMode::Mixed`]，罚分和全拼混简拼一样）。
+    ///
+    /// 常用词前面打全、最后两个字只打首字母（`dianhuahm` 电话号码）时，全拼常常换个切法就把这两个字母吞了：
+    /// a、o、e 并进前一个音节（`xinxiaq` 读成 xin xia q，「信息安全」出不来），声母并进前一个音节的韵尾
+    /// （`bangy` 读成 bang y，「半个月」），两个首字母读成一个 zh（`baozh`，「包装盒」），最后两个字母本身就是
+    /// 一个音节（`shejifa` 的 fa，「设计方案」）。全拼读得通，[`Self::explained_by_pinyin`]、[`Self::typed_in_full`]
+    /// 就说不用再试简拼，这个词整个出不来。
+    ///
+    /// 图上只有两种边：到倒数第二个字母为止的全拼音节（不纠错、不补全、不要没有元音的 ng、hm），和最后两个字母
+    /// 各一条首字母边，所以每条路都正好把最后两个字母当首字母。前面照着全拼走不到倒数第二个字母、
+    /// 最后两个字母有一个不是首字母（声母或 a、o、e）、最少也超过 [`TAIL_WORD_MAX_SYLLABLES`] 个音节时不给。
+    pub fn tail_initials(input: &ParsedInput) -> Option<Self> {
+        let n = input.len();
+        if n < 3 {
+            return None;
+        }
+        let letters = &input.letters;
+        let initial = |b: u8| is_jianpin_letter(b) || jianpin_vowel(b).is_some();
+        if !initial(letters[n - 2]) || !initial(letters[n - 1]) {
+            return None;
+        }
+        let head = n - 2;
+        let mut edges = vec![Vec::new(); n + 1];
+        build_full_edges(input, false, &mut edges);
+        for from in &mut edges {
+            from.retain(|e| {
+                e.end <= head && matches!(e.kind, EdgeKind::Full { syllable, .. } if has_vowel(syllable.text))
+            });
+        }
+        // 到每个位置最少几个音节；走不到倒数第二个字母、或者连上最后两个字超过 TAIL_WORD_MAX_SYLLABLES 个字的不给
+        let mut fewest = vec![usize::MAX; n + 1];
+        fewest[0] = 0;
+        for pos in 0..head {
+            if fewest[pos] < usize::MAX {
+                for e in &edges[pos] {
+                    fewest[e.end] = fewest[e.end].min(fewest[pos] + 1);
+                }
+            }
+        }
+        if fewest[head].saturating_add(2) > TAIL_WORD_MAX_SYLLABLES {
+            return None;
+        }
+        for (pos, &letter) in letters.iter().enumerate().skip(head) {
+            add_edge(
+                &mut edges,
+                Edge {
+                    start: pos,
+                    end: pos + 1,
+                    kind: EdgeKind::Jianpin {
+                        letter: jianpin_vowel(letter).unwrap_or(letter),
+                    },
+                    typo: false,
+                    swap: false,
+                    completion: 0,
+                },
+            );
+        }
+        Some(Self {
+            input: input.clone(),
+            edges,
+            mode: GraphMode::Mixed,
+        })
     }
 
     /// 双拼解码已经确定了每段的边界。只有没凑齐一对键的末段允许补全。
@@ -788,6 +857,42 @@ mod tests {
         assert!(mixed("yongzwen", &["yong", "z", "wen"]));
         assert!(!mixed("yongzwen", &["y", "O", "n", "g", "z", "wen"]), "韵母里的 o 不是首字母");
         assert!(mixed("y'ongzwen", &["y", "O", "n", "g", "z", "wen"]), "用户自己隔开的算");
+    }
+
+    #[test]
+    fn tail_initials_reads_the_last_two_letters_as_initials() {
+        // 前面打全、最后两个字母各是一个字的首字母，全拼换个切法就把它们吞了：xin xia q、bang y、bao zh、she ji fa
+        let query = |text: &str| -> Option<Vec<Vec<String>>> {
+            let g = SyllableGraph::tail_initials(&parse(text).unwrap())?;
+            assert_eq!(g.mode(), GraphMode::Mixed);
+            Some(
+                g.segmentations(64)
+                    .iter()
+                    .map(|p| p.iter().map(|e| e.query().display()).collect())
+                    .collect(),
+            )
+        };
+        for (text, want, tail) in [
+            ("xinxiaq", &["xin", "xi", "A", "q"][..], ["A", "q"]),
+            ("bangy", &["ban", "g", "y"][..], ["g", "y"]),
+            ("baozh", &["bao", "z", "h"][..], ["z", "h"]),
+            ("shejifa", &["she", "ji", "f", "A"][..], ["f", "A"]),
+            ("dangag", &["dang", "A", "g"][..], ["A", "g"]),
+        ] {
+            let paths = query(text).unwrap();
+            assert!(paths.iter().any(|p| p == want), "{text}：{paths:?}");
+            assert!(paths.iter().all(|p| p[p.len() - 2..] == tail), "每条路都把最后两个字母当首字母：{text}：{paths:?}");
+        }
+        // 打全了的也给图（shen m E），加不加候选由引擎比分数和词频定
+        assert_eq!(query("shenme").unwrap(), [["shen", "m", "E"]]);
+        // 前面走不到倒数第二个字母、最后两个字母有一个不是首字母、太短，都不给
+        assert!(query("nihao").is_none(), "nih 不是全拼");
+        assert!(query("xiaoi").is_none(), "i 不是首字母");
+        assert!(query("ngd").is_none(), "没有元音的 ng 不算打全的音节");
+        // 加进来的只有词库里的词，超过八个字的不搜：长句打到一半不用多搜一遍
+        assert!(query("wowowowowowoaq").is_some(), "六个音节加两个首字母");
+        assert!(query("wowowowowowowoaq").is_none(), "七个音节加两个首字母");
+        assert!(query("ab").is_none());
     }
 
     #[test]
