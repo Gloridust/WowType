@@ -469,17 +469,32 @@ fn build_completion_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
 fn add_completion_edges(input: &ParsedInput, start: usize, edges: &mut [Vec<Edge>]) {
     let n = input.len();
     let tail = &input.letters[start..n];
+    // 只打了声母（`fas` 的 s、`bush` 的 sh）：哪个韵母都一样可能，最多按缺 INITIAL_ONLY_COMPLETION 个字母扣
+    let initial_only = match tail {
+        [b] => is_jianpin_letter(*b),
+        [a, b] => jianpin_digraph(*a, *b).is_some(),
+        _ => false,
+    };
     for text in crate::syllable::SYLLABLES {
         let bytes = text.as_bytes();
         if bytes.len() > tail.len() && bytes.starts_with(tail) {
             if let Some(syllable) = syllable_of(bytes) {
                 let mut edge = full_edge(start, n, syllable, false);
-                edge.completion = (bytes.len() - tail.len()) as u8;
+                let missing = bytes.len() - tail.len();
+                edge.completion = if initial_only { INITIAL_ONLY_COMPLETION.min(missing) } else { missing } as u8;
                 add_edge(edges, edge);
             }
         }
     }
 }
+
+/// 最后一个字只打了声母（`fas` 的 s）时，补全最多按缺几个字母扣（每个 `completion_cost`）。
+///
+/// 按缺几个字母扣，`fas` 的「发生」（sheng 缺四个）比「发色」（se 缺一个）多扣 4.5，排到第十；`yiy` 的「一样」、
+/// `shic` 的「市场」也在第十上下。只打了声母时哪个韵母都一样可能，多半是把这个字简拼了。都按一个算的话，
+/// 截断一个字母的测试集（期望的词韵母都只有一个字母，`jianb` 是「箭步」）top1 掉 5.3 个百分点；
+/// 最多按两个算只掉 0.4，评测集的句子、常用词每个字只打声母时想要的字排第一的比例照样升（docs/ENGINE.md「半成品输入」）。
+const INITIAL_ONLY_COMPLETION: usize = 2;
 
 /// QWERTY 键盘上的相邻键（同排左右 + 上下排斜邻）。
 pub fn keyboard_neighbors(letter: u8) -> &'static [u8] {
@@ -977,6 +992,34 @@ mod tests {
         for text in ["zhongg", "nih", "ain", "anq", "q", "haoan", "zhuyiq"] {
             assert!(full(text).1, "{text}");
         }
+    }
+
+    #[test]
+    fn completing_a_bare_initial_charges_at_most_two_letters() {
+        let missing = |text: &str, start: usize, full: &str| {
+            let options = GraphOptions {
+                completion: true,
+                ..GraphOptions::default()
+            };
+            let g = SyllableGraph::from_str(text, options).unwrap();
+            let want = Syllable::from_text(full).unwrap();
+            let edge = g.edges_from(start).iter().find(|e| {
+                e.end == text.len() && matches!(e.kind, EdgeKind::Full { syllable, .. } if syllable == want)
+            });
+            edge.map(|e| e.completion)
+        };
+        // 只打了声母（fa s、bu sh）：哪个韵母都一样可能，缺得再多也只按两个算（「发生」不再比「发色」多扣 4.5）
+        assert_eq!(missing("fas", 2, "se"), Some(1));
+        assert_eq!(missing("fas", 2, "sheng"), Some(2));
+        assert_eq!(missing("fas", 2, "shuang"), Some(2));
+        assert_eq!(missing("bush", 2, "shi"), Some(1));
+        assert_eq!(missing("bush", 2, "shuang"), Some(2));
+        assert_eq!(missing("q", 0, "qiong"), Some(2));
+        // 韵母打了一部分（zhon、jianbia、xi）：照样缺几个算几个
+        assert_eq!(missing("zhon", 0, "zhong"), Some(1));
+        assert_eq!(missing("jianbia", 4, "biang"), Some(2));
+        assert_eq!(missing("xi", 0, "xiong"), Some(3));
+        assert_eq!(missing("xia", 2, "ang"), Some(2), "a 不是声母");
     }
 
     #[test]
