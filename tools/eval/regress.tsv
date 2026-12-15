@@ -159,7 +159,7 @@ jishufa	技术方案		top=2
 jiejuefa	解决方案		top=2
 diec	第二次		top=2
 dangag	档案馆		top=2
-bangy	半个月		top=2
+bangy	半个月		top=10
 anquangl	安全管理		top=2
 baozh	包装盒		top=27
 
@@ -174,3 +174,12 @@ duywe	独一无二		top=2
 yingjya	应急预案		top=2
 shehza	社会治安		top=2
 cankda	参考答案		top=18
+
+# 最后一个字只打了声母（fa s、yi y、shi c）：补全按缺几个字母扣，sheng、yang、chang 比 se、yi、ci 多扣好几分，「发生」「一样」「市场」
+# 排到第十上下。只打了声母的现在最多按缺两个字母扣（docs/ENGINE.md「半成品输入」）。fas 雾凇还是「发色」第一（词语言模型给的分
+# 和「发生」差不多）。bangy 也因此先出「榜样」（bang yang），雾凇里「半个月」（6.2 万）不如它（9.7 万）常用，排到第一页后面
+yiy	一样
+yid	一定
+shic	市场
+fas	发生		top=2
+bangy	榜样
