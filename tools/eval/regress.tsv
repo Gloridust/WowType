@@ -150,7 +150,7 @@ nanrd	男人的		top=3
 
 # 前面打全、最后两个字母被全拼吞了（xin xia q、she ji fa、bang y、bao zh）：全拼读得通，以前不试简拼，这些词整个候选列表里都没有。
 # 照着打的第一名不动（新下去、设计法），常用的词排在它后面；差得多的（包装盒比抱着差得多）排在第一页后面、所有比它常用的
-# 整串候选后面，前三页里找得到（docs/ENGINE.md「最后两个字母被前面的全拼吞了」）
+# 整串候选后面，前三页里找得到（docs/ENGINE.md「最后几个字母被前面的全拼吞了」）
 xinxiaq	新下去
 xinxiaq	信息安全		at=2
 shejifa	设计法
@@ -162,3 +162,15 @@ dangag	档案馆		top=2
 bangy	半个月		top=2
 anquangl	安全管理		top=2
 baozh	包装盒		top=27
+
+# 前面打全、后面三个以上字母都是首字母（shi p a q、jie j f a）：以前那一步只把最后两个字母当首字母；全拼读不通的
+# （biao z d a，z 单独不是音节）主搜索的混合图里 d 后面的 a 只读成 da。这些词整个候选列表里都没有
+shipaq	食品安全		top=2
+wanglaq	网络安全		top=2
+jiejfa	解决方案		top=2
+zhengqda	正确答案		top=2
+biaozda	标准答案		top=2
+duywe	独一无二		top=2
+yingjya	应急预案		top=2
+shehza	社会治安		top=2
+cankda	参考答案		top=18
