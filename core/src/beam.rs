@@ -135,6 +135,9 @@ pub struct BeamPath {
     pub typos: usize,
     /// 补全多出的字母数。
     pub completion: usize,
+    /// 这些字连起来、照这个读音，在词库里就是一个词时的词频；不是词为 None。
+    /// 分数最高的切法可以是几个词拼的：nanrd 的「男人 | 的」比整词「男人的」分高，可它不是硬凑的整句。
+    pub word_freq: Option<f64>,
 }
 
 /// 词格里的一个状态：停在某个字母位置、以某个词结尾。
@@ -393,6 +396,12 @@ pub fn beam_search(
         keep
     });
 
+    // 正好用完整个输入的词库词，见 [`BeamPath::word_freq`]
+    let whole_words: HashMap<(&str, &str), f64> = spans[0]
+        .iter()
+        .filter(|s| s.word.known && s.word.end == n)
+        .map(|s| ((s.word.text.as_str(), s.word.pinyin.as_str()), s.word.freq))
+        .collect();
     let mut best_by_text: HashMap<String, BeamPath> = HashMap::new();
     for node in finals {
         let mut words: Vec<BeamWord> = Vec::new();
@@ -417,6 +426,7 @@ pub fn beam_search(
         };
         let path = BeamPath {
             text: text.clone(),
+            word_freq: whole_words.get(&(text.as_str(), pinyin.as_str())).copied(),
             pinyin,
             words,
             score: node.score,

@@ -1769,6 +1769,20 @@ impl Engine {
         Some(abbrev_graphs(&parsed, explained).pop().unwrap_or(full))
     }
 
+    /// 主搜索（[`Engine::run_query`]）试过的简拼图里，[`Engine::pinyin_word_graph`] 没给（`graph` 不是）的那些。
+    ///
+    /// `kda` 两张都试（看答案、科大），`graph` 是全拼混简拼那张；`nanrd` 试了全拼混简拼（男人的），`graph` 却是全拼那张，
+    /// 句首词「男儿」要从它里面查。
+    fn other_abbrev_graphs(&self, graph: &SyllableGraph) -> Vec<SyllableGraph> {
+        let full = graph.mode() == GraphMode::Full;
+        if !self.config.jianpin_fallback || (full && graph.typed_in_full(false)) {
+            return Vec::new();
+        }
+        let mut graphs = abbrev_graphs(graph.input(), full && graph.explained_by_pinyin(false));
+        graphs.retain(|g| g.mode() != graph.mode());
+        graphs
+    }
+
     /// 翻页用的长尾：前面几页之后，把输入能对上的词全补上，直到 `max_candidates`。
     ///
     /// 顺序：整个输入的同音词（按词频）→ 句首词（长的在前）→ 第一个音节的常用单字 →
@@ -1809,11 +1823,18 @@ impl Engine {
         } else {
             self.lexicon.as_ref()
         };
-        let words = crate::beam::all_first_words(graph, lexicon, &self.config.beam, max);
+        let mut words = crate::beam::all_first_words(graph, lexicon, &self.config.beam, max);
+        let total = graph.len();
+        // 用完整个输入的词，主搜索试过的读法都要补：束搜索只留最前面的十几条，剩下的只有这里能找回来
+        if shuangpin_graph.is_none() {
+            for other in self.other_abbrev_graphs(graph) {
+                let found = crate::beam::all_first_words(&other, lexicon, &self.config.beam, max);
+                words.extend(found.into_iter().filter(|(word, _)| word.end >= total));
+            }
+        }
         if words.is_empty() {
             return Ok(());
         }
-        let total = graph.len();
         let exact_top = result
             .iter()
             .find(|c| !is_raw_candidate(c))
@@ -1860,6 +1881,7 @@ impl Engine {
                 heads.push(to_candidate(word, cost));
             }
         }
+        whole.sort_by(|a, b| b.score.total_cmp(&a.score)); // 几张图来的按代价排在一起
         // 句首词只留在音节边界上的（不把一个音节拆开）
         let other_splits = if shuangpin_graph.is_some() {
             Vec::new()
@@ -2686,6 +2708,7 @@ impl Engine {
     fn make_candidate(&self, path: BeamPath, best_score: f64, at_ms: u64, nnlm: f32) -> Candidate {
         let mut feature = self.make_feature(&path, best_score, at_ms);
         feature.head_word_nnlm = nnlm;
+        feature.word_freq = path.word_freq;
         let rank_score = self.ranker.score(&feature) as f64;
         // 单个音节打全时只有一个字：句首 LM 分反映的是语料里谁常出现在句首，
         // 没有上下文时不该压过字频（否则 he 会先出「何」）。
@@ -3132,7 +3155,7 @@ fn protect_exact_input(candidates: &mut Vec<Candidate>) {
     // （整段压成等差会让 compose_candidates 按分差去掉硬凑整句的判断失效）
     if let Some(word_at) = candidates.iter().position(|c| is_exact(c) && long_word(c)) {
         let stitched = candidates[..word_at].iter().position(|c| {
-            c.words.len() >= 2
+            yields_to_word(c, &candidates[word_at])
                 && c.features.history_use_count == 0.0
                 && same_syllables(c, &candidates[word_at])
         });
@@ -3154,6 +3177,7 @@ fn protect_exact_input(candidates: &mut Vec<Candidate>) {
         return;
     }
     let whole_word = candidates[anchor].words.len() == 1;
+    let anchor_word = candidates[anchor].clone();
     let long_anchor = long_word(&candidates[anchor]);
     // 锚点只打了首字母（aa 的「嗷嗷」）：字母全对得上的拼凑（啊 | 啊）不比它差，不让，按分数比
     let abbreviated = candidates[anchor].features.full_jianpin > 0.0;
@@ -3174,7 +3198,7 @@ fn protect_exact_input(candidates: &mut Vec<Candidate>) {
         // 长的整词前面，几个词拼出来的都让位（启动 | 其、前后 | 断）；短的整词只压过全是单字拼的
         (corrected && same_head(c))
             || (whole_word
-                && c.words.len() >= 2
+                && yields_to_word(c, &anchor_word)
                 && !(abbreviated && is_typed_reading(c))
                 && ((long_anchor && c.pinyin.split_whitespace().eq(anchor_pinyin.split_whitespace()))
                     || !c.words.iter().any(multi)))
@@ -4045,6 +4069,21 @@ fn is_sentence(c: &Candidate) -> bool {
     c.words.len() >= 2 && !is_raw_candidate(c)
 }
 
+/// 几个词拼的 `c` 让不让给整词 `word`（[`protect_exact_input`]）：[`is_abbreviated_word`]、比 `word` 常用的不让
+/// （nanrd 的「男人 | 的」词频 34936，「男人都」4886）。
+fn yields_to_word(c: &Candidate, word: &Candidate) -> bool {
+    is_sentence(c) && !(is_abbreviated_word(c) && word_freq(c) >= word_freq(word))
+}
+
+/// 只打了首字母、分最高的切法是几个词拼的，可词库里就有这个词，而且够常用（[`EXACT_PROTECT_MIN_FREQ`]）：
+/// nanrd 的「男人 | 的」。它不是硬凑的整句，按位置挪候选的步骤要把它当词。
+///
+/// 打全了的不在这里管：被当成整句去掉以后，翻页长尾会把它当同音词补回来，放在补全的前面
+/// （[`Engine::append_more_candidates`]）；只打了首字母的补回来只能排在最后。
+fn is_abbreviated_word(c: &Candidate) -> bool {
+    c.features.full_jianpin > 0.0 && word_freq(c).is_some_and(|f| f >= EXACT_PROTECT_MIN_FREQ)
+}
+
 /// 两个候选只差最后一个字（横向候选词 / 横向候选此）。
 ///
 /// 这种候选没必要单独占位置：用户选整句的开头（横向候选），再选最后一个字就行。
@@ -4152,7 +4191,9 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
     // 照着打的候选（不纠错、不是模糊音兜底的）
     let typed = |c: &Candidate| c.features.typo_count == 0.0 && !c.features.fuzzy;
     for c in whole {
-        if is_sentence(&c) {
+        // 词库里有这个词的不算整句，哪怕分最高的切法是几个词拼的：nanrd 排第一的是「男人都」，
+        // 「男人 | 的」和它只差最后一个字，以前就这么去掉了，最常用的「男人的」反而一个都没有
+        if is_sentence(&c) && !is_abbreviated_word(&c) {
             let junk = top_word.is_some_and(|top| top - c.score > JUNK_SENTENCE_MARGIN);
             if junk && c.features.history_use_count == 0.0 {
                 continue;
@@ -4279,9 +4320,9 @@ fn drop_forced_chinese(result: &mut Vec<Candidate>) -> bool {
     if !english_first {
         return false;
     }
-    let common_word = |c: &Candidate| c.words.len() == 1 && c.words[0].freq >= COMMON_ABBREV_FREQ;
     result.retain(|c| {
-        let squeezed = is_squeezed_jianpin(c) && abbrev_before_last(c) && !common_word(c);
+        let common_word = word_freq(c).is_some_and(|f| f >= COMMON_ABBREV_FREQ);
+        let squeezed = is_squeezed_jianpin(c) && abbrev_before_last(c) && !common_word;
         is_raw_candidate(c) || !(c.features.typo_count >= 2.0 || squeezed)
     });
     result.len() == 1
@@ -4318,12 +4359,18 @@ fn exact_segmentations(
 
 fn dedupe_by_text(candidates: Vec<Candidate>) -> Vec<Candidate> {
     let mut best: HashMap<String, Candidate> = HashMap::new();
-    for candidate in candidates {
+    for mut candidate in candidates {
         match best.entry(candidate.text.clone()) {
             Entry::Vacant(slot) => {
                 slot.insert(candidate);
             }
             Entry::Occupied(mut slot) => {
+                // 读音一样、切法不一样：有一种切法是整词就算（见 [`word_freq`]）
+                if candidate.pinyin == slot.get().pinyin {
+                    let freq = word_freq(&candidate).or(word_freq(slot.get()));
+                    candidate.features.word_freq = freq;
+                    slot.get_mut().features.word_freq = freq;
+                }
                 if candidate.score > slot.get().score {
                     slot.insert(candidate);
                 }
@@ -4332,6 +4379,16 @@ fn dedupe_by_text(candidates: Vec<Candidate>) -> Vec<Candidate> {
     }
     best.into_values().collect()
 }
+
+/// 这个候选的字连起来就是词库里的一个词时的词频，不是词为 None。几个词拼的也算：nanrd 的「男人 | 的」，
+/// 词库里有「男人的」，只是拼起来的分更高（[`BeamPath::word_freq`]）。
+fn word_freq(c: &Candidate) -> Option<f64> {
+    match c.words.as_slice() {
+        [w] if w.known => Some(w.freq),
+        _ => c.features.word_freq,
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -7218,6 +7275,8 @@ mod tests {
         assert_eq!(e.input("eq")[0].text, "而且");
     }
 
+
+
     #[test]
     fn a_stitched_sentence_does_not_hide_the_english_word() {
         // aa：词库里有字母「A」（读 a），拼出来的整句「A | A」和英文词 AA 同字，英文词就没加进来；
@@ -7293,6 +7352,37 @@ mod tests {
     }
 
     #[test]
+    fn a_common_phrase_by_initials_is_not_taken_for_a_stitched_sentence() {
+        // nanrd：「男人 | 的」比整词「男人的」分高，以前当成拼出来的整句：和排第一的「男人都」只差最后一个字，去掉了；
+        // 三个音节的整词又按「读音这么长还能对上」压过它。最常用的「男人的」一个都没有
+        let e = engine(concat!(
+            "nan ren\t男人\t900000\nde\t的\t50000000\ndou\t都\t9000000\n",
+            "nan ren de\t男人的\t34936\nnan ren dou\t男人都\t4886\nnan ren duo\t男人多\t3000\n",
+        ));
+        let texts = |raw: &str| e.input(raw).into_iter().map(|c| c.text).collect::<Vec<_>>();
+        let nanrd = texts("nanrd");
+        assert_eq!(nanrd[0], "男人的", "{nanrd:?}");
+        assert!(nanrd.iter().any(|t| t == "男人都"), "{nanrd:?}");
+        // 打全了的照旧：拼出来的整句让给整词
+        assert_eq!(texts("nanrendou")[0], "男人都");
+    }
+
+    #[test]
+    fn the_long_tail_keeps_words_from_every_abbreviation_tried() {
+        // kda 既当三个首字母（看答案）也当 k + da（科大）搜。翻页长尾以前只查后一种：束搜索没留下的「看答案」就选不到了
+        // 每个位置只留一个词，「看答案」进不了束搜索
+        let mut config = EngineConfig::default();
+        config.beam.max_expansions_per_state = 1;
+        let e = engine(concat!(
+            "ke da\t科大\t800000\nkan da an\t看答案\t7231\nke da an\t科大安\t90000\n",
+            "kan\t看\t900000\nda\t大\t900000\nan\t按\t900000\n",
+        ))
+        .with_config(config);
+        let kda = e.input("kda");
+        assert!(kda.iter().any(|c| c.text == "看答案"), "{:?}", kda.iter().map(|c| &c.text).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn english_words_stay_ahead_of_vowel_abbreviations() {
         // 英文词十个有九个带元音，凑出「奥斯卡」也多半是英文；两个字母又是常用词的（as 按时）中文在前
         let e = abbreviation_engine();
@@ -7365,6 +7455,7 @@ mod tests {
             lm_score: 0.0,
             lexical_cost: 0.0,
             coverage: 1.0,
+            word_freq: None,
             jianpin: false,
             typos: 0,
             completion: 0,

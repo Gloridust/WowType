@@ -65,6 +65,9 @@ pub struct Feature {
     /// 不是排序特征（不进 [`Feature::to_vector`]，权重里没有它）：这个候选是模糊音关着时
     /// 模糊音兜底加进来的（`penyou` -> 朋友），不是照着打的读音。排序规则用它区分「照着打的整词」。
     pub fuzzy: bool,
+    /// 也不是排序特征：这些字连起来就是词库里的一个词时的词频，不是词为 None（[`crate::BeamPath::word_freq`]）。
+    /// 按位置挪候选的步骤用它分清「男人 | 的」（词库里有「男人的」）和硬凑的整句。
+    pub word_freq: Option<f64>,
 }
 
 impl Feature {
