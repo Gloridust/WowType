@@ -2448,32 +2448,51 @@ impl Engine {
     }
 
     /// 模糊音关着时的兜底：精确读音的第一名偏弱（几个词硬凑的、纠错或补全出来的），
-    /// 而输入按模糊音读是个常用词（yingai -> 应该、shengme -> 什么、zidao -> 知道、
-    /// penyou -> 朋友）时，把这个词（最多两个）加进候选，比第一名高出
-    /// [`FUZZY_FALLBACK_LEAD`] 才加。
+    /// 而输入按模糊音读是个常用词（yingai -> 应该、shengme -> 什么、zidao -> 知道）时，
+    /// 把这个词（最多两个）加进候选，比第一名高出 [`FUZZY_FALLBACK_LEAD`] 才加。
+    ///
+    /// 没有上文、照着打的读法里有够常用的整词（[`is_exact_frequent_word`]）时也查，兜底的词排在第一个这样的词后面
+    /// （[`fuzzy_after_exact_word`]：penyou 出「喷油、朋友」），只是「加」一个候选：比那个词分高就给，
+    /// 不用高出 [`FUZZY_FALLBACK_LEAD`]（banman 的「半满」1170 后面出「帮忙」）；同一个词已经纠错出来、
+    /// 排在后面的，按模糊音的分重新放（雾凇 zidao 的「知道」排第十，挪到「自导」后面）。
+    /// 以前「喷油」从没放在句首，被句首分扣了 4.2，第一名是硬凑的「盆 | 友」，兜底才给得出来；
+    /// 现在没有上文时够常用的整词句首分只加不扣（[`beam::beam_search`]），整词常常就是第一名了。
+    /// 照着打的只有生僻词（不到 [`EXACT_PROTECT_MIN_FREQ`]）时照旧不查（单测里 dansi 的「单丝」词频 5）：
+    /// 兜底的词会排到它前面，成了替换。
     ///
     /// 只查 2–4 个音节的精确切分，每种切分一次模糊查表，不再跑一遍束搜索。
     fn fuzzy_fallback(&self, graph: &SyllableGraph, found: &mut Vec<Candidate>) {
-        let weak = found.first().is_none_or(|c| {
-            c.words.len() >= 2
-                || c.features.typo_count > 0.0
-                || c.features.prefix_completion > 0.0
-                || c.words.iter().any(|w| !w.known)
-        });
+        // 接着前文打时第一个词不在句首，和精确候选一样不加句首分
+        let mid_sentence = !self.context().trim().is_empty();
+        // 没有上文时，照着打的读法里够常用的整词：兜底的词最后都排在第一个这样的词后面（[`fuzzy_after_exact_word`]），
+        // 这一步时它前面可能还有之后会挪下去的硬凑候选（zidao 的「自 | 到」）。
+        // 有上文时不这样比：照着打的词带着和上文搭不搭的特征（xianxi 接在「等我一下我」后面，「纤细」扣 2.45），
+        // 兜底的词没有，比起来不公平；那时句首分本来也没加，和以前一样只在第一名偏弱时查
+        let exact_word = if mid_sentence {
+            None
+        } else {
+            found.iter().find(|c| is_exact_frequent_word(c)).map(|c| c.score)
+        };
+        let worth_trying = exact_word.is_some()
+            || found.first().is_none_or(|c| {
+                c.words.len() >= 2
+                    || c.features.typo_count > 0.0
+                    || c.features.prefix_completion > 0.0
+                    || c.words.iter().any(|w| !w.known)
+            });
         let syllables = found
             .first()
             .map_or(0, |c| c.pinyin.split_whitespace().count());
-        if !weak || !(2..=4).contains(&syllables) {
+        if !worth_trying || !(2..=4).contains(&syllables) {
             return;
         }
         let top = found.first().map_or(f64::NEG_INFINITY, |c| c.score);
+        let bar = exact_word.unwrap_or(top + FUZZY_FALLBACK_LEAD);
         let view = FuzzyLexicon::new(
             self.lexicon.as_ref(),
             self.config.fuzzy_groups,
             self.config.fuzzy_penalty,
         );
-        // 接着前文打时第一个词不在句首，和精确候选一样不加句首分
-        let mid_sentence = !self.context().trim().is_empty();
         let mut segmentations = Vec::new();
         exact_segmentations(graph, 0, 4, &mut Vec::new(), &mut segmentations);
         let mut extra: Vec<Candidate> = Vec::new();
@@ -2486,10 +2505,15 @@ impl Engine {
                 if exact.iter().any(|e| e.word == entry.word && e.freq >= entry.freq) {
                     continue;
                 }
-                if found.iter().chain(&extra).any(|c| c.text == entry.word) {
+                if extra.iter().any(|c| c.text == entry.word) {
                     continue;
                 }
-                let lm = if mid_sentence { 0.0 } else { self.lm.score(None, &entry.word) };
+                // 和精确读音的整词一样（beam_search）：没有上文时，够常用的词句首分只加不扣
+                let lm = match self.lm.score(None, &entry.word) {
+                    _ if mid_sentence => 0.0,
+                    start if entry.freq >= EXACT_PROTECT_MIN_FREQ => start.max(0.0),
+                    start => start,
+                };
                 let feature = Feature {
                     coverage_score: 1.0,
                     lm_score_with_previous_txt: lm as f32,
@@ -2499,8 +2523,22 @@ impl Engine {
                 let score = -view.cost(&entry)
                     + self.config.beam.lm_weight * lm
                     + self.ranker.score(&feature) as f64;
-                if score < top + FUZZY_FALLBACK_LEAD {
+                if score < bar {
                     continue;
+                }
+                // 已经有这个词：有照着打的常用整词、它是纠错或补全出来的、分比模糊音低、用户没选过时，
+                // 按模糊音的分重新放（照旧排在那个整词后面）；别的情况不动
+                if let Some(old) = found.iter().position(|c| c.text == entry.word) {
+                    let c = &found[old];
+                    let redo = exact_word.is_some()
+                        && old > 0
+                        && c.score < score
+                        && c.features.history_use_count == 0.0
+                        && (c.features.typo_count > 0.0 || c.features.prefix_completion > 0.0);
+                    if !redo {
+                        continue;
+                    }
+                    found.remove(old);
                 }
                 extra.push(Candidate {
                     text: entry.word.clone(),
@@ -2808,8 +2846,9 @@ impl Engine {
         feature.head_word_nnlm = nnlm;
         feature.word_freq = path.word_freq;
         let rank_score = self.ranker.score(&feature) as f64;
-        // 单个音节打全时只有一个字：句首 LM 分反映的是语料里谁常出现在句首，
-        // 没有上下文时不该压过字频（否则 he 会先出「何」）。
+        // 单个音节打全时只有一个字：句首 LM 分反映的是语料里谁常出现在句首，没有上下文时不该压过字频
+        // （否则 he 会先出「何」），整个都不加。两个音节以上的整词句首分只加不扣，在束搜索里就算了
+        // （beam_search 里的 only_boost）。
         // 只减基础模型的句首分：path.lm_score 里还有用户学过的搭配加成，学过的字要照样靠前。
         let single_word = path.words.len() == 1 && path.words[0].syllable_count == 1;
         // 接着前文打时句首分本来就没加（见 run_query 的 mid_sentence），不用再减
@@ -4558,6 +4597,7 @@ fn drop_forced_chinese(result: &mut Vec<Candidate>) -> bool {
 }
 
 /// [`Engine::fuzzy_fallback`]：模糊音读出的词要比精确读音的第一名高出多少（自然对数）才给出来。
+/// 没有上文、照着打的读法里有常用整词时不用高出，比那个词分高就行（兜底的词排在它后面，只是加一个候选）。
 const FUZZY_FALLBACK_LEAD: f64 = 2.0;
 
 /// 只走精确全拼边（不纠错、不补全、不带儿化）、最多 depth 个音节的切法，最多 8 种。
@@ -5103,6 +5143,39 @@ mod tests {
                 assert!((a.1 - b.1).abs() < 1e-9, "lm_weight {lm_weight}: {a:?} vs {b:?}");
             }
         }
+    }
+
+    /// 模拟词级 LM 的句首分：「时候」很少放在句首，「事后」常放在句首，生僻的「视候」从没放在句首。
+    struct SentenceStartScores;
+
+    impl LanguageModel for SentenceStartScores {
+        fn score(&self, prev: Option<&str>, cur: &str) -> f64 {
+            match (prev, cur) {
+                (None, "时候") => -3.5,
+                (None, "事后") => 1.05,
+                (None, "视候") => -4.2,
+                _ => 0.0,
+            }
+        }
+    }
+
+    #[test]
+    fn whole_words_without_context_are_not_scored_as_sentence_starts() {
+        let first = |tsv: &str| {
+            let lexicon: Arc<dyn Lexicon> = Arc::new(MemoryLexicon::from_tsv_str(tsv).unwrap());
+            let e = Engine::new(lexicon, Arc::new(SentenceStartScores));
+            let texts = e.input("shihou").into_iter().map(|c| c.text).collect::<Vec<_>>();
+            (texts[0].clone(), texts)
+        };
+        // 没有上文不等于在句首：「时候」很少放在句首、扣 3.5，词频少十几倍的「事后」（+1.05）以前排第一
+        let (top, all) = first("shi hou\t时候\t3640968\nshi hou\t事后\t199970\n");
+        assert_eq!(top, "时候", "{all:?}");
+        // 常放在句首的照样加：词频差不多时它排前面
+        let (top, all) = first("shi hou\t时候\t3640968\nshi hou\t事后\t3000000\n");
+        assert_eq!(top, "事后", "{all:?}");
+        // 生僻词（不到 EXACT_PROTECT_MIN_FREQ）从没放在句首照样扣：「视候」词频是「事后」的三倍，还是排后面
+        let (top, all) = first("shi hou\t视候\t900\nshi hou\t事后\t300\n");
+        assert_eq!(top, "事后", "{all:?}");
     }
 
     #[test]
@@ -5896,6 +5969,44 @@ mod tests {
         assert_eq!(position(&e, "dansi", "但是"), None);
         e.set_fuzzy_fallback(false);
         assert_eq!(position(&e, "yingai", "应该"), None);
+    }
+
+    #[test]
+    fn fuzzy_fallback_adds_a_common_word_after_the_typed_word() {
+        // 模糊音关着：照着打的读法有够常用的整词（「半满」1170）时，按模糊音读的常用词「帮忙」排在它后面。
+        // 只是加一个候选，比它分高就给，不用再高出 FUZZY_FALLBACK_LEAD
+        let engine = |tsv: &str| {
+            Engine::new(
+                Arc::new(MemoryLexicon::from_tsv_str(tsv).unwrap()),
+                Arc::new(BigramLm::default()),
+            )
+        };
+        let mut e = engine(concat!(
+            "ban\t半\t3000\n",
+            "man\t满\t3000\n",
+            "ban man\t半满\t1170\n",
+            "bang mang\t帮忙\t574343\n",
+        ));
+        e.set_typo_correction(false);
+        let texts: Vec<String> = e.input("banman").into_iter().map(|c| c.text).collect();
+        assert_eq!(texts[..2], ["半满", "帮忙"], "{texts:?}");
+
+        // 同一个词已经纠错出来、排在一串单字后面时，按模糊音的分挪到照着打的词后面（雾凇 zidao 的「知道」排第十）
+        let e = engine(concat!(
+            "zi\t自\t7000000\n",
+            "zi\t子\t8000000\n",
+            "zi\t字\t3000000\n",
+            "zi\t资\t2000000\n",
+            "zi\t紫\t900000\n",
+            "zi\t姿\t800000\n",
+            "zi\t滋\t700000\n",
+            "dao\t到\t11000000\n",
+            "zi dao\t自导\t5930\n",
+            "zhi dao\t知道\t5567477\n",
+        ));
+        let texts: Vec<String> = e.input("zidao").into_iter().map(|c| c.text).collect();
+        let at = texts.iter().position(|t| t == "知道");
+        assert_eq!(at, texts.iter().position(|t| t == "自导").map(|i| i + 1), "{texts:?}");
     }
 
     #[test]
