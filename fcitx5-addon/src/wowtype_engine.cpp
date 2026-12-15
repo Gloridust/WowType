@@ -96,6 +96,33 @@ std::string userDataDir() {
     return base + "/wowtype";
 }
 
+/// 语音模型下载好了没有：和核心的 wtlocal::download::is_ready 一样，模型目录里有 dict.decoder.utf8.txt 和 .xnet。
+/// 目录和 wowtype_voice_new 用的一样：WOWTYPE_VOICE_MODEL_DIR，没设就是数据目录下的 wtlocal。
+bool voiceModelReady() {
+    std::string dir;
+    if (const char *env = std::getenv("WOWTYPE_VOICE_MODEL_DIR"); env && *env) {
+        dir = env;
+    } else {
+        dir = userDataDir();
+        if (dir.empty()) {
+            return false;
+        }
+        dir += "/wtlocal";
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path path(dir);
+    if (!fs::is_regular_file(path / "dict.decoder.utf8.txt", ec)) {
+        return false;
+    }
+    for (const auto &entry : fs::directory_iterator(path, ec)) {
+        if (entry.path().extension() == ".xnet") {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// 按顺序找第一个存在的文件：环境变量 > 用户数据目录 > 系统目录。
 /// 用户目录里那份是安装包自带数据的旧副本（版本不比系统目录的新，见 isStaleBundledCopy）时让给系统目录。
 std::string findDataFile(const char *envName, const std::string &fileName) {
@@ -1583,6 +1610,7 @@ void WowtypeEngine::applyConfig() {
             cancelVoice();
         }
         voiceKeyDown_ = false;
+        voicePendingHint_ = false;
     }
     voiceKey_ = key;
     voiceCopy_ = envOr("WOWTYPE_VOICE_COPY", *config_.voiceCopy);
@@ -3277,6 +3305,7 @@ void WowtypeEngine::deactivate(const fcitx::InputMethodEntry &entry,
     // 按住语音键时焦点切走（或者换了输入法）：松开的那一下到不了这里。不清掉的话，回来后第一次按语音键
     // 会被当成还按着时的自动重复吃掉，没有反应
     voiceKeyDown_ = false;
+    voicePendingHint_ = false;
     shiftHeld_ = false;
     shiftCode_ = 0;
     reset(entry, event);
@@ -3510,6 +3539,16 @@ bool WowtypeEngine::handleVoiceKey(fcitx::InputContext *ic, WowtypeState *state,
     const fcitx::Key key = event.key();
     if (isVoiceKey(key)) {
         if (event.isRelease()) {
+            if (voicePendingHint_) {
+                // 没下载模型、单按了一下语音键（中间没按别的键）：这时才提示去设置里下载。
+                // 按下那一下交给了应用，松开这一下吃掉，免得应用把单按 Alt 当成打开菜单（和 Windows 一样）
+                voicePendingHint_ = false;
+                event.filterAndAccept();
+                startVoice(ic);
+                wowtype_voice_key_up(voice_);
+                pollVoice();
+                return true;
+            }
             if (!voiceKeyDown_) {
                 return false;
             }
@@ -3530,32 +3569,23 @@ bool WowtypeEngine::handleVoiceKey(fcitx::InputContext *ic, WowtypeState *state,
         if (state->composing() && !voiceActive()) {
             return false;
         }
+        if (voiceKey_.isModifier() && !voiceModelReady()) {
+            // 没下载模型时按下右 Alt 这类修饰键：先交给应用、不提示，松开前没按别的键才提示去下载。
+            // 右 Alt 常和别的键一起按（IDE 的 Alt+/ 代码提示），以前每按一次组合键就弹一次下载提示（#421）。
+            // F8 这类不是修饰键的照旧按下就提示
+            voicePendingHint_ = true;
+            return false;
+        }
         voiceKeyDown_ = true;
         event.filterAndAccept();
-        if (!voiceActive()) {
-            voiceIc_ = ic->watch();
-            voiceShowing_ = true;
-            voiceErrorUntil_ = 0;
-        }
-        wowtype_voice_key_down(voice_);
-        pollVoice();
-        if (!voiceTimer_) {
-            voiceTimer_ = instance_->eventLoop().addTimeEvent(
-                CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + kVoicePollUsec, kTimerAccuracyUsec,
-                [this](fcitx::EventSourceTime *source, uint64_t) {
-                    if (pollVoice()) {
-                        source->setNextInterval(kVoicePollUsec);
-                        source->setOneShot();
-                    }
-                    return true;
-                });
-        } else {
-            voiceTimer_->setNextInterval(kVoicePollUsec);
-            voiceTimer_->setOneShot();
-        }
+        startVoice(ic);
         return true;
     }
 
+    if (!event.isRelease()) {
+        // 按着语音键又按了别的键（包括别的修饰键）：是组合键，不是要说话
+        voicePendingHint_ = false;
+    }
     if (!voiceActive() || event.isRelease()) {
         return false;
     }
@@ -3571,6 +3601,30 @@ bool WowtypeEngine::handleVoiceKey(fcitx::InputContext *ic, WowtypeState *state,
     // 说话途中打别的键：不要这次的语音，键照常处理
     cancelVoice();
     return false;
+}
+
+void WowtypeEngine::startVoice(fcitx::InputContext *ic) {
+    if (!voiceActive()) {
+        voiceIc_ = ic->watch();
+        voiceShowing_ = true;
+        voiceErrorUntil_ = 0;
+    }
+    wowtype_voice_key_down(voice_);
+    pollVoice();
+    if (!voiceTimer_) {
+        voiceTimer_ = instance_->eventLoop().addTimeEvent(
+            CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + kVoicePollUsec, kTimerAccuracyUsec,
+            [this](fcitx::EventSourceTime *source, uint64_t) {
+                if (pollVoice()) {
+                    source->setNextInterval(kVoicePollUsec);
+                    source->setOneShot();
+                }
+                return true;
+            });
+    } else {
+        voiceTimer_->setNextInterval(kVoicePollUsec);
+        voiceTimer_->setOneShot();
+    }
 }
 
 bool WowtypeEngine::pollVoice() {

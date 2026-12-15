@@ -632,6 +632,8 @@ private:
     /// 处理了这个键（热键本身，或录音时的 Esc）就返回 true。
     bool handleVoiceKey(fcitx::InputContext *ic, WowtypeState *state,
                         fcitx::KeyEvent &event);
+    /// 告诉核心语音键按下了（没有模型时核心给去设置里下载的提示），开始轮询。
+    void startVoice(fcitx::InputContext *ic);
     /// 定时调用：刷新提示、上屏结果。还要继续轮询就返回 true。
     bool pollVoice();
     void showVoice(fcitx::InputContext *ic, const std::string &status,
@@ -776,6 +778,9 @@ private:
     fcitx::Key voiceKey_;
     /// 热键按下还没松开（松开那一下也要吃掉，免得应用把单按 Alt 当成打开菜单）。
     bool voiceKeyDown_ = false;
+    /// 没下载语音模型时按下了修饰键做的语音键（右 Alt）：按下那一下交给应用，松开前没按别的键才提示去下载
+    /// （和 macOS、Windows 一样）。按着它又按了别的键（IDE 的 Alt+/）就不提示（#421）。
+    bool voicePendingHint_ = false;
     /// 这次 fcitx5 运行里查过更新没有（只在第一次切到 WowType 时查）。
     std::optional<std::chrono::steady_clock::time_point> updateCheckedAt_;
     /// 正在显示语音提示（录音、识别中、出错提示）。
