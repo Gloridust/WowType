@@ -3444,7 +3444,8 @@ const TYPO_QUOTA: usize = 3;
 struct TailInitials {
     /// 和照着打的第一名差不到 [`TAIL_NEAR_GAP`]、是词库里的词、又比它常用：放在照着打的第一名后面
     near: Vec<Candidate>,
-    /// 差得多的、词库里有的词（最常用的 [`TAIL_FAR_MAX`] 个）：放在第一页（[`TAIL_FAR_AT`] 个）后面
+    /// 差得多的、词库里有的词（最常用的 [`TAIL_FAR_MAX`] 个，常用的在前）：放在第一页（[`TAIL_FAR_AT`] 个）后面、
+    /// 比它常用的整串候选后面
     far: Vec<Candidate>,
 }
 
@@ -3465,7 +3466,7 @@ const TAIL_NEAR_GAP: f64 = 6.5;
 const TAIL_NEAR_MAX: usize = 2;
 
 /// 差得多的整词（`baozh` 的「包装盒」比「抱着」差 9.2，`shangd` 的「闪光灯」）放在第几个以后：第一页
-/// （评测按 9 个一页算）不动，翻页就能看见，常用词总还在候选里。
+/// （评测按 9 个一页算）不动，常用词总还在候选里。从这里往后排在比它常用的整串候选后面，见 [`add_tail_initials`]。
 const TAIL_FAR_AT: usize = 9;
 
 /// 第一页后面最多加几个差得多的词（按词频挑）。
@@ -3477,6 +3478,11 @@ const TAIL_FAR_MAX: usize = 3;
 /// `wode` 是「我的」），把最后两个字母拆成两个字的首字母只是另一种可能。和照着打的第一名分数差不多的
 /// （`shejifa` 的「设计方案」、`xinxiaq` 的「信息安全」）、是词库里的词、又比它常用的，排在照着打的第一名后面；
 /// 别的、词库里有的词挑最常用的几个放到第一页后面，几个词拼的不加。和已有的候选同字的不加。
+///
+/// 差得多的放在第一页后面、所有比它常用的整串候选后面：不让比它常用的往后挪。以前一律放在第二页开头，
+/// 前面打全、最后一个字打首字母的两字词（`baoz` 保证、`guoz` 国债）翻到第二页，开头先是「把欧洲」「古欧洲」
+/// 这种按 ba o z 拼出来的词，常用的词往后挤了一到三位；插在「第一个比它少见的」前面也不行，`kangh` 的「钪和」
+/// 很少见，排在它后面的「抗衡」照样被挤。
 fn add_tail_initials(candidates: &mut Vec<Candidate>, tail: TailInitials, total: usize, max: usize) {
     let fresh = |c: &Candidate, list: &[Candidate]| !list.iter().any(|r| r.text == c.text);
     let first_typed = candidates
@@ -3491,14 +3497,35 @@ fn add_tail_initials(candidates: &mut Vec<Candidate>, tail: TailInitials, total:
             at += 1;
         }
     }
-    let mut at = at.max(TAIL_FAR_AT).min(candidates.len());
-    for mut c in tail.far {
-        if fresh(&c, candidates) {
-            c.consumed = total;
-            c.score = candidates.get(at.wrapping_sub(1)).map_or(c.score, |p| p.score);
-            candidates.insert(at, c);
-            at += 1;
+    let far = tail.far.len();
+    // 下一个差得多的词最早放在哪：前一个加进去的后面，几个之间常用的在前
+    let mut after = at.max(TAIL_FAR_AT);
+    for (i, mut c) in tail.far.into_iter().enumerate() {
+        if !fresh(&c, candidates) {
+            continue;
         }
+        let freq = word_freq(&c).unwrap_or(0.0);
+        let start = after.min(candidates.len());
+        // 纠错出来的不算：多出名额的纠错候选挪到了最后面（settle_corrections），排在它们后面就又成了
+        // 「纠错排在正常候选前面」（`niha` 的「内涵」）
+        let commoner = |x: &Candidate| {
+            x.consumed >= total
+                && !is_raw_candidate(x)
+                && x.features.typo_count == 0.0
+                && word_freq(x).unwrap_or(0.0) >= freq
+        };
+        // 候选快满了（max 个）时别插到会被截掉的地方，词总要在候选里；后面还有几个都要留位置，
+        // 实在放不下时截掉的是后面不常用的
+        let last = max.saturating_sub(far - i).max(after);
+        let at = candidates[start..]
+            .iter()
+            .rposition(commoner)
+            .map_or(start, |j| start + j + 1)
+            .min(last);
+        c.consumed = total;
+        c.score = candidates.get(at.wrapping_sub(1)).map_or(c.score, |p| p.score);
+        candidates.insert(at, c);
+        after = at + 1;
     }
     make_scores_monotonic(candidates);
     candidates.truncate(max);
@@ -7595,6 +7622,36 @@ mod tests {
         ));
         off.set_jianpin_fallback(false);
         assert!(!off.input("xinxiaq").iter().any(|c| c.text == "信息安全"));
+    }
+
+    #[test]
+    fn far_tail_words_go_after_commoner_candidates_and_stay_in_the_list() {
+        // 差得多的「最后两个字母当首字母」的词放在第一页后面、比它常用的整串候选后面，几个之间常用的在前；
+        // 候选快满了也留在候选里，放不下几个时留常用的
+        let word = |text: &str, freq: f64| {
+            let mut c = ranked(text, "bao zh", 0.0, 5);
+            c.words[0].freq = freq;
+            c
+        };
+        let typed: Vec<Candidate> =
+            (0..12).map(|i| word(&format!("词{i}"), if i == 10 { 5000.0 } else { 100.0 })).collect();
+        let tail = || TailInitials {
+            near: Vec::new(),
+            far: vec![word("甲", 3000.0), word("乙", 2000.0), word("丙", 1000.0)],
+        };
+        let texts = |list: &[Candidate]| list.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+
+        let mut list = typed.clone();
+        add_tail_initials(&mut list, tail(), 5, 50);
+        let got = texts(&list);
+        assert_eq!(&got[9..15], ["词9", "词10", "甲", "乙", "丙", "词11"], "{got:?}");
+
+        let mut full = typed.clone();
+        add_tail_initials(&mut full, tail(), 5, 10);
+        let got = texts(&full);
+        assert_eq!(got.len(), 10, "{got:?}");
+        assert_eq!(got[9], "甲", "{got:?}");
+        assert_eq!(&got[..9], &texts(&typed)[..9], "{got:?}");
     }
 
     #[test]
