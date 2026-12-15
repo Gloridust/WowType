@@ -1958,9 +1958,10 @@ impl Engine {
                 continue;
             }
             candidate.consumed = raw.len();
+            // 拼的整句连起来就是比它常用的词时不往前插（shenmede 的「什么 | 的」前面不插「什么德」）
             let stitched = result[..at].iter().position(|c| {
                 long && c.consumed >= raw.len()
-                    && c.words.len() >= 2
+                    && yields_to_word(c, &candidate)
                     && c.features.history_use_count == 0.0
                     && same_syllables(c, &candidate)
             });
@@ -4276,19 +4277,29 @@ fn is_sentence(c: &Candidate) -> bool {
     c.words.len() >= 2 && !is_raw_candidate(c)
 }
 
-/// 几个词拼的 `c` 让不让给整词 `word`（[`protect_exact_input`]）：[`is_abbreviated_word`]、比 `word` 常用的不让
-/// （nanrd 的「男人 | 的」词频 34936，「男人都」4886）。
+/// 几个词拼的 `c` 让不让给整词 `word`（[`protect_exact_input`]、翻页长尾补同音词）：[`is_word_composition`]、
+/// 比 `word` 常用的不让（nanrd 的「男人 | 的」词频 34936，「男人都」4886；fase 的「发 | 色」5652，「发涩」2125）。
 fn yields_to_word(c: &Candidate, word: &Candidate) -> bool {
-    is_sentence(c) && !(is_abbreviated_word(c) && word_freq(c) >= word_freq(word))
+    is_sentence(c) && !(is_word_composition(c) && word_freq(c) >= word_freq(word))
 }
 
-/// 只打了首字母、分最高的切法是几个词拼的，可词库里就有这个词，而且够常用（[`EXACT_PROTECT_MIN_FREQ`]）：
-/// nanrd 的「男人 | 的」。它不是硬凑的整句，按位置挪候选的步骤要把它当词。
+/// 分最高的切法是几个词拼的，可字连起来就是词库里的一个词，而且够常用（[`EXACT_PROTECT_MIN_FREQ`]）：
+/// nanrd 的「男人 | 的」、fase 的「发 | 色」、shenmede 的「什么 | 的」。它不是硬凑的整句，按位置挪候选的步骤要把它当词。
 ///
-/// 打全了的不在这里管：被当成整句去掉以后，翻页长尾会把它当同音词补回来，放在补全的前面
-/// （[`Engine::append_more_candidates`]）；只打了首字母的补回来只能排在最后。
+/// 以前只管只打了首字母的，以为打全了的被当成整句去掉以后，翻页长尾会把它当同音词补回来。可补回来只能排在
+/// 束搜索留下的整词、整句后面：fase 的「发色」让给更少见的「发涩」，又因为和它只差最后一个字被去掉，补回来排在
+/// 「发涩」「法色」后面；shenmede 留着的「什么 | 的」，还被同音词「什么德」（词频 100）按「三个音节的词排在读音一样的
+/// 拼凑整句前面」插到了前头。
+fn is_word_composition(c: &Candidate) -> bool {
+    word_freq(c).is_some_and(|f| f >= EXACT_PROTECT_MIN_FREQ)
+}
+
+/// 只打了首字母的 [`is_word_composition`]：[`compose_candidates`] 不把它当整句去掉。
+///
+/// 打全了的照旧当整句（只差最后一个字的不留）：去掉以后翻页长尾会把它当同音词补回来，三个音节以上的还插到读音一样的
+/// 拼凑整句前面（shejifa 的「设计法」插到「设计 | 发」前面，留在原位反而排在它后面）；只打了首字母的补回来只能排在最后。
 fn is_abbreviated_word(c: &Candidate) -> bool {
-    c.features.full_jianpin > 0.0 && word_freq(c).is_some_and(|f| f >= EXACT_PROTECT_MIN_FREQ)
+    c.features.full_jianpin > 0.0 && is_word_composition(c)
 }
 
 /// 两个候选只差最后一个字（横向候选词 / 横向候选此）。
@@ -4474,7 +4485,18 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
         });
         if let Some(i) = found {
             let word = corrected.remove(i);
-            kept.insert(1, word);
+            // 打全了、够常用的整词不让纠错的压在前面（纠错只能「加」候选）：biya 第一个是拼出来的「比 | 亚」
+            // （词库里「比亚」2630，比「比呀」常用，[`protect_exact_input`] 不挪它），纠错的「不要」放在打全了的「比呀」后面
+            let exact_word = |c: &Candidate| {
+                c.words.len() == 1
+                    && c.words[0].known
+                    && c.features.typo_count == 0.0
+                    && c.features.prefix_completion == 0.0
+                    && !c.features.fuzzy
+                    && c.words[0].freq >= EXACT_PROTECT_MIN_FREQ
+            };
+            let at = kept.iter().rposition(exact_word).map_or(1, |j| j + 1).max(1);
+            kept.insert(at, word);
         }
     }
     // 第一名是纠错出来的整句时（接着上文打 jidegeimamadadianhu，第一个是「借给妈妈打电话」），它的开头「借给」也是纠错的，
@@ -7572,6 +7594,41 @@ mod tests {
         assert!(nanrd.iter().any(|t| t == "男人都"), "{nanrd:?}");
         // 打全了的照旧：拼出来的整句让给整词
         assert_eq!(texts("nanrendou")[0], "男人都");
+    }
+
+    #[test]
+    fn a_common_word_typed_in_full_is_not_taken_for_a_stitched_sentence() {
+        // fase：单字常用，「发 | 色」比整词「发色」分高，按字去重留下的是拼的这条。以前当它是硬凑的整句：让到更少见的
+        // 「发涩」后面，又因为和「发涩」只差最后一个字被去掉，补回来只能排在最后
+        let e = engine(concat!(
+            "fa\t发\t9000000\nfa\t法\t8000000\nse\t色\t9000000\nse\t涩\t900\n",
+            "fa se\t发色\t5652\nfa se\t发涩\t2125\n",
+        ));
+        let texts = |raw: &str| e.input(raw).into_iter().map(|c| c.text).collect::<Vec<_>>();
+        let fase = texts("fase");
+        assert_eq!(&fase[..2], ["发色", "发涩"], "{fase:?}");
+        // shenmede：拼出来的「什么 | 的」（词库里的「什么的」99999）是第一个，同音词「什么德」（100）以前按
+        // 「三个音节的词排在读音一样的拼凑整句前面」插到了它前头
+        let e = engine(concat!(
+            "shen me\t什么\t9000000\nde\t的\t50000000\nde\t德\t900000\nde\t得\t9000000\n",
+            "shen me de\t什么的\t99999\nshen me de\t什么德\t100\n",
+        ));
+        let texts = |raw: &str| e.input(raw).into_iter().map(|c| c.text).collect::<Vec<_>>();
+        let shenmede = texts("shenmede");
+        assert_eq!(shenmede[0], "什么的", "{shenmede:?}");
+        assert!(shenmede.iter().any(|t| t == "什么德"), "{shenmede:?}");
+        // 第一名是拼出来的常用词（比 | 亚）时，纠错的「不要」放在打全了的「比呀」后面，不提到第二压在它前面
+        let e = engine(concat!(
+            "bi\t比\t300000\nya\t亚\t300000\nbu\t不\t9000000\n",
+            "bi ya\t比亚\t2630\nbi ya\t比呀\t1111\nbu yao\t不要\t2742644\nbi yao\t必要\t501776\n",
+        ));
+        let biya = e.input("biya");
+        let at = |word: &str| biya.iter().position(|c| c.text == word);
+        assert_eq!(biya[0].text, "比亚", "{biya:?}");
+        assert!(at("不要").is_none_or(|i| Some(i) > at("比呀")), "{biya:?}");
+        // 拼出来的不是词库里的词（是 | 但），照旧让给打全了的整词
+        let e = engine("shi\t是\t90000000\ndan\t但\t9000000\nshi dan\t实弹\t3175\n");
+        assert_eq!(e.input("shidan")[0].text, "实弹");
     }
 
     #[test]
