@@ -4271,7 +4271,7 @@ def download_model_cli():
             print(f"\n模型好了：{dest}")
         if freed := remove_legacy_model():
             print(f"已删除上一代的 {LEGACY_MODEL_NAME}，空出 {human_size(freed)}")
-        if server := find_llama_server(read_config().get("TranslateLlamaServer", "")):
+        if server := find_llama_server(read_config()[0].get("TranslateLlamaServer", "")):
             print(f"llama-server：{server}")
         elif llama_asset():
             print(f"系统里没有 llama-server，从 {LLAMA_PAGE} 下载 {LLAMA_BUILD}")
@@ -4857,6 +4857,44 @@ def voice_model_cli(args):
     print(("语音输入已打开，按语音键（默认右 Alt）说话" if on else "语音输入已关闭") +
           ("" if running else "，fcitx5 下次启动时生效"))
     return 0
+
+
+def download_cli_self_test():
+    """"--download-model" 走一遍：模型、llama-server 都在时正常返回（read_config 给的是「值、额外行」两样）。"""
+    global CONFIG_FILE, MODELS_DIR, LLAMA_DIR
+    import contextlib
+    import io
+    import tempfile
+    saved = (CONFIG_FILE, MODELS_DIR, LLAMA_DIR)
+    which = shutil.which
+    asset = llama_asset
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            CONFIG_FILE = os.path.join(tmp, "wowtype.conf")
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                f.write("Translate=True\n")
+            MODELS_DIR = os.path.join(tmp, "models")
+            LLAMA_DIR = os.path.join(tmp, "llama")
+            os.makedirs(MODELS_DIR)
+            os.makedirs(LLAMA_DIR)
+            with open(os.path.join(MODELS_DIR, LOCAL_MODEL_FILE), "wb") as f:
+                f.write(b"model")
+            server = os.path.join(LLAMA_DIR, "llama-server")
+            with open(server, "wb") as f:
+                f.write(b"#!/bin/sh\n")
+            os.chmod(server, 0o755)
+            shutil.which = lambda name: None  # 机器上有没有 llama-server，不该影响这一条
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert download_model_cli() == 0
+            # llama-server 没有、这台机器也下不到：返回 1，不是报错
+            os.unlink(server)
+            globals()["llama_asset"] = lambda *a, **k: None
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert download_model_cli() == 1
+    finally:
+        CONFIG_FILE, MODELS_DIR, LLAMA_DIR = saved
+        shutil.which = which
+        globals()["llama_asset"] = asset
 
 
 def voice_model_self_test():
@@ -8871,6 +8909,7 @@ if __name__ == "__main__":
         assert font_with_size("Noto Sans CJK SC Bold 12", 16) == "Noto Sans CJK SC Bold 16"
         assert font_with_size("", 13) == "Sans 13"
         download_self_test()
+        download_cli_self_test()
         llama_self_test()
         translate_engine_self_test()
         config_write_self_test()
