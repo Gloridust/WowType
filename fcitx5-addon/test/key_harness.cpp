@@ -4062,7 +4062,8 @@ void runVoiceScript(Instance &instance, std::string name,
         });
 }
 
-/// 没下载语音模型时按语音键：只提示去设置里下载，不录音、不下载，松开后提示一会儿自己消失。
+/// 没下载语音模型时按语音键：只提示去设置里下载，不录音、不下载，提示一会儿自己消失。
+/// 语音键是右 Alt 这类修饰键：按下交给应用，松开前没按别的键才提示；按着它又按了别的键（IDE 的 Alt+/）不提示（#421）。
 /// 给了 WOWTYPE_VOICE_WAV 时有模型，跳过。
 void runVoiceNoModelCase(Instance &instance, std::function<void()> done) {
     const char *wav = std::getenv("WOWTYPE_VOICE_WAV");
@@ -4092,15 +4093,17 @@ void runVoiceNoModelCase(Instance &instance, std::function<void()> done) {
         {1,
          [](VoiceScript &s) {
              KeyEvent e(s.ic.get(), Key(FcitxKey_Alt_R), false);
-             check(s.ic->keyEvent(e), s.name + "：按下右 Alt 被输入法接住");
-             const std::string aux = s.ic->inputPanel().auxUp().toString();
-             check(aux.find("设置") != std::string::npos && aux.find("下载") != std::string::npos,
-                   s.name + "：提示去设置里下载模型，实际 " + aux);
+             check(!s.ic->keyEvent(e), s.name + "：按下右 Alt 交给应用（右 Alt 常和别的键一起按）");
+             check(s.ic->inputPanel().auxUp().empty(),
+                   s.name + "：按下时还不提示，实际 " + s.ic->inputPanel().auxUp().toString());
          }},
         {5,
          [](VoiceScript &s) {
              KeyEvent e(s.ic.get(), Key(FcitxKey_Alt_R, KeyState::Alt), true);
-             check(s.ic->keyEvent(e), s.name + "：松开右 Alt 也被接住");
+             check(s.ic->keyEvent(e), s.name + "：单按的松开被接住（免得应用当成打开菜单）");
+             const std::string aux = s.ic->inputPanel().auxUp().toString();
+             check(aux.find("设置") != std::string::npos && aux.find("下载") != std::string::npos,
+                   s.name + "：松开时提示去设置里下载模型，实际 " + aux);
          }},
         {10,
          [](VoiceScript &s) {
@@ -4134,21 +4137,47 @@ void runVoiceNoModelCase(Instance &instance, std::function<void()> done) {
          }},
         {54,
          [](VoiceScript &s) {
-             // 按住语音键时焦点切走：松开的那一下到不了输入法。回来后第一次按语音键照样有反应
+             // 按住右 Alt 再按别的键（IDE 的 Alt+/ 代码提示）：几个键都交给应用，不提示去下载（#421）
+             KeyEvent down(s.ic.get(), Key(FcitxKey_Alt_R), false);
+             check(!s.ic->keyEvent(down), s.name + "：Alt+/ 的右 Alt 交给应用");
+             KeyEvent slash(s.ic.get(), Key(FcitxKey_slash, KeyState::Alt), false);
+             check(!s.ic->keyEvent(slash), s.name + "：Alt+/ 的 / 交给应用");
+             KeyEvent slashUp(s.ic.get(), Key(FcitxKey_slash, KeyState::Alt), true);
+             s.ic->keyEvent(slashUp);
+             KeyEvent up(s.ic.get(), Key(FcitxKey_Alt_R, KeyState::Alt), true);
+             check(!s.ic->keyEvent(up), s.name + "：Alt+/ 松开右 Alt 也交给应用");
+             check(s.ic->inputPanel().auxUp().empty(),
+                   s.name + "：按了 Alt+/ 不提示去下载，实际 " + s.ic->inputPanel().auxUp().toString());
+             // 按着右 Alt 碰了别的修饰键（Alt+Shift）也不是要说话
+             KeyEvent down2(s.ic.get(), Key(FcitxKey_Alt_R), false);
+             s.ic->keyEvent(down2);
+             KeyEvent shift(s.ic.get(), Key(FcitxKey_Shift_L, KeyState::Alt), false);
+             s.ic->keyEvent(shift);
+             KeyEvent shiftUp(s.ic.get(), Key(FcitxKey_Shift_L, KeyStates{KeyState::Alt, KeyState::Shift}), true);
+             s.ic->keyEvent(shiftUp);
+             KeyEvent up2(s.ic.get(), Key(FcitxKey_Alt_R, KeyState::Alt), true);
+             s.ic->keyEvent(up2);
+             check(s.ic->inputPanel().auxUp().empty(),
+                   s.name + "：按了 Alt+Shift 不提示去下载，实际 " + s.ic->inputPanel().auxUp().toString());
+             check(s.ic->committed.empty(), s.name + "：组合键什么也不上屏，实际 " + s.ic->committed);
+         }},
+        {56,
+         [](VoiceScript &s) {
+             // 按住语音键时焦点切走：松开的那一下到不了输入法。回来后单按一下照样有反应
              // （以前被当成还按着时的自动重复吃掉）
              KeyEvent down(s.ic.get(), Key(FcitxKey_Alt_R), false);
              s.ic->keyEvent(down);
              s.ic->focusOut();
              s.ic->focusIn();
              check(s.ic->inputPanel().auxUp().empty(),
-                   s.name + "：按住语音键时失去焦点，提示收起，实际 " + s.ic->inputPanel().auxUp().toString());
+                   s.name + "：按住语音键时失去焦点，不提示，实际 " + s.ic->inputPanel().auxUp().toString());
              KeyEvent again(s.ic.get(), Key(FcitxKey_Alt_R), false);
-             const bool took = s.ic->keyEvent(again);
-             const std::string aux = s.ic->inputPanel().auxUp().toString();
-             check(took && aux.find("设置") != std::string::npos,
-                   s.name + "：按住语音键时切走焦点，回来后第一次按照样有反应，实际 " + aux);
+             check(!s.ic->keyEvent(again), s.name + "：回来后按下右 Alt 交给应用（不当成自动重复吃掉）");
              KeyEvent up(s.ic.get(), Key(FcitxKey_Alt_R, KeyState::Alt), true);
-             check(s.ic->keyEvent(up), s.name + "：这次松开也被接住");
+             check(s.ic->keyEvent(up), s.name + "：这次单按的松开被接住");
+             const std::string aux = s.ic->inputPanel().auxUp().toString();
+             check(aux.find("设置") != std::string::npos,
+                   s.name + "：按住语音键时切走焦点，回来后单按照样提示，实际 " + aux);
              type(s.ic.get(), "ni<esc>");
          }},
     };
@@ -4479,8 +4508,9 @@ void runVoiceOverlayCase(Instance &instance, std::function<void()> done) {
 
     auto aux = [](VoiceScript &s) { return s.ic->inputPanel().auxUp().toString(); };
     auto press = [](VoiceScript &s) {
+        // 没有模型：按下交给应用，单按的松开时才提示（#421）
         KeyEvent e(s.ic.get(), Key(FcitxKey_Alt_R), false);
-        check(s.ic->keyEvent(e), s.name + "：按下右 Alt 被输入法接住");
+        check(!s.ic->keyEvent(e), s.name + "：按下右 Alt 交给应用");
     };
     auto release = [](VoiceScript &s) {
         KeyEvent e(s.ic.get(), Key(FcitxKey_Alt_R, KeyState::Alt), true);
@@ -4502,7 +4532,7 @@ void runVoiceOverlayCase(Instance &instance, std::function<void()> done) {
         {60, [overlay](VoiceScript &) { overlay->ack = false; }},
         {62, press},
         {63, [aux](VoiceScript &s) {
-             check(aux(s).empty(), s.name + "：刚按下时还在等浮条，实际 " + aux(s));
+             check(aux(s).empty(), s.name + "：刚按下时不提示，实际 " + aux(s));
          }},
         {64, release},
         {75, [aux](VoiceScript &s) {
