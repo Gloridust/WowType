@@ -108,7 +108,7 @@ func fresh() -> (Composer, FakeClient) {
     return (Composer(engine: engine, client: client), client)
 }
 
-/// 外壳的轮询在 at 秒时到了（单按 Shift 等双击，#253）：返回这一下切没切模式。
+/// 外壳的轮询在 at 秒时到了（开着单次互译、打到一半时单按 Shift 等双击）：返回这一下切没切模式。
 @discardableResult
 func settleShift(_ c: Composer, at: Double) -> Bool {
     let mode = c.mode
@@ -365,10 +365,10 @@ do {
     type(c, "ni")
     // 单按 Shift：打到一半切英文，字母原样上屏
     check(c.shiftChanged(down: true, otherModifiers: false, now: 1.0) == false, "按下 Shift 不切")
-    check(!c.shiftChanged(down: false, otherModifiers: false, now: 1.2) && c.isComposing,
-          "0.2 秒内松开算单按：先等双击（#253），拼音还在")
-    check(settleShift(c, at: 1.6) && c.mode == .english && client.committed == "ni",
-          "没有第二下：到时间切英文并上屏 ni", client.committed)
+    check(c.shiftChanged(down: false, otherModifiers: false, now: 1.2) && c.mode == .english
+          && client.committed == "ni" && !c.isComposing,
+          "0.2 秒内松开算单按：马上切英文并上屏 ni（#399）", client.committed)
+    check(!settleShift(c, at: 1.6) && c.mode == .english, "过了双击间隔也不再切")
     check(!c.handle(.char("a")), "英文模式字母交给应用")
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 2.0)
     _ = c.handle(.char("A", .shift))
@@ -381,27 +381,26 @@ do {
 }
 
 do {
-    // #253：双击 Shift（JetBrains 的到处搜索）不切中英文。单按先等双击间隔，外壳开始轮询
+    // #253：双击 Shift（JetBrains 的到处搜索）不切中英文：第一下松开就切，间隔以内的第二下切回来
     let (c, client) = fresh()
     var polled = 0
     c.onTranslatePoll = { polled += 1 }
     type(c, "ni")
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 1.0)
-    check(!c.shiftChanged(down: false, otherModifiers: false, now: 1.08) && polled > 0, "单按以后叫外壳开始轮询")
+    check(c.shiftChanged(down: false, otherModifiers: false, now: 1.08) && polled == 0, "单按松开就切，不用轮询",
+          "\(polled)")
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 1.25)
-    check(!c.shiftChanged(down: false, otherModifiers: false, now: 1.33), "间隔以内的第二下也不切")
-    check(!settleShift(c, at: 3.0) && c.mode == .chinese && c.isComposing && client.committed.isEmpty,
-          "双击 Shift：过了时间也不切，拼音留着", client.committed)
-    // 单按以后接着按键：这个键之前先切（ni 原样上屏），键照英文交给应用
+    check(c.shiftChanged(down: false, otherModifiers: false, now: 1.33) && c.mode == .chinese
+          && client.committed == "ni" && !c.isComposing,
+          "打到一半双击：字母第一下就上屏了，第二下切回中文", client.committed)
+    check(!settleShift(c, at: 3.0) && c.mode == .chinese, "双击 Shift：过了时间也不切")
+    // 单按以后接着按键：照英文交给应用；再单按一下是切回中文，不算双击
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 5.0)
     _ = c.shiftChanged(down: false, otherModifiers: false, now: 5.08)
-    check(!c.handle(.char("a")) && c.mode == .english && client.committed == "ni",
-          "单按以后接着按键：先切英文，a 交给应用", client.committed)
-    // 按着 Shift 时按了 Command（别的修饰键）：等着的那一下也先切
-    _ = c.shiftChanged(down: true, otherModifiers: false, now: 6.0)
-    _ = c.shiftChanged(down: false, otherModifiers: false, now: 6.08)
-    c.otherModifierChanged()
-    check(c.mode == .chinese, "等双击时按了别的修饰键：先切回中文")
+    check(!c.handle(.char("a")) && c.mode == .english, "单按以后接着按键：a 交给应用", client.committed)
+    _ = c.shiftChanged(down: true, otherModifiers: false, now: 5.2)
+    check(c.shiftChanged(down: false, otherModifiers: false, now: 5.28) && c.mode == .chinese,
+          "中间按过键，间隔以内再单按也是切回中文")
     // 没在打字：单按松开马上切（#310）；过了间隔才按的第二下不算双击，松开再切回来
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 7.0)
     check(c.shiftChanged(down: false, otherModifiers: false, now: 7.08) && c.mode == .english, "没在打字：单按松开马上切英文")
@@ -885,7 +884,7 @@ withConfig({ $0.autoSpace = true }) { c, client in
     check(client.committed == "第 5章abc 你好", "自动加空格", client.committed)
     _ = c.shiftChanged(down: true, otherModifiers: false, now: 1.0)
     _ = c.shiftChanged(down: false, otherModifiers: false, now: 1.1)
-    // 单按以后紧接着打字母：先切英文（#253 等双击时也一样），x 照英文处理
+    // 单按以后紧接着打字母：x 照英文处理
     check(c.handle(.char("x")) && client.committed.hasSuffix("你好 x"), "英文模式汉字后面的字母补空格", client.committed)
     check(!c.handle(.char("y")), "字母后面的字母照常交给应用")
 }
@@ -1751,6 +1750,27 @@ do {
     type(r.c, "nihao ")
     check(r.c.handle(.key(Keysym.escape)) && r.c.mode == .english && r.c.translateSource.isEmpty,
           "Esc 放弃，回到英文")
+    // 打到一半单按：先等双击（双击要把拼音带进「译」），外壳开始轮询，到时间才切英文
+    r.c.switchMode(to: .chinese)
+    r.client.committed = ""
+    type(r.c, "ni")
+    let polled = r.pollRequests.count
+    r.clock.now += 10
+    _ = r.c.shiftChanged(down: true, otherModifiers: false, now: r.clock.now)
+    check(!r.c.shiftChanged(down: false, otherModifiers: false, now: r.clock.now + 0.08)
+          && r.pollRequests.count == polled + 1 && r.c.isComposing && r.client.committed.isEmpty,
+          "打到一半单按：先等双击，叫外壳开始轮询", "\(r.pollRequests.count - polled)")
+    check(settleShift(r.c, at: r.clock.now + 0.5) && r.c.mode == .english && r.client.committed == "ni",
+          "没有第二下：到时间切英文并上屏 ni", r.client.committed)
+    // 等的时候按了 Command（别的修饰键）：不等了，先切
+    r.c.switchMode(to: .chinese)
+    r.client.committed = ""
+    type(r.c, "ni")
+    r.clock.now += 10
+    _ = r.c.shiftChanged(down: true, otherModifiers: false, now: r.clock.now)
+    _ = r.c.shiftChanged(down: false, otherModifiers: false, now: r.clock.now + 0.08)
+    r.c.otherModifierChanged()
+    check(r.c.mode == .english && r.client.committed == "ni", "等双击时按了别的修饰键：先切英文", r.client.committed)
     // 打到一半双击：拼音带进「译」；单按放弃：原文原样上屏，回到中文
     r.c.switchMode(to: .chinese)
     r.client.committed = ""

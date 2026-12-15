@@ -119,8 +119,12 @@ func runKeyTests() {
         type(c, "nihao")
         check(f.markedText == "ni'hao", "再按 Shift 回到中文", f.markedText)
         check(texts.first == "你好" && panel?.aux == nil, "接着打字：候选框换成候选，不再是提示")
-        tapShift(c)
-        check(f.text == "abcnihao" && f.markedText.isEmpty, "打到一半按 Shift：字母原样上屏", "\(f.text) 「\(f.markedText)」")
+        // 打到一半：松开就切，不等双击（#399）。不跑 run loop 就该上屏了
+        tapShift(c, wait: false)
+        check(f.text == "abcnihao" && f.markedText.isEmpty && panel?.aux == "英",
+              "打到一半按 Shift：松开就切，字母原样上屏", "\(f.text) 「\(f.markedText)」 \(String(describing: panel?.aux))")
+        // 下一下隔开双击间隔（会话按真实时间认）
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.45))
         tapShift(c, right: true)
         type(c, "ni")
         check(f.markedText == "ni", "右 Shift 也能切回中文", f.markedText)
@@ -138,12 +142,12 @@ func runKeyTests() {
               "\(String(describing: panel?.aux)) \(texts)")
         type(c, "ni")
         check(f.markedText == "ni", "双击 Shift 不切，还是中文", f.markedText)
-        // 单按以后紧接着打字（不等）：先切英文，字母交给应用，弹「英」
+        // 单按以后紧接着打字（不等）：已经切了英文，字母交给应用，弹「英」
         press(c, .escape)
         tapShift(c, wait: false)
         type(c, "a")
         check(f.text.hasSuffix("a") && f.markedText.isEmpty && panel?.aux == "英",
-              "单按以后接着打字：先切英文，a 交给应用", "\(f.text) \(String(describing: panel?.aux))")
+              "单按以后接着打字：a 交给应用", "\(f.text) \(String(describing: panel?.aux))")
         tapShift(c)
         type(c, "ni")
         check(f.markedText == "ni", "单按回中文", f.markedText)

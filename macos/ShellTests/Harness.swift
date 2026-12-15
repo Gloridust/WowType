@@ -111,9 +111,9 @@ func type(_ c: TestController, _ text: String) {
 private var lastShiftUp: TimeInterval = 0
 
 /// 单按一下 Shift（按下、0.1 秒后松开）。事件时刻和真键盘一样往后走：下一下在上一下松开 0.45 秒以后（不算回弹）。
-/// 没在打字时松开就切（#310）；打到一半时先等双击，接着跑 run loop，等输入控制器的轮询到时间切、弹出新的
-/// 「中 / 英」提示（CI 的机器上定时器可能晚一些，最多等 1.5 秒；不该切时等满）。会话按真实时间认双击（#253），
-/// 所以至少等 0.4 秒，下一下不会和这一下算成双击。wait 为 false 时不等（紧接着按别的键，那个键之前先切）。
+/// 松开就切，打到一半也一样（#310、#399）；开着单次互译、打到一半时先等双击，接着跑 run loop，等输入控制器的
+/// 轮询到时间切、弹出新的「中 / 英」提示（CI 的机器上定时器可能晚一些，最多等 1.5 秒；不该切时等满）。会话按真实
+/// 时间认双击（#253），所以至少等 0.4 秒，下一下不会和这一下算成双击。wait 为 false 时不等（紧接着按别的键）。
 func tapShift(_ c: TestController, right: Bool = false, wait: Bool = true) {
     let t = max(ProcessInfo.processInfo.systemUptime, lastShiftUp + 0.45)
     let before = panel?.aux

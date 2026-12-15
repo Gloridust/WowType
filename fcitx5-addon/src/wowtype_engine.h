@@ -732,7 +732,7 @@ private:
     /// 配置文件里的双拼方案名（传给核心）。
     std::string shuangpinScheme_ = "Ziranma";
     WowtypeShiftToggle shiftToggle_ = WowtypeShiftToggle::Both;
-    /// 双击 Shift 不切换（#253）；环境变量 WOWTYPE_SHIFT_DOUBLE_TAP=0 时单按立刻切
+    /// 双击 Shift 不切换（#253）；环境变量 WOWTYPE_SHIFT_DOUBLE_TAP=0 时不认双击，按一下切一次
     bool shiftDoubleTap_ = true;
     WowtypeInitialMode initialMode_ = WowtypeInitialMode::Chinese;
     /// 换到新窗口、新应用时的默认模式（#254）；Same 不动，跟以前一样。

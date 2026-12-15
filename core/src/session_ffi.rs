@@ -244,7 +244,7 @@ pub struct WowtypeSessionConfig {
     pub association: c_int,
     /// 1.12 起：中文标点自动配对，默认 0（外壳要会按 frame 的 `cursor_delta`、`delete_next` 挪光标、删字才开）。
     pub auto_pair_punct: c_int,
-    /// 1.14 起：双击 Shift 不切换（单按先等一会儿再切，#253），默认 0（外壳要会按 `wake_after_ms` 调 tick、
+    /// 1.14 起：双击 Shift 不切换（第二下切回去，#253），默认 0（外壳要会按 `wake_after_ms` 调 tick、
     /// 跟着 tick 和 OBSERVE 的 frame 里的 `mode_changed` 才开）。
     pub shift_double_tap: c_int,
     /// 1.17 起：互译只翻一句（#191），默认 0：双击 Shift（要开着 `shift_double_tap`）、互译键进的「译」翻完一句

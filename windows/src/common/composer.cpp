@@ -192,7 +192,7 @@ bool Composer::shiftChanged(bool down, bool otherModifiers, uint64_t nowMs, bool
     raw.time_ms = nowMs;
     const WowtypeFrame *frame = wowtype_session_key(session_, &raw);
     if (frame && frame->wake_after_ms > 0 && onTranslatePoll) {
-        // 单按 Shift 等双击（#253）：到时间没有第二下，pollTranslation 里切
+        // 开着单次互译、打到一半：单按 Shift 等双击，到时间没有第二下，pollTranslation 里切
         onTranslatePoll(frame->wake_after_ms);
     }
     if (!frame || !frame->mode_changed) {
@@ -374,7 +374,8 @@ void Composer::configure() {
     c.auto_space = config_.autoSpaceFlags();
     c.shift_toggle = config_.shiftToggle();
     c.shift_tap_ms = 0;
-    // 双击 Shift 不切换（#253）：等着的单按在 pollTranslation、observe 的 frame 里切，都跟着 mode_changed
+    // 双击 Shift 不切换（#253）。开着单次互译、打到一半时单按先等双击：在 pollTranslation、observe 的 frame 里切，
+    // 都跟着 mode_changed
     c.shift_double_tap = 1;
     c.translate_mode = translateAvailable();
     c.translate_key = config_.translateModeKey().has_value();

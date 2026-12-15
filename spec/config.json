@@ -289,7 +289,7 @@
      "platforms": ["fcitx5", "settings", "macos", "windows"], "note": "译文用正式语气（默认聊天口吻）"},
     {"key": "TranslateOneShot", "type": "bool", "default": false,
      "platforms": ["fcitx5", "settings", "macos", "windows"],
-     "note": "互译只翻一句（#191）。关（默认）：和以前一样，单按 Shift 中 → 英 → 译 → 中，双击 Shift 两下都不算（#253）。开：单按 Shift 只在中 ↔ 英之间切，0.35 秒内连按两下 Shift 进「译」（打到一半的拼音带进去）；双击、TranslateModeKey 进的「译」都只翻一句，译文上屏、Esc、Shift+回车、单按 Shift 后回到进来前的模式（中或英）。判定在核心会话里（translate_one_shot），没配好互译时不起作用。设置里在「翻译」页"},
+     "note": "互译只翻一句（#191）。关（默认）：和以前一样，单按 Shift 中 → 英 → 译 → 中，双击 Shift 两下都不算（#253）。开：单按 Shift 只在中 ↔ 英之间切，0.35 秒内连按两下 Shift 进「译」（打到一半的拼音带进去）；双击、TranslateModeKey 进的「译」都只翻一句，译文上屏、Esc、Shift+回车、单按 Shift 后回到进来前的模式（中或英）。为了等第二下，打到一半时单按 Shift 要过 0.35 秒才切英文。判定在核心会话里（translate_one_shot），没配好互译时不起作用。设置里在「翻译」页"},
     {"key": "TranslateLocal", "type": "bool", "default": true,
      "platforms": ["fcitx5", "settings", "macos", "windows"],
      "note": "用本地模型（HY-MT）翻译，默认是本地模型",
