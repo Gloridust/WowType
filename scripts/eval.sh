@@ -18,7 +18,7 @@ shift
 EVAL_DIR=tools/eval
 BASELINE=$EVAL_DIR/baseline.tsv
 # 回归集放第一个；组名就是文件名
-SETS=(regress common mid rare jianpin trunc trunc_exact homophone2 homophone3 daily context)
+SETS=(regress common mid rare jianpin mixed trunc trunc_exact homophone2 homophone3 daily context)
 
 update=0
 extra=()

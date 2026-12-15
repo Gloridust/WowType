@@ -4,8 +4,8 @@
 //! 会禁止跨过该位置的边；儿化边会消耗掉尾部的 r，并把音节标记为儿化。
 
 use crate::syllable::{
-    is_jianpin_letter, jianpin_digraph, parse, ParsedInput, Syllable, SyllableQuery,
-    MAX_SYLLABLE_LEN,
+    has_vowel, is_jianpin_letter, jianpin_digraph, jianpin_vowel, parse, ParsedInput, Syllable,
+    SyllableQuery, MAX_SYLLABLE_LEN, SYLLABLES,
 };
 
 /// 建图模式。
@@ -13,7 +13,7 @@ use crate::syllable::{
 pub enum GraphMode {
     /// 只允许完整音节。
     Full,
-    /// 只允许每个音节取首字母。
+    /// 只允许每个音节取首字母（a、o、e 也算：aq 安全、oz 欧洲、eq 而且）。
     Jianpin,
     /// 同时允许两种边（会产生较多路径，默认不用于 Engine）。
     Mixed,
@@ -103,7 +103,7 @@ impl Edge {
         matches!(self.kind, EdgeKind::Jianpin { .. })
     }
 
-    /// 供日志/未知词兜底使用的文本。
+    /// 供日志/未知词兜底使用的文本：打的字母（只打了首字母的 a、o、e 在查询里是大写，这里照样小写）。
     pub fn display(&self) -> String {
         let mut queries = Vec::with_capacity(2);
         self.push_queries(&mut queries);
@@ -112,6 +112,7 @@ impl Edge {
             .map(SyllableQuery::display)
             .collect::<Vec<_>>()
             .join("")
+            .to_ascii_lowercase()
     }
 
     pub fn syllable_count(&self) -> usize {
@@ -149,7 +150,8 @@ impl SyllableGraph {
             build_full_edges(input, options.allow_erhua, &mut edges);
         }
         if matches!(options.mode, GraphMode::Jianpin | GraphMode::Mixed) {
-            build_jianpin_edges(input, &mut edges);
+            let mixed = options.mode == GraphMode::Mixed;
+            build_jianpin_edges(input, mixed, &mut edges);
         }
         if options.typo && matches!(options.mode, GraphMode::Full | GraphMode::Mixed) {
             build_typo_edges(input, &mut edges);
@@ -238,20 +240,77 @@ impl SyllableGraph {
         self.has_path(|e| !e.typo && e.completion == 0)
     }
 
-    /// 不靠纠错边、也不把句中的 r 当儿化能否走完；`exact` 时补全边也不算。
+    /// 整串是照着全拼打全了的，不用再试简拼：不靠纠错、补全走得完，读法也像话（见 [`Self::readings`]），
+    /// 而且不全是单个字母的音节：`oe` 读得成 o'e（哦呃），可也是「偶尔」的两个首字母。
+    pub fn typed_in_full(&self, medial_erhua: bool) -> bool {
+        self.readings(true, medial_erhua) & 0b111_011 != 0
+    }
+
+    /// 全拼加上最后一个没打完的音节（补全）说得通，不用再试简拼：不靠纠错走得完，读法也像话，
+    /// 而且末尾不是两个以上单独的首字母：`aq` 读得成 a'q(i)（阿七），可也是「安全」的首字母；`zhuyiaq` 一样。
+    pub fn explained_by_pinyin(&self, medial_erhua: bool) -> bool {
+        self.readings(false, medial_erhua) & 0b011_011 != 0
+    }
+
+    /// `[start, end)` 这段字母全当首字母时，有几处 a、o、e 和前一个字母本来拼得成一个音节（zmeb 的 me、tahm 的 ta）：
+    /// 多半就是打全了的那个音节（怎么办、他还没），不是两个字的首字母。用户自己用隔音符隔开的不算。
+    pub fn split_syllables(&self, start: usize, end: usize) -> usize {
+        let letters = &self.input.letters;
+        (start.max(1)..end)
+            .filter(|&p| jianpin_vowel(letters[p]).is_some())
+            .filter(|p| !self.input.forced_boundaries.contains(p))
+            .filter(|&p| syllable_of(&letters[p - 1..=p]).is_some())
+            .count()
+    }
+
+    /// 不靠纠错边、从头走到尾的路有哪几种（`exact` 时补全边也不走）。每种是返回值里的一位
+    /// `tail + 3 * solid`：`tail` 是末尾连着几个单独的首字母（2 是两个以上），`solid` 是路上有没有像样的音节。
     ///
-    /// `shurf`、`shurfa` 里的 r 多半是「入」的声母：只有把它当儿化（shur）才走得通时，
-    /// 全拼图看着能「解释」整串，其实简拼那条路（shu r f -> 输入法）也得试（#330）。
-    /// 末尾的 r（huar、wanr）和隔音符写出来的儿化（hua'r）照旧算。
-    pub fn has_path_without_medial_erhua(&self, exact: bool) -> bool {
+    /// 「合法」的音节不都是用户会那么打的，这几种不走：
+    ///
+    /// - 没有元音的 ng、hm、hng（[`has_vowel`]）。以前算数，默认词库打 `ng` 就没有「那个」，`dianhuahm` 没有「电话号码」，
+    ///   `wohm` 第一个是纠错出来的「呃欧美」；
+    /// - 单个字母的儿化：`ar` 是「爱人」，没人打「啊儿」；
+    /// - `medial_erhua` 为 false 时，句中的 r 不当儿化：`shurf`、`shurfa` 里的 r 多半是「入」的声母（#330）。
+    ///   末尾的 r（huar、wanr）和隔音符写出来的儿化（hua'r）照旧算。
+    fn readings(&self, exact: bool, medial_erhua: bool) -> u8 {
         let n = self.input.len();
         let letters = &self.input.letters;
-        self.has_path(|e| {
-            let medial_erhua = matches!(e.kind, EdgeKind::Full { erhua: true, .. })
-                && e.end < n
-                && letters.get(e.end - 1) == Some(&b'r');
-            !e.typo && !medial_erhua && (!exact || e.completion == 0)
-        })
+        let plausible = |e: &Edge| match e.kind {
+            EdgeKind::Full { syllable, erhua } => {
+                let typed_r = erhua && letters.get(e.end - 1) == Some(&b'r');
+                has_vowel(syllable.text)
+                    && !(typed_r && e.end - e.start == 2)
+                    && (medial_erhua || !typed_r || e.end == n)
+            }
+            _ => true,
+        };
+        // 只用掉一个首字母：一个字母，或者 zh / ch / sh
+        let one_initial = |e: &Edge| match letters[e.start..e.end] {
+            [_] => true,
+            [a, b] => jianpin_digraph(a, b).is_some(),
+            _ => false,
+        };
+        let mut seen = vec![0u8; n + 1];
+        seen[0] = 1;
+        for pos in 0..n {
+            let here = seen[pos];
+            for e in &self.edges[pos] {
+                if here == 0 || e.typo || (exact && e.completion > 0) || !plausible(e) {
+                    continue;
+                }
+                for kind in (0..6u8).filter(|k| here & (1 << k) != 0) {
+                    let (tail, solid) = (kind % 3, kind / 3);
+                    let next = if one_initial(e) {
+                        (tail + 1).min(2) + 3 * solid
+                    } else {
+                        3
+                    };
+                    seen[e.end] |= 1 << next;
+                }
+            }
+        }
+        seen[n]
     }
 
     fn has_path(&self, allow: impl Fn(&Edge) -> bool) -> bool {
@@ -565,7 +624,9 @@ fn isolated_digraph(input: &ParsedInput, pos: usize) -> bool {
         && (forced(pos) || forced(end))
 }
 
-fn build_jianpin_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
+/// 简拼边：每个声母（zh / ch / sh 也是一个）一条；a、o、e 可以是零声母音节的首字母（安全 aq、欧洲 oz、而且 eq），
+/// 也给一条，`mixed`（全拼混简拼）时只在 [`vowel_starts_syllable`] 说得通的地方给。
+fn build_jianpin_edges(input: &ParsedInput, mixed: bool, edges: &mut [Vec<Edge>]) {
     for (pos, &letter) in input.letters.iter().enumerate() {
         // zh/ch/sh 也可以只打声母：zhch -> 支持（z h 拆开的那条路照样保留）
         if let Some(&next) = input.letters.get(pos + 1) {
@@ -587,7 +648,9 @@ fn build_jianpin_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
         }
         let in_digraph =
             isolated_digraph(input, pos) || (pos > 0 && isolated_digraph(input, pos - 1));
-        if is_jianpin_letter(letter) && !in_digraph {
+        let vowel = jianpin_vowel(letter).filter(|_| !mixed || vowel_starts_syllable(input, edges, pos));
+        let consonant = (is_jianpin_letter(letter) && !in_digraph).then_some(letter);
+        if let Some(letter) = vowel.or(consonant) {
             add_edge(
                 edges,
                 Edge {
@@ -601,6 +664,24 @@ fn build_jianpin_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
             );
         }
     }
+}
+
+/// 全拼混简拼里，`pos` 上的 a、o、e 能不能是下一个字的首字母：在开头，或者前一个音节正好打全（zhu yi a q 注意安全），
+/// 或者和前一个字母拼不成音节（xing q e 星期二）。
+///
+/// 别的都是前一个字母的韵母（yong z wen 里的 o、e）：也当成首字母的话每个元音多一条岔路，又慢又出怪词。
+/// 整串都是首字母的（zyaq）另有只打首字母的图，不靠这里。`edges` 里已经有打全了的音节的边。
+fn vowel_starts_syllable(input: &ParsedInput, edges: &[Vec<Edge>], pos: usize) -> bool {
+    let Some(before) = pos.checked_sub(1) else {
+        return true;
+    };
+    let pair = [input.letters[before], input.letters[pos]];
+    input.forced_boundaries.contains(&pos)
+        || !SYLLABLES.iter().any(|s| s.as_bytes().starts_with(&pair))
+        || edges[pos.saturating_sub(MAX_SYLLABLE_LEN + 1)..pos]
+            .iter()
+            .flatten()
+            .any(|e| e.end == pos && matches!(e.kind, EdgeKind::Full { .. }))
 }
 
 #[cfg(test)]
@@ -689,9 +770,24 @@ mod tests {
     }
 
     #[test]
-    fn jianpin_rejects_non_initial() {
-        let g = graph("za", GraphMode::Jianpin);
-        assert!(!g.has_complete_path(), "a 不能作简拼首字母");
+    fn jianpin_vowel_initials() {
+        // 安全 aq、欧洲 oz、二手车 esc：a、o、e 也是首字母，写成大写和打全了的啊、哦、饿区分开
+        let query = |text: &str, mode| -> Vec<Vec<String>> {
+            let segs = graph(text, mode).segmentations(64);
+            segs.iter()
+                .map(|p| p.iter().map(|e| e.query().display()).collect())
+                .collect()
+        };
+        assert_eq!(query("aq", GraphMode::Jianpin), [["A", "q"]]);
+        assert_eq!(query("esc", GraphMode::Jianpin), [["E", "s", "c"]]);
+        assert!(!graph("zi", GraphMode::Jianpin).has_complete_path(), "没有 i 开头的音节");
+        // 全拼混简拼：前一个音节打全了、或者和前一个字母拼不成音节时才算首字母
+        let mixed = |text: &str, want: &[&str]| query(text, GraphMode::Mixed).iter().any(|p| p == want);
+        assert!(mixed("zhuyiaq", &["zhu", "yi", "A", "q"]));
+        assert!(mixed("xingqe", &["xing", "q", "E"]));
+        assert!(mixed("yongzwen", &["yong", "z", "wen"]));
+        assert!(!mixed("yongzwen", &["y", "O", "n", "g", "z", "wen"]), "韵母里的 o 不是首字母");
+        assert!(mixed("y'ongzwen", &["y", "O", "n", "g", "z", "wen"]), "用户自己隔开的算");
     }
 
     #[test]
@@ -711,11 +807,60 @@ mod tests {
         // shurfa 只有 shur'fa 切得开：r 多半是声母，得接着试简拼（#330）
         let g = graph("shurfa", GraphMode::Full);
         assert!(g.has_exact_path());
-        assert!(!g.has_path_without_medial_erhua(true));
+        assert!(!g.typed_in_full(false));
+        assert!(g.typed_in_full(true));
         // 末尾的儿化、不靠儿化也切得开的照旧
-        assert!(graph("huar", GraphMode::Full).has_path_without_medial_erhua(true));
-        assert!(graph("shurufa", GraphMode::Full).has_path_without_medial_erhua(true));
-        assert!(!graph("huarhao", GraphMode::Full).has_path_without_medial_erhua(true));
+        assert!(graph("huar", GraphMode::Full).typed_in_full(false));
+        assert!(graph("shurufa", GraphMode::Full).typed_in_full(false));
+        assert!(!graph("huarhao", GraphMode::Full).typed_in_full(false));
+    }
+
+    #[test]
+    fn split_syllables_counts_vowels_torn_from_their_consonant() {
+        let count = |text: &str| {
+            let g = graph(text, GraphMode::Jianpin);
+            g.split_syllables(0, g.len())
+        };
+        // me、ta、de、ya 本来是一个音节（怎么办、他还没、我的包、增压器）；别的 a、o、e 和前一个字母拼不成音节
+        for text in ["zmeb", "tahm", "wdeb", "zyaq"] {
+            assert_eq!(count(text), 1, "{text}");
+        }
+        for text in ["aq", "oe", "esc", "gjaq", "zy'aq"] {
+            assert_eq!(count(text), 0, "{text}");
+        }
+        assert_eq!(count("zm'eb"), 0, "用户自己隔开的不算");
+        // 按词分开数，加起来和整串一样
+        let g = graph("tadeb", GraphMode::Jianpin);
+        assert_eq!((g.split_syllables(0, 2), g.split_syllables(2, 5), g.split_syllables(0, 5)), (1, 1, 2));
+        assert_eq!(g.split_syllables(1, 5), 2, "词从 a 开始，ta 也是拆开的");
+    }
+
+    #[test]
+    fn syllables_nobody_types_do_not_count_as_a_full_explanation() {
+        let full = |text: &str| {
+            let options = GraphOptions {
+                completion: true,
+                ..GraphOptions::default()
+            };
+            let g = SyllableGraph::from_str(text, options).unwrap();
+            (g.typed_in_full(false), g.explained_by_pinyin(false))
+        };
+        // 没有元音的音节：声母连着打（那个、还没、电话号码、培训工作）
+        for text in ["ng", "hm", "hng", "dianhuahm", "bung", "peixungz"] {
+            assert_eq!(full(text), (false, false), "{text}");
+        }
+        // 全是单个字母（偶尔、恩爱），末尾连着两个单独的首字母（安全、按照、注意安全），单个字母的儿化（爱人）
+        for text in ["oe", "ea", "aq", "azh", "zhuyiaq", "ar"] {
+            assert_eq!(full(text), (false, false), "{text}");
+        }
+        // 正常打的不受影响：打全了的，只差最后一个音节没打完的
+        for text in ["a", "an", "haoa", "aini", "angang", "nihao", "er", "wan"] {
+            assert_eq!(full(text), (true, true), "{text}");
+        }
+        assert!(full("haoaa").0, "前面有像样的音节，后面几个啊都算打全了");
+        for text in ["zhongg", "nih", "ain", "anq", "q", "haoan", "zhuyiq"] {
+            assert!(full(text).1, "{text}");
+        }
     }
 
     #[test]

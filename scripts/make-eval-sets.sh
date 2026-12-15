@@ -30,6 +30,8 @@ gen mid --count 1000 --skip 30000 --top 300000
 gen rare --count 1000 --skip 300000 --top 1000000
 # 简拼：常用词只打每个音节的声母
 gen jianpin --count 1000 --jianpin
+# 简拼混全拼：一个音节打全，别的只打首字母（怎么办 zmeb）
+gen mixed --count 1000 --top 20000 --one-full
 # 少打最后一个字母：截完不是词的（期望补全出原词）、截完正好是常用词的（期望那个精确词，见 make_eval.py）
 gen trunc --count 1000 --top 30000 --truncate 1 --exact skip
 gen trunc_exact --count 1000 --top 30000 --truncate 1 --exact only
@@ -40,4 +42,4 @@ gen homophone3 --count 200 --top 20000 --homophones 3
 # 日常整句：手写的句子，拼音按词库切词取读音（不用 pypinyin）
 python3 tools/make_sentence_eval.py --text tools/eval/daily_sentences.txt --lexicon "$LEX" > "$OUT/daily.tsv"
 
-wc -l "$OUT"/{common,mid,rare,jianpin,trunc,trunc_exact,homophone2,homophone3,daily}.tsv
+wc -l "$OUT"/{common,mid,rare,jianpin,mixed,trunc,trunc_exact,homophone2,homophone3,daily}.tsv

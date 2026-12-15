@@ -50,6 +50,12 @@ pub struct BeamConfig {
     /// 末尾没打完的音节由补全处理（woxiangch -> 我想吃），补全按缺了几个字母扣分，
     /// 比这里更准；这里只在补全也凑不出来时兜底。
     pub tail_abbrev_cost: f64,
+    /// 整串都当首字母时，把本来拼得成音节的两个字母（zmeb 的 me、tahm 的 ta）拆成两个首字母，每处的惩罚：
+    /// 打成这样多半是那个字打全了（怎么办、他还没），不是「在墨尔本」「他爱好吗」。
+    ///
+    /// 不罚的话这种打法第一名命中从 82% 掉到 15%（常用词，有一个字打全、别的打声母）；9.0 是不掉的最小值，
+    /// 这时「注意安全 zyaq」「食品安全 spaq」这些四个字的照样排第一，`hda` 先出「回答」后出「很大啊」。
+    pub split_syllable_cost: f64,
     /// 也出 CJK 扩展 B 区及以后的单字（[`crate::lexicon::LexEntry::is_ext_char`]）。
     ///
     /// 默认关：常见的中文字体（Noto CJK、思源、苹方）都没有这些字，列出来只是一排方块。
@@ -79,6 +85,7 @@ impl Default for BeamConfig {
             swap_discount: 1.5,
             abbrev_cost: 2.0,
             tail_abbrev_cost: 4.0,
+            split_syllable_cost: 9.0,
             rare_ext_chars: false,
             histories_per_word: 3,
         }
@@ -745,6 +752,10 @@ fn collect_dfs(
         // 不然每打一个声母都要排几千个字
         let common = !(rare && !jianpin && edge.completion == 0 && edge_typos == 0);
         let skip_ext = !config.rare_ext_chars && keys.len() == 1;
+        // 单独一个 a、o、e 首字母不当一个字（e 当「而」、a 当「按」）：它本身就是个音节（呃、啊），当首字母只在
+        // 两个字以上的词里才说得通（安全 aq、二手车 esc）。不然 gudinged 第一个是硬凑的「固定 | 而 | 得」，
+        // 把照着打的「股定额的」挤出第一页
+        let lone_vowel = matches!(keys.as_slice(), [q] if is_vowel_initial(*q));
         let lookup = out.lookups.len() as u32;
         // 排序用的代价：和以前组内排序时现算的一样（词典代价 + 纠错、补全的代价）
         let extra = (config.typo_cost * edge_typos as f64 - config.swap_discount * edge_swaps as f64)
@@ -752,7 +763,7 @@ fn collect_dfs(
         let total_freq = out.total_freq;
         let before_hits = out.hits.len();
         let (hits, text) = (&mut out.hits, &mut out.text);
-        lexicon.visit(keys, common, &mut |word, freq| {
+        let mut visit = |word: &str, freq: f64| {
             if skip_ext && is_ext_char(word) {
                 return;
             }
@@ -766,7 +777,10 @@ fn collect_dfs(
                 lexical,
                 key: lexical + extra,
             });
-        });
+        };
+        if !lone_vowel {
+            lexicon.visit(keys, common, &mut visit);
+        }
         if out.hits.len() > before_hits {
             out.lookups.push(Lookup {
                 pinyin: pinyin_of(keys),
@@ -800,10 +814,18 @@ fn collect_dfs(
     }
 }
 
-/// 全拼混简拼时省略韵母的惩罚（纯全拼、纯简拼的图不罚）。
+/// 只打了首字母的 a、o、e（[`crate::syllable::jianpin_vowel`]）。
+fn is_vowel_initial(query: SyllableQuery) -> bool {
+    matches!(query, SyllableQuery::Jianpin { letter: b'A' | b'O' | b'E' })
+}
+
+/// 简拼的惩罚：全拼混简拼时按省略韵母的音节算；整串都是首字母时只罚拆开了音节的（纯全拼的图不罚）。
 fn abbrev_penalty(graph: &SyllableGraph, word: &BeamWord, config: &BeamConfig) -> f64 {
-    if graph.mode() != GraphMode::Mixed || word.abbrev == 0 {
+    if word.abbrev == 0 || graph.mode() == GraphMode::Full {
         return 0.0;
+    }
+    if graph.mode() == GraphMode::Jianpin {
+        return config.split_syllable_cost * graph.split_syllables(word.start, word.end) as f64;
     }
     let tail = if word.ends_abbrev && word.end == graph.len() {
         config.tail_abbrev_cost

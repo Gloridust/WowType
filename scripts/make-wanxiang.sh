@@ -60,8 +60,9 @@ WowType 做的改动（tools/rime2tsv.py、tools/add_hotwords.py，脚本 script
 - 合进 WowType 的热词表 data/hotwords.tsv（AI、工作、网络用语）。
 没有用万象的 .gram 语法模型。
 EOF
-# 词库包版本 = 万象提交日期 + WowType 的修订号（只改了转换方式时加 REV，万象换新日期时归 0）
-REV=0
+# 词库包版本 = 万象提交日期 + WowType 的修订号（只改了转换方式、热词表时加 REV，万象换新日期时归 0）
+# 1：「嗯」加读音 en（#390）。
+REV=1
 VERSION="${DATE//-/.}.$REV"
 echo "$VERSION" > "$OUT/VERSION"
 # 版本标记（docs/DATA.md「数据版本标记」）。名字不叫 lexicon.tsv：它不是安装包里那份词库的另一版，

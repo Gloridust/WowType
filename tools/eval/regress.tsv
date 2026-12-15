@@ -120,3 +120,27 @@ shurfa	输入法
 huarhao	花儿好
 yihuirjian	一会儿见
 wanrle	玩儿了
+
+# 没有元音的音节（ng 嗯、hm 噷）多半是两个声母，不算打全了，后面照样试简拼；「嗯」默认词库里以前没有 ng 这个读音（#390）
+ng	那个
+ng	嗯		top=2
+ng	能		sp=xiaohe
+ng	嗯		top=2 sp=xiaohe
+en	嗯
+hm	还没		top=2
+dianhuahm	电话号码
+tahm	他还没		top=3
+
+# a、o、e 开头的字也能只打首字母
+aq	安全		top=2
+oe	偶尔
+oz	欧洲
+zyaq	注意安全
+zhuyiaq	注意安全
+spaq	食品安全
+aa	啊啊
+
+# 一个字打全、别的打声母：打全了的字（me、da）不拆成两个首字母
+zmeb	怎么办
+hda	回答
+dadh	打电话
