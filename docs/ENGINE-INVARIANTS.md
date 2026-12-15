@@ -285,6 +285,19 @@ scripts/invariants.sh /usr/share/wowtype --inv-limit 0                      # �
 `xiaolvtishengfi`（照着打只能靠生僻字「覅」fiao 读通，纠错的「效率提升地」排第一）、
 `yundongchuhanzhihouzhengger`（第 4 个硬凑的整句被整句名额去掉）。
 
+2026-12-15 更新：`wanshir`、`xinniankuailewanshir` 修了。查下来是神经模型重排的名额：只给束搜索分数最高的 8 条打分，
+纠错出来的「三十日」也占一个，模型最看好的「万事如」排第九没轮上，第一个整句就换成了「万事儿」，「万事如」又因为和它只差
+最后一个字被去掉。现在没纠错的路径单独占 8 个名额，纠错的另外再挑 8 条（`nnlm_targets`，单元测试
+`corrections_do_not_take_the_typed_paths_nnlm_slots`）。`duochuang` 之前已经不违反了。
+
+没见过的输入（chime 盲测 950 条逐键，不带模型）上，`yundongchuhanzhihouzhengger` 不再违反（照着打的整句只和照着打的比名额）。
+还剩的三个改之前就有：`xiaolvtishengfi`、`yongfi` 照着打只能靠生僻字「覅」读通，纠错出来的排第一；万象词库学过以后的
+`kuaijiejianshezih`，纠错出来的「快捷键设置」排第一（`learned-typo-first`）。
+
+同一次还改了检查本身：学过的引擎查 `typed-kept` 时，以前拿没学过时照着打的读法比，学过以后没带模型时没了不报、带模型时才报。
+`caing` 选过三次「才能够」以后，「才 | 嗯」成了硬凑的整句被去掉（带不带模型都一样），报成了「带模型」的问题。现在学过的引擎
+跟它自己没带模型时比。
+
 ### 模糊音兜底：照着打是现成的词时让位（用户定的）
 
 模糊音关着时，第一名偏弱就由 `fuzzy_fallback` 补一两个模糊音的词，分数高出一截就排第一。这有两种情况，用户定的规矩是分开对待：

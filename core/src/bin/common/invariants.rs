@@ -19,7 +19,7 @@
 //! - **min-candidates**：第一个音节是完整音节时，候选（不算原始串）至少有 min(9, 这个音节的常用单字数) 个。
 //! - **typed-kept**：没有上文、不带神经语言模型时照着打的那个读法（第一个不纠错、用完整个输入的候选），
 //!   加了上文或者带上模型以后还在：它是词库里的一个词时这个词还在候选里；是几个词拼的整句时，
-//!   至少还有一个照着打的整句（拼法可以换：晚 | 事儿 → 碗 | 事儿）。
+//!   至少还有一个照着打的整句（拼法可以换：晚 | 事儿 → 碗 | 事儿）。学过的引擎跟它自己没带模型时比。
 //! - **no-duplicates**：候选里没有字和用掉的键都一样的两条。
 //! - **completion-outranks-word**：打全了、整个输入正好是一个常用词（词频 1000 以上、读音一点不差）时，补全出来的
 //!   候选不排在它前面（用户选过的补全除外：打 `zhenxia` 时常选的「真相」多半就是还没打完）。
@@ -1131,12 +1131,15 @@ pub fn run(
             run_condition(&mut *engine, p, c, m, false, &mut violations, &mut typed);
         }
     }
-    // 学过东西的引擎再查一遍（学的时候不带模型，免得太慢）
+    // 学过东西的引擎再查一遍（学的时候不带模型，免得太慢）。typed-kept 拿它自己没带模型时照着打的读法比：
+    // 学过以后照着打的读法本来就可能没了（caing 选过三次「才能够」，「才 | 嗯」成了硬凑的整句），那是学的，
+    // 不是模型去掉的。以前接着用没学过时的，带模型时报出来，不带模型时却不查
     let mut learned = fresh();
     learn(&learned, cases);
+    let mut typed_learned = HashMap::new();
     for &m in modes {
         for p in &prefixes {
-            run_condition(&mut learned, p, "", m, true, &mut violations, &mut typed);
+            run_condition(&mut learned, p, "", m, true, &mut violations, &mut typed_learned);
         }
     }
 

@@ -2581,12 +2581,17 @@ impl Engine {
     /// （[`readings::Readings::in_context`]）：接着「我」，「和」的概率很高，但几乎都是 he，打 huo 时不能全算给它。
     ///
     /// 只算束搜索分数最高的 `nnlm_rerank` 条（模型一步约 1 ms，同一前缀会缓存）；
-    /// 其余的给比算过的最差那条还低一点的值。没有模型时全是 0。
+    /// 其余的给比算过的（没纠错的）最差那条还低一点的值。没有模型时全是 0。
     ///
     /// 「最好的那条」只在纠错最少的「照着打的字母读」的路径里挑（`typed`，见 [`typed_reading_typos`]）：
     /// 接着「我本地」打 `cehao`，模型觉得「的好」比「测好」顺得多，拿「的好」当基准的话，
     /// 「测好」这些没纠错的整句全被扣掉十几分，反倒输给没让模型打分的生僻词。
     /// 比基准还顺的纠错路径记 0，不加分。
+    ///
+    /// 纠错只能「加」候选：没纠错的路径让不让模型打分、打出来多少，和纠错开不开无关。名额、要不要重排、
+    /// 没打分的给多少都只看没纠错的路径，纠错出来的另外再挑 `nnlm_rerank` 条打分。以前两边抢同一批名额：
+    /// 接着「新年快乐」打 `wanshir`，纠错开着时「三十日」占了一个，模型最看好的「万事如」排第九没轮上，
+    /// 第一个整句从「万事如」换成「万事儿」，「万事如」又因为和它只差最后一个字被去掉。
     fn nnlm_scores(&self, paths: &[BeamPath], typed: &[Option<usize>]) -> Vec<f32> {
         let mut out = vec![0.0f32; paths.len()];
         let limit = self.config.nnlm_rerank;
@@ -2598,9 +2603,11 @@ impl Engine {
         };
         let mut order: Vec<usize> = (0..paths.len()).collect();
         order.sort_by(|&a, &b| paths[b].score.total_cmp(&paths[a].score));
+        let (picked, plain_picked) = nnlm_targets(paths, &order, limit);
+        let head = &paths[picked[0]];
         // 没有上文时只给长输入重排：单独一个词（kexue、jieran）时字级模型只会比较「哪串字常见」，
         // 盖过词库对整词的判断；几个词连起来顺不顺才是它擅长的。见 NNLM_MIN_SYLLABLES
-        let syllables: usize = paths[order[0]]
+        let syllables: usize = head
             .words
             .iter()
             .map(|w| w.pinyin.split_whitespace().count())
@@ -2611,10 +2618,9 @@ impl Engine {
         // 长输入里一半以上的音节是只打了声母、纠错出来或词库不认识的（sdsjdsdsd、asdfghjkl 这类乱按）：
         // 束搜索的整句是硬凑的，字级模型挑哪串更顺也没有意义，每键却要多算几十个字（#227）。
         // 短输入（带上文时也会重排）照算，代价小
-        if syllables >= NNLM_MIN_SYLLABLES && weak_syllables(&paths[order[0]]) * 2 > syllables {
+        if syllables >= NNLM_MIN_SYLLABLES && weak_syllables(head) * 2 > syllables {
             return out;
         }
-        let picked = nnlm_picks(paths, &order, limit);
         let before = self.context();
         let context = model.context_tokens(&before);
         let texts: Vec<&str> = picked.iter().map(|&i| paths[i].text.as_str()).collect();
@@ -2635,15 +2641,16 @@ impl Engine {
         let best = if typed_best.is_finite() {
             typed_best
         } else {
-            max_of(&mut scored.iter().map(|s| s.1))
+            max_of(&mut scored[..plain_picked].iter().map(|s| s.1))
         };
-        let worst = scored.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+        let worst = scored[..plain_picked]
+            .iter()
+            .map(|s| s.1)
+            .fold(f64::INFINITY, f64::min);
+        let rest = ((worst - best) - 2.0).max(-NNLM_FLOOR) as f32;
+        out.fill(rest);
         for &(i, s) in &scored {
             out[i] = (s - best).clamp(-NNLM_FLOOR, 0.0) as f32;
-        }
-        let rest = ((worst - best) - 2.0).max(-NNLM_FLOOR) as f32;
-        for &i in order.iter().skip(picked.len()) {
-            out[i] = rest;
         }
         out
     }
@@ -2978,6 +2985,23 @@ fn nnlm_picks(paths: &[BeamPath], order: &[usize], limit: usize) -> Vec<usize> {
         texts.push(text);
     }
     picked
+}
+
+/// [`Engine::nnlm_scores`] 要让模型打分的路径，`order` 是按束搜索分数从高到低排好的下标：没纠错的路径按 [`nnlm_picks`]
+/// 挑，纠错出来的另外再挑一批跟在后面，两边不抢名额（纠错开不开，没纠错的挑出来都一样）。返回挑出来的，和其中
+/// 前几条是没纠错的；第一条是没纠错的里束搜索分数最高的。一条没纠错的都没有时（字母读不通），全当没纠错的挑。
+fn nnlm_targets(paths: &[BeamPath], order: &[usize], limit: usize) -> (Vec<usize>, usize) {
+    let (plain, corrected): (Vec<usize>, Vec<usize>) =
+        order.iter().partition(|&&i| paths[i].typos == 0);
+    let (plain, corrected) = if plain.is_empty() {
+        (corrected, Vec::new())
+    } else {
+        (plain, corrected)
+    };
+    let mut picked = nnlm_picks(paths, &plain, limit);
+    let plain_picked = picked.len();
+    picked.extend(nnlm_picks(paths, &corrected, limit));
+    (picked, plain_picked)
 }
 
 /// 这条路径是不是「照着打的字母读」：每个词词库里都有，只打了声母、补全出来的音节只在最后一个词里
@@ -8057,6 +8081,39 @@ mod tests {
         let order = vec![4, 5, 6];
         assert_eq!(nnlm_picks(&paths, &order, 8), vec![4, 5]);
         assert_eq!(nnlm_picks(&paths, &order, 1), vec![4]);
+    }
+
+    #[test]
+    fn corrections_do_not_take_the_typed_paths_nnlm_slots() {
+        // 接着「新年快乐」打 wanshir：纠错开着时「三十日」排第二，以前占了模型打分的一个名额，排第九、模型最看好的
+        // 「万事如」没轮上，开关纠错时排第一的整句不一样
+        let typed: Vec<BeamPath> = ["完事儿", "晚事儿", "玩事儿", "万事儿", "完事如", "完事人", "完诗人", "万事如", "万事人"]
+            .iter()
+            .enumerate()
+            .map(|(k, text)| {
+                let mut p = beam_path(&[(text, "wan shi r", 0, 0, true)]);
+                p.score = -21.0 - k as f64 * 0.1;
+                p
+            })
+            .collect();
+        let order = |paths: &[BeamPath]| {
+            let mut order: Vec<usize> = (0..paths.len()).collect();
+            order.sort_by(|&a, &b| paths[b].score.total_cmp(&paths[a].score));
+            order
+        };
+        let (off, off_plain) = nnlm_targets(&typed, &order(&typed), 8);
+        assert_eq!(off_plain, off.len());
+        let mut with_typo = typed.clone();
+        let mut corrected = beam_path(&[("三十日", "san shi ri", 0, 1, true)]);
+        corrected.typos = 1;
+        corrected.score = -21.05;
+        with_typo.push(corrected);
+        let (on, on_plain) = nnlm_targets(&with_typo, &order(&with_typo), 8);
+        assert_eq!(on[..on_plain], off[..], "没纠错的挑出来的一样");
+        assert_eq!(on[on_plain..], [9], "纠错的另外打分");
+        // 全是纠错出来的（字母读不通）：照样挑
+        let (all, all_plain) = nnlm_targets(&with_typo[9..], &[0], 8);
+        assert_eq!((all, all_plain), (vec![0], 1));
     }
 
     #[test]
