@@ -2508,7 +2508,10 @@ impl Engine {
                 if extra.iter().any(|c| c.text == entry.word) {
                     continue;
                 }
-                // 和精确读音的整词一样（beam_search）：没有上文时，够常用的词句首分只加不扣
+                // 和精确读音的整词一样（beam_search）：没有上文时，够常用的词句首分只加不扣。
+                // 可不封顶（SENTENCE_START_BOOST_CAP）：兜底的词排在照着打的整词后面，封顶管不着谁排第一；
+                // 这里的门槛（模糊音一个音节扣 2.5）是按加满的句首分定的，封了顶「随着」「这是」「我自己」这些
+                // 常放在句首的常用词就兜不出来了（shuizhe、zeshi、wozhiji）
                 let lm = match self.lm.score(None, &entry.word) {
                     _ if mid_sentence => 0.0,
                     start if entry.freq >= EXACT_PROTECT_MIN_FREQ => start.max(0.0),
@@ -2847,7 +2850,7 @@ impl Engine {
         feature.word_freq = path.word_freq;
         let rank_score = self.ranker.score(&feature) as f64;
         // 单个音节打全时只有一个字：句首 LM 分反映的是语料里谁常出现在句首，没有上下文时不该压过字频
-        // （否则 he 会先出「何」），整个都不加。两个音节以上的整词句首分只加不扣，在束搜索里就算了
+        // （否则 he 会先出「何」），整个都不加。两个音节以上的整词句首分只加不扣、加也封顶，在束搜索里就算了
         // （beam_search 里的 only_boost）。
         // 只减基础模型的句首分：path.lm_score 里还有用户学过的搭配加成，学过的字要照样靠前。
         let single_word = path.words.len() == 1 && path.words[0].syllable_count == 1;
@@ -3067,6 +3070,12 @@ fn letters_to_bytes(raw: &str, letters: usize) -> usize {
 /// （长句）第二名往后的整句只是小改动，价值不如句首词，所以句首词紧跟第一名。
 /// 词频低于这个数的词不受「精确优先」保护（rime-ice 里约排在 20 万名以后，多是生僻或凑出来的条目）。
 const EXACT_PROTECT_MIN_FREQ: f64 = 1000.0;
+/// 没有上文时，照着打的整词（两个音节以上、够常用、不是补全或纠错出来的）的句首分最多加这么多，扣的不扣（[`beam::beam_search`]）。
+/// 模糊音兜底的词不封顶，见 [`Engine::fuzzy_fallback`]。
+/// 乘上语言模型的权重（0.85）大约抵得过 1.5 倍的词频：两个词差不多常用时，常放在句首的排前面（`xian` 的「西安」+0.44、
+/// `zyaq` 的「注意安全」）；差得多时还是常用的排前面。不封顶时 `shida` 先出「是哒」（+1.78，「十大」的词频是它的 4.5 倍），
+/// `ershi` 先出「二是」、`yinxiang` 先出「音响」。没有上文多半不在句首，加分也只能当一半可能。
+const SENTENCE_START_BOOST_CAP: f64 = 0.5;
 /// 整个输入是一个词、音节数到这个数时，「精确优先」不看词频，几个词拼出来的候选也排它后面。
 const EXACT_LONG_SYLLABLES: usize = 3;
 /// 上面这条规则要的最低词频：只有个位数词频的条目（赤锦腕 1、大李窑 3）多是人名地名，
@@ -5154,6 +5163,8 @@ mod tests {
                 (None, "时候") => -3.5,
                 (None, "事后") => 1.05,
                 (None, "视候") => -4.2,
+                (None, "是哒") => 1.78,
+                (None, "十大") => -0.47,
                 _ => 0.0,
             }
         }
@@ -5176,6 +5187,18 @@ mod tests {
         // 生僻词（不到 EXACT_PROTECT_MIN_FREQ）从没放在句首照样扣：「视候」词频是「事后」的三倍，还是排后面
         let (top, all) = first("shi hou\t视候\t900\nshi hou\t事后\t300\n");
         assert_eq!(top, "事后", "{all:?}");
+
+        // 加分封顶（SENTENCE_START_BOOST_CAP）：常放在句首的「是哒」（+1.78）只在词频差不多时排前面，
+        // 「十大」常用三倍就是「十大」第一（不封顶的话 +1.78 抵得过五倍多的词频）
+        let shida = |tsv: &str| {
+            let lexicon: Arc<dyn Lexicon> = Arc::new(MemoryLexicon::from_tsv_str(tsv).unwrap());
+            let e = Engine::new(lexicon, Arc::new(SentenceStartScores));
+            e.input("shida").into_iter().map(|c| c.text).collect::<Vec<_>>()
+        };
+        let all = shida("shi da\t十大\t300000\nshi da\t是哒\t100000\n");
+        assert_eq!(all[0], "十大", "{all:?}");
+        let all = shida("shi da\t十大\t120000\nshi da\t是哒\t100000\n");
+        assert_eq!(all[0], "是哒", "{all:?}");
     }
 
     #[test]

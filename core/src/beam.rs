@@ -359,11 +359,12 @@ pub fn beam_search(
                     (0.0, 0)
                 };
                 // 一个词就用完整个输入、两个音节以上、不是补全或纠错出来的（简拼也算）、够常用（EXACT_PROTECT_MIN_FREQ）：
-                // 句首分只加不扣。
+                // 句首分只加不扣，加也最多加 SENTENCE_START_BOOST_CAP。
                 // 句首 LM 分反映的是语料里谁常出现在句首，可没有上文不等于在句首（退格、方向键、点到别处、换输入框
                 // 都会把上文清掉）：「时候、之间、之一、一下」这些很少放在句首的常用词要扣 3 到 4 分，shihou 第一个
                 // 成了「事后」（+1.05，词频少十几倍）、zhiyi 的「之一」排在「直译」后面。常放在句首的照样加：没有上文时
-                // 也确实常常是句首（xian 的「西安」、zyaq 的「注意安全」）。有上文时这里本来就没有句首分。
+                // 也确实常常是句首（xian 的「西安」、zyaq 的「注意安全」）。可也只是可能，加满了会压过常用得多的词
+                // （shida 的「是哒」+1.78 压过 4.5 倍词频的「十大」），所以封顶。有上文时这里本来就没有句首分。
                 // 不动的：补全、纠错出来的词（yiy 的「一样」和「意义」、yid 的「一定」和「一点」，比的是补了几个字母）；
                 // 生僻词从没放在句首时扣的 4.2 照扣（万象 zidao 的「自导」不扣就成了第一，纠错的「知道」提不到第二）；
                 // 单个音节的整个句首分都不加，在 Engine::make_candidate 里减。
@@ -375,7 +376,11 @@ pub fn beam_search(
                     && word.typos == 0
                     && word.completion == 0
                     && word.freq >= crate::EXACT_PROTECT_MIN_FREQ;
-                let lm_raw = if only_boost { lm_raw.max(0.0) } else { lm_raw };
+                let lm_raw = if only_boost {
+                    lm_raw.clamp(0.0, crate::SENTENCE_START_BOOST_CAP)
+                } else {
+                    lm_raw
+                };
                 let typo_cost = (config.typo_cost * word.typos as f64 - config.swap_discount * word.swaps as f64)
                     + config.completion_cost * word.completion as f64
                     + abbrev_penalty(graph, word, config);
