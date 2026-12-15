@@ -1749,10 +1749,10 @@ impl Engine {
             completion,
         };
         let full = SyllableGraph::build(&parsed, options);
-        if full.has_exact_path() || !self.config.jianpin_fallback {
+        if full.typed_in_full(true) || !self.config.jianpin_fallback {
             return Some(full);
         }
-        let completion_explains = if prefix_only {
+        let explained = if prefix_only {
             SyllableGraph::build(
                 &parsed,
                 GraphOptions {
@@ -1761,11 +1761,26 @@ impl Engine {
                     ..options
                 },
             )
-            .has_path_without_typo()
+            .explained_by_pinyin(true)
         } else {
-            full.has_path_without_typo()
+            full.explained_by_pinyin(true)
         };
-        Some(abbrev_graph(&parsed, completion_explains).unwrap_or(full))
+        // 有两张时用全拼混简拼那张：两种读法的句首词、单字它都有
+        Some(abbrev_graphs(&parsed, explained).pop().unwrap_or(full))
+    }
+
+    /// 主搜索（[`Engine::run_query`]）试过的简拼图里，[`Engine::pinyin_word_graph`] 没给（`graph` 不是）的那些。
+    ///
+    /// `kda` 两张都试（看答案、科大），`graph` 是全拼混简拼那张；`nanrd` 试了全拼混简拼（男人的），`graph` 却是全拼那张，
+    /// 句首词「男儿」要从它里面查。
+    fn other_abbrev_graphs(&self, graph: &SyllableGraph) -> Vec<SyllableGraph> {
+        let full = graph.mode() == GraphMode::Full;
+        if !self.config.jianpin_fallback || (full && graph.typed_in_full(false)) {
+            return Vec::new();
+        }
+        let mut graphs = abbrev_graphs(graph.input(), full && graph.explained_by_pinyin(false));
+        graphs.retain(|g| g.mode() != graph.mode());
+        graphs
     }
 
     /// 翻页用的长尾：前面几页之后，把输入能对上的词全补上，直到 `max_candidates`。
@@ -1808,11 +1823,18 @@ impl Engine {
         } else {
             self.lexicon.as_ref()
         };
-        let words = crate::beam::all_first_words(graph, lexicon, &self.config.beam, max);
+        let mut words = crate::beam::all_first_words(graph, lexicon, &self.config.beam, max);
+        let total = graph.len();
+        // 用完整个输入的词，主搜索试过的读法都要补：束搜索只留最前面的十几条，剩下的只有这里能找回来
+        if shuangpin_graph.is_none() {
+            for other in self.other_abbrev_graphs(graph) {
+                let found = crate::beam::all_first_words(&other, lexicon, &self.config.beam, max);
+                words.extend(found.into_iter().filter(|(word, _)| word.end >= total));
+            }
+        }
         if words.is_empty() {
             return Ok(());
         }
-        let total = graph.len();
         let exact_top = result
             .iter()
             .find(|c| !is_raw_candidate(c))
@@ -1859,6 +1881,7 @@ impl Engine {
                 heads.push(to_candidate(word, cost));
             }
         }
+        whole.sort_by(|a, b| b.score.total_cmp(&a.score)); // 几张图来的按代价排在一起
         // 句首词只留在音节边界上的（不把一个音节拆开）
         let other_splits = if shuangpin_graph.is_some() {
             Vec::new()
@@ -2090,25 +2113,33 @@ impl Engine {
             .iter()
             .any(|c| c.text.eq_ignore_ascii_case(&text))
         {
-            return;
+            // 同字的只有几个词拼的整句时不算重复（aa 的「A | A」：词库里字母 A 读 a）：它是硬凑的，后面排序时会被去掉，
+            // 英文词却因为它没加进来，两个都没了。去掉它，照常放英文词
+            if candidates
+                .iter()
+                .any(|c| c.text.eq_ignore_ascii_case(&text) && !is_sentence(c))
+            {
+                return;
+            }
+            candidates.retain(|c| !c.text.eq_ignore_ascii_case(&text));
         }
         // 不认识的串才用：输入本身是不是一串完整的拼音（nihao），或者已经有不靠纠错和
         // 补全的完整中文候选（双拼下只能看后者）
-        // 全拼混简拼（he l l o -> 合理了哦）是硬凑出来的，不算
+        // 硬凑的简拼（he l l o -> 合理了哦）不算
         let exact = self.is_plain_pinyin(display)
             || candidates.iter().any(|c| {
                 c.features.coverage_score >= 1.0
                     && c.features.typo_count == 0.0
                     && c.features.prefix_completion == 0.0
                     && !c.words.iter().any(|w| !w.known)
-                    && !is_mixed_jianpin(c)
+                    && !is_squeezed_jianpin(c)
             });
-        // 打了大写（Hello、Verah）却只能凑成混简拼（he l l o -> 合理了哦）、靠纠错
+        // 打了大写（Hello、Verah）却只能硬凑成简拼（he l l o -> 合理了哦）、靠纠错
         // （Verah -> ve'ra'h -> 个大和）或未登录单字：要的是原样上屏。
         // 有靠纠错才凑出来的词时中文排第二也容易误按空格，所以只要纠了错就算。
         let literal = display.bytes().any(|b| b.is_ascii_uppercase())
             && candidates.first().is_some_and(|c| {
-                is_mixed_jianpin(c)
+                is_squeezed_jianpin(c)
                     || c.features.typo_count > 0.0
                     || !c.words.iter().any(|w| w.known)
             });
@@ -2234,10 +2265,9 @@ impl Engine {
             },
         );
         // 不靠补全、纠错就能完整解析：直接用全拼。
-        // 但能切成音节不等于词库里有词：hm、hng 这类叹词音节词库不收，以前只给出原样的 hm，
-        // 打 hm（后面、好吗）一个中文候选都没有。一个认识的词都凑不出来就接着试简拼。
-        // 只有把句中的 r 当儿化才切得开的（shurfa 的 shur'fa）也要接着试简拼：那个 r 多半是
-        // 「入」的声母（shu r fa -> 输入法，#330），两边按分数比。花儿好（huarhao）这种照旧比得过。
+        // 但能切成音节不等于用户打全了：ng、hm 多半是两个声母（那个、还没），shurfa 的 r 多半是「入」的声母
+        // （输入法，#330），oe 多半是「偶尔」，见 [`SyllableGraph::typed_in_full`]。这些、还有一个认识的词都凑不出来的，
+        // 接着试简拼，两边按分数比。花儿好（huarhao）这种照旧比得过。
         let mut full_found = None;
         if full.has_exact_path() {
             let mut found = self.query_once(&full, at_ms, fuzzy)?;
@@ -2246,7 +2276,7 @@ impl Engine {
                 self.fuzzy_fallback(&full, &mut found);
             }
             let any_known = found.iter().any(|c| !c.words.is_empty() && c.words.iter().all(|w| w.known));
-            if !self.config.jianpin_fallback || (any_known && full.has_path_without_medial_erhua(true)) {
+            if !self.config.jianpin_fallback || (any_known && full.typed_in_full(false)) {
                 return Ok(found);
             }
             full_found = Some(found);
@@ -2254,10 +2284,10 @@ impl Engine {
         // 否则简拼（zg、jzm）、全拼混简拼（kyi、yongzwen）与全拼补全/纠错都试，按分数合并
         let mut merged: Vec<Candidate> = Vec::new();
         if self.config.jianpin_fallback {
-            if let Some(jianpin) = abbrev_graph(&parsed, full.has_path_without_medial_erhua(false)) {
+            for jianpin in abbrev_graphs(&parsed, full.explained_by_pinyin(false)) {
                 let mut found = self.query_once(&jianpin, at_ms, fuzzy)?;
-                if jianpin.mode() == GraphMode::Mixed {
-                    // 混简拼里拿声母、单个字母兜底凑出来的（h e l l o -> "hello"）没有意义
+                if !all_consonants(&parsed) {
+                    // 有元音的串里拿声母、单个字母兜底凑出来的（h e l l o -> "hello"）没有意义
                     found.retain(|c| c.words.iter().all(|w| w.known));
                 }
                 merged.extend(found);
@@ -2274,6 +2304,7 @@ impl Engine {
                 .total_cmp(&a.score)
                 .then_with(|| a.text.cmp(&b.text))
         });
+        keep_typed_out(&parsed, &mut result);
         result.truncate(self.config.max_candidates.max(1));
         Ok(result)
     }
@@ -2550,12 +2581,17 @@ impl Engine {
     /// （[`readings::Readings::in_context`]）：接着「我」，「和」的概率很高，但几乎都是 he，打 huo 时不能全算给它。
     ///
     /// 只算束搜索分数最高的 `nnlm_rerank` 条（模型一步约 1 ms，同一前缀会缓存）；
-    /// 其余的给比算过的最差那条还低一点的值。没有模型时全是 0。
+    /// 其余的给比算过的（没纠错的）最差那条还低一点的值。没有模型时全是 0。
     ///
     /// 「最好的那条」只在纠错最少的「照着打的字母读」的路径里挑（`typed`，见 [`typed_reading_typos`]）：
     /// 接着「我本地」打 `cehao`，模型觉得「的好」比「测好」顺得多，拿「的好」当基准的话，
     /// 「测好」这些没纠错的整句全被扣掉十几分，反倒输给没让模型打分的生僻词。
     /// 比基准还顺的纠错路径记 0，不加分。
+    ///
+    /// 纠错只能「加」候选：没纠错的路径让不让模型打分、打出来多少，和纠错开不开无关。名额、要不要重排、
+    /// 没打分的给多少都只看没纠错的路径，纠错出来的另外再挑 `nnlm_rerank` 条打分。以前两边抢同一批名额：
+    /// 接着「新年快乐」打 `wanshir`，纠错开着时「三十日」占了一个，模型最看好的「万事如」排第九没轮上，
+    /// 第一个整句从「万事如」换成「万事儿」，「万事如」又因为和它只差最后一个字被去掉。
     fn nnlm_scores(&self, paths: &[BeamPath], typed: &[Option<usize>]) -> Vec<f32> {
         let mut out = vec![0.0f32; paths.len()];
         let limit = self.config.nnlm_rerank;
@@ -2567,9 +2603,11 @@ impl Engine {
         };
         let mut order: Vec<usize> = (0..paths.len()).collect();
         order.sort_by(|&a, &b| paths[b].score.total_cmp(&paths[a].score));
+        let (picked, plain_picked) = nnlm_targets(paths, &order, limit);
+        let head = &paths[picked[0]];
         // 没有上文时只给长输入重排：单独一个词（kexue、jieran）时字级模型只会比较「哪串字常见」，
         // 盖过词库对整词的判断；几个词连起来顺不顺才是它擅长的。见 NNLM_MIN_SYLLABLES
-        let syllables: usize = paths[order[0]]
+        let syllables: usize = head
             .words
             .iter()
             .map(|w| w.pinyin.split_whitespace().count())
@@ -2580,10 +2618,9 @@ impl Engine {
         // 长输入里一半以上的音节是只打了声母、纠错出来或词库不认识的（sdsjdsdsd、asdfghjkl 这类乱按）：
         // 束搜索的整句是硬凑的，字级模型挑哪串更顺也没有意义，每键却要多算几十个字（#227）。
         // 短输入（带上文时也会重排）照算，代价小
-        if syllables >= NNLM_MIN_SYLLABLES && weak_syllables(&paths[order[0]]) * 2 > syllables {
+        if syllables >= NNLM_MIN_SYLLABLES && weak_syllables(head) * 2 > syllables {
             return out;
         }
-        let picked = nnlm_picks(paths, &order, limit);
         let before = self.context();
         let context = model.context_tokens(&before);
         let texts: Vec<&str> = picked.iter().map(|&i| paths[i].text.as_str()).collect();
@@ -2604,15 +2641,16 @@ impl Engine {
         let best = if typed_best.is_finite() {
             typed_best
         } else {
-            max_of(&mut scored.iter().map(|s| s.1))
+            max_of(&mut scored[..plain_picked].iter().map(|s| s.1))
         };
-        let worst = scored.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+        let worst = scored[..plain_picked]
+            .iter()
+            .map(|s| s.1)
+            .fold(f64::INFINITY, f64::min);
+        let rest = ((worst - best) - 2.0).max(-NNLM_FLOOR) as f32;
+        out.fill(rest);
         for &(i, s) in &scored {
             out[i] = (s - best).clamp(-NNLM_FLOOR, 0.0) as f32;
-        }
-        let rest = ((worst - best) - 2.0).max(-NNLM_FLOOR) as f32;
-        for &i in order.iter().skip(picked.len()) {
-            out[i] = rest;
         }
         out
     }
@@ -2677,6 +2715,7 @@ impl Engine {
     fn make_candidate(&self, path: BeamPath, best_score: f64, at_ms: u64, nnlm: f32) -> Candidate {
         let mut feature = self.make_feature(&path, best_score, at_ms);
         feature.head_word_nnlm = nnlm;
+        feature.word_freq = path.word_freq;
         let rank_score = self.ranker.score(&feature) as f64;
         // 单个音节打全时只有一个字：句首 LM 分反映的是语料里谁常出现在句首，
         // 没有上下文时不该压过字频（否则 he 会先出「何」）。
@@ -2948,6 +2987,23 @@ fn nnlm_picks(paths: &[BeamPath], order: &[usize], limit: usize) -> Vec<usize> {
     picked
 }
 
+/// [`Engine::nnlm_scores`] 要让模型打分的路径，`order` 是按束搜索分数从高到低排好的下标：没纠错的路径按 [`nnlm_picks`]
+/// 挑，纠错出来的另外再挑一批跟在后面，两边不抢名额（纠错开不开，没纠错的挑出来都一样）。返回挑出来的，和其中
+/// 前几条是没纠错的；第一条是没纠错的里束搜索分数最高的。一条没纠错的都没有时（字母读不通），全当没纠错的挑。
+fn nnlm_targets(paths: &[BeamPath], order: &[usize], limit: usize) -> (Vec<usize>, usize) {
+    let (plain, corrected): (Vec<usize>, Vec<usize>) =
+        order.iter().partition(|&&i| paths[i].typos == 0);
+    let (plain, corrected) = if plain.is_empty() {
+        (corrected, Vec::new())
+    } else {
+        (plain, corrected)
+    };
+    let mut picked = nnlm_picks(paths, &plain, limit);
+    let plain_picked = picked.len();
+    picked.extend(nnlm_picks(paths, &corrected, limit));
+    (picked, plain_picked)
+}
+
 /// 这条路径是不是「照着打的字母读」：每个词词库里都有，只打了声母、补全出来的音节只在最后一个词里
 /// （还没打完的那个音节）。是的话返回它纠了几处错，不是返回 None。
 ///
@@ -3123,7 +3179,7 @@ fn protect_exact_input(candidates: &mut Vec<Candidate>) {
     // （整段压成等差会让 compose_candidates 按分差去掉硬凑整句的判断失效）
     if let Some(word_at) = candidates.iter().position(|c| is_exact(c) && long_word(c)) {
         let stitched = candidates[..word_at].iter().position(|c| {
-            c.words.len() >= 2
+            yields_to_word(c, &candidates[word_at])
                 && c.features.history_use_count == 0.0
                 && same_syllables(c, &candidates[word_at])
         });
@@ -3145,7 +3201,10 @@ fn protect_exact_input(candidates: &mut Vec<Candidate>) {
         return;
     }
     let whole_word = candidates[anchor].words.len() == 1;
+    let anchor_word = candidates[anchor].clone();
     let long_anchor = long_word(&candidates[anchor]);
+    // 锚点只打了首字母（aa 的「嗷嗷」）：字母全对得上的拼凑（啊 | 啊）不比它差，不让，按分数比
+    let abbreviated = candidates[anchor].features.full_jianpin > 0.0;
     let anchor_pinyin = candidates[anchor].pinyin.clone();
     // 精确结果是几个词拼的（我在 | 种地）时，只管开头一样、只是后面换了词的拼凑结果
     // （我 | 在重点）；一个整词盖住全部输入的（从善如流 vs 从善 | 入理）是更强的证据，不动
@@ -3163,7 +3222,8 @@ fn protect_exact_input(candidates: &mut Vec<Candidate>) {
         // 长的整词前面，几个词拼出来的都让位（启动 | 其、前后 | 断）；短的整词只压过全是单字拼的
         (corrected && same_head(c))
             || (whole_word
-                && c.words.len() >= 2
+                && yields_to_word(c, &anchor_word)
+                && !(abbreviated && is_typed_reading(c))
                 && ((long_anchor && c.pinyin.split_whitespace().eq(anchor_pinyin.split_whitespace()))
                     || !c.words.iter().any(multi)))
     };
@@ -3727,7 +3787,12 @@ fn prefix_on_syllable_boundaries(
         if boundaries.contains(&used) {
             return true;
         }
-        let typed_letters = p.pinyin.split_whitespace().collect::<String>() == letters[..used];
+        // 只打了首字母的 a、o、e 记成大写
+        let typed_letters = p
+            .pinyin
+            .split_whitespace()
+            .collect::<String>()
+            .eq_ignore_ascii_case(&letters[..used]);
         // 第一名是纠错出来的：照着打的字母读出来的句首词一个都不筛（纠错只能「加」候选）。
         // jitnian 的第一名「今天」（jin tian）和字母一个边界都对不上，没有这条时整个候选框只剩「今天」「金田」，
         // ji 的单字全没了；gajg 的「尬」「嘎」、om 的「哦」也是
@@ -3752,13 +3817,12 @@ fn prefix_on_syllable_boundaries(
 /// 没有元音的音节（ng、hm、hng，「嗯」「噷」「哼」）不算：linglianjie 切成 li | ng lian jie
 /// 没人会这么打，算进去的话 li 的几百个单字都成了「换一种切法」的候选。
 fn splits_into_syllables(letters: &str) -> bool {
-    let voiced = |s: &str| s.bytes().any(|b| b"aeiouv".contains(&b));
     let mut ok = vec![false; letters.len() + 1];
     ok[0] = true;
     for end in 1..=letters.len() {
         for len in 1..=6.min(end) {
             let syllable = &letters[end - len..end];
-            if ok[end - len] && voiced(syllable) && is_valid(syllable) {
+            if ok[end - len] && crate::syllable::has_vowel(syllable) && is_valid(syllable) {
                 ok[end] = true;
                 break;
             }
@@ -3804,37 +3868,76 @@ fn map_shuangpin_consumed(
     });
 }
 
-/// 全拼对不上时用的简拼图；走不通时返回 None。
+/// 全拼对不上时用的简拼图，走不通的不给。
 ///
-/// - 全是声母（zg、jzm）：纯简拼，和以前一样；
+/// - 全是声母（zg、jzm）：只有一张，每个音节都只打了声母；
+/// - 有 a、o、e，没有别的元音（aq、zyaq、jjfa）：可能也全是首字母（安全、注意安全、解决方案），比下面多一张；
 /// - 有韵母（kyi、yongzwen）：全拼混简拼，每个音节可以打全也可以只打声母。
-///   全拼加补全已经能解释时（打到一半的 yanzhon）不用：结果一样，混简拼的路径却多得多，
-///   长句逐键会从几毫秒涨到几十毫秒。`completion_explains` 是「全拼加补全、不靠纠错能走完」。
-fn abbrev_graph(
-    parsed: &crate::syllable::ParsedInput,
-    completion_explains: bool,
-) -> Option<SyllableGraph> {
-    let all_initials = parsed
+///   jjfa 也可能是 j j fa（经济法），两张都搜，按分数比。
+///
+/// 全拼加补全已经能解释时（`explained`，[`SyllableGraph::explained_by_pinyin`]，打到一半的 yanzhon）只看第一种：
+/// 结果一样，混简拼的路径却多得多，长句逐键会从几毫秒涨到几十毫秒。
+fn abbrev_graphs(parsed: &crate::syllable::ParsedInput, explained: bool) -> Vec<SyllableGraph> {
+    use crate::syllable::{is_jianpin_letter, jianpin_vowel};
+    let consonants = all_consonants(parsed);
+    if explained && !consonants {
+        return Vec::new();
+    }
+    let initials = parsed
         .letters
         .iter()
-        .all(|&b| crate::syllable::is_jianpin_letter(b));
-    if !all_initials && completion_explains {
-        return None;
-    }
-    let graph = SyllableGraph::build(
-        parsed,
-        GraphOptions {
-            mode: if all_initials {
-                GraphMode::Jianpin
-            } else {
-                GraphMode::Mixed
-            },
-            allow_erhua: false,
-            typo: false,
-            completion: false,
-        },
-    );
-    graph.has_complete_path().then_some(graph)
+        .all(|&b| is_jianpin_letter(b) || jianpin_vowel(b).is_some());
+    let modes = [
+        initials.then_some(GraphMode::Jianpin),
+        (!consonants).then_some(GraphMode::Mixed),
+    ];
+    modes
+        .into_iter()
+        .flatten()
+        .map(|mode| {
+            let options = GraphOptions {
+                mode,
+                allow_erhua: false,
+                typo: false,
+                completion: false,
+            };
+            SyllableGraph::build(parsed, options)
+        })
+        .filter(SyllableGraph::has_complete_path)
+        .collect()
+}
+
+/// 整串都是声母，没有元音（zg、jzm）。
+fn all_consonants(parsed: &crate::syllable::ParsedInput) -> bool {
+    parsed
+        .letters
+        .iter()
+        .all(|&b| crate::syllable::is_jianpin_letter(b))
+}
+
+/// 简拼也试了的输入（见 [`Engine::run_query`]）里，照着打全了的也说得通的有两种，不能让简拼出来的一长串词压没了：
+///
+/// - 同一个元音连着打（aa、ooo）：就是「啊啊」「哦哦哦」，排第一，「嗷嗷」「暗暗」在后面；
+/// - 正好是一个没有元音的音节（ng）：是「嗯」也是「那个」「能够」，谁更常用谁在前，「嗯」至少排第二。
+///   不常用的字（hm 的「噷」）不提，照分数排。
+fn keep_typed_out(parsed: &crate::syllable::ParsedInput, candidates: &mut Vec<Candidate>) {
+    let letters = &parsed.letters;
+    let repeated = letters.len() > 1 && letters.windows(2).all(|w| w[0] == w[1]);
+    let typed_out = |c: &Candidate| {
+        let whole = is_typed_reading(c) && c.features.prefix_completion == 0.0 && c.features.coverage_score >= 1.0;
+        whole && (repeated || (is_exact_frequent_word(c) && !c.pinyin.contains(' ')))
+    };
+    let place = usize::from(!repeated);
+    let Some(at) = candidates.iter().position(typed_out).filter(|&at| at > place) else {
+        return;
+    };
+    let mut c = candidates.remove(at);
+    // 分数夹在前后两个之间，后面再按分数排先后也不变
+    c.score = match place {
+        0 => candidates[0].score + 1e-3,
+        _ => (candidates[0].score + candidates[1].score) / 2.0,
+    };
+    candidates.insert(place, c);
 }
 
 /// 翻页长尾（[`Engine::append_more_candidates`] 补在前几页后面的）分几层，按这里的先后排。
@@ -3872,6 +3975,17 @@ fn is_mixed_jianpin(c: &Candidate) -> bool {
             .any(|s| !crate::syllable::is_abbrev_syllable(s))
 }
 
+/// 有只打了首字母的 a、o、e 开头的音节（安全 aq、偶尔 oe）：候选拼音里写成大写。
+fn has_vowel_initial(c: &Candidate) -> bool {
+    c.pinyin.split_whitespace().any(|s| matches!(s, "A" | "O" | "E"))
+}
+
+/// 硬凑的简拼：全拼和声母混着的（he l l o -> 合理了哦），或者好几个词、里面有只打了首字母的 a、o、e 的
+/// （h e l l o -> 好恶劣了哦）。英文词、名字多半都能这样凑出来，说明不了打的是拼音。
+fn is_squeezed_jianpin(c: &Candidate) -> bool {
+    is_mixed_jianpin(c) || (is_sentence(c) && has_vowel_initial(c))
+}
+
 /// 最后一个音节之前就有只打了声母的音节。
 fn abbrev_before_last(c: &Candidate) -> bool {
     let syllables: Vec<&str> = c.pinyin.split_whitespace().collect();
@@ -3883,6 +3997,9 @@ fn abbrev_before_last(c: &Candidate) -> bool {
 
 /// [`english_position`]：前几个留给中文。
 const BEHIND_CHINESE: usize = 5;
+
+/// [`english_position`]、[`drop_forced_chinese`]：有简拼的词算不算常用。雾凇、万象的频次一个尺度，到这个数的两字词各有两万来个。
+const COMMON_ABBREV_FREQ: f64 = 20_000.0;
 
 /// 照打全的一个词：用完整个输入，没纠错，不是模糊音兜底猜的，每个音节都打全了（she -> 社、change -> 嫦娥）。
 /// 不看词频，够常用的见 [`is_exact_frequent_word`]。
@@ -3901,6 +4018,8 @@ fn is_typed_word(c: &Candidate) -> bool {
 ///
 /// - 词库里有照这个拼音打全的词（[`is_typed_word`]：she、long、change -> 嫦娥），词冷僻（danger -> 单个儿）也一样；
 ///   或者排第一的是只打声母的简拼（by -> 不要、pdf -> 破大防）：前 5 个留给中文；
+/// - 排第一的也是简拼，可是里面有 a、o、e 开头的字（ask -> 奥斯卡、ok -> 偶看）：英文词十个有九个带元音，多半就是英文，
+///   排第一。只有两个字母、又凑得出常用词的（as -> 按时、or -> 偶然，[`COMMON_ABBREV_FREQ`]）排第二；
 /// - 排第一的是一个词，最后一个音节没打完（bug -> 不过）：多半还在打拼音，英文排第二。
 ///   双拼里音节都打全的短语也是（小鹤的 bungle -> 不能了）；
 /// - 排第一的是几个词硬凑的（reporter -> 热破如图二、mysql -> 没有失去了）、中间就有只打了声母的音节
@@ -3925,6 +4044,9 @@ fn english_position(candidates: &[Candidate], shuangpin: bool) -> usize {
     } else if is_sentence(first) {
         let typed_out = f.full_jianpin == 0.0 && f.prefix_completion == 0.0;
         usize::from(shuangpin && typed_out)
+    } else if jianpin && has_vowel_initial(first) {
+        let common = first.words[0].freq >= COMMON_ABBREV_FREQ;
+        usize::from(common && first.pinyin.split_whitespace().count() == 2)
     } else if jianpin {
         BEHIND_CHINESE
     } else {
@@ -3953,10 +4075,15 @@ fn is_raw_candidate(c: &Candidate) -> bool {
 }
 
 /// 整个输入是不是只有一个音节、两个音节……（按第一个非原始串候选的拼音数）。
+/// 整句的名额按几个音节算（[`sentence_cap`]）：看照着打的读法里排第一的（不纠错、不是模糊音兜底的），一个都没有才看排第一的。
+/// 排第一的可以是纠错出来的、音节更少的词（tebieel 的「特别辣」te bie la），按它算名额就少一个，照着打的
+/// 「特别饿了」被挤掉，开关纠错第一页就对不上了（纠错只能「加」候选）
 fn syllable_count(result: &[Candidate]) -> usize {
-    result
-        .iter()
-        .find(|c| !is_raw_candidate(c))
+    let mut whole = result.iter().filter(|c| !is_raw_candidate(c));
+    whole
+        .clone()
+        .find(|c| c.features.typo_count == 0.0 && !c.features.fuzzy)
+        .or_else(|| whole.next())
         .map(|c| c.pinyin.split_whitespace().count())
         .unwrap_or(0)
 }
@@ -3964,6 +4091,21 @@ fn syllable_count(result: &[Candidate]) -> usize {
 /// 整句候选：几个词拼起来的、用完整个输入的候选。
 fn is_sentence(c: &Candidate) -> bool {
     c.words.len() >= 2 && !is_raw_candidate(c)
+}
+
+/// 几个词拼的 `c` 让不让给整词 `word`（[`protect_exact_input`]）：[`is_abbreviated_word`]、比 `word` 常用的不让
+/// （nanrd 的「男人 | 的」词频 34936，「男人都」4886）。
+fn yields_to_word(c: &Candidate, word: &Candidate) -> bool {
+    is_sentence(c) && !(is_abbreviated_word(c) && word_freq(c) >= word_freq(word))
+}
+
+/// 只打了首字母、分最高的切法是几个词拼的，可词库里就有这个词，而且够常用（[`EXACT_PROTECT_MIN_FREQ`]）：
+/// nanrd 的「男人 | 的」。它不是硬凑的整句，按位置挪候选的步骤要把它当词。
+///
+/// 打全了的不在这里管：被当成整句去掉以后，翻页长尾会把它当同音词补回来，放在补全的前面
+/// （[`Engine::append_more_candidates`]）；只打了首字母的补回来只能排在最后。
+fn is_abbreviated_word(c: &Candidate) -> bool {
+    c.features.full_jianpin > 0.0 && word_freq(c).is_some_and(|f| f >= EXACT_PROTECT_MIN_FREQ)
 }
 
 /// 两个候选只差最后一个字（横向候选词 / 横向候选此）。
@@ -4052,6 +4194,7 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
 
     let mut kept: Vec<Candidate> = Vec::new();
     let mut sentences = 0usize;
+    let mut typed_sentences = 0usize;
     // 第一名是打全了的、词库里的整词（你好；纠错出来的也算：zhognguo -> 中国）时，比它差
     // JUNK_SENTENCE_MARGIN 以上的整句（泥 | 好、点 | 脑、钟 | 国）是硬凑的，不占位置；用户选过的照留。
     // 模糊音兜底加进来的词（模糊音关着时，ninke 接着上文出「宁可」）不算：照着打的读音（您 | 可）
@@ -4072,26 +4215,37 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
     // 照着打的候选（不纠错、不是模糊音兜底的）
     let typed = |c: &Candidate| c.features.typo_count == 0.0 && !c.features.fuzzy;
     for c in whole {
-        if is_sentence(&c) {
+        // 词库里有这个词的不算整句，哪怕分最高的切法是几个词拼的：nanrd 排第一的是「男人都」，
+        // 「男人 | 的」和它只差最后一个字，以前就这么去掉了，最常用的「男人的」反而一个都没有
+        if is_sentence(&c) && !is_abbreviated_word(&c) {
             let junk = top_word.is_some_and(|top| top - c.score > JUNK_SENTENCE_MARGIN);
             if junk && c.features.history_use_count == 0.0 {
                 continue;
             }
             let first = kept.is_empty();
-            // 整句的名额被纠错出来的整句占满、前面一个照着打的都没有时，照着打的这一句照样留：接着上文打 weihuj，
-            // 前面全是「委会」「维护」这些纠错的，照着打的「委户籍」「维护及」以前一个都不剩（纠错只能「加」候选）
+            // 照着打的整句只和照着打的比名额，纠错、模糊音兜底出来的整句不占它们的位置（纠错只能「加」候选）：
+            // 接着上文打 weihuj，前面全是「委会」「维护」这些纠错的，照着打的「委户籍」「维护及」以前一个都不剩；
+            // 后来改成「一个照着打的都没有时留一条」，zhichied 的纠错整句占满名额以后，这一条又被 a、o、e 简拼读出来的
+            // 「支持耳朵」占了，纠错关着时排第三的「支持额度」整个没了。
             // 反过来也一样：纠错出来的整句让到照着打的后面以后（chaikaibaozhua 的「拆开爆炸」让给「拆开抱住啊」），
             // 名额可能已经被照着打的整句占满；最好的那一条纠错整句照样留着（放在句首词后面），纠错才是「加」了候选
             let corrected = |c: &Candidate| c.features.typo_count > 0.0;
-            let over_cap = sentences >= cap
-                && !(typed(&c) && !kept.iter().any(typed))
-                && !(corrected(&c) && !kept.iter().any(corrected));
-            if !first
-                && (over_cap || kept.iter().any(|k| differs_only_at_tail(&k.text, &c.text)))
-            {
+            let over_cap = if typed(&c) {
+                typed_sentences >= cap
+            } else {
+                sentences >= cap && !(corrected(&c) && !kept.iter().any(corrected))
+            };
+            // 只差最后一个字的不留，可模糊音兜底、纠错加进来的不能这样挤掉照着打的整句（只能「加」候选）：纠错关着时
+            // wencang 第一个是模糊音兜底的「文昌」，照着打的「文 | 藏」以前因为和它只差最后一个字被去掉，开着时「文藏」排第一。
+            // 第一名一变，句首词能切的位置也跟着变，开关纠错第一页的词就对不上了（学过以后的「文灿」）
+            let tail_of_kept = kept
+                .iter()
+                .any(|k| (typed(k) || !typed(&c)) && differs_only_at_tail(&k.text, &c.text));
+            if !first && (over_cap || tail_of_kept) {
                 continue;
             }
             sentences += 1;
+            typed_sentences += usize::from(typed(&c));
         }
         kept.push(c);
     }
@@ -4179,7 +4333,9 @@ const JUNK_SENTENCE_MARGIN: f64 = 3.0;
 const TYPO_WORD_GAP: f64 = 6.5;
 
 /// 第一个候选是英文词表里的词（iPhone、hello）时，去掉硬解出来的中文：两处纠错的（屁 | 好呢）、
-/// 中间夹着只打了声母的音节的（合理[he l] | 了哦）。返回是不是只剩英文了。
+/// 中间夹着只打了声母的音节的（合理[he l] | 了哦）、全是首字母的好几个词（好恶劣 | 了哦）。返回是不是只剩英文了。
+///
+/// 正好是一个常用词的不算硬解（henry 的「很容易」hen r y、the 的「他和」t he）：真有人这么打，留在英文后面。
 fn drop_forced_chinese(result: &mut Vec<Candidate>) -> bool {
     let english_first = result.len() > 1
         && result
@@ -4189,8 +4345,9 @@ fn drop_forced_chinese(result: &mut Vec<Candidate>) -> bool {
         return false;
     }
     result.retain(|c| {
-        is_raw_candidate(c)
-            || !(c.features.typo_count >= 2.0 || (is_mixed_jianpin(c) && abbrev_before_last(c)))
+        let common_word = word_freq(c).is_some_and(|f| f >= COMMON_ABBREV_FREQ);
+        let squeezed = is_squeezed_jianpin(c) && abbrev_before_last(c) && !common_word;
+        is_raw_candidate(c) || !(c.features.typo_count >= 2.0 || squeezed)
     });
     result.len() == 1
 }
@@ -4226,12 +4383,18 @@ fn exact_segmentations(
 
 fn dedupe_by_text(candidates: Vec<Candidate>) -> Vec<Candidate> {
     let mut best: HashMap<String, Candidate> = HashMap::new();
-    for candidate in candidates {
+    for mut candidate in candidates {
         match best.entry(candidate.text.clone()) {
             Entry::Vacant(slot) => {
                 slot.insert(candidate);
             }
             Entry::Occupied(mut slot) => {
+                // 读音一样、切法不一样：有一种切法是整词就算（见 [`word_freq`]）
+                if candidate.pinyin == slot.get().pinyin {
+                    let freq = word_freq(&candidate).or(word_freq(slot.get()));
+                    candidate.features.word_freq = freq;
+                    slot.get_mut().features.word_freq = freq;
+                }
                 if candidate.score > slot.get().score {
                     slot.insert(candidate);
                 }
@@ -4240,6 +4403,16 @@ fn dedupe_by_text(candidates: Vec<Candidate>) -> Vec<Candidate> {
     }
     best.into_values().collect()
 }
+
+/// 这个候选的字连起来就是词库里的一个词时的词频，不是词为 None。几个词拼的也算：nanrd 的「男人 | 的」，
+/// 词库里有「男人的」，只是拼起来的分更高（[`BeamPath::word_freq`]）。
+fn word_freq(c: &Candidate) -> Option<f64> {
+    match c.words.as_slice() {
+        [w] if w.known => Some(w.freq),
+        _ => c.features.word_freq,
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -7060,6 +7233,189 @@ mod tests {
         assert_eq!(e.input("yongzhongwen")[0].text, "用中文");
     }
 
+    /// 简拼用的词，频次照雾凇词库。
+    fn abbreviation_engine() -> Engine {
+        engine(concat!(
+            "an quan\t安全\t600165\nai qing\t爱情\t497323\nan\t按\t900000\na\t啊\t5366043\nai\t爱\t900000\n",
+            "a a\t啊啊\t27365\nao ao\t嗷嗷\t10284\nan an\t暗暗\t12490\nai ren\t爱人\t134516\n",
+            "ou er\t偶尔\t363095\no\t哦\t3563330\ne\t呃\t535105\ner shou che\t二手车\t797225\nou zhou\t欧洲\t507656\n",
+            "zhu yi\t注意\t720563\nzhu yi an quan\t注意安全\t20614\nshi pin an quan\t食品安全\t90000\n",
+            "na ge\t那个\t2349223\nneng gou\t能够\t671120\nnan guo\t难过\t300000\nng\t嗯\t20000\nneng\t能\t9000000\n",
+            "hai mei\t还没\t500301\nhou mian\t后面\t489262\nhm\t噷\t0.9\nta\t他\t17596473\n",
+            "ta\t她\t9000000\nta hao\t太好\t90\nai hao\t爱好\t300000\nhao ma\t好吗\t300000\n",
+            "zen me ban\t怎么办\t375158\nzen me\t怎么\t2443644\nzai\t在\t19195987\nmo er ben\t墨尔本\t23568\n",
+            "dian hua\t电话\t845015\ndian hua hao ma\t电话号码\t280917\nhao\t好\t9000000\nma\t吗\t9000000\n",
+            "hui da\t回答\t798916\nhen da\t很大\t751716\nhen\t很\t3994436\nda\t打\t2882337\n",
+            "ao si ka\t奥斯卡\t44767\nan shi\t按时\t162226\n",
+        ))
+    }
+
+    #[test]
+    fn vowel_initials_are_abbreviations_too() {
+        // 简拼以前只认声母：安全、偶尔、二手车、欧洲打首字母一个都没有
+        let e = abbreviation_engine();
+        let texts = |raw: &str| e.input(raw).into_iter().map(|c| c.text).collect::<Vec<_>>();
+        for (input, want) in [
+            ("oe", "偶尔"),
+            ("oz", "欧洲"),
+            ("esc", "二手车"),
+            ("ar", "爱人"),
+            ("zyaq", "注意安全"),
+            ("zhuyiaq", "注意安全"),
+            ("spaq", "食品安全"),
+        ] {
+            assert_eq!(texts(input)[0], want, "{input}：{:?}", texts(input));
+        }
+        let aq = texts("aq");
+        assert!(aq[..2].contains(&"安全".to_string()) && aq[..2].contains(&"爱情".to_string()), "{aq:?}");
+        // 「啊」连着打就是「啊啊」，不是「嗷嗷」「暗暗」的首字母
+        assert_eq!(texts("aa")[0], "啊啊", "{:?}", texts("aa"));
+        // 开头、打全的照旧
+        assert_eq!(texts("a")[0], "啊");
+        assert_eq!(texts("o")[0], "哦");
+        assert!(texts("zhuyia").iter().any(|t| t == "注意"));
+        // 拼音提示还是打的字母，不把大写露出来
+        assert_eq!(e.input("oe")[0].pinyin, "O E");
+        assert_eq!(crate::preedit::segment_input("oe", "O E").as_deref(), Some("o'e"));
+    }
+
+    #[test]
+    fn a_lone_vowel_initial_is_not_one_character() {
+        // gudinged：e 当「而」的首字母，凑出「固定 | 而 | 的」，把照着打的「固定额度」挤下去。a、o、e 本身就是音节（啊、哦、呃），
+        // 当首字母只在两个字以上的词里说得通（安全 aq、二手车 esc）
+        let e = engine(concat!(
+            "gu ding\t固定\t900000\ner\t而\t9000000\nde\t得\t3000000\nde\t的\t50000000\n",
+            "e\t额\t400000\ne du\t额度\t300000\ner qie\t而且\t2000000\n",
+        ));
+        let lone = |raw: &str| -> Vec<String> {
+            e.input(raw)
+                .into_iter()
+                .filter(|c| c.words.iter().any(|w| matches!(w.pinyin.as_str(), "A" | "O" | "E")))
+                .map(|c| c.text)
+                .collect()
+        };
+        assert!(lone("gudinged").is_empty(), "{:?}", lone("gudinged"));
+        // 两个字以上的词照旧
+        assert_eq!(e.input("eq")[0].text, "而且");
+    }
+
+
+
+    #[test]
+    fn a_stitched_sentence_does_not_hide_the_english_word() {
+        // aa：词库里有字母「A」（读 a），拼出来的整句「A | A」和英文词 AA 同字，英文词就没加进来；
+        // 它自己是硬凑的整句，排序时又被去掉，两个都没了。候选上限和外壳一样，「A | A」才进得了候选
+        let mut config = EngineConfig::default();
+        config.max_candidates = 1000;
+        let e = engine(concat!(
+            "a a\t啊啊\t27365\nao ao\t嗷嗷\t10284\nan an\t暗暗\t12490\na\t啊\t5366043\n",
+            "a\tA\t1\nai\t爱\t900000\nan\t按\t900000\n",
+        ))
+        .with_config(config);
+        e.load_english_str("AA\n");
+        let cands = e.input("aa");
+        let english = cands.iter().take(9).any(|c| c.text == "AA" && c.features.coverage_score == 0.0);
+        assert!(english, "{:?}", cands.iter().map(|c| (&c.text, &c.pinyin)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_fuzzy_guess_does_not_crowd_out_the_typed_sentence() {
+        // 纠错关着时 wencang 第一个是模糊音兜底的「文昌」（c 当 ch），照着打的「文 | 藏」以前因为和它只差最后一个字被去掉，
+        // 纠错开着时它又排第一：开关纠错，第一名和句首词都对不上
+        let mut e = engine(concat!(
+            "wen chang\t文昌\t2000000\nwen can\t文灿\t2210\nwen\t文\t900000\ncang\t藏\t3000\n",
+            "can\t参\t300000\ncan guan\t参观\t200000\n",
+        ));
+        e.set_typo_correction(false);
+        let cands = e.input("wencang");
+        assert!(cands[0].features.fuzzy, "{:?}", cands.iter().map(|c| &c.text).collect::<Vec<_>>());
+        assert!(cands.iter().any(|c| c.text == "文藏"), "{:?}", cands.iter().map(|c| &c.text).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn picking_a_vowel_abbreviation_teaches_no_wrong_reading() {
+        // o、e 也是打全了的「哦」「呃」：选几次 oe 的「偶尔」，不能按 o e 这个读音收进用户词库
+        let e = abbreviation_engine();
+        for at in 0..6 {
+            let top = e.input_at("oe", at).remove(0);
+            assert_eq!(top.text, "偶尔");
+            e.record_selection_with_pinyin_at(&top.text, Some(&top.pinyin), at);
+        }
+        assert!(e.user_words().is_empty(), "{:?}", e.user_words());
+        assert_eq!(e.history_count("偶尔"), 6);
+        assert_eq!(e.input_at("ouer", 10)[0].text, "偶尔");
+    }
+
+    #[test]
+    fn syllables_without_a_vowel_do_not_block_abbreviations() {
+        // ng、hm 是合法的音节（嗯、噷），可打的多半是两个声母：以前算「打全了」，后面的简拼都不试
+        let e = abbreviation_engine();
+        let texts = |raw: &str| e.input(raw).into_iter().map(|c| c.text).collect::<Vec<_>>();
+        let ng = texts("ng");
+        assert_eq!(&ng[..2], ["那个", "嗯"], "谁常用谁在前，「嗯」不被一串简拼挤没：{ng:?}");
+        assert!(ng.iter().any(|t| t == "能够"), "{ng:?}");
+        assert_eq!(texts("hm")[0], "还没", "{:?}", texts("hm"));
+        assert!(texts("hm").iter().any(|t| t == "后面"), "{:?}", texts("hm"));
+        assert_eq!(texts("dianhuahm")[0], "电话号码", "{:?}", texts("dianhuahm"));
+        // ta 打全了：h、m 是后面两个字的声母（他还没），hm 不是一个音节
+        let tahm = e.input("tahm");
+        assert_eq!(tahm[0].pinyin, "ta h m", "{tahm:?}");
+        assert!(tahm[..3].iter().any(|c| c.text == "他还没"), "{tahm:?}");
+        // 打全的 neng 照旧
+        assert_eq!(texts("neng")[0], "能");
+    }
+
+    #[test]
+    fn a_syllable_typed_in_full_is_not_split_into_initials() {
+        // 有一个字打全、别的打声母：me 是「么」，不是「墨尔」；hda 先出「回答」
+        let e = abbreviation_engine();
+        let texts = |raw: &str| e.input(raw).into_iter().map(|c| c.text).collect::<Vec<_>>();
+        assert_eq!(texts("zmeb")[0], "怎么办", "{:?}", texts("zmeb"));
+        let hda = texts("hda");
+        assert_eq!(&hda[..2], ["回答", "很大"], "{hda:?}");
+    }
+
+    #[test]
+    fn a_common_phrase_by_initials_is_not_taken_for_a_stitched_sentence() {
+        // nanrd：「男人 | 的」比整词「男人的」分高，以前当成拼出来的整句：和排第一的「男人都」只差最后一个字，去掉了；
+        // 三个音节的整词又按「读音这么长还能对上」压过它。最常用的「男人的」一个都没有
+        let e = engine(concat!(
+            "nan ren\t男人\t900000\nde\t的\t50000000\ndou\t都\t9000000\n",
+            "nan ren de\t男人的\t34936\nnan ren dou\t男人都\t4886\nnan ren duo\t男人多\t3000\n",
+        ));
+        let texts = |raw: &str| e.input(raw).into_iter().map(|c| c.text).collect::<Vec<_>>();
+        let nanrd = texts("nanrd");
+        assert_eq!(nanrd[0], "男人的", "{nanrd:?}");
+        assert!(nanrd.iter().any(|t| t == "男人都"), "{nanrd:?}");
+        // 打全了的照旧：拼出来的整句让给整词
+        assert_eq!(texts("nanrendou")[0], "男人都");
+    }
+
+    #[test]
+    fn the_long_tail_keeps_words_from_every_abbreviation_tried() {
+        // kda 既当三个首字母（看答案）也当 k + da（科大）搜。翻页长尾以前只查后一种：束搜索没留下的「看答案」就选不到了
+        // 每个位置只留一个词，「看答案」进不了束搜索
+        let mut config = EngineConfig::default();
+        config.beam.max_expansions_per_state = 1;
+        let e = engine(concat!(
+            "ke da\t科大\t800000\nkan da an\t看答案\t7231\nke da an\t科大安\t90000\n",
+            "kan\t看\t900000\nda\t大\t900000\nan\t按\t900000\n",
+        ))
+        .with_config(config);
+        let kda = e.input("kda");
+        assert!(kda.iter().any(|c| c.text == "看答案"), "{:?}", kda.iter().map(|c| &c.text).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn english_words_stay_ahead_of_vowel_abbreviations() {
+        // 英文词十个有九个带元音，凑出「奥斯卡」也多半是英文；两个字母又是常用词的（as 按时）中文在前
+        let e = abbreviation_engine();
+        e.load_english_str("ask\nas\n");
+        let texts = |raw: &str| e.input(raw).into_iter().map(|c| c.text).collect::<Vec<_>>();
+        assert_eq!(&texts("ask")[..2], ["ask", "奥斯卡"], "{:?}", texts("ask"));
+        assert_eq!(&texts("as")[..2], ["按时", "as"], "{:?}", texts("as"));
+    }
+
     #[test]
     fn stretched_mixed_parse_does_not_bury_raw_input() {
         // 没有英文词表时，Hello 被混简拼凑成「合理了哦」，原样输入不能垫底
@@ -7123,6 +7479,7 @@ mod tests {
             lm_score: 0.0,
             lexical_cost: 0.0,
             coverage: 1.0,
+            word_freq: None,
             jianpin: false,
             typos: 0,
             completion: 0,
@@ -7510,6 +7867,46 @@ mod tests {
     }
 
     #[test]
+    fn corrections_do_not_take_the_typed_sentences_places() {
+        // 纠错只能「加」候选：照着打的整句按纠错关着时的名额留
+        let sentence = |text: &str, pinyin: &str, parts: &[(&str, &str)], typos: f32, score: f64| {
+            let mut c = ranked(text, pinyin, typos, 8);
+            c.words = parts
+                .iter()
+                .map(|(t, p)| CandidateWord {
+                    text: t.to_string(),
+                    pinyin: p.to_string(),
+                    freq: 1000.0,
+                    known: true,
+                })
+                .collect();
+            c.score = score;
+            c
+        };
+        let texts = |result: &[Candidate]| result.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+        // zhichied：三条纠错的整句占满名额以后只再留一条照着打的，被 a、o、e 简拼读出来的「支持耳朵」占了，
+        // 纠错关着时有的「支持额度」就没了
+        let mut result = vec![
+            sentence("支持得", "zhi chi de", &[("支持", "zhi chi"), ("得", "de")], 1.0, -10.0),
+            sentence("智齿的", "zhi chi de", &[("智齿", "zhi chi"), ("的", "de")], 1.0, -10.5),
+            sentence("只吃的", "zhi chi de", &[("只吃", "zhi chi"), ("的", "de")], 1.0, -11.0),
+            sentence("支持耳朵", "zhi chi E d", &[("支持", "zhi chi"), ("耳朵", "E d")], 0.0, -12.0),
+            sentence("支持额度", "zhi chi e du", &[("支持", "zhi chi"), ("额度", "e du")], 0.0, -12.5),
+        ];
+        compose_candidates(&mut result, Vec::new(), 20);
+        assert!(texts(&result).contains(&"支持额度".to_string()), "{:?}", texts(&result));
+        // tebieel：排第一的是纠错出来的「特别辣」（te bie la），按它的三个音节算名额就少一个，照着打的「特别饿了」没了
+        let mut result = vec![
+            ranked("特别辣", "te bie la", 1.0, 7),
+            sentence("特别二了", "te bie E l", &[("特别", "te bie"), ("二了", "E l")], 0.0, -12.0),
+            sentence("特别而来", "te bie E l", &[("特别", "te bie"), ("而来", "E l")], 0.0, -12.5),
+            sentence("特别饿了", "te bie e le", &[("特别", "te bie"), ("饿了", "e le")], 0.0, -13.0),
+        ];
+        compose_candidates(&mut result, Vec::new(), 20);
+        assert!(texts(&result).contains(&"特别饿了".to_string()), "{:?}", texts(&result));
+    }
+
+    #[test]
     fn a_long_tail_completion_is_not_mistaken_for_jianpin() {
         // daziy：第一名「打字员」的末音节是补全出来的（y -> yuan），比字母多三个。以前只看长度就当成简拼、
         // 句首词整个不筛：纠错出来的「带」（dai）留着，排到 da 的常用字前面
@@ -7684,6 +8081,39 @@ mod tests {
         let order = vec![4, 5, 6];
         assert_eq!(nnlm_picks(&paths, &order, 8), vec![4, 5]);
         assert_eq!(nnlm_picks(&paths, &order, 1), vec![4]);
+    }
+
+    #[test]
+    fn corrections_do_not_take_the_typed_paths_nnlm_slots() {
+        // 接着「新年快乐」打 wanshir：纠错开着时「三十日」排第二，以前占了模型打分的一个名额，排第九、模型最看好的
+        // 「万事如」没轮上，开关纠错时排第一的整句不一样
+        let typed: Vec<BeamPath> = ["完事儿", "晚事儿", "玩事儿", "万事儿", "完事如", "完事人", "完诗人", "万事如", "万事人"]
+            .iter()
+            .enumerate()
+            .map(|(k, text)| {
+                let mut p = beam_path(&[(text, "wan shi r", 0, 0, true)]);
+                p.score = -21.0 - k as f64 * 0.1;
+                p
+            })
+            .collect();
+        let order = |paths: &[BeamPath]| {
+            let mut order: Vec<usize> = (0..paths.len()).collect();
+            order.sort_by(|&a, &b| paths[b].score.total_cmp(&paths[a].score));
+            order
+        };
+        let (off, off_plain) = nnlm_targets(&typed, &order(&typed), 8);
+        assert_eq!(off_plain, off.len());
+        let mut with_typo = typed.clone();
+        let mut corrected = beam_path(&[("三十日", "san shi ri", 0, 1, true)]);
+        corrected.typos = 1;
+        corrected.score = -21.05;
+        with_typo.push(corrected);
+        let (on, on_plain) = nnlm_targets(&with_typo, &order(&with_typo), 8);
+        assert_eq!(on[..on_plain], off[..], "没纠错的挑出来的一样");
+        assert_eq!(on[on_plain..], [9], "纠错的另外打分");
+        // 全是纠错出来的（字母读不通）：照样挑
+        let (all, all_plain) = nnlm_targets(&with_typo[9..], &[0], 8);
+        assert_eq!((all, all_plain), (vec![0], 1));
     }
 
     #[test]

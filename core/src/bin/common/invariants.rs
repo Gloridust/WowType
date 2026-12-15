@@ -19,7 +19,7 @@
 //! - **min-candidates**：第一个音节是完整音节时，候选（不算原始串）至少有 min(9, 这个音节的常用单字数) 个。
 //! - **typed-kept**：没有上文、不带神经语言模型时照着打的那个读法（第一个不纠错、用完整个输入的候选），
 //!   加了上文或者带上模型以后还在：它是词库里的一个词时这个词还在候选里；是几个词拼的整句时，
-//!   至少还有一个照着打的整句（拼法可以换：晚 | 事儿 → 碗 | 事儿）。
+//!   至少还有一个照着打的整句（拼法可以换：晚 | 事儿 → 碗 | 事儿）。学过的引擎跟它自己没带模型时比。
 //! - **no-duplicates**：候选里没有字和用掉的键都一样的两条。
 //! - **completion-outranks-word**：打全了、整个输入正好是一个常用词（词频 1000 以上、读音一点不差）时，补全出来的
 //!   候选不排在它前面（用户选过的补全除外：打 `zhenxia` 时常选的「真相」多半就是还没打完）。
@@ -39,6 +39,12 @@
 //!   和光标前的字拼得成词、词里就这么读（「归」后面的「还」）。见 [`rare_readings`]。
 //! - **learned-other-reading**：按一种读音选过的字、词，打它别的读音时不比没选过时靠前（天天用 `he` 打「和」，
 //!   `huo` 里的「和」一位都不能往前挪）。见 [`learned_readings`]。
+//!
+//! 一条把常用词的简拼打一遍：
+//!
+//! - **jianpin-misses-word**：常用词只打首字母（安全 `aq`、偶尔 `oe`），或者前面打全、最后两个字打首字母
+//!   （电话号码 `dianhuahm`），词要在候选里。同一串字母有好几个词时只要最常用的那个。照着全拼也读得通的
+//!   （`yey` 是「爷爷」、`henda` 是「很大」）不查。见 [`abbreviations`]。
 //!
 //! 最后一条把英文词表里的词小写打一遍：
 //!
@@ -68,6 +74,8 @@ const EXACT_WORD_FREQ: f64 = 1000.0;
 const READING_CONTEXTS: usize = 60;
 /// rare-reading-first：读音不到最常用读音的这么多倍，算平时不这么读（和引擎的 `RARE_READING` 一样）。
 const RARE_READING: f64 = 0.1;
+/// jianpin-misses-word：查这么常用以上的词（两个词库各有两三万个）。
+const COMMON_WORD_FREQ: f64 = 20_000.0;
 /// 学过东西的引擎：全部用例各打一遍、选中正确答案，这么多遍（够收进用户词库）。
 const LEARN_ROUNDS: usize = 3;
 /// learned-other-reading：查最常用的这么多个多音字、多音词。
@@ -706,6 +714,83 @@ fn rare_readings(
     queries
 }
 
+/// 照着全拼读得通：切得成几个有元音的音节，最后一个可以没打完。每个音节都只有一个字母的（`oe`、`aq`）不算，
+/// 那是首字母。没有元音的 ng、hm、hng 也不算：`hm` 是「还没」，`dianhuahm` 是「电话号码」。
+fn reads_as_pinyin(input: &str) -> bool {
+    let letters = &input.to_ascii_lowercase().replace('\'', "");
+    let n = letters.len();
+    // 走到每个位置：有没有路；有没有一条路上有两个字母以上的音节
+    let mut reach = vec![(false, false); n + 1];
+    reach[0].0 = true;
+    for start in 0..n {
+        let (any, solid) = reach[start];
+        if !any {
+            continue;
+        }
+        let rest = &letters[start..];
+        let begun = solid || (rest.len() > 1 && syllable::has_vowel(rest));
+        for s in syllable::SYLLABLES.iter().filter(|s| syllable::has_vowel(s)) {
+            if rest.starts_with(s) {
+                let to = &mut reach[start + s.len()];
+                *to = (true, to.1 || solid || s.len() > 1);
+            } else if begun && s.starts_with(rest) {
+                return true;
+            }
+        }
+    }
+    reach[n].1
+}
+
+/// 常用词的简拼（打的字母，词），见文件开头的 jianpin-misses-word。两到四个字的词，按打的字母排好。
+fn abbreviations(lexicon: &dyn Lexicon) -> Vec<(String, String)> {
+    let mut first: Vec<u8> = syllable::SYLLABLES.iter().map(|s| s.as_bytes()[0]).collect();
+    first.dedup();
+    let mut best: HashMap<String, (f64, String)> = HashMap::new();
+    let mut add = |typed: String, word: &str, freq: f64| {
+        if !reads_as_pinyin(&typed) {
+            let slot = best.entry(typed).or_insert((0.0, String::new()));
+            if freq > slot.0 {
+                *slot = (freq, word.to_string());
+            }
+        }
+    };
+    // 一个首字母一个首字母往后接，没有词以它开头的不往下走
+    let mut stack: Vec<Vec<SyllableQuery>> = vec![Vec::new()];
+    while let Some(query) = stack.pop() {
+        if query.len() >= 2 {
+            for e in lexicon.lookup_common(&query) {
+                let plain = e.keys.iter().all(|k| !k.erhua) && e.word.chars().count() == e.keys.len();
+                if e.freq < COMMON_WORD_FREQ || !plain {
+                    continue;
+                }
+                let typed = |full: usize| -> String {
+                    let text = |(i, k): (usize, &wowtype_core::SyllableKey)| {
+                        let s = syllable::SYLLABLES[usize::from(k.id)];
+                        if i < full { s } else { &s[..1] }
+                    };
+                    e.keys.iter().enumerate().map(text).collect()
+                };
+                add(typed(0), &e.word, e.freq);
+                if e.keys.len() > 2 {
+                    add(typed(e.keys.len() - 2), &e.word, e.freq);
+                }
+            }
+        }
+        if query.len() < 4 {
+            for &letter in &first {
+                let mut next = query.clone();
+                next.push(SyllableQuery::Jianpin { letter });
+                if lexicon.has_longer(&next) || !lexicon.lookup_common(&next).is_empty() {
+                    stack.push(next);
+                }
+            }
+        }
+    }
+    let mut out: Vec<(String, String)> = best.into_iter().map(|(typed, (_, word))| (typed, word)).collect();
+    out.sort();
+    out
+}
+
 /// 英文词表里的词小写打出来排第几，见文件开头的 english-behind-junk。`engine` 已经设好上文和模型。
 fn english_words(engine: &Engine, words: &[String], mut report: impl FnMut(&str, String)) {
     for input in words {
@@ -956,8 +1041,8 @@ pub fn run(
                     continue;
                 }
                 // 简拼只在全拼走不通时才用（zg、wm 本来就没有照着打的全拼读法），只查打全了的输入：
-                // 那时它一个候选都不该加
-                if mechanism.name == "jianpin" && shape.exact.is_none() {
+                // 那时它一个候选都不该加。oe、hm 虽然切得成音节（哦 | 呃、噷），打的是首字母（偶尔、还没），不算打全
+                if mechanism.name == "jianpin" && (shape.exact.is_none() || !reads_as_pinyin(input)) {
                     continue;
                 }
                 mechanism.set(engine, false);
@@ -1046,12 +1131,15 @@ pub fn run(
             run_condition(&mut *engine, p, c, m, false, &mut violations, &mut typed);
         }
     }
-    // 学过东西的引擎再查一遍（学的时候不带模型，免得太慢）
+    // 学过东西的引擎再查一遍（学的时候不带模型，免得太慢）。typed-kept 拿它自己没带模型时照着打的读法比：
+    // 学过以后照着打的读法本来就可能没了（caing 选过三次「才能够」，「才 | 嗯」成了硬凑的整句），那是学的，
+    // 不是模型去掉的。以前接着用没学过时的，带模型时报出来，不带模型时却不查
     let mut learned = fresh();
     learn(&learned, cases);
+    let mut typed_learned = HashMap::new();
     for &m in modes {
         for p in &prefixes {
-            run_condition(&mut learned, p, "", m, true, &mut violations, &mut typed);
+            run_condition(&mut learned, p, "", m, true, &mut violations, &mut typed_learned);
         }
     }
 
@@ -1100,6 +1188,25 @@ pub fn run(
                     learned: false,
                     detail,
                 });
+            });
+        }
+    }
+    // 简拼只看词在不在候选里，模型只管先后，不带它查一遍就够
+    engine.set_nnlm(None);
+    engine.set_context("");
+    let abbreviations = abbreviations(lexicon);
+    eprintln!("简拼：{} 种打法", abbreviations.len());
+    queries += abbreviations.len();
+    for (input, word) in &abbreviations {
+        let cands = engine.input(input);
+        if !cands.iter().any(|c| &c.text == word) {
+            violations.push(Violation {
+                rule: "jianpin-misses-word",
+                input: input.to_string(),
+                context: String::new(),
+                nnlm: false,
+                learned: false,
+                detail: format!("常用词「{word}」不在候选里；候选 {}", brief(&cands, input.len(), 7)),
             });
         }
     }
@@ -1182,6 +1289,7 @@ pub fn run(
         "learned-typo-first",
         "rare-reading-first",
         "learned-other-reading",
+        "jianpin-misses-word",
         "english-behind-junk",
     ];
     println!("== 不变量");

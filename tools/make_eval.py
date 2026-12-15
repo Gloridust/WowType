@@ -16,6 +16,9 @@
     --exact only   只留截完正好是词频 >= 1000 的词的（期望是这些精确词，补全排后面）
 截完是词、但词频都不到 1000 的两边都不要（不受「精确优先」保护，哪个排第一都说得过去）。
 
+--one-full 生成简拼混全拼的用例：两到四个字的词，轮流让一个音节打全，别的只打首字母（怎么办 zmeb、打电话 dadh）。
+照着全拼也读得通的（最后一个音节可以没打完，nih 是「你好」打到一半）不要，那是别的组测的。
+
 --homophones 2（或 3）生成同音词排序用例：两（三）个音节的输入，期望是词库里所有用完整个输入的
 多字词（`|` 分隔），第四列 before-single：这些词都要排在第一个单字候选前面（wowtype-eval 判断）。
 
@@ -41,6 +44,44 @@ def sha256(path):
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def reads_as_pinyin(typed, syllables):
+    """照着全拼读得通：切得成音节，最后一个可以没打完。没有元音的 ng、hm 不算音节（那个、还没）。"""
+    reach = {0}
+    for start in range(len(typed)):
+        if start not in reach:
+            continue
+        rest = typed[start:]
+        for size in range(1, len(rest) + 1):
+            if rest[:size] in syllables:
+                reach.add(start + size)
+        if any(s.startswith(rest) for s in syllables):
+            return True
+    return len(typed) in reach
+
+
+def one_full(rows, args, out):
+    """简拼混全拼的用例：同一串字母取最常用的词，从最常用的 --top 个词的全部打法里均匀抽 --count 个。"""
+    syllables = {s for _, pinyin, _ in rows for s in pinyin.split() if re.search("[aeiouv]", s)}
+    best = {}  # 打的字母 -> 词（按词频从高到低，先到的最常用）
+    for _freq, pinyin, word in rows[: args.top]:
+        parts = pinyin.split()
+        if not 2 <= len(parts) <= 4 or len(word) != len(parts) or not CJK.match(word):
+            continue
+        for full in range(len(parts)):
+            if len(parts[full]) < 2:  # 啊、哦、饿打全了也是一个字母，和只打首字母一样
+                continue
+            typed = "".join(s if i == full else s[0] for i, s in enumerate(parts))
+            if typed not in best and not reads_as_pinyin(typed, syllables):
+                best[typed] = word
+    items = list(best.items())
+    step = max(1, len(items) // args.count)
+    sampled = items[::step][: args.count]
+    out.write("# 输入\t期望\n")
+    for typed, word in sampled:
+        out.write("%s\t%s\n" % (typed, word))
+    print("从 %d 种打法里抽了 %d 条用例" % (len(items), len(sampled)), file=sys.stderr)
 
 
 def homophones(rows, args, out):
@@ -105,6 +146,9 @@ def main():
         help="--truncate 时截完正好是词的怎么办（见上面）",
     )
     ap.add_argument(
+        "--one-full", action="store_true", help="生成简拼混全拼的用例：一个音节打全，别的只打首字母"
+    )
+    ap.add_argument(
         "--homophones",
         type=int,
         default=0,
@@ -142,6 +186,9 @@ def main():
     out.write("# 词库 %s 的 sha256：%s\n" % (os.path.basename(args.lexicon), sha256(args.lexicon)))
     if args.homophones:
         homophones(rows, args, out)
+        return
+    if args.one_full:
+        one_full(rows, args, out)
         return
 
     # 截完的拼音正好是哪些词（全部词，不只前 top 个）

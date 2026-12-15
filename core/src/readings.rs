@@ -334,7 +334,7 @@ fn fits_syllable(typed: &str, reading: &str, fuzzy: bool) -> bool {
         return true;
     }
     if syllable::is_abbrev_syllable(typed) {
-        return reading.starts_with(typed);
+        return reading.starts_with(typed.to_ascii_lowercase().as_str());
     }
     fuzzy
         && match (syllable::id_of(typed), syllable::id_of(reading)) {

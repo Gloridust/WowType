@@ -21,3 +21,6 @@ yong yuan de shen	永远的神	100000
 hei shen hua	黑神话	100000
 ha ji mi	哈基米	100000
 ban wei	班味	100000
+# 「嗯」的字典读音是 ng，雾凇只收了 en、eng，打 ng 找不到它（#390）。给得低：小鹤双拼里 ng 也是「能」（neng），
+# 要「能」在前、「嗯」第二；en、eng 的词频已经很高，不受影响
+ng	嗯	20000

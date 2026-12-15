@@ -1436,7 +1436,9 @@ impl MemoryLexicon {
             let key: Vec<u8> = query
                 .iter()
                 .map(|q| match q {
-                    SyllableQuery::Jianpin { letter } => *letter,
+                    SyllableQuery::Jianpin { letter } => {
+                        crate::syllable::jianpin_first_letter(*letter)
+                    }
                     _ => unreachable!(),
                 })
                 .collect();
@@ -2200,7 +2202,7 @@ fn keys_match(keys: &[u16], query: &[SyllableQuery]) -> bool {
                     Some(initial) => {
                         Syllable::from_id(raw & 0x7fff).is_some_and(|s| s.initial == initial)
                     }
-                    None => initial_of(raw) == *letter,
+                    None => initial_of(raw) == crate::syllable::jianpin_first_letter(*letter),
                 }
             }
         })

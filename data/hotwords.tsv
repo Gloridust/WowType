@@ -359,3 +359,5 @@ she che bao shuai	舍车保帅	1000
 diu zu bao che	丢卒保车	1000
 qi zu bao che	弃卒保车	1000
 xiang mai	箱唛	2000
+# 大家都照 en 打「嗯」，万象只收了 n、ng（#390）。雾凇的 en 词频已经更高，不受影响
+en	嗯	2000000

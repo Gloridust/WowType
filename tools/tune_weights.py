@@ -18,7 +18,7 @@ import os
 import subprocess
 import tempfile
 
-SETS = ["common", "mid", "rare", "jianpin", "trunc", "trunc_exact", "homophone2", "homophone3", "daily", "context"]
+SETS = ["common", "mid", "rare", "jianpin", "mixed", "trunc", "trunc_exact", "homophone2", "homophone3", "daily", "context"]
 
 # (参数名, 命令行写法, 默认值, 候选值)。weights=… 是 rank.rs 的 FeatureWeights，其余是 wowtype-eval 的参数
 PARAMS = [

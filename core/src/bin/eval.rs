@@ -252,6 +252,7 @@ fn main() {
     let mut typo_cost: Option<f64> = None;
     let mut abbrev_cost: Option<f64> = None;
     let mut tail_abbrev_cost: Option<f64> = None;
+    let mut split_syllable_cost: Option<f64> = None;
     let mut completion_cost: Option<f64> = None;
     let mut no_typo = false;
     let mut no_shuangpin_abbrev = false;
@@ -318,6 +319,9 @@ fn main() {
             "--tail-abbrev-cost" => {
                 tail_abbrev_cost = value(&mut i, "--tail-abbrev-cost").parse().ok()
             }
+            "--split-syllable-cost" => {
+                split_syllable_cost = value(&mut i, "--split-syllable-cost").parse().ok()
+            }
             "--typo-cost" => typo_cost = value(&mut i, "--typo-cost").parse().ok(),
             "--completion-cost" => {
                 completion_cost = value(&mut i, "--completion-cost").parse().ok()
@@ -374,7 +378,7 @@ fn main() {
                 println!("  配置：默认和外壳一致（候选上限 1000、词库旁边的 words.lm / english.txt、纠错开、模糊音关）");
                 println!("            [--legacy | --preset shell|legacy] [--lm|--arpa <file>] [--no-lm] [--english <file>] [--no-english]");
                 println!("            [--max n] [--beam n] [--histories n] [--weights name=v,...] [--fuzzy] [--shuangpin [--scheme 方案]] [--no-shuangpin-abbrev] [--domain-lm <file> [--domain-lm-weight w]]");
-                println!("            [--typo-cost x] [--completion-cost x] [--abbrev-cost x] [--tail-abbrev-cost x] [--no-typo]");
+                println!("            [--typo-cost x] [--completion-cost x] [--abbrev-cost x] [--tail-abbrev-cost x] [--split-syllable-cost x] [--no-typo]");
                 println!("            [--nnlm <file>] [--nnlm-rerank n] [--lm-weight w] [--learn | --learn-from <tsv>]");
                 println!("  输出：[--k n] [--show-top1] [--misses]");
                 println!("  门槛：[--strict 组名]... [--baseline <tsv> [--tolerance 百分点]] [--write-baseline <tsv>] [--markdown <file>]");
@@ -459,6 +463,9 @@ fn main() {
     }
     if let Some(cost) = tail_abbrev_cost {
         config.beam.tail_abbrev_cost = cost;
+    }
+    if let Some(cost) = split_syllable_cost {
+        config.beam.split_syllable_cost = cost;
     }
     if let Some(cost) = typo_cost {
         config.beam.typo_cost = cost;
