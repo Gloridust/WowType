@@ -43,9 +43,9 @@
 //! 一条把常用词的简拼打一遍：
 //!
 //! - **jianpin-misses-word**：常用词只打首字母（安全 `aq`、偶尔 `oe`），或者前面打全、最后两个字打首字母
-//!   （电话号码 `dianhuahm`），词要在候选里。同一串字母有好几个词时只要最常用的那个。全打首字母、照着全拼也读得通的
-//!   （`yey` 是「爷爷」）不查；前面打全的照样查：`xinxiaq` 读得成「新下去」，可前面的 xin xi 是照着「信息安全」打全的，
-//!   a、q 只是被全拼换个切法吞了。见 [`abbreviations`]。
+//!   （电话号码 `dianhuahm`），四个字的词只打全第一个字（食品安全 `shipaq`），词要在候选里。同一串字母有好几个词时
+//!   只要最常用的那个。全打首字母、照着全拼也读得通的（`yey` 是「爷爷」）不查；前面打全的照样查：`xinxiaq` 读得成
+//!   「新下去」，可前面的 xin xi 是照着「信息安全」打全的，a、q 只是被全拼换个切法吞了。见 [`abbreviations`]。
 //!
 //! 最后一条把英文词表里的词小写打一遍：
 //!
@@ -748,7 +748,7 @@ fn abbreviations(lexicon: &dyn Lexicon) -> Vec<(String, String)> {
     first.dedup();
     let mut best: HashMap<String, (f64, String)> = HashMap::new();
     // 全打首字母、照着全拼也读得通的（`yey` 是「爷爷」）不查；前面打全的照样查：`xinxiaq` 读得成「新下去」，
-    // 可前面的 xin xi 是照着「信息安全」打全的，a、q 只是被吞进了 xia、补全成 qu
+    // 可前面的 xin xi 是照着「信息安全」打全的，a、q 只是被吞进了 xia、补全成 qu；`shipaq` 的 p、a 被读成了 pa
     let mut add = |typed: String, word: &str, freq: f64, front_full: bool| {
         if front_full || !reads_as_pinyin(&typed) {
             let slot = best.entry(typed).or_insert((0.0, String::new()));
@@ -774,8 +774,9 @@ fn abbreviations(lexicon: &dyn Lexicon) -> Vec<(String, String)> {
                     e.keys.iter().enumerate().map(text).collect()
                 };
                 add(typed(0), &e.word, e.freq, false);
-                if e.keys.len() > 2 {
-                    add(typed(e.keys.len() - 2), &e.word, e.freq, true);
+                // 前面打全、后面至少两个字打首字母：最后两个（`dianhuahm`），四个字的也只打全第一个（`shipaq`）
+                for full in 1..e.keys.len().saturating_sub(1) {
+                    add(typed(full), &e.word, e.freq, true);
                 }
             }
         }

@@ -1614,7 +1614,7 @@ impl Engine {
                 None => self.query_plain(&normalized, raw_display.is_none(), at_ms)?,
             },
         };
-        // 最后两个字母当首字母的读法（shejifa 的「设计方案」）另外搜，排序的步骤都走完了再加进来：只加，不动原来的先后
+        // 最后几个字母当首字母的读法（shejifa 的「设计方案」）另外搜，排序的步骤都走完了再加进来：只加，不动原来的先后
         let tail = if plain {
             self.tail_initials(&normalized, &result, at_ms)?
         } else {
@@ -1675,7 +1675,7 @@ impl Engine {
                 &mut result,
             )?;
         }
-        // 最后几步：纠错候选的名额和位置，加上最后两个字母当首字母的读法，冷僻读音的字不排最前。
+        // 最后几步：纠错候选的名额和位置，加上最后几个字母当首字母的读法，冷僻读音的字不排最前。
         // 放在所有按位置挪候选的步骤之后，没有谁能再把它们冲掉
         settle_corrections(&mut result, raw.len());
         if !tail.is_empty() {
@@ -2325,13 +2325,14 @@ impl Engine {
         Ok(result)
     }
 
-    /// 前面照着全拼打全、最后两个字母各当一个字的首字母的读法（[`SyllableGraph::tail_initials`]）：`xinxiaq` 的
-    /// 「信息安全」、`shejifa` 的「设计方案」、`bangy` 的「半个月」、`baozh` 的「包装盒」。
+    /// 前面照着全拼打全、最后几个字母各当一个字的首字母的读法（[`SyllableGraph::tail_initials`]）：`xinxiaq` 的
+    /// 「信息安全」、`shejifa` 的「设计方案」、`bangy` 的「半个月」、`baozh` 的「包装盒」、`shipaq` 的「食品安全」。
     ///
-    /// 只在全拼读得通（打全了，或者只差最后一个音节没打完）时搜：读不通的，[`Engine::run_query`] 本来就试全拼混简拼，
-    /// 这种读法已经在里面按分数比过了。只留每个词词库里都有的。`found` 是主搜索的结果（还没经过排序的步骤），
-    /// 拿来和这里的比：和照着打的第一名分数差不到 [`TAIL_NEAR_GAP`]、是词库里的词、又比它常用的算「近」；
-    /// 别的只留词库里的词，几个词拼的不要。
+    /// 全拼读得通时主搜索不试简拼，这些词整个出不来。全拼读不通的（`biaozda`，z 单独不是音节）主搜索试了全拼混简拼，
+    /// 可那张图上前一个字母能和它拼成音节的 a、o、e 不当首字母（[`SyllableGraph`] 的 `vowel_starts_syllable`，
+    /// 不然每个元音多一条岔路），最后的 a 只读成 da，「标准答案」也出不来；所以这里不管读不读得通都搜。
+    /// 只留每个词词库里都有的。`found` 是主搜索的结果（还没经过排序的步骤），拿来和这里的比：和照着打的第一名
+    /// 分数差不到 [`TAIL_NEAR_GAP`]、是词库里的词、又比它常用的算「近」；别的只留词库里的词，几个词拼的不要。
     /// 双拼不走这里（双拼的简拼另有 [`Engine::add_shuangpin_abbrev_words`]）。
     fn tail_initials(&self, normalized: &str, found: &[Candidate], at_ms: u64) -> Result<TailInitials> {
         if self.config.shuangpin || !self.config.jianpin_fallback {
@@ -2343,18 +2344,6 @@ impl Engine {
         let Some(graph) = SyllableGraph::tail_initials(&parsed) else {
             return Ok(TailInitials::default());
         };
-        let full = SyllableGraph::build(
-            &parsed,
-            GraphOptions {
-                mode: GraphMode::Full,
-                allow_erhua: true,
-                typo: false,
-                completion: true,
-            },
-        );
-        if !(full.typed_in_full(false) || full.explained_by_pinyin(false)) {
-            return Ok(TailInitials::default());
-        }
         // 不让神经语言模型打分：每键要多一毫秒，加进来的又只有词库里的词（几个词拼的不要），用不着它挑哪串更顺。
         // 模型的分是相对每次查询里它最看好的那条算的（那条记 0），不打分全记 0，和主搜索的第一名照样比得了
         let mut tail = self.query_graph(&graph, at_ms, self.config.fuzzy, false)?;
@@ -3439,7 +3428,7 @@ fn is_typed_reading(c: &Candidate) -> bool {
 /// librime 的做法是一次最多出 4 个纠错候选（`max_corrections_`）。
 const TYPO_QUOTA: usize = 3;
 
-/// [`Engine::tail_initials`] 找到的、最后两个字母当首字母的读法，由 [`add_tail_initials`] 在管线最后加进去。
+/// [`Engine::tail_initials`] 找到的、最后几个字母当首字母的读法，由 [`add_tail_initials`] 在管线最后加进去。
 #[derive(Default)]
 struct TailInitials {
     /// 和照着打的第一名差不到 [`TAIL_NEAR_GAP`]、是词库里的词、又比它常用：放在照着打的第一名后面
@@ -3455,7 +3444,7 @@ impl TailInitials {
     }
 }
 
-/// 最后两个字母当首字母的读法比照着打的第一名差不到这么多（自然对数）、是词库里的词、又比它常用，才放在它后面（第二位）。
+/// 最后几个字母当首字母的读法比照着打的第一名差不到这么多（自然对数）、是词库里的词、又比它常用，才放在它后面（第二位）。
 /// 实测（雾凇，没带模型）：`xinxiaq` 的「信息安全」比「新 | 下去」还高 1.8，`dangag` 的「档案馆」高 0.6，`diec` 的「第二次」差 2.3，
 /// `bangy` 的「半个月」差 4.0，`shejifa` 的「设计方案」差 4.8，`jishufa` 的「技术方案」差 5.1；打一半的词差得多：
 /// `jianb` 的「嘉娜宝」差 6.6，`shangd` 的「闪光灯」差 8.5，`bush` 的「不是很」差 10.7，`wode` 的「我的儿」差 13.2，
@@ -7616,6 +7605,16 @@ mod tests {
         let wode = texts("wode");
         assert_eq!(wode[0], "我的", "{wode:?}");
         assert!(wode.iter().position(|t| t == "我的儿").is_none_or(|i| i > 1), "{wode:?}");
+        // 后面三个字母都是首字母（shi p a q）、全拼读不通的（biao z d a：z 单独不是音节，主搜索的混合图里
+        // d 后面的 a 只读成 da）也找得到，第一名不动
+        let more = engine(concat!(
+            "shi\t是\t9000000\npa\t怕\t500000\nqu\t去\t3000000\nshi pin an quan\t食品安全\t179120\n",
+            "biao zhun\t标准\t800000\nda\t大\t3000000\nbiao zhun da an\t标准答案\t75000\n",
+        ));
+        for (raw, word) in [("shipaq", "食品安全"), ("biaozda", "标准答案")] {
+            let list = more.input(raw).into_iter().map(|c| c.text).collect::<Vec<_>>();
+            assert!(list.iter().skip(1).any(|t| t == word), "{raw}：{list:?}");
+        }
         // 关了简拼不试
         let mut off = engine(concat!(
             "xin\t新\t3000000\nxia qu\t下去\t439383\nxin xi an quan\t信息安全\t100205\n",
@@ -7626,7 +7625,7 @@ mod tests {
 
     #[test]
     fn far_tail_words_go_after_commoner_candidates_and_stay_in_the_list() {
-        // 差得多的「最后两个字母当首字母」的词放在第一页后面、比它常用的整串候选后面，几个之间常用的在前；
+        // 差得多的「最后几个字母当首字母」的词放在第一页后面、比它常用的整串候选后面，几个之间常用的在前；
         // 候选快满了也留在候选里，放不下几个时留常用的
         let word = |text: &str, freq: f64| {
             let mut c = ranked(text, "bao zh", 0.0, 5);
