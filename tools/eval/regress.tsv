@@ -147,3 +147,17 @@ dadh	打电话
 
 # 只打首字母的常用词不当成拼凑的整句：「男人的」以前整个候选列表里都没有
 nanrd	男人的		top=3
+
+# 前面打全、最后两个字母被全拼吞了（xin xia q、she ji fa、bang y、bao zh）：全拼读得通，以前不试简拼，这些词整个候选列表里都没有。
+# 照着打的第一名不动（新下去、设计法），常用的词排在它后面；差得多的（包装盒比抱着差得多）在第二页开头（docs/ENGINE.md「最后两个字母被前面的全拼吞了」）
+xinxiaq	新下去
+xinxiaq	信息安全		at=2
+shejifa	设计法
+shejifa	设计方案		at=2
+jishufa	技术方案		top=2
+jiejuefa	解决方案		top=2
+diec	第二次		top=2
+dangag	档案馆		top=2
+bangy	半个月		top=2
+anquangl	安全管理		top=2
+baozh	包装盒		top=12

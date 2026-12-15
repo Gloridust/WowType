@@ -1606,12 +1606,19 @@ impl Engine {
     ) -> Result<Vec<Candidate>> {
         let display = raw.trim();
         let normalized = display.to_ascii_lowercase();
+        let plain = found.is_none() && shuangpin_graph.is_none() && raw_display.is_none();
         let mut result = match found {
             Some(found) => found,
             None => match shuangpin_graph {
                 Some(graph) => self.query_shuangpin(graph, at_ms)?,
                 None => self.query_plain(&normalized, raw_display.is_none(), at_ms)?,
             },
+        };
+        // 最后两个字母当首字母的读法（shejifa 的「设计方案」）另外搜，排序的步骤都走完了再加进来：只加，不动原来的先后
+        let tail = if plain {
+            self.tail_initials(&normalized, &result, at_ms)?
+        } else {
+            TailInitials::default()
         };
 
         protect_exact_input(&mut result);
@@ -1668,8 +1675,17 @@ impl Engine {
                 &mut result,
             )?;
         }
-        // 最后两步：纠错候选的名额和位置，冷僻读音的字不排最前。放在所有按位置挪候选的步骤之后，没有谁能再把它们冲掉
+        // 最后几步：纠错候选的名额和位置，加上最后两个字母当首字母的读法，冷僻读音的字不排最前。
+        // 放在所有按位置挪候选的步骤之后，没有谁能再把它们冲掉
         settle_corrections(&mut result, raw.len());
+        if !tail.is_empty() {
+            let mut tail = tail;
+            if self.config.traditional {
+                self.apply_traditional(&mut tail.near);
+                self.apply_traditional(&mut tail.far);
+            }
+            add_tail_initials(&mut result, tail, raw.len(), self.config.max_candidates.max(1));
+        }
         self.rare_reading_not_first(&mut result);
         Ok(result)
     }
@@ -2309,6 +2325,76 @@ impl Engine {
         Ok(result)
     }
 
+    /// 前面照着全拼打全、最后两个字母各当一个字的首字母的读法（[`SyllableGraph::tail_initials`]）：`xinxiaq` 的
+    /// 「信息安全」、`shejifa` 的「设计方案」、`bangy` 的「半个月」、`baozh` 的「包装盒」。
+    ///
+    /// 只在全拼读得通（打全了，或者只差最后一个音节没打完）时搜：读不通的，[`Engine::run_query`] 本来就试全拼混简拼，
+    /// 这种读法已经在里面按分数比过了。只留每个词词库里都有的。`found` 是主搜索的结果（还没经过排序的步骤），
+    /// 拿来和这里的比：和照着打的第一名分数差不到 [`TAIL_NEAR_GAP`]、是词库里的词、又比它常用的算「近」；
+    /// 别的只留词库里的词，几个词拼的不要。
+    /// 双拼不走这里（双拼的简拼另有 [`Engine::add_shuangpin_abbrev_words`]）。
+    fn tail_initials(&self, normalized: &str, found: &[Candidate], at_ms: u64) -> Result<TailInitials> {
+        if self.config.shuangpin || !self.config.jianpin_fallback {
+            return Ok(TailInitials::default());
+        }
+        let Ok(parsed) = parse(normalized) else {
+            return Ok(TailInitials::default());
+        };
+        let Some(graph) = SyllableGraph::tail_initials(&parsed) else {
+            return Ok(TailInitials::default());
+        };
+        let full = SyllableGraph::build(
+            &parsed,
+            GraphOptions {
+                mode: GraphMode::Full,
+                allow_erhua: true,
+                typo: false,
+                completion: true,
+            },
+        );
+        if !(full.typed_in_full(false) || full.explained_by_pinyin(false)) {
+            return Ok(TailInitials::default());
+        }
+        // 不让神经语言模型打分：每键要多一毫秒，加进来的又只有词库里的词（几个词拼的不要），用不着它挑哪串更顺。
+        // 模型的分是相对每次查询里它最看好的那条算的（那条记 0），不打分全记 0，和主搜索的第一名照样比得了
+        let mut tail = self.query_graph(&graph, at_ms, self.config.fuzzy, false)?;
+        tail.retain(|c| {
+            !c.words.is_empty() && c.words.iter().all(|w| w.known) && !found.iter().any(|f| f.text == c.text)
+        });
+        tail.sort_by(|a, b| b.score.total_cmp(&a.score));
+        // 照着打的第一名（没有照着打的就拿所有候选里分最高的）
+        let top = |typed_only: bool| {
+            found
+                .iter()
+                .filter(|c| !is_raw_candidate(c) && (!typed_only || is_typed_reading(c)))
+                .max_by(|a, b| a.score.total_cmp(&b.score))
+        };
+        let best = top(true).or_else(|| top(false));
+        let best_score = best.map(|c| c.score);
+        let best_freq = best.and_then(word_freq);
+        let mut out = TailInitials::default();
+        for c in tail {
+            let close = best_score.is_none_or(|best| best - c.score <= TAIL_NEAR_GAP);
+            // 词库里的词、又比照着打的第一名常用才往前放：打一半的 `nanh`（男孩）不出「那你还」，`jinh`（进化）不出
+            // 「几年后」。几个词拼的不往前放：长句打到一半（`xishuiqingchedene`）照着打的是整句，拼出来的「吸水清澈的女儿」
+            // 分数也差不多，可多半是硬凑的
+            let commoner = match (word_freq(&c), best_freq) {
+                (Some(tail), Some(typed)) => tail > typed,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if close && commoner && out.near.len() < TAIL_NEAR_MAX {
+                out.near.push(c);
+            } else if word_freq(&c).is_some() {
+                out.far.push(c);
+            }
+        }
+        // 差得多的只留词库里的词，最常用的几个：`xianzh` 的「现在还」分最高的切法是「现在 | 还」，照样算词
+        out.far.sort_by(|a, b| word_freq(b).unwrap_or(0.0).total_cmp(&word_freq(a).unwrap_or(0.0)));
+        out.far.truncate(TAIL_FAR_MAX);
+        Ok(out)
+    }
+
     /// 输入正好是一个完整音节，但束搜索的名额全被补全出来的字占了、本音节的字一个也没留下时
     /// （lia：lian、liang、liao 的字几百个，「俩」只有词频 99，以前排第 60 个；dia 的「嗲」也是），
     /// 只按这个音节（不补全、不纠错）再搜一遍，把本音节不是生僻字的字补进来，
@@ -2452,6 +2538,17 @@ impl Engine {
     }
 
     fn query_once(&self, graph: &SyllableGraph, at_ms: u64, fuzzy: bool) -> Result<Vec<Candidate>> {
+        self.query_graph(graph, at_ms, fuzzy, true)
+    }
+
+    /// [`Engine::query_once`]；`neural` 为 false 时不让神经语言模型打分（全记 0，和每次查询里模型最看好的那条一样）。
+    fn query_graph(
+        &self,
+        graph: &SyllableGraph,
+        at_ms: u64,
+        fuzzy: bool,
+        neural: bool,
+    ) -> Result<Vec<Candidate>> {
         // fuzzy 时用包装视图：精确读音之外再加上模糊音读音的词。
         let fuzzy_view;
         let lexicon: &dyn Lexicon = if fuzzy {
@@ -2510,7 +2607,11 @@ impl Engine {
             .fold(f64::NEG_INFINITY, f64::max);
 
         let as_typed: Vec<Option<usize>> = paths.iter().map(typed_reading_typos).collect();
-        let nnlm = self.nnlm_scores(&paths, &as_typed);
+        let nnlm = if neural {
+            self.nnlm_scores(&paths, &as_typed)
+        } else {
+            vec![0.0; paths.len()]
+        };
         let mut candidates: Vec<Candidate> = paths
             .into_iter()
             .zip(nnlm)
@@ -3337,6 +3438,71 @@ fn is_typed_reading(c: &Candidate) -> bool {
 /// 照着打的读法读得通时，纠错出来的候选最多这么多个能排在照着打的候选前面，见 [`settle_corrections`]。
 /// librime 的做法是一次最多出 4 个纠错候选（`max_corrections_`）。
 const TYPO_QUOTA: usize = 3;
+
+/// [`Engine::tail_initials`] 找到的、最后两个字母当首字母的读法，由 [`add_tail_initials`] 在管线最后加进去。
+#[derive(Default)]
+struct TailInitials {
+    /// 和照着打的第一名差不到 [`TAIL_NEAR_GAP`]、是词库里的词、又比它常用：放在照着打的第一名后面
+    near: Vec<Candidate>,
+    /// 差得多的、词库里有的词（最常用的 [`TAIL_FAR_MAX`] 个）：放在第一页（[`TAIL_FAR_AT`] 个）后面
+    far: Vec<Candidate>,
+}
+
+impl TailInitials {
+    fn is_empty(&self) -> bool {
+        self.near.is_empty() && self.far.is_empty()
+    }
+}
+
+/// 最后两个字母当首字母的读法比照着打的第一名差不到这么多（自然对数）、是词库里的词、又比它常用，才放在它后面（第二位）。
+/// 实测（雾凇，没带模型）：`xinxiaq` 的「信息安全」比「新 | 下去」还高 1.8，`dangag` 的「档案馆」高 0.6，`diec` 的「第二次」差 2.3，
+/// `bangy` 的「半个月」差 4.0，`shejifa` 的「设计方案」差 4.8，`jishufa` 的「技术方案」差 5.1；打一半的词差得多：
+/// `jianb` 的「嘉娜宝」差 6.6，`shangd` 的「闪光灯」差 8.5，`bush` 的「不是很」差 10.7，`wode` 的「我的儿」差 13.2，
+/// `yingga` 的「硬刚啊」差 18.2。
+const TAIL_NEAR_GAP: f64 = 6.5;
+
+/// 放在照着打的第一名后面的最多几个。
+const TAIL_NEAR_MAX: usize = 2;
+
+/// 差得多的整词（`baozh` 的「包装盒」比「抱着」差 9.2，`shangd` 的「闪光灯」）放在第几个以后：第一页
+/// （评测按 9 个一页算）不动，翻页就能看见，常用词总还在候选里。
+const TAIL_FAR_AT: usize = 9;
+
+/// 第一页后面最多加几个差得多的词（按词频挑）。
+const TAIL_FAR_MAX: usize = 3;
+
+/// 管线最后几步之一：把 [`Engine::tail_initials`] 找到的读法加进候选，原来的候选先后不动，第一个照样是第一个。
+///
+/// 和纠错一样只「加」：全拼读得通的时候，用户多半就是照着全拼打的（`shangd` 是还没打完的「上的」，
+/// `wode` 是「我的」），把最后两个字母拆成两个字的首字母只是另一种可能。和照着打的第一名分数差不多的
+/// （`shejifa` 的「设计方案」、`xinxiaq` 的「信息安全」）、是词库里的词、又比它常用的，排在照着打的第一名后面；
+/// 别的、词库里有的词挑最常用的几个放到第一页后面，几个词拼的不加。和已有的候选同字的不加。
+fn add_tail_initials(candidates: &mut Vec<Candidate>, tail: TailInitials, total: usize, max: usize) {
+    let fresh = |c: &Candidate, list: &[Candidate]| !list.iter().any(|r| r.text == c.text);
+    let first_typed = candidates
+        .iter()
+        .position(|c| c.consumed >= total && is_typed_reading(c));
+    let mut at = first_typed.map_or(1, |i| i + 1).min(candidates.len());
+    for mut c in tail.near {
+        if fresh(&c, candidates) {
+            c.consumed = total;
+            c.score = candidates.get(at.wrapping_sub(1)).map_or(c.score, |p| p.score);
+            candidates.insert(at, c);
+            at += 1;
+        }
+    }
+    let mut at = at.max(TAIL_FAR_AT).min(candidates.len());
+    for mut c in tail.far {
+        if fresh(&c, candidates) {
+            c.consumed = total;
+            c.score = candidates.get(at.wrapping_sub(1)).map_or(c.score, |p| p.score);
+            candidates.insert(at, c);
+            at += 1;
+        }
+    }
+    make_scores_monotonic(candidates);
+    candidates.truncate(max);
+}
 
 /// 整条管线的最后一步：纠错是「添加可疑的候选」，有名额，不许成片排在正常候选前面。
 ///
@@ -7389,6 +7555,46 @@ mod tests {
         assert!(nanrd.iter().any(|t| t == "男人都"), "{nanrd:?}");
         // 打全了的照旧：拼出来的整句让给整词
         assert_eq!(texts("nanrendou")[0], "男人都");
+    }
+
+    #[test]
+    fn initials_swallowed_by_full_pinyin_still_find_the_word() {
+        // 前面打全、最后两个字只打首字母，全拼换个切法就把这两个字母吞了，这个词以前整个出不来：
+        // xinxiaq 读成 xin xia q（新 | 下去），shejifa 读成 she ji fa（设计法），bangy 读成 bang y
+        let e = engine(concat!(
+            "xin\t新\t3000000\nxin\t心\t2000000\nxia qu\t下去\t43938\n",
+            "xin xi\t信息\t2000000\nan quan\t安全\t600165\nxin xi an quan\t信息安全\t100205\n",
+            "she ji\t设计\t1500000\nfa\t发\t3000000\nfa\t法\t2000000\nshe ji fa\t设计法\t2180\n",
+            "fang an\t方案\t500000\nshe ji fang an\t设计方案\t68550\n",
+            "bang\t帮\t900000\nyi\t一\t9000000\nbang yang\t榜样\t97127\nban ge yue\t半个月\t61785\n",
+            "shang\t上\t20000000\nde\t的\t50000000\nshang di\t上帝\t420196\nshang de\t上的\t502252\n",
+            "shan guang deng\t闪光灯\t70302\n",
+            "wo\t我\t30000000\nwo de\t我的\t502376\ndi er\t第二\t900000\nwo de er\t我的儿\t3333\n",
+        ));
+        let texts = |raw: &str| e.input(raw).into_iter().map(|c| c.text).collect::<Vec<_>>();
+        // 分数和照着打的第一名差不多、又比它常用：排在它后面（第二），第一名不动
+        let xinxiaq = texts("xinxiaq");
+        assert_eq!(&xinxiaq[..2], ["新下去", "信息安全"], "{xinxiaq:?}");
+        // 差得多的（测试用的语言模型只看词频，简拼的罚分显得重）也在候选里，第一名不动
+        let shejifa = texts("shejifa");
+        assert_eq!(shejifa[0], "设计法", "{shejifa:?}");
+        assert!(shejifa.iter().any(|t| t == "设计方案"), "{shejifa:?}");
+        let bangy = texts("bangy");
+        assert!(bangy.iter().skip(1).any(|t| t == "半个月"), "{bangy:?}");
+        // 照着打的第一名本身就是常用词（没打完的「上帝」「上的」、打全了的「我的」）：只加在后面，前面的先后不变
+        let shangd = texts("shangd");
+        let at = |list: &[String], word: &str| list.iter().position(|t| t == word);
+        assert!(at(&shangd, "闪光灯") > at(&shangd, "上的"), "{shangd:?}");
+        assert!(at(&shangd, "闪光灯") > at(&shangd, "上帝"), "{shangd:?}");
+        let wode = texts("wode");
+        assert_eq!(wode[0], "我的", "{wode:?}");
+        assert!(wode.iter().position(|t| t == "我的儿").is_none_or(|i| i > 1), "{wode:?}");
+        // 关了简拼不试
+        let mut off = engine(concat!(
+            "xin\t新\t3000000\nxia qu\t下去\t439383\nxin xi an quan\t信息安全\t100205\n",
+        ));
+        off.set_jianpin_fallback(false);
+        assert!(!off.input("xinxiaq").iter().any(|c| c.text == "信息安全"));
     }
 
     #[test]
