@@ -102,7 +102,7 @@
 - Ubuntu 22.04 的 GNOME 是 42：绿色候选框主题和语音浮条（GNOME 扩展，要 GNOME 45+）用不了，见[安装说明](docs/INSTALL.md#ubuntu-2204fcitx5-50)
 - deepin 的安装包只有 x86_64
 - **macOS 12 或更新**（Apple 芯片和 Intel 都行），见下面的 [macOS](#macos)
-- **Windows 10（1803 起）/ 11**，x64：预览版，见下面的 [Windows](#windows)
+- **Windows 10（1803 起）/ 11**，x64（系统上的 32 位应用也能用）：预览版，见下面的 [Windows](#windows)
 
 ### 一行命令安装（推荐）
 
@@ -171,7 +171,8 @@ curl -fsSL https://raw.githubusercontent.com/Gloridust/WowType/main/install.sh |
 
 ### Windows
 
-Windows 10 1803 或更新、Windows 11，x64。**预览版**：输入行为和 Linux、macOS 是同一份代码，但还没在很多电脑、很多应用上试过，
+Windows 10 1803 或更新、Windows 11，x64；安装程序里也带了 32 位的输入法，网易邮箱大师这类 32 位的应用里也能打字。
+**预览版**：输入行为和 Linux、macOS 是同一份代码，但还没在很多电脑、很多应用上试过，
 遇到问题请[提 issue](https://github.com/Gloridust/WowType/issues)（设置窗口「常规」页的「复制诊断信息」贴进去）。
 
 到 [Releases](https://github.com/Gloridust/WowType/releases) 下载 `WowType-<版本>-windows-x64-setup.exe`，双击安装（会问一次管理员权限）。

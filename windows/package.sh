@@ -5,6 +5,8 @@
 #
 # 数据目录是 scripts/make-data.sh + scripts/make-wubi.sh 的输出（和 macos/build.sh 一样，带 wanxiang/）。
 # 产物：<输出目录>/WowType-<版本>-windows-x64/（解开后的样子）和同名 .zip。
+# 设了 WOWTYPE_WINDOWS_X86_DLL（32 位编的 wowtype.dll，见 windows/CMakeLists.txt）就一起放进去，叫 wowtype32.dll：
+# 64 位 Windows 上 32 位的应用只能载入 32 位的输入法。CI 打 x64 的包时都带。
 # 微信输入法的模型（nlrgpt2_nnlm.bin、wtlocal）、翻译模型不许带；nnlm.bin 是 WowType 自己训的，可以带。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,6 +19,7 @@ OUT=${3:-dist/windows}
 VERSION=${WOWTYPE_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)}
 # x64 或 arm64（DLL 要和应用进程一样的架构）
 ARCH=${WOWTYPE_WINDOWS_ARCH:-x64}
+X86_DLL=${WOWTYPE_WINDOWS_X86_DLL:-}
 
 for f in lexicon.tsv english.txt wubi86.tsv WUBI-LICENSE WUBI-AUTHORS WUBI-SOURCE.txt \
          wanxiang/lexicon.tsv wanxiang/LICENSE wanxiang/SOURCE.txt wanxiang/VERSION; do
@@ -28,6 +31,7 @@ pkg=$OUT/$name
 rm -rf "$pkg" "$OUT/$name.zip"
 mkdir -p "$pkg/data"
 cp "$DLL" "$pkg/wowtype.dll"
+if [[ -n "$X86_DLL" ]]; then cp "$X86_DLL" "$pkg/wowtype32.dll"; fi
 if [[ -f "$SETTINGS" ]]; then cp "$SETTINGS" "$pkg/"; fi
 cp windows/install.ps1 "$pkg/"
 cp "$DATA/lexicon.tsv" "$DATA/english.txt" "$DATA/wubi86.tsv" "$pkg/data/"
@@ -62,6 +66,8 @@ EOF
 # 安装包里只能有这些文件
 allowed='^(wowtype\.dll|wowtype-settings\.exe|install\.ps1|README\.txt|data|data/wanxiang|data/wanxiang/(lexicon\.tsv|LICENSE|SOURCE\.txt|VERSION)|data/(lexicon\.tsv|english\.txt|words\.lm|nnlm\.bin|s2t\.tsv|wubi86\.tsv|OPENCC-LICENSE|DATA-LICENSE|DATA-SOURCE\.txt|DATA-VERSION|DATA-MANIFEST|DATA-WUBI-LICENSE|DATA-WUBI-AUTHORS|DATA-WUBI-SOURCE\.txt))$'
 bad=$(cd "$pkg" && find . -mindepth 1 | sed 's#^\./##' | grep -Ev "$allowed" || true)
+# 32 位的输入法 DLL（x64 的包带）也可以有
+bad=$(grep -vx 'wowtype32\.dll' <<<"$bad" || true)
 if [[ -n "$bad" ]]; then
   echo "安装包里有不该带的文件：" >&2
   echo "$bad" >&2

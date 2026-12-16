@@ -92,11 +92,26 @@ jobs:
       - name: C ABI 冒烟测试
         run: ./scripts/abi-smoke.sh
 
+  core-windows-x86:
+    # 32 位（i686）的核心：64 位 Windows 上 32 位的应用载入的 wowtype32.dll 用它（windows 任务里编、装好以后真打字）。
+    # 这里跑核心自己的测试，看有没有只在 64 位上成立的地方。和 core-macos 一样不在 release 的 needs 里。
+    name: Rust 核心测试（Windows 32 位）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add i686-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p wowtype-core --locked --target i686-pc-windows-msvc
+      - name: 语音的数值内核（32 位也走 AVX2）
+        run: cargo test -p wowtype-voice --lib --locked --target i686-pc-windows-msvc kernels
+
   windows:
     # Windows 输入法（windows/，TSF 文本服务，见 docs/WINDOWS.md）：核心在 Windows 上的测试、
     # 编 x64 的核心静态库和输入法 DLL、按键测试（小词库 + 真实词库）、设置契约、打 zip、
     # 用安装脚本真装一遍（regsvr32 注册、建一个文本服务对象）再卸载。
     # x64 的安装程序（WowType-<版本>-windows-x64-setup.exe）随发版进 Release（artifact 叫 pkg-windows-x64）。
+    # x64 的包里还带一个 32 位的输入法 wowtype32.dll（i686 的核心 + cmake -A Win32），给 32 位的应用用（#409）：
+    # 装好以后用 32 位编的打字测试程序也真打一遍字，走的是「32 位应用 → TSF → wowtype32.dll」。
     name: Windows 输入法（x64）
     needs: data
     runs-on: windows-latest
@@ -117,6 +132,16 @@ jobs:
         run: |
           cmake -S windows -B build/windows -A x64 -DWOWTYPE_CORE_LIB="$(pwd -W)/target/windows/release/wowtype_core.lib"
           cmake --build build/windows --config Release
+      - name: 32 位：编核心和输入法 DLL、按键测试、打字测试（装成 wowtype32.dll，给 32 位的应用）
+        # 64 位 Windows 上 32 位的应用只能载入 32 位的输入法。设置窗口、后台进程只有 x64 的，这里不编
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          rustup target add i686-pc-windows-msvc
+          cargo build --release --locked -p wowtype-core --target i686-pc-windows-msvc --target-dir target/windows
+          cmake -S windows -B build/windows-x86 -A Win32 \
+            -DWOWTYPE_CORE_LIB="$(pwd -W)/target/windows/i686-pc-windows-msvc/release/wowtype_core.lib"
+          cmake --build build/windows-x86 --config Release
       - uses: actions/download-artifact@v4
         with:
           name: data
@@ -136,12 +161,22 @@ jobs:
           "SIGNTOOL=$signtool" >> $env:GITHUB_ENV
           "SIGN_PFX_PATH=$pfx" >> $env:GITHUB_ENV
           & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:SIGN_PASSWORD `
-            build/windows/Release/wowtype.dll build/windows/Release/wowtype-settings.exe
+            build/windows/Release/wowtype.dll build/windows/Release/wowtype-settings.exe build/windows-x86/Release/wowtype.dll
           if ($LASTEXITCODE -ne 0) { throw "签名失败：$LASTEXITCODE" }
       - name: 按键测试（和 macOS、fcitx5 的同名用例一样；小词库 + 真实词库）
         run: |
           build/windows/Release/wowtype-windows-harness.exe
           build/windows/Release/wowtype-windows-harness.exe dist/data/lexicon.tsv
+      - name: 32 位的按键测试（真实词库读的是上面 64 位建的词库快照）
+        run: |
+          build/windows-x86/Release/wowtype-windows-harness.exe
+          # 快照（lexicon.tsv.wcache）32、64 位是同一个格式、同一个文件：32 位的要能直接读，不能再建一遍
+          snapshot=dist/data/lexicon.tsv.wcache
+          [ -f "$snapshot" ] || { echo "64 位的按键测试没建词库快照 $snapshot"; exit 1; }
+          before=$(stat -c %y "$snapshot")
+          build/windows-x86/Release/wowtype-windows-harness.exe dist/data/lexicon.tsv
+          after=$(stat -c %y "$snapshot")
+          [ "$before" = "$after" ] || { echo "32 位的没读 64 位建的词库快照，又建了一遍（$before → $after）"; exit 1; }
       - name: 下载续传（设置窗口下模型、新版用的；配一个会掐断连接的服务器）
         shell: pwsh
         run: |
@@ -177,6 +212,9 @@ jobs:
       - name: 设置契约（spec/config.json）
         run: python scripts/test-config-contract.py --windows build/windows/Release/wowtype-windows-config-dump.exe
       - name: 打 zip
+        env:
+          # 32 位的输入法，包里叫 wowtype32.dll
+          WOWTYPE_WINDOWS_X86_DLL: build/windows-x86/Release/wowtype.dll
         run: |
           if [ "${GITHUB_REF_TYPE}" = tag ]; then export WOWTYPE_VERSION=${GITHUB_REF_NAME#v}; fi
           windows/package.sh dist/data build/windows/Release/wowtype.dll dist/windows
@@ -196,6 +234,13 @@ jobs:
           Get-ChildItem -Recurse $tip | Select-Object -ExpandProperty Name
           $link = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WowType 设置.lnk'
           if (-not (Test-Path -LiteralPath $link)) { throw '开始菜单里没有「WowType 设置」' }
+          # 32 位的：32 位的 regsvr32 注册进 32 位的注册表视图，指向 wowtype32.dll；32 位的进程里建得了文本服务对象
+          $clsid32 = 'HKLM:\SOFTWARE\Classes\WOW6432Node\CLSID\{A895B83F-8F60-4990-A48F-17821E3BC14A}'
+          $server32 = (Get-ItemProperty "$clsid32\InprocServer32").'(default)'
+          if ($server32 -ne (Join-Path $target 'wowtype32.dll')) { throw "32 位的 InprocServer32 不对：$server32" }
+          $ps32 = Join-Path $env:SystemRoot 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
+          & $ps32 -NoProfile -ExecutionPolicy Bypass -File (Resolve-Path windows/tests/load32.ps1).Path
+          if ($LASTEXITCODE -ne 0) { throw "32 位的进程建不了文本服务对象：$LASTEXITCODE" }
           # 类工厂和 QueryInterface：建一个文本服务对象（不激活）
           $service = [Activator]::CreateInstance([type]::GetTypeFromCLSID([guid]'A895B83F-8F60-4990-A48F-17821E3BC14A'))
           if ($null -eq $service) { throw '建不了文本服务对象' }
@@ -206,6 +251,7 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File "$pkg\install.ps1" -Uninstall -Target $target
           if ($LASTEXITCODE -ne 0) { throw "卸载失败：$LASTEXITCODE" }
           if (Test-Path $clsid) { throw '卸载以后 CLSID 还在' }
+          if (Test-Path $clsid32) { throw '卸载以后 32 位的 CLSID 还在' }
           if (Test-Path -LiteralPath $link) { throw '卸载以后开始菜单里还有快捷方式' }
           if (Test-Path "$tip\LanguageProfile\0x00000804\{8106DB80-2DC6-4558-B368-86D26F78EC68}") { throw '卸载以后 TSF 里还有这个输入法' }
       - name: 编安装程序（Inno Setup）
@@ -231,6 +277,10 @@ jobs:
           $app = Join-Path $env:ProgramFiles 'WowType'
           $dll = Join-Path $app 'wowtype.dll'
           $clsid = 'HKLM:\SOFTWARE\Classes\CLSID\{A895B83F-8F60-4990-A48F-17821E3BC14A}'
+          # 32 位的 COM 类在 32 位的注册表视图里，指向 wowtype32.dll；TSF 的配置（CTF\TIP）两边共用一份
+          $dll32 = Join-Path $app 'wowtype32.dll'
+          $clsid32 = 'HKLM:\SOFTWARE\Classes\WOW6432Node\CLSID\{A895B83F-8F60-4990-A48F-17821E3BC14A}'
+          $ps32 = Join-Path $env:SystemRoot 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
           $tipProfile = 'HKLM:\SOFTWARE\Microsoft\CTF\TIP\{A895B83F-8F60-4990-A48F-17821E3BC14A}\LanguageProfile\0x00000804\{8106DB80-2DC6-4558-B368-86D26F78EC68}'
           $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{8AF92801-E722-42A0-A358-07EFD5436DF4}_is1'
           $link = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WowType 设置.lnk'
@@ -247,16 +297,45 @@ jobs:
           if (-not (Test-Path (Join-Path $app 'data\wanxiang\lexicon.tsv'))) { throw '没装万象词库' }
           if (-not (Test-Path (Join-Path $app 'data\wanxiang\LICENSE'))) { throw '没装万象的许可证' }
           (Get-ItemProperty $uninstallKey).DisplayName
+          if ((Get-ItemProperty "$clsid32\InprocServer32").'(default)' -ne $dll32) { throw '32 位的 InprocServer32 不对' }
+          Get-ItemProperty $tipProfile | Format-List
+          # 下面打字测试打出来的内存，主要是这些数据（和两个 DLL 本身）
+          Get-ChildItem $app, (Join-Path $app 'data') -File | Select-Object FullName, Length | Format-Table -AutoSize
           # 端到端打字：开一个输入框，切到 WowType，用 SendInput 按真的键，看输入框里的字和候选框
           $typing = (Resolve-Path build/windows/Release/wowtype-windows-typing-test.exe).Path
           # 候选框、任务栏的截图（下面的 artifact 里看画得对不对）
           $env:WOWTYPE_SCREENSHOT_DIR = Join-Path $env:RUNNER_TEMP 'screenshots'
           New-Item -ItemType Directory -Force -Path $env:WOWTYPE_SCREENSHOT_DIR | Out-Null
+          # 32 位的应用：32 位编的打字测试程序 → TSF → wowtype32.dll。先跑它：这时还没有词库快照，32 位的进程
+          # 自己从 lexicon.tsv 建（最占内存的时候，看输出里「内存」那几行），后面 64 位的直接读它建的。
+          # 学到的词放另一个目录（WOWTYPE_DATA_DIR），不影响后面 64 位的测试；截图放 screenshots\x86
+          $typing32 = (Resolve-Path build/windows-x86/Release/wowtype-windows-typing-test.exe).Path
+          $shots = $env:WOWTYPE_SCREENSHOT_DIR
+          $env:WOWTYPE_SCREENSHOT_DIR = Join-Path $shots 'x86'
+          $env:WOWTYPE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'data32'
+          New-Item -ItemType Directory -Force -Path $env:WOWTYPE_SCREENSHOT_DIR, $env:WOWTYPE_DATA_DIR | Out-Null
+          $p = Start-Process $typing32 -Wait -PassThru -NoNewWindow
+          $env:WOWTYPE_SCREENSHOT_DIR = $shots
+          Remove-Item Env:WOWTYPE_DATA_DIR
+          if ($p.ExitCode -ne 0) {
+            Get-Content (Join-Path $env:LOCALAPPDATA 'WowType\wowtype.log') -Tail 200 -ErrorAction SilentlyContinue
+            throw "32 位的打字测试有 $($p.ExitCode) 项没过"
+          }
+          # 词库快照（写不进安装目录时在 %LOCALAPPDATA%\wowtype 下）
+          function Get-Snapshots {
+            Get-ChildItem (Join-Path $app 'data'), (Join-Path $env:LOCALAPPDATA 'wowtype') -Filter '*.wcache' -ErrorAction SilentlyContinue |
+              ForEach-Object { "$($_.FullName) $($_.Length) $($_.LastWriteTimeUtc.Ticks)" }
+          }
+          $snapshots = Get-Snapshots
+          $snapshots
+          if (-not $snapshots) { throw '32 位的进程没建词库快照' }
           $p = Start-Process $typing -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) {
             Get-Content (Join-Path $env:LOCALAPPDATA 'WowType\wowtype.log') -Tail 200 -ErrorAction SilentlyContinue
             throw "打字测试有 $($p.ExitCode) 项没过"
           }
+          # 64 位的直接读了 32 位建的快照（同一个格式），没有再建一遍
+          if (((Get-Snapshots) -join "`n") -ne ($snapshots -join "`n")) { Get-Snapshots; throw '64 位的没读 32 位建的词库快照，又建了一遍' }
           # 两个进程（两个应用）之间的学习：B 开着，A 学到 shi 的第三个候选；B 不用重开，再打一次就是 A 学到的
           # 接着 A 用 Ctrl+退格忘掉它：B 也忘了；B 存过盘以后 A 再合并也不会回来
           $peer = Join-Path $env:RUNNER_TEMP 'peer'
@@ -270,6 +349,21 @@ jobs:
             Get-Content (Join-Path $env:LOCALAPPDATA 'WowType\history.tsv') -ErrorAction SilentlyContinue | Select-String '时|是'
             throw "两个进程之间的学习没过（A $($a.ExitCode)，B $($b.ExitCode)）"
           }
+          # 32 位和 64 位的应用之间也一样：这回 A 是 32 位的（学到、忘掉），B 是 64 位的。
+          # 两个都用一个新的数据目录，和上面那轮一样从没学过的样子开始（上面那轮学到、忘掉的字不掺进来）
+          $peer32 = Join-Path $env:RUNNER_TEMP 'peer32'
+          $env:WOWTYPE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'peer32-data'
+          New-Item -ItemType Directory -Force -Path $peer32, $env:WOWTYPE_DATA_DIR | Out-Null
+          $b = Start-Process $typing -ArgumentList '--peer-wait', "`"$peer32`"" -PassThru -NoNewWindow
+          for ($i = 0; $i -lt 240 -and -not (Test-Path (Join-Path $peer32 'ready')); $i++) { Start-Sleep -Milliseconds 500 }
+          $a = Start-Process $typing32 -ArgumentList '--peer-learn', "`"$peer32`"" -PassThru -NoNewWindow
+          $a.WaitForExit(); $b.WaitForExit()
+          if ($a.ExitCode -ne 0 -or $b.ExitCode -ne 0) {
+            Get-Content (Join-Path $env:LOCALAPPDATA 'WowType\wowtype.log') -Tail 300 -ErrorAction SilentlyContinue | Select-String -NotMatch 'vk='
+            Get-Content (Join-Path $env:WOWTYPE_DATA_DIR 'history.tsv') -ErrorAction SilentlyContinue
+            throw "32 位和 64 位的进程之间的学习没过（A $($a.ExitCode)，B $($b.ExitCode)）"
+          }
+          Remove-Item Env:WOWTYPE_DATA_DIR
           # 设置窗口几页的截图：先放一份假的打字统计，统计页的柱状图、热力图才有东西
           $days = [ordered]@{}
           for ($i = 29; $i -ge 0; $i--) {
@@ -300,15 +394,25 @@ jobs:
           # 建一个文本服务对象：这个进程载入了 DLL，接着升级要能换掉它
           $service = [Activator]::CreateInstance([type]::GetTypeFromCLSID([guid]'A895B83F-8F60-4990-A48F-17821E3BC14A'))
           if ($null -eq $service) { throw '建不了文本服务对象' }
+          # 32 位的进程也载入着 wowtype32.dll（32 位的 PowerShell 建一个、开着不退）：升级时它也要换下来
+          $hold32 = Join-Path $env:RUNNER_TEMP 'hold32.ready'
+          $holder = Start-Process $ps32 -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+            "`"$((Resolve-Path windows/tests/load32.ps1).Path)`"", '-Hold', "`"$hold32`"" -PassThru -NoNewWindow
+          for ($i = 0; $i -lt 120 -and -not (Test-Path $hold32); $i++) { Start-Sleep -Milliseconds 500 }
+          if (-not (Test-Path $hold32)) { throw '32 位的进程建不了文本服务对象' }
           Invoke-Setup "$env:RUNNER_TEMP\setup2.log"
           if (-not (Get-ChildItem $app -Filter 'wowtype.dll.old-*')) { throw '升级时被用着的旧 DLL 没改名换下来' }
           if ((Get-ItemProperty "$clsid\InprocServer32").'(default)' -ne $dll) { throw '升级以后 InprocServer32 不对' }
+          if (-not (Get-ChildItem $app -Filter 'wowtype32.dll.old-*')) { throw '升级时 32 位的进程用着的旧 wowtype32.dll 没改名换下来' }
+          if ((Get-ItemProperty "$clsid32\InprocServer32").'(default)' -ne $dll32) { throw '升级以后 32 位的 InprocServer32 不对' }
+          Stop-Process -Id $holder.Id -Force
           [void][Runtime.InteropServices.Marshal]::ReleaseComObject($service)
           # 卸载程序会把自己拷到临时目录再跑：等卸载项没了
           Start-Process (Join-Path $app 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
           for ($i = 0; $i -lt 60 -and (Test-Path $uninstallKey); $i++) { Start-Sleep 1 }
           if (Test-Path $uninstallKey) { throw '卸载以后卸载项还在' }
           if (Test-Path $clsid) { throw '卸载以后 CLSID 还在' }
+          if (Test-Path $clsid32) { throw '卸载以后 32 位的 CLSID 还在' }
           if (Test-Path $tipProfile) { throw '卸载以后 TSF 里还有这个输入法' }
           if (Test-Path -LiteralPath $link) { throw '卸载以后开始菜单里还有快捷方式' }
       - uses: actions/upload-artifact@v4
