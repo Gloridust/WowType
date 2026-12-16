@@ -138,6 +138,17 @@ def run(app):
         check(win.values["VoiceSilenceTimeout"] == "1500", "没改回 1.5 秒")
     step("停顿多久自动结束", voice_silence)
 
+    def voice_command():
+        command = '"/opt/语音 识别/whisper-cli" -m "我的 模型.bin" -f {wav}'
+        check(not win.voice_row.get_sensitive(), "没有微信模型时语音开关应不可用")
+        win.voice_command_row.set_text(command)
+        check(win.voice_row.get_sensitive(), "外部识别不需要下载微信模型")
+        win.save_config()
+        check(ns["read_config"]()[0]["VoiceCommand"] == command, "识别命令的引号没有保留")
+        win.voice_command_row.set_text("")
+        check(not win.voice_row.get_sensitive(), "清空命令应切回微信模型")
+    step("外部语音识别命令", voice_command)
+
     def arrow_keys():
         # 「方向键」的副标题跟着用法和候选排列走
         win.layout_row.set_selected(1)

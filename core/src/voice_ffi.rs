@@ -1,6 +1,6 @@
 //! 语音输入的 C 接口：按住（或点一下）热键说话，松开后把识别结果交给插件上屏。
 //!
-//! 识别用微信输入法的离线模型（`wowtype_voice::wtlocal`）。模型不随软件分发，
+//! 默认用微信输入法的离线模型（`wowtype_voice::wtlocal`）。模型不随软件分发，
 //! 用户在设置界面（WowType 设置 → 语音）里下载；这里只读，不下载。
 //! 没有模型时按热键只给一句提示（VOICE_ERROR + MODEL_MISSING），什么也不做。
 //!
@@ -22,7 +22,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use wowtype_voice::asr::AsrChannel;
+use wowtype_voice::asr::{AsrChannel, ProcessChannel};
 use wowtype_voice::audio::{downmix, to_i16, Framer, Resampler, TARGET_RATE};
 use wowtype_voice::hotkey::{Action, Mode, TriggerConfig, VoiceTrigger};
 use wowtype_voice::vad::Vad;
@@ -58,6 +58,7 @@ const MISSING_HINT: &str = "没有语音模型，请在「WowType 设置 → 语
 pub(crate) const MAX_RECORDING: Duration = Duration::from_secs(120);
 /// 等模型加载的上限（已下载好、只是还在读进内存）。
 const LOAD_WAIT: Duration = Duration::from_secs(60);
+const COMMAND_WAIT: Duration = Duration::from_secs(60);
 
 static EMPTY: [u8; 1] = [0];
 
@@ -198,6 +199,7 @@ enum Msg {
 /// 语音句柄。只在插件线程用。
 pub struct WowtypeVoice {
     dir: PathBuf,
+    command: String,
     wav: Option<PathBuf>,
     model: Arc<ModelSlot>,
     shared: Arc<Mutex<Shared>>,
@@ -213,6 +215,7 @@ impl WowtypeVoice {
     fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            command: String::new(),
             wav: std::env::var_os("WOWTYPE_VOICE_WAV").map(PathBuf::from),
             model: Arc::new(ModelSlot {
                 state: Mutex::new(ModelState::None),
@@ -241,6 +244,13 @@ impl WowtypeVoice {
         self.trigger.set_silence_timeout(timeout);
     }
 
+    fn set_command(&mut self, command: &str) {
+        if self.command != command {
+            self.cancel();
+            self.command = command.to_owned();
+        }
+    }
+
     fn apply(&mut self, actions: Vec<Action>) {
         for action in actions {
             match action {
@@ -255,7 +265,7 @@ impl WowtypeVoice {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Msg::Cancel);
         }
-        if !self.model.prepare(&self.dir) {
+        if self.command.is_empty() && !self.model.prepare(&self.dir) {
             // 没有模型：只提示去设置里下载，不开麦克风、不下载。
             // （载入的线程起不来也走这里，提示的是那个原因）
             self.session += 1;
@@ -282,6 +292,7 @@ impl WowtypeVoice {
         let worker = Worker {
             session: self.session,
             dir: self.dir.clone(),
+            command: self.command.clone(),
             wav: self.wav.clone(),
             model: self.model.clone(),
             shared: self.shared.clone(),
@@ -352,6 +363,7 @@ impl WowtypeVoice {
 struct Worker {
     session: u64,
     dir: PathBuf,
+    command: String,
     wav: Option<PathBuf>,
     model: Arc<ModelSlot>,
     shared: Arc<Mutex<Shared>>,
@@ -418,7 +430,7 @@ impl Worker {
                 break true;
             }
             let msg = rx.recv_timeout(Duration::from_millis(50));
-            if asr.is_none() && self.model.is_ready() {
+            if self.command.is_empty() && asr.is_none() && self.model.is_ready() {
                 match WtLocalChannel::new(&self.dir) {
                     Ok(mut ch) => {
                         ch.feed(&pending);
@@ -498,38 +510,36 @@ impl Worker {
         }
         self.update(|s| s.phase = VOICE_RECOGNIZING);
 
+        let result = if self.command.is_empty() {
+            self.finish_local(asr, &pending)
+        } else {
+            ProcessChannel::transcribe(&self.command, &pending, COMMAND_WAIT, || {
+                self.shared.lock().unwrap().session != self.session
+            })
+            .map_err(|e| format!("外部语音识别失败：{e}"))
+        };
+        let (phase, text) = match result {
+            Ok(text) if !text.trim().is_empty() => (VOICE_RESULT, text),
+            Ok(_) => (VOICE_ERROR, "没听清".into()),
+            Err(error) => (VOICE_ERROR, error),
+        };
+        self.update(|s| {
+            s.phase = phase;
+            s.text = text;
+        });
+    }
+
+    fn finish_local(&self, asr: Option<WtLocalChannel>, pending: &[i16]) -> Result<String, String> {
         let mut asr = match asr {
             Some(ch) => ch,
             None => {
-                let ready = self
-                    .model
-                    .wait_ready()
-                    .and_then(|()| WtLocalChannel::new(&self.dir).map_err(|e| e.to_string()));
-                match ready {
-                    Ok(mut ch) => {
-                        ch.feed(&pending);
-                        ch
-                    }
-                    Err(e) => {
-                        self.update(|s| {
-                            s.phase = VOICE_ERROR;
-                            s.text = e;
-                        });
-                        return;
-                    }
-                }
+                self.model.wait_ready()?;
+                let mut ch = WtLocalChannel::new(&self.dir).map_err(|e| e.to_string())?;
+                ch.feed(pending);
+                ch
             }
         };
-        let text = asr.finish().unwrap_or_default();
-        self.update(|s| {
-            if text.trim().is_empty() {
-                s.phase = VOICE_ERROR;
-                s.text = "没听清".into();
-            } else {
-                s.phase = VOICE_RESULT;
-                s.text = text;
-            }
-        });
+        Ok(asr.finish().unwrap_or_default())
     }
 }
 
@@ -617,6 +627,7 @@ pub unsafe extern "C" fn wowtype_voice_level(voice: *const WowtypeVoice) -> c_in
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_voice_model_state(voice: *const WowtypeVoice) -> c_int {
     match unsafe { voice.as_ref() } {
+        Some(voice) if !voice.command.is_empty() => MODEL_READY,
         Some(voice) => voice.model.code(),
         None => MODEL_NONE,
     }
@@ -637,6 +648,24 @@ pub unsafe extern "C" fn wowtype_voice_is_tap(voice: *const WowtypeVoice) -> c_i
 pub unsafe extern "C" fn wowtype_voice_set_silence_timeout(voice: *mut WowtypeVoice, ms: u32) {
     if let Some(voice) = unsafe { voice.as_mut() } {
         voice.set_silence_timeout(ms);
+    }
+}
+
+/// 设置外部识别命令；NULL 或空串恢复微信离线识别。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_voice_set_command(
+    voice: *mut WowtypeVoice,
+    command: *const c_char,
+) {
+    if let Some(voice) = unsafe { voice.as_mut() } {
+        let command = if command.is_null() {
+            ""
+        } else if let Ok(value) = unsafe { CStr::from_ptr(command) }.to_str() {
+            value.trim()
+        } else {
+            return;
+        };
+        voice.set_command(command);
     }
 }
 
@@ -676,6 +705,46 @@ mod tests {
         assert!(!dir.exists());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_command_uses_voice_session_without_wechat_model() {
+        let root = tempfile::tempdir().unwrap();
+        let mut voice = WowtypeVoice::new(root.path().join("wtlocal"));
+        let wav = root.path().join("speech.wav");
+        wowtype_voice::write_wav(&wav, &[8000, -8000].repeat(160)).unwrap();
+        voice.wav = Some(wav);
+        voice.set_command(r#"sh -c 'test -s "$1" && echo 中文 Codex' probe"#);
+        voice.start();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let shared = voice.shared.lock().unwrap();
+            if shared.level > 0 {
+                break;
+            }
+            assert_eq!(shared.phase, VOICE_LISTENING, "{}", shared.text);
+            assert!(Instant::now() < deadline);
+            drop(shared);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        voice.stop();
+        loop {
+            match voice.poll() {
+                VOICE_RESULT => break,
+                VOICE_ERROR => panic!("{}", voice.text.to_string_lossy()),
+                _ => {}
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(voice.text.to_str().unwrap(), "中文 Codex");
+        assert!(!voice.dir.exists());
+
+        voice.set_command("");
+        voice.start();
+        assert_eq!(voice.poll(), VOICE_ERROR);
+        assert_eq!(voice.text.to_str().unwrap(), MISSING_HINT);
     }
 
     #[test]

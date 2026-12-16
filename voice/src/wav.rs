@@ -10,9 +10,13 @@ pub const SAMPLE_RATE: u32 = 16_000;
 
 /// 写 16kHz 单声道 16bit WAV。
 pub fn write_wav<P: AsRef<Path>>(path: P, samples: &[i16]) -> Result<()> {
-    let data_len = (samples.len() * 2) as u32;
-    let mut f = File::create(path.as_ref())
+    let f = File::create(path.as_ref())
         .with_context(|| format!("创建 WAV 失败: {}", path.as_ref().display()))?;
+    write_wav_to(f, samples)
+}
+
+pub(crate) fn write_wav_to(mut f: impl Write, samples: &[i16]) -> Result<()> {
+    let data_len = (samples.len() * 2) as u32;
     f.write_all(b"RIFF")?;
     f.write_all(&(36 + data_len).to_le_bytes())?;
     f.write_all(b"WAVEfmt ")?;

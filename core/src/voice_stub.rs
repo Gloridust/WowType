@@ -43,3 +43,9 @@ pub unsafe extern "C" fn wowtype_voice_is_tap(_voice: *const WowtypeVoice) -> c_
 }
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_voice_set_silence_timeout(_voice: *mut WowtypeVoice, _ms: u32) {}
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_voice_set_command(
+    _voice: *mut WowtypeVoice,
+    _command: *const c_char,
+) {
+}

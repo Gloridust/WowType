@@ -16,7 +16,7 @@
  * 删函数或改参数含义时升主版本。外壳启动时用 wowtype_abi_version() 比对主版本。
  * 规则见 docs/ABI.md。 */
 #define WOWTYPE_ABI_VERSION_MAJOR 1
-#define WOWTYPE_ABI_VERSION_MINOR 20
+#define WOWTYPE_ABI_VERSION_MINOR 21
 
 #ifdef __cplusplus
 extern "C" {
@@ -253,7 +253,7 @@ const char *wowtype_version(void);
 /*
  * 语音输入（核心带 voice 特性编译时才有，默认带）。
  *
- * 识别用微信输入法的离线模型：不随软件分发，由用户在设置界面（wowtype-config）里下载到
+ * 默认用微信输入法的离线模型：不随软件分发，由用户在设置界面（wowtype-config）里下载到
  * model_dir；这里只读不下载，第一次按热键时读进内存，之后常驻。没有模型时按热键，
  * poll 返回 WOWTYPE_VOICE_ERROR（文本是去设置里下载的提示），model_state 返回
  * WOWTYPE_VOICE_MODEL_MISSING。所有函数都不阻塞：开麦克风、读模型、解码都在后台线程。
@@ -304,6 +304,8 @@ int wowtype_voice_is_tap(const WowtypeVoice *voice);
 /* 点按说话时没声音多久自动结束，毫秒（1.16 起），默认 1500。0 是不因静音结束：只有再按一次热键
  * （或 cancel、到了单次最长录音 2 分钟）才结束。长按说话不受影响。正在听时改了也马上生效。 */
 void wowtype_voice_set_silence_timeout(WowtypeVoice *voice, unsigned int ms);
+/* 外部识别命令（1.21 起）；传 NULL 或空串恢复微信离线识别。更换时取消当前语音会话。 */
+void wowtype_voice_set_command(WowtypeVoice *voice, const char *command);
 
 /*
  * 互译：调用户配置的大模型（OpenAI 格式 chat/completions，流式）把原文译成外文，
