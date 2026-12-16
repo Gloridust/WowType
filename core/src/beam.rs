@@ -405,16 +405,24 @@ pub fn beam_search(
     // 终点不按末词去重：保留多样性，最后按整句文本去重
     let mut finals = std::mem::take(&mut buckets[n]);
     finals.sort_by(|a, b| b.score.total_cmp(&a.score));
-    // 截断时纠错最少的整句也至少留几条（同 prune）
+    // 截断时纠错最少的整句也至少留几条（同 prune）。
+    // 末音节补全出来的整句也没纠错，可能有几百条（renliziyua 的 yua 补成 yuan：人力资源、人力 | 原……），
+    // 照着打全了的（不纠错、不补全、不是简拼）另外也至少留几条：「人力滋育啊」以前全被截掉，关掉补全才有。
+    // 补全只能「加」候选，排在哪儿由后面的排序定
     let fewest = finals.iter().map(|s| s.typos).min().unwrap_or(0);
     let mut typed = 0usize;
+    let mut exact = 0usize;
     let mut kept = 0usize;
     finals.retain(|node| {
         let is_typed = node.typos == fewest;
-        let keep = kept < final_cap || (is_typed && typed < TYPED_RESERVE);
+        let is_exact = node.typos == 0 && node.completion == 0 && !node.jianpin;
+        let keep = kept < final_cap
+            || (is_typed && typed < TYPED_RESERVE)
+            || (is_exact && exact < TYPED_RESERVE);
         if keep {
             kept += 1;
             typed += usize::from(is_typed);
+            exact += usize::from(is_exact);
         }
         keep
     });
