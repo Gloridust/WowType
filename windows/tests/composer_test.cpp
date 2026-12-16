@@ -280,10 +280,10 @@ int main(int argc, char **argv) {
         const bool down = noModel.press(true, false, false, &host);
         const bool up = noModel.press(false, false, false, &host);
         check(!down && !up && host.shows == 0 && !noModel.active(), "没有语音模型时语音键交给应用、不提示");
-        VoiceInput f8;
-        f8.modelReady = [](const std::string &) { return false; };
-        f8.configure(true, "F8", false, "");
-        check(!f8.press(true, false, false, &host) && host.shows == 0, "没有语音模型时 F8 也交给应用");
+        VoiceInput noModelF8;
+        noModelF8.modelReady = [](const std::string &) { return false; };
+        noModelF8.configure(true, "F8", false, "");
+        check(!noModelF8.press(true, false, false, &host) && host.shows == 0, "没有语音模型时 F8 也交给应用");
         check(!voiceModelReady("") && !voiceModelReady("C:\\没有这个目录"), "没有模型目录就是没有模型");
     }
 
