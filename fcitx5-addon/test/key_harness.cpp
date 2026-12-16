@@ -4062,8 +4062,8 @@ void runVoiceScript(Instance &instance, std::string name,
         });
 }
 
-/// 没下载语音模型时按语音键：只提示去设置里下载，不录音、不下载，提示一会儿自己消失。
-/// 语音键是右 Alt 这类修饰键：按下交给应用，松开前没按别的键才提示；按着它又按了别的键（IDE 的 Alt+/）不提示（#421）。
+/// 没下载语音模型时语音输入是关着的：语音键（右 Alt）按下、松开都交给应用，不提示、不录音、不下载（#421）。
+/// 右 Alt 别的程序也在用（IDE 的 Alt+/），不用语音的人不该被打扰。
 /// 给了 WOWTYPE_VOICE_WAV 时有模型，跳过。
 void runVoiceNoModelCase(Instance &instance, std::function<void()> done) {
     const char *wav = std::getenv("WOWTYPE_VOICE_WAV");
@@ -4093,51 +4093,29 @@ void runVoiceNoModelCase(Instance &instance, std::function<void()> done) {
         {1,
          [](VoiceScript &s) {
              KeyEvent e(s.ic.get(), Key(FcitxKey_Alt_R), false);
-             check(!s.ic->keyEvent(e), s.name + "：按下右 Alt 交给应用（右 Alt 常和别的键一起按）");
-             check(s.ic->inputPanel().auxUp().empty(),
-                   s.name + "：按下时还不提示，实际 " + s.ic->inputPanel().auxUp().toString());
+             check(!s.ic->keyEvent(e), s.name + "：按下右 Alt 交给应用");
          }},
         {5,
          [](VoiceScript &s) {
              KeyEvent e(s.ic.get(), Key(FcitxKey_Alt_R, KeyState::Alt), true);
-             check(s.ic->keyEvent(e), s.name + "：单按的松开被接住（免得应用当成打开菜单）");
-             const std::string aux = s.ic->inputPanel().auxUp().toString();
-             check(aux.find("设置") != std::string::npos && aux.find("下载") != std::string::npos,
-                   s.name + "：松开时提示去设置里下载模型，实际 " + aux);
+             check(!s.ic->keyEvent(e), s.name + "：单按的松开也交给应用");
+             check(s.ic->inputPanel().auxUp().empty(),
+                   s.name + "：单按一下不提示，实际 " + s.ic->inputPanel().auxUp().toString());
          }},
         {10,
-         [](VoiceScript &s) {
-             check(s.ic->inputPanel().auxUp().toString().find("设置") != std::string::npos,
-                   s.name + "：松开后提示还留着，实际 " + s.ic->inputPanel().auxUp().toString());
-         }},
-        {50,
          [dir, before, listing](VoiceScript &s) {
              check(s.ic->inputPanel().auxUp().empty(),
-                   s.name + "：几秒后提示消失，实际 " + s.ic->inputPanel().auxUp().toString());
+                   s.name + "：过一会儿也没有提示，实际 " + s.ic->inputPanel().auxUp().toString());
              check(s.ic->committed.empty(), s.name + "：什么也不上屏，实际 " + s.ic->committed);
              check(!std::filesystem::exists(dir) && before.empty() && listing().empty(),
                    s.name + "：没有开始下载，实际有 " + listing());
-             // 提示之后照常打字
              type(s.ic.get(), "nihao<sp>");
              check(!s.ic->committed.empty(), s.name + "：之后照常打字，实际 " + s.ic->committed);
-         }},
-        {52,
-         [](VoiceScript &s) {
-             // 提示中途按别的键：提示收起，键照常处理
-             KeyEvent e(s.ic.get(), Key(FcitxKey_Alt_R), false);
-             s.ic->keyEvent(e);
-             KeyEvent up(s.ic.get(), Key(FcitxKey_Alt_R, KeyState::Alt), true);
-             s.ic->keyEvent(up);
              s.ic->committed.clear();
-             type(s.ic.get(), "ni");
-             check(s.ic->inputPanel().auxUp().toString().find("设置") == std::string::npos,
-                   s.name + "：打字时提示收起，实际 " + s.ic->inputPanel().auxUp().toString());
-             type(s.ic.get(), "<esc>");
-             std::printf("语音·没有模型：只提示去设置里下载，没有下载\n");
          }},
-        {54,
+        {12,
          [](VoiceScript &s) {
-             // 按住右 Alt 再按别的键（IDE 的 Alt+/ 代码提示）：几个键都交给应用，不提示去下载（#421）
+             // 按住右 Alt 再按别的键（IDE 的 Alt+/ 代码提示）：几个键都交给应用
              KeyEvent down(s.ic.get(), Key(FcitxKey_Alt_R), false);
              check(!s.ic->keyEvent(down), s.name + "：Alt+/ 的右 Alt 交给应用");
              KeyEvent slash(s.ic.get(), Key(FcitxKey_slash, KeyState::Alt), false);
@@ -4147,38 +4125,24 @@ void runVoiceNoModelCase(Instance &instance, std::function<void()> done) {
              KeyEvent up(s.ic.get(), Key(FcitxKey_Alt_R, KeyState::Alt), true);
              check(!s.ic->keyEvent(up), s.name + "：Alt+/ 松开右 Alt 也交给应用");
              check(s.ic->inputPanel().auxUp().empty(),
-                   s.name + "：按了 Alt+/ 不提示去下载，实际 " + s.ic->inputPanel().auxUp().toString());
-             // 按着右 Alt 碰了别的修饰键（Alt+Shift）也不是要说话
-             KeyEvent down2(s.ic.get(), Key(FcitxKey_Alt_R), false);
-             s.ic->keyEvent(down2);
-             KeyEvent shift(s.ic.get(), Key(FcitxKey_Shift_L, KeyState::Alt), false);
-             s.ic->keyEvent(shift);
-             KeyEvent shiftUp(s.ic.get(), Key(FcitxKey_Shift_L, KeyStates{KeyState::Alt, KeyState::Shift}), true);
-             s.ic->keyEvent(shiftUp);
-             KeyEvent up2(s.ic.get(), Key(FcitxKey_Alt_R, KeyState::Alt), true);
-             s.ic->keyEvent(up2);
-             check(s.ic->inputPanel().auxUp().empty(),
-                   s.name + "：按了 Alt+Shift 不提示去下载，实际 " + s.ic->inputPanel().auxUp().toString());
+                   s.name + "：按了 Alt+/ 不提示，实际 " + s.ic->inputPanel().auxUp().toString());
              check(s.ic->committed.empty(), s.name + "：组合键什么也不上屏，实际 " + s.ic->committed);
          }},
-        {56,
+        {14,
          [](VoiceScript &s) {
-             // 按住语音键时焦点切走：松开的那一下到不了输入法。回来后单按一下照样有反应
-             // （以前被当成还按着时的自动重复吃掉）
+             // 按住语音键时焦点切走，回来后再单按一下：照样交给应用
              KeyEvent down(s.ic.get(), Key(FcitxKey_Alt_R), false);
              s.ic->keyEvent(down);
              s.ic->focusOut();
              s.ic->focusIn();
-             check(s.ic->inputPanel().auxUp().empty(),
-                   s.name + "：按住语音键时失去焦点，不提示，实际 " + s.ic->inputPanel().auxUp().toString());
              KeyEvent again(s.ic.get(), Key(FcitxKey_Alt_R), false);
-             check(!s.ic->keyEvent(again), s.name + "：回来后按下右 Alt 交给应用（不当成自动重复吃掉）");
+             check(!s.ic->keyEvent(again), s.name + "：回来后按下右 Alt 交给应用");
              KeyEvent up(s.ic.get(), Key(FcitxKey_Alt_R, KeyState::Alt), true);
-             check(s.ic->keyEvent(up), s.name + "：这次单按的松开被接住");
-             const std::string aux = s.ic->inputPanel().auxUp().toString();
-             check(aux.find("设置") != std::string::npos,
-                   s.name + "：按住语音键时切走焦点，回来后单按照样提示，实际 " + aux);
+             check(!s.ic->keyEvent(up), s.name + "：回来后松开右 Alt 交给应用");
+             check(s.ic->inputPanel().auxUp().empty(),
+                   s.name + "：切走焦点又回来也不提示，实际 " + s.ic->inputPanel().auxUp().toString());
              type(s.ic.get(), "ni<esc>");
+             std::printf("语音·没有模型：语音键交给应用，不提示、不下载\n");
          }},
     };
     runVoiceScript(instance, "语音·没有模型", steps, done);
@@ -4467,7 +4431,9 @@ void runGridOverlayCase(Instance &instance, std::function<void()> done) {
 
 /// 语音浮条的回执（#170）：在会话总线上假装是 GNOME 扩展，收插件发的 State。
 /// 先每个都回 Ack：提示交给浮条，候选框里没有字；再不回了：等 0.8 秒后插件改在候选框里提示。
-/// 走「没有模型」那条路（按语音键只提示去下载），不用真的录音。
+/// 不用真的录音：按键时让插件看到一个假的模型目录（WOWTYPE_VOICE_MODEL_DIR 插件每次按键现看），
+/// 核心的语音句柄建好时就定了目录、那里没有模型，于是核心给「去设置里下载」的提示——
+/// 就像插件刚看到模型、模型马上被删了。没有模型时插件根本不把语音键交给核心（#421）。
 struct FakeOverlay {
     std::unique_ptr<dbus::Bus> bus;
     std::unique_ptr<dbus::Slot> match;
@@ -4506,15 +4472,22 @@ void runVoiceOverlayCase(Instance &instance, std::function<void()> done) {
         });
     check(overlay->bus->requestName(kService, Flags<dbus::RequestNameFlag>{}), "语音浮条：假扩展占上名字");
 
+    // 假模型：插件只看有没有词表和 .xnet。名字别以 wtlocal 开头（「没有模型」用例看那个前缀）
+    const std::string realDir = dirEnv;
+    const auto fakeDir = std::filesystem::path(realDir).parent_path() / "overlay-test-model";
+    std::filesystem::create_directories(fakeDir);
+    std::ofstream(fakeDir / "dict.decoder.utf8.txt") << "x\n";
+    std::ofstream(fakeDir / "fake.xnet") << "x";
     auto aux = [](VoiceScript &s) { return s.ic->inputPanel().auxUp().toString(); };
-    auto press = [](VoiceScript &s) {
-        // 没有模型：按下交给应用，单按的松开时才提示（#421）
+    auto press = [fakeDir](VoiceScript &s) {
+        setenv("WOWTYPE_VOICE_MODEL_DIR", fakeDir.c_str(), 1);
         KeyEvent e(s.ic.get(), Key(FcitxKey_Alt_R), false);
-        check(!s.ic->keyEvent(e), s.name + "：按下右 Alt 交给应用");
+        check(s.ic->keyEvent(e), s.name + "：插件看到了模型，按下右 Alt 被接住");
     };
-    auto release = [](VoiceScript &s) {
+    auto release = [realDir](VoiceScript &s) {
         KeyEvent e(s.ic.get(), Key(FcitxKey_Alt_R, KeyState::Alt), true);
         s.ic->keyEvent(e);
+        setenv("WOWTYPE_VOICE_MODEL_DIR", realDir.c_str(), 1);
     };
     using Steps = std::vector<std::pair<int, std::function<void(VoiceScript &)>>>;
     Steps steps{
@@ -4532,7 +4505,7 @@ void runVoiceOverlayCase(Instance &instance, std::function<void()> done) {
         {60, [overlay](VoiceScript &) { overlay->ack = false; }},
         {62, press},
         {63, [aux](VoiceScript &s) {
-             check(aux(s).empty(), s.name + "：刚按下时不提示，实际 " + aux(s));
+             check(aux(s).empty(), s.name + "：刚按下时还在等回执，候选框里没字，实际 " + aux(s));
          }},
         {64, release},
         {75, [aux](VoiceScript &s) {
@@ -4540,9 +4513,11 @@ void runVoiceOverlayCase(Instance &instance, std::function<void()> done) {
                    s.name + "：等不到回执，改在候选框里提示，实际 " + aux(s));
          }},
         // 提示收起后扩展下线，后面的用例照常用候选框
-        {120, [overlay](VoiceScript &) {
+        {120, [overlay, fakeDir](VoiceScript &) {
              overlay->match.reset();
              overlay->bus.reset();
+             std::error_code ec;
+             std::filesystem::remove_all(fakeDir, ec);
          }},
         {125, [](VoiceScript &s) {
              check(s.ic->committed.empty(), s.name + "：什么也不上屏，实际 " + s.ic->committed);

@@ -15,8 +15,9 @@ constexpr uint32_t kVkLwin = 0x5B;
 constexpr uint32_t kVkRwin = 0x5C;
 constexpr uint32_t kVkF1 = 0x70;
 
-/// 模型和词表在不在（和 voice/src/wtlocal/download.rs 的 is_ready 一样：有 .xnet 和 dict.decoder.utf8.txt）。
-bool defaultModelReady(const std::string &dir) {
+} // namespace
+
+bool voiceModelReady(const std::string &dir) {
     namespace fs = std::filesystem;
     std::error_code error;
     const fs::path path = fs::u8path(dir);
@@ -30,8 +31,6 @@ bool defaultModelReady(const std::string &dir) {
     }
     return false;
 }
-
-} // namespace
 
 std::optional<VoiceKey> VoiceKey::parse(const std::string &name) {
     static const std::map<std::string, VoiceKey> table = [] {
@@ -94,7 +93,7 @@ VoiceInput::~VoiceInput() {
 
 uint64_t VoiceInput::now() const { return clock ? clock() : monotonicMs(); }
 
-bool VoiceInput::ready() const { return modelReady ? modelReady(modelDir_) : defaultModelReady(modelDir_); }
+bool VoiceInput::ready() const { return modelReady ? modelReady(modelDir_) : voiceModelReady(modelDir_); }
 
 void VoiceInput::configure(bool enabled, const std::string &keyName, bool copyResult, const std::string &modelDir,
                            int silenceMs) {
@@ -122,35 +121,6 @@ bool VoiceInput::press(bool down, bool repeat, bool composing, VoiceHost *host) 
     if (!handle_ || !key_ || !host) {
         return false;
     }
-    if (!ready()) {
-        // 还没放模型：不碰麦克风，只提示（提示文字是核心给的）
-        if (down) {
-            if (composing && !showing_) {
-                return false;
-            }
-            pendingHint_ = true;
-            // 修饰键松开时再提示；F 键这类按下就提示
-            if (key_->modifier) {
-                return false;
-            }
-        } else if (!pendingHint_) {
-            return false;
-        }
-        pendingHint_ = false;
-        if (showing_ && host_ != host) {
-            cancel();
-        }
-        host_ = host;
-        showing_ = true;
-        holdUntil_ = 0;
-        wowtype_voice_key_down(handle_);
-        wowtype_voice_key_up(handle_);
-        poll();
-        if (onStartPolling) {
-            onStartPolling();
-        }
-        return true;
-    }
     if (!down) {
         if (!keyDown_) {
             return false;
@@ -167,6 +137,11 @@ bool VoiceInput::press(bool down, bool repeat, bool composing, VoiceHost *host) 
     }
     if (composing && !showing_) {
         return false; // 正在打拼音时不抢这个键
+    }
+    if (!ready()) {
+        // 没有能用的语音模型时语音输入就是关着的：语音键照常交给应用，什么也不提示、不碰麦克风（#421）。
+        // 设置里的开关这时也是关着、灰着的，下载好模型才能打开
+        return false;
     }
     if (showing_ && host_ != host) {
         cancel();
@@ -188,7 +163,6 @@ bool VoiceInput::press(bool down, bool repeat, bool composing, VoiceHost *host) 
 }
 
 bool VoiceInput::otherKey(bool escape, VoiceHost *host) {
-    pendingHint_ = false;
     if (!showing_ || host_ != host) {
         return false;
     }
