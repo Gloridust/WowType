@@ -32,9 +32,17 @@ GitHub Actions 里跑 Claude（[anthropics/claude-code-action](https://github.co
    ```
    它会提示粘贴；手边没有就重新跑一次 `claude setup-token` 生成。token 不要贴进任何对话、issue 或文件。
 3. 建标签：`.github/claude/setup-labels.sh`（只建新标签，GitHub 自带的那几个不动）。
-4. **这些 workflow 要进了 `main` 才生效**：issue 事件、定时任务、`workflow_run` 只认默认分支上的文件；
-   `claude.yml`、`claude-ci-fix.yml` 换 Claude App 令牌时还要求文件和 `main` 上的一模一样。
-   合进 `pre-release` 以后，跟着下一次「pre-release 合进 main」一起生效；想早点用，就把这几个文件单独合进 `main`。
+4. **`main` 和 `pre-release` 上都要有这些文件，而且两边一模一样。** GitHub 按事件从不同的分支读 workflow 文件：
+   - 新 issue、issue 和 PR 下的普通评论、打标签、定时任务、`workflow_run`（分诊、`claude.yml` 的大部分触发、看板、
+     评审、CI 自动修）只读默认分支 `main` 上的；
+   - PR 自己的事件（`claude-review-trigger.yml` 的信号，`claude.yml` 里 PR 行内评论、PR 评审里的 @claude）读的是
+     PR 合进目标分支以后的样子，也就是目标分支上的文件。PR 大多开到 `pre-release`，fork 来的也有开到 `main` 的；
+   - `claude.yml`、`claude-ci-fix.yml` 换 Claude App 令牌时还要求这次跑的文件和 `main` 上的一模一样，不一样就直接
+     跳过（运行是绿的，但什么也没干）。
+
+   只合进 `pre-release`、`main` 上还没有时，issue 触发的、定时的都不跑，PR 上的信号照跑但没有评审，不报错、不挂红叉。
+   要么等下一次 pre-release 合进 main 一起生效；要么把同一个提交也带进 `main`（比如 cherry-pick 到 main，或者
+   再开一个到 main 的 PR），两边就齐了。以后改这几个文件也一样：两边一起改，别让它们不一样。
 5. 看板 issue 第一次建出来以后，在 issue 页面点「Pin issue」置顶。
 6. **强烈建议**：给 `main`、`pre-release`、`release` 和 `v*` 标签加规则集，只让自己（仓库管理员）改，
    见下面「安全」最后一条。不加的话，Claude App 的令牌能推这些分支、打 `v*` 标签（打了就会发版）。
@@ -58,7 +66,7 @@ gh workflow run claude-review.yml -f pr=123       # 评审任意 PR（自己的�
 gh workflow run claude-digest.yml                 # 现在就刷新看板
 ```
 
-改了 workflow 想在合并前试：文件已经在 `main` 上的，`gh workflow run <文件> --ref <分支>` 跑分支上的版本
+改了 workflow 想在合并前试（改完记得 `main`、`pre-release` 两边都要带上，见上面「一次性配置」第 4 条）：文件已经在 `main` 上的，`gh workflow run <文件> --ref <分支>` 跑分支上的版本
 （只对 triage、review、digest 有用；`claude.yml`、`claude-ci-fix.yml` 只能在 `main` 上跑）。
 每次运行最后一步「Report denied tool calls」把被拒绝的工具调用打成 warning，照着调 `--allowedTools`。
 
