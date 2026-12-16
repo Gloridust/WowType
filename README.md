@@ -426,8 +426,8 @@ vim.api.nvim_create_autocmd("InsertEnter", { callback = function() vim.fn.system
 
 识别用的是微信输入法的离线语音模型，在你的电脑上算，录音不上传。模型不随 WowType 分发，
 **要先在 [WowType 设置](#设置)的「语音」页点「下载」**：从腾讯的服务器下载约 100MB（能取消，断了再点接着下），
-解开后约 130MB，存在 `~/.local/share/wowtype/wtlocal/`。下载好以后语音输入自动打开；没下载模型时语音输入的开关是灰的，
-按右 `Alt` 只会提示你去设置里下载，不会自己下载。同一页可以删掉模型（空出空间，语音输入随之关闭）。
+解开后约 130MB，存在 `~/.local/share/wowtype/wtlocal/`。没下载模型时语音输入是关着的：开关是灰的、打不开，
+右 `Alt` 照常给别的程序用（比如 IDE 的 `Alt` + `/`）。下载好以后语音输入自动打开。同一页可以删掉模型（空出空间，语音输入随之关闭）。
 模型载入后常驻内存，约 150MB。
 
 不方便开设置界面（比如远程、NixOS 配置脚本）时用命令行：`wowtype-config --install-voice-model` 下载并打开语音输入
