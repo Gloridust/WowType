@@ -307,7 +307,7 @@ jobs:
           $env:WOWTYPE_SCREENSHOT_DIR = Join-Path $env:RUNNER_TEMP 'screenshots'
           New-Item -ItemType Directory -Force -Path $env:WOWTYPE_SCREENSHOT_DIR | Out-Null
           # 32 位的应用：32 位编的打字测试程序 → TSF → wowtype32.dll。先跑它：这时还没有词库快照，32 位的进程
-          # 自己从 lexicon.tsv 建（最占内存的时候，看输出里「内存」那几行），后面 64 位的直接读它建的。
+          # 自己从默认词库（万象，data\wanxiang\lexicon.tsv）建（最占内存的时候，看输出里「内存」那几行），后面 64 位的直接读它建的。
           # 学到的词放另一个目录（WOWTYPE_DATA_DIR），不影响后面 64 位的测试；截图放 screenshots\x86
           $typing32 = (Resolve-Path build/windows-x86/Release/wowtype-windows-typing-test.exe).Path
           $shots = $env:WOWTYPE_SCREENSHOT_DIR
@@ -321,9 +321,9 @@ jobs:
             Get-Content (Join-Path $env:LOCALAPPDATA 'WowType\wowtype.log') -Tail 200 -ErrorAction SilentlyContinue
             throw "32 位的打字测试有 $($p.ExitCode) 项没过"
           }
-          # 词库快照（写不进安装目录时在 %LOCALAPPDATA%\wowtype 下）
+          # 词库快照（在词库旁边：雾凇在 data\，默认的万象在 data\wanxiang\；写不进安装目录时在 %LOCALAPPDATA%\wowtype 下）
           function Get-Snapshots {
-            Get-ChildItem (Join-Path $app 'data'), (Join-Path $env:LOCALAPPDATA 'wowtype') -Filter '*.wcache' -ErrorAction SilentlyContinue |
+            Get-ChildItem (Join-Path $app 'data'), (Join-Path $app 'data\wanxiang'), (Join-Path $env:LOCALAPPDATA 'wowtype') -Filter '*.wcache' -ErrorAction SilentlyContinue |
               ForEach-Object { "$($_.FullName) $($_.Length) $($_.LastWriteTimeUtc.Ticks)" }
           }
           $snapshots = Get-Snapshots
