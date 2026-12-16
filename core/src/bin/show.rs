@@ -5,7 +5,7 @@
 //! wowtype-show (--data <目录> | --lexicon lexicon.tsv) [--lm words.lm | --no-lm] [--english english.txt | --no-english]
 //!              [--nnlm nnlm.bin]
 //!              [--max 1000] [--show 18] [--context 文本] [--shuangpin 方案] [--scores] [--legacy]
-//!              [--no-typo] [--no-fuzzy-fallback] [--why] 拼音...
+//!              [--no-typo] [--no-fuzzy-fallback] [--no-completion] [--why] 拼音...
 //! ```
 //!
 //! 只打印前 `--show` 个（默认 18，外壳的前两页）。`--legacy` 是以前的配置：候选上限 18、
@@ -45,6 +45,7 @@ fn main() {
     let mut inputs = Vec::new();
     let mut no_typo = false;
     let mut no_fuzzy_fallback = false;
+    let mut no_completion = false;
     let mut why = false;
     let mut i = 1;
     while i < args.len() {
@@ -78,12 +79,13 @@ fn main() {
             "--scores" => scores = true,
             "--no-typo" => no_typo = true,
             "--no-fuzzy-fallback" => no_fuzzy_fallback = true,
+            "--no-completion" => no_completion = true,
             "--why" => why = true,
             "--legacy" => legacy = true,
             "-h" | "--help" => {
                 println!("wowtype-show (--data <目录> | --lexicon <tsv>) [--lm <words.lm> | --no-lm] [--english <txt> | --no-english]");
                 println!("             [--max n] [--show n] [--context 文本] [--shuangpin 方案] [--scores] [--legacy] 拼音...");
-                println!("             [--no-typo] [--no-fuzzy-fallback] [--why]  关掉纠错 / 模糊音兜底；--why 标出拼音和是谁加的");
+                println!("             [--no-typo] [--no-fuzzy-fallback] [--no-completion] [--why]  关掉纠错 / 模糊音兜底 / 末音节补全；--why 标出拼音和是谁加的");
                 return;
             }
             other => inputs.push(other.to_string()),
@@ -130,6 +132,9 @@ fn main() {
     }
     if no_fuzzy_fallback {
         config.fuzzy_fallback = false;
+    }
+    if no_completion {
+        config.completion = false;
     }
     let lm: Arc<dyn wowtype_core::lm::LanguageModel> = if !lm_path.is_empty() {
         wowtype_core::lm::load_lm(&lm_path)

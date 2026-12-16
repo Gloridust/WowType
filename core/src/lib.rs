@@ -130,6 +130,9 @@ pub struct EngineConfig {
     pub auto_learn_threshold: u32,
     /// 按错键纠错（相邻键、两键按反、多按/漏按）。双拼下不生效。
     pub typo_correction: bool,
+    /// 最后一个音节的补全（zhongg -> 中国、xiangqingjia 也出「想请教」）。只给评测、不变量检查关掉了对比用：
+    /// 补全和纠错一样只能「加」候选（不变量 `completion-only-adds`）。
+    pub completion: bool,
     /// 句首词候选最多几个（0 表示不给）。长句打错时可以先选开头的词。
     pub prefix_candidates: usize,
     /// 前面几页之后把剩下的词全补上（整个输入的同音词、句首词、单字），直到
@@ -183,6 +186,7 @@ impl Default for EngineConfig {
             auto_learn: true,
             auto_learn_threshold: 3,
             typo_correction: true,
+            completion: true,
             prefix_candidates: 16,
             more_candidates: true,
             nnlm_rerank: 8,
@@ -939,6 +943,11 @@ impl Engine {
         self.config.typo_correction = on;
     }
 
+    /// 最后一个音节的补全（见 [`EngineConfig::completion`]），默认开。
+    pub fn set_completion(&mut self, on: bool) {
+        self.config.completion = on;
+    }
+
     /// 全拼走不通时是否试简拼（见 [`EngineConfig::jianpin_fallback`]），默认开。
     pub fn set_jianpin_fallback(&mut self, on: bool) {
         self.config.jianpin_fallback = on;
@@ -1611,7 +1620,7 @@ impl Engine {
             Some(found) => found,
             None => match shuangpin_graph {
                 Some(graph) => self.query_shuangpin(graph, at_ms)?,
-                None => self.query_plain(&normalized, raw_display.is_none(), at_ms)?,
+                None => self.query_plain(&normalized, raw_display.is_none() && self.config.completion, at_ms)?,
             },
         };
         // 最后几个字母当首字母的读法（shejifa 的「设计方案」）另外搜，排序的步骤都走完了再加进来：只加，不动原来的先后
@@ -3305,12 +3314,21 @@ fn protect_exact_input(candidates: &mut Vec<Candidate>) {
             && syllables >= EXACT_LONG_SYLLABLES
             && fewest.is_none_or(|n| syllables <= n)
     };
-    let solid = |c: &Candidate| {
+    let solid_word = |c: &Candidate| {
         is_exact(c)
             && (c.words.len() == 1 || c.words.last().map(multi).unwrap_or(false))
             && (c.features.history_count > 0.0
                 || long_word(c)
                 || c.words.iter().all(|w| w.freq >= EXACT_PROTECT_MIN_FREQ))
+    };
+    // 几个词拼的、字连起来照这个读音就是够常用的词（[`is_word_composition`]：xinxia 的「新 | 下」）就是这个词。
+    // 以前它常和补全出来的词（新鲜）只差最后一个字，被 compose_candidates 去掉、再当同音词「新下」补回来才是整词；
+    // 补全不能再这样挤掉打全了的整句以后，它留在原位，没有别的实在的词时得拿它当锚点，硬凑的「心 | 下」才让到它后面。
+    // 有的话照旧（zidao 的「自导」）：拼的「自 | 到」比它少见，让到它后面（[`yields_to_word`]）。只打了首字母的不算
+    let by_composition = !candidates.iter().any(solid_word);
+    let solid = |c: &Candidate| {
+        solid_word(c)
+            || (by_composition && is_exact(c) && is_word_composition(c) && c.features.full_jianpin == 0.0)
     };
     // 长的整词先提到拼出来的整句前面：fayiban 里 法 | 一般 本身也算「实在的」（最后一个词两个字），
     // 下面按第一个实在的候选当锚点时轮不到「发一版」。用户选过的整句不动
@@ -3339,7 +3357,7 @@ fn protect_exact_input(candidates: &mut Vec<Candidate>) {
     if anchor == 0 {
         return;
     }
-    let whole_word = candidates[anchor].words.len() == 1;
+    let whole_word = candidates[anchor].words.len() == 1 || by_composition;
     let anchor_word = candidates[anchor].clone();
     let long_anchor = long_word(&candidates[anchor]);
     // 锚点只打了首字母（aa 的「嗷嗷」）：字母全对得上的拼凑（啊 | 啊）不比它差，不让，按分数比
@@ -3683,8 +3701,20 @@ fn fuzzy_after_exact_word(candidates: &mut Vec<Candidate>) {
 /// [`protect_exact_input`] 只认第一个这样的词：它已经排第一时什么都不挪。`fangxiangji` 第一个是「放像机」，
 /// 补全的「方向键」（jian）就一直压在同样打全了的「芳香剂」前面。补全只能「加」候选，不能抢打全了的词的位置。
 /// 用户选过的补全不挪。
+///
+/// 几个词拼的、字连起来照这个读音就是这样一个词的（[`is_word_composition`]：taita 的「太 | 他」）也算：
+/// 以前它和补全出来的「太太」只差最后一个字，被 [`compose_candidates`] 去掉、再当同音词「太他」补回来；
+/// 补全不能再这样挤掉打全了的整句以后，它留在原位，得一样当词。
 fn completions_after_exact_words(candidates: &mut Vec<Candidate>) {
-    let exact_word = is_exact_frequent_word;
+    let exact_word = |c: &Candidate| {
+        is_exact_frequent_word(c)
+            || (is_word_composition(c)
+                && c.features.coverage_score >= 1.0
+                && c.features.typo_count == 0.0
+                && c.features.prefix_completion == 0.0
+                && c.features.full_jianpin == 0.0
+                && !c.features.fuzzy)
+    };
     let Some(last) = candidates.iter().rposition(exact_word) else {
         return;
     };
@@ -4435,6 +4465,8 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
         .collect();
 
     let mut kept: Vec<Candidate> = Vec::new();
+    // 名额满了还留着的那条打全了的整句（见下面的 over_cap），放在句首词后面
+    let mut spare: Option<Candidate> = None;
     let mut sentences = 0usize;
     let mut typed_sentences = 0usize;
     // 第一名是打全了的、词库里的整词（你好；纠错出来的也算：zhognguo -> 中国）时，比它差
@@ -4456,6 +4488,8 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
         .map(|c| c.score);
     // 照着打的候选（不纠错、不是模糊音兜底的）
     let typed = |c: &Candidate| c.features.typo_count == 0.0 && !c.features.fuzzy;
+    // 其中打全了的：不是末音节补全出来的
+    let exact = |c: &Candidate| typed(c) && c.features.prefix_completion == 0.0;
     for c in whole {
         // 词库里有这个词的不算整句，哪怕分最高的切法是几个词拼的：nanrd 排第一的是「男人都」，
         // 「男人 | 的」和它只差最后一个字，以前就这么去掉了，最常用的「男人的」反而一个都没有
@@ -4472,6 +4506,13 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
             // 反过来也一样：纠错出来的整句让到照着打的后面以后（chaikaibaozhua 的「拆开爆炸」让给「拆开抱住啊」），
             // 名额可能已经被照着打的整句占满；最好的那一条纠错整句照样留着（放在句首词后面），纠错才是「加」了候选
             let corrected = |c: &Candidate| c.features.typo_count > 0.0;
+            // 末音节补全出来的整句和打全了的一起比名额，但不能把打全了的全挤掉（补全也只能「加」候选）：
+            // ceha 两个音节只有一个名额，补成 cehao 的「测好」排在前面，照着打的「测哈」以前整个没了；
+            // jiera 的「既而啊」、anqua 的「按去啊」也是。打全了的整句最好的那条照样留着，和纠错的一样放在句首词后面：
+            // 名额满了说明前面有分更高的，它多半是硬凑的（gesa 的「个 | 撒」、renliziyua 的「人力滋育啊」），不占第一页的好位置
+            let spare_exact = exact(&c)
+                && spare.is_none()
+                && !kept.iter().any(|k| is_sentence(k) && exact(k));
             let over_cap = if typed(&c) {
                 typed_sentences >= cap
             } else {
@@ -4479,10 +4520,17 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
             };
             // 只差最后一个字的不留，可模糊音兜底、纠错加进来的不能这样挤掉照着打的整句（只能「加」候选）：纠错关着时
             // wencang 第一个是模糊音兜底的「文昌」，照着打的「文 | 藏」以前因为和它只差最后一个字被去掉，开着时「文藏」排第一。
-            // 第一名一变，句首词能切的位置也跟着变，开关纠错第一页的词就对不上了（学过以后的「文灿」）
+            // 第一名一变，句首词能切的位置也跟着变，开关纠错第一页的词就对不上了（学过以后的「文灿」）。
+            // 末音节补全出来的也一样，不能挤掉打全了的：xiangqingjia 的 jia 补成 jiao 的「想请教」以前把照着打的
+            // 「想 | 请假」去掉了，前三个是「详情见」「想请教」「像请假」（不变量 completion-only-adds）
+            let trust = |c: &Candidate| u8::from(typed(c)) + u8::from(exact(c));
             let tail_of_kept = kept
                 .iter()
-                .any(|k| (typed(k) || !typed(&c)) && differs_only_at_tail(&k.text, &c.text));
+                .any(|k| trust(k) >= trust(&c) && differs_only_at_tail(&k.text, &c.text));
+            if !first && !tail_of_kept && over_cap && spare_exact {
+                spare = Some(c);
+                continue;
+            }
             if !first && (over_cap || tail_of_kept) {
                 continue;
             }
@@ -4507,7 +4555,7 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
     let mut seen: HashMap<String, ()> = HashMap::new();
     let prefix: Vec<Candidate> = prefix
         .into_iter()
-        .filter(|p| !kept.iter().any(|r| r.text == p.text))
+        .filter(|p| !kept.iter().chain(&spare).any(|r| r.text == p.text))
         .filter(|p| seen.insert(p.text.clone(), ()).is_none())
         .collect();
 
@@ -4562,6 +4610,7 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
     }
     merged.extend(kept);
     merged.extend(prefix);
+    merged.extend(spare);
     merged.extend(corrected);
     merged.truncate(max.saturating_sub(raw.len()).max(1));
     for (at, c) in raw {
@@ -5465,6 +5514,24 @@ mod tests {
         // 没打全的音节不受影响：lian 的字照样按词频
         let texts: Vec<String> = e.input("lian").into_iter().map(|c| c.text).collect();
         assert_eq!(texts.first(), Some(&chars[0].to_string()), "{texts:?}");
+    }
+
+    #[test]
+    fn the_typed_reading_survives_hundreds_of_completions() {
+        // renliziyua：yua 补成 yuan 能补出几百条整句（人力资源、人力 | 原……），束搜索终点只留前 160 条，
+        // 照着打全了的（yu | a 的「人力滋育啊」）以前全被截掉，关掉补全才有。补全只能「加」候选
+        let mut tsv = String::from("yu\t雨\t500\na\t啊\t500\n");
+        for (i, c) in "人任认仁忍刃韧壬".chars().enumerate() {
+            tsv.push_str(&format!("ren\t{c}\t{}\n", 900_000 - i * 1000));
+        }
+        for c in ('\u{4E00}'..).take(64) {
+            tsv.push_str(&format!("yuan\t{c}\t100000\n"));
+        }
+        let lexicon: Arc<dyn Lexicon> = Arc::new(MemoryLexicon::from_tsv_str(&tsv).unwrap());
+        let mut e = Engine::new(lexicon, Arc::new(BigramLm::default()));
+        e.set_max_candidates(1000);
+        let texts: Vec<String> = e.input("renyua").into_iter().map(|c| c.text).collect();
+        assert!(texts.iter().any(|t| t == "人雨啊"), "{texts:?}");
     }
 
     #[test]
@@ -7672,6 +7739,31 @@ mod tests {
     }
 
     #[test]
+    fn a_completion_does_not_crowd_out_the_typed_sentence() {
+        // xiangqingjia：jia 补成 jiao 的「想请教」排在前面，打全了的「想 | 请假」以前因为和它只差最后一个字被去掉，
+        // 前三个成了「详情见」「想请教」「像请假」。补全和纠错一样只能「加」候选
+        let e = engine(concat!(
+            "xiang qing jiao\t想请教\t500000\nxiang\t想\t900000\nxiang\t像\t300000\n",
+            "qing jia\t请假\t3000\nqing\t请\t500000\njia\t假\t200000\n",
+        ));
+        let cands = e.input("xiangqingjia");
+        let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
+        let completion = cands.iter().position(|c| c.text == "想请教" && c.features.prefix_completion > 0.0);
+        let typed = cands.iter().position(|c| c.text == "想请假" && c.features.prefix_completion == 0.0);
+        assert!(completion.is_some_and(|c| typed.is_some_and(|t| c < t)), "{texts:?}");
+    }
+
+    #[test]
+    fn a_completion_sentence_does_not_take_the_only_slot() {
+        // ceha 两个音节只有一个整句名额：补成 cehao 的「测 | 好」分高，以前占了这个名额，照着打的「测 | 哈」整个没了
+        let e = engine("ce\t测\t500000\nha\t哈\t2000\nhao\t好\t900000\n");
+        let cands = e.input("ceha");
+        let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
+        assert!(cands.iter().any(|c| c.text == "测好" && c.features.prefix_completion > 0.0), "{texts:?}");
+        assert!(cands.iter().any(|c| c.text == "测哈" && c.features.prefix_completion == 0.0), "{texts:?}");
+    }
+
+    #[test]
     fn picking_a_vowel_abbreviation_teaches_no_wrong_reading() {
         // o、e 也是打全了的「哦」「呃」：选几次 oe 的「偶尔」，不能按 o e 这个读音收进用户词库
         let e = abbreviation_engine();
@@ -8282,6 +8374,65 @@ mod tests {
         completions_after_exact_words(&mut list);
         let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, ["放像机", "芳香剂", "方向键"]);
+    }
+
+    #[test]
+    fn completions_go_after_an_exact_word_found_as_a_composition() {
+        // taita：分最高的切法是「太 | 他」，字连起来就是词库里的「太他」，补全的「太太」（tai）也得排在它后面
+        let mut completion = ranked("太太", "tai tai", 0.0, 5);
+        completion.features.prefix_completion = 1.0;
+        let mut composed = ranked("太他", "tai ta", 0.0, 5);
+        composed.words = ["太", "他"]
+            .iter()
+            .zip(["tai", "ta"])
+            .map(|(text, pinyin)| CandidateWord {
+                text: (*text).into(),
+                pinyin: pinyin.into(),
+                freq: 900000.0,
+                known: true,
+            })
+            .collect();
+        composed.features.word_freq = Some(2000.0);
+        let mut list = vec![completion, composed];
+        completions_after_exact_words(&mut list);
+        let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["太他", "太太"]);
+    }
+
+    #[test]
+    fn an_exact_word_found_as_a_composition_anchors_when_no_other_word_does() {
+        let composed = |text: &str, pinyin: &str, word_freq: Option<f64>| {
+            let mut c = ranked(text, pinyin, 0.0, pinyin.len());
+            c.words = text
+                .chars()
+                .zip(pinyin.split_whitespace())
+                .map(|(ch, syllable)| CandidateWord {
+                    text: ch.to_string(),
+                    pinyin: syllable.into(),
+                    freq: 900000.0,
+                    known: true,
+                })
+                .collect();
+            c.features.word_freq = word_freq;
+            c
+        };
+        let texts = |list: &[Candidate]| list.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+        // xinxia：「新 | 下」字连起来就是词库里的「新下」，硬凑的「心 | 下」、补全的「新鲜」都排在它后面
+        let mut completion = ranked("新鲜", "xin xian", 0.0, 6);
+        completion.features.prefix_completion = 1.0;
+        let mut list = vec![
+            completion,
+            composed("心下", "xin xia", None),
+            composed("新下", "xin xia", Some(2000.0)),
+        ];
+        protect_exact_input(&mut list);
+        assert_eq!(texts(&list), ["新下", "新鲜", "心下"]);
+        // 有别的实在的词时照旧拿它当锚点（zidao 的「自导」）：拼的「自 | 到」比它少见，让到它后面
+        let mut word = ranked("自导", "zi dao", 0.0, 5);
+        word.words[0].freq = 5000.0;
+        let mut list = vec![composed("自到", "zi dao", Some(1500.0)), word];
+        protect_exact_input(&mut list);
+        assert_eq!(texts(&list), ["自导", "自到"]);
     }
 
     #[test]
