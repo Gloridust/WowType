@@ -297,6 +297,8 @@ jobs:
           (Get-ItemProperty $uninstallKey).DisplayName
           if ((Get-ItemProperty "$clsid32\InprocServer32").'(default)' -ne $dll32) { throw '32 位的 InprocServer32 不对' }
           Get-ItemProperty $tipProfile | Format-List
+          # 下面打字测试打出来的内存，主要是这些数据（和两个 DLL 本身）
+          Get-ChildItem $app, (Join-Path $app 'data') -File | Select-Object FullName, Length | Format-Table -AutoSize
           # 端到端打字：开一个输入框，切到 WowType，用 SendInput 按真的键，看输入框里的字和候选框
           $typing = (Resolve-Path build/windows/Release/wowtype-windows-typing-test.exe).Path
           # 候选框、任务栏的截图（下面的 artifact 里看画得对不对）
@@ -345,18 +347,21 @@ jobs:
             Get-Content (Join-Path $env:LOCALAPPDATA 'WowType\history.tsv') -ErrorAction SilentlyContinue | Select-String '时|是'
             throw "两个进程之间的学习没过（A $($a.ExitCode)，B $($b.ExitCode)）"
           }
-          # 32 位和 64 位的应用之间也一样：这回 A 是 32 位的（学到、忘掉），B 是 64 位的
+          # 32 位和 64 位的应用之间也一样：这回 A 是 32 位的（学到、忘掉），B 是 64 位的。
+          # 两个都用一个新的数据目录，和上面那轮一样从没学过的样子开始（上面那轮学到、忘掉的字不掺进来）
           $peer32 = Join-Path $env:RUNNER_TEMP 'peer32'
-          New-Item -ItemType Directory -Force -Path $peer32 | Out-Null
+          $env:WOWTYPE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'peer32-data'
+          New-Item -ItemType Directory -Force -Path $peer32, $env:WOWTYPE_DATA_DIR | Out-Null
           $b = Start-Process $typing -ArgumentList '--peer-wait', "`"$peer32`"" -PassThru -NoNewWindow
           for ($i = 0; $i -lt 240 -and -not (Test-Path (Join-Path $peer32 'ready')); $i++) { Start-Sleep -Milliseconds 500 }
           $a = Start-Process $typing32 -ArgumentList '--peer-learn', "`"$peer32`"" -PassThru -NoNewWindow
           $a.WaitForExit(); $b.WaitForExit()
           if ($a.ExitCode -ne 0 -or $b.ExitCode -ne 0) {
             Get-Content (Join-Path $env:LOCALAPPDATA 'WowType\wowtype.log') -Tail 300 -ErrorAction SilentlyContinue | Select-String -NotMatch 'vk='
-            Get-Content (Join-Path $env:LOCALAPPDATA 'WowType\history.tsv') -ErrorAction SilentlyContinue | Select-String '时|是'
+            Get-Content (Join-Path $env:WOWTYPE_DATA_DIR 'history.tsv') -ErrorAction SilentlyContinue
             throw "32 位和 64 位的进程之间的学习没过（A $($a.ExitCode)，B $($b.ExitCode)）"
           }
+          Remove-Item Env:WOWTYPE_DATA_DIR
           # 设置窗口几页的截图：先放一份假的打字统计，统计页的柱状图、热力图才有东西
           $days = [ordered]@{}
           for ($i = 29; $i -ge 0; $i--) {

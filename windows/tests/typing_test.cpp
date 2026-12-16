@@ -765,6 +765,11 @@ int main(int argc, char **argv) {
               k32Bit ? "32 位的进程里载入的是 wowtype32.dll" : "64 位的进程里载入的是 wowtype.dll", name);
     }
     printMemory("词库、模型载好以后");
+    if constexpr (k32Bit) {
+        // 32 位的应用一共只有 2 GB 地址空间（不是大地址感知的）：输入法载入词库和模型以后，至少留一半给应用自己
+        check(addressSpaceMb() < 1024, "32 位的进程载入词库和模型以后，用掉的地址空间不到 1 GB",
+              std::to_wstring(static_cast<int>(addressSpaceMb())) + L" MB");
+    }
     if (argc == 3 && (std::string(argv[1]) == "--peer-wait" || std::string(argv[1]) == "--peer-learn")) {
         const int n = MultiByteToWideChar(CP_ACP, 0, argv[2], -1, nullptr, 0);
         std::wstring dir(static_cast<std::size_t>(n), L'\0');
