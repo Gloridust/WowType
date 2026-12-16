@@ -453,8 +453,49 @@ impl Nnlm {
         self.score_tokens_many(prefix, &refs)
     }
 
+    /// 同 [`Nnlm::score_many`]，另外给每句「在这儿停下」的 log 概率：下一个是 `<s>`（训练语料里句子之间的分隔）
+    /// 或者 [`Nnlm::end_tokens`] 里的标点。要多算每句最后一个字那一步。
+    pub fn score_many_end(&self, prefix: &[u32], texts: &[&str]) -> Vec<(f64, f64)> {
+        let tokens: Vec<Vec<u32>> = texts
+            .iter()
+            .map(|text| {
+                text.chars()
+                    .filter(|c| !c.is_whitespace())
+                    .map(|c| self.token(c))
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[u32]> = tokens.iter().map(Vec::as_slice).collect();
+        let ends = self.end_tokens();
+        self.score_tokens_many_with(prefix, &refs, Some(&ends))
+    }
+
+    /// 一段话可以在这儿停下：下一个是 `<s>` 或者句末、句中的标点（字表里有的）。
+    pub fn end_tokens(&self) -> Vec<u32> {
+        let mut out = vec![BOS];
+        out.extend(
+            "，。！？；：、…!?,.;:~～"
+                .chars()
+                .filter_map(|c| self.vocab.get(&c).copied()),
+        );
+        out
+    }
+
     fn score_tokens_many(&self, prefix: &[u32], texts: &[&[u32]]) -> Vec<f64> {
-        let mut out = vec![0.0f64; texts.len()];
+        self.score_tokens_many_with(prefix, texts, None)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect()
+    }
+
+    /// 逐字的 log 概率之和；`end` 给了时还算接在整句后面是 `end` 里某一个的 log 概率（没给是 0）。
+    fn score_tokens_many_with(
+        &self,
+        prefix: &[u32],
+        texts: &[&[u32]],
+        end: Option<&[u32]>,
+    ) -> Vec<(f64, f64)> {
+        let mut out = vec![(0.0f64, 0.0f64); texts.len()];
         // 每句：(在 out 里的下标, 上下文 + 这句除最后一个字以外的字)；读的是这些前缀各自的状态
         let mut seqs: Vec<(usize, Vec<u32>)> = Vec::new();
         for (i, tokens) in texts.iter().enumerate() {
@@ -473,7 +514,9 @@ impl Nnlm {
                     continue;
                 }
             }
-            seq.extend_from_slice(&tokens[..tokens.len() - 1]);
+            // 要算停下的概率时连最后一个字也算一步
+            let upto = tokens.len() - usize::from(end.is_none());
+            seq.extend_from_slice(&tokens[..upto]);
             seqs.push((i, seq));
         }
         if seqs.is_empty() {
@@ -487,13 +530,21 @@ impl Nnlm {
         self.ensure_many(&mut cache, &all);
         for (i, seq) in &seqs {
             let tokens = texts[*i];
-            let base = seq.len() + 1 - tokens.len();
+            let base = seq.len() + usize::from(end.is_none()) - tokens.len();
             let mut total = 0.0f64;
             for (j, &tok) in tokens.iter().enumerate() {
                 let state = cache.states.get(&seq[..base + j]).expect("刚算过");
                 total += (self.logit(tok, &state.y) - state.lse) as f64;
             }
-            out[*i] = total;
+            let mut stop = 0.0f64;
+            if let Some(end) = end {
+                let state = cache.states.get(seq.as_slice()).expect("刚算过");
+                let logits: Vec<f32> = end.iter().map(|&t| self.logit(t, &state.y)).collect();
+                let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum: f32 = logits.iter().map(|v| (v - max).exp()).sum();
+                stop = (max + sum.ln() - state.lse) as f64;
+            }
+            out[*i] = (total, stop);
         }
         if cache.states.len() > self.cache_cap {
             cache.evict();
@@ -1261,10 +1312,11 @@ mod tests {
                 blob.extend_from_slice(&(v as u32).to_le_bytes());
             }
         }
-        for v in [vocab_size as u32, 4] {
+        let chars = [('你' as u32, 3u32), ('好' as u32, 4), ('我' as u32, 5), ('说' as u32, 6), ('，' as u32, 7), ('。' as u32, 8)];
+        for v in [vocab_size as u32, chars.len() as u32] {
             blob.extend_from_slice(&v.to_le_bytes());
         }
-        for (cp, id) in [('你' as u32, 3u32), ('好' as u32, 4), ('我' as u32, 5), ('说' as u32, 6)] {
+        for (cp, id) in chars {
             blob.extend_from_slice(&cp.to_le_bytes());
             blob.extend_from_slice(&id.to_le_bytes());
         }
@@ -1330,6 +1382,38 @@ mod tests {
         }
         // 版本 1 的模型尺寸还是 V1
         assert_eq!(Nnlm::from_bytes(&random_wtnn()).unwrap().dims(), Dims::V1);
+    }
+
+    /// 「在这儿停下」：整句的分和 score_many 一位不差；停下的概率是下一个为 <s>、「，」「。」的概率之和
+    /// （按老办法一个一个算再加起来）；字表里没有的标点不算。
+    #[test]
+    fn end_logprob_is_sum_over_stops() {
+        let blob = random_wtnn_with(Dims {
+            d: 96,
+            heads: 3,
+            ff: 192,
+            layers: 2,
+            max_pos: 128,
+        });
+        let model = Nnlm::from_bytes(&blob).unwrap();
+        assert_eq!(model.end_tokens(), vec![BOS, 7, 8]);
+        let ctx = model.context_tokens("我说");
+        let texts = ["你好", "你好我说", "说"];
+        let with_end = model.score_many_end(&ctx, &texts);
+        let fresh = Nnlm::from_bytes(&blob).unwrap();
+        let plain = fresh.score_many(&ctx, &texts);
+        for ((text, (score, stop)), plain) in texts.iter().zip(&with_end).zip(&plain) {
+            assert_eq!(score.to_bits(), plain.to_bits(), "{text}");
+            let mut full = ctx.clone();
+            full.extend(text.chars().map(|c| fresh.token(c)));
+            let parts = [
+                fresh.score_tokens(&full, &[BOS]),
+                fresh.next_char_logprob(&full, '，') as f64,
+                fresh.next_char_logprob(&full, '。') as f64,
+            ];
+            let expected = parts.iter().map(|p| p.exp()).sum::<f64>().ln();
+            assert!(*stop < 0.0 && (stop - expected).abs() < 1e-4, "{text}: {stop} vs {expected}");
+        }
     }
 
     /// 权重按半精度原样存（Mat::F16）和载入时转成单精度（Mat::F32），算出来一位不差；转换本身和软件转的一样。
