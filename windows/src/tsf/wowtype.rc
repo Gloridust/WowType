@@ -1,4 +1,5 @@
-// 资源：图标（输入法列表里的图标是第一个）和版本信息。CMake 传 WOWTYPE_VERSION_NUM（1,2,3,0）、WOWTYPE_VERSION_STR。
+// 资源：图标（输入法列表里的图标是第一个）和版本信息。CMake 传 WOWTYPE_VERSION_NUM（1,2,3,0）、WOWTYPE_VERSION_STR，
+// 32 位的（wowtype32.dll）再传 WOWTYPE_32BIT。
 #include <winver.h>
 
 #pragma code_page(65001)
@@ -26,10 +27,18 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "WowType"
+#ifdef WOWTYPE_32BIT
+            VALUE "FileDescription", "WowType 输入法（32 位）"
+#else
             VALUE "FileDescription", "WowType 输入法"
+#endif
             VALUE "FileVersion", WOWTYPE_VERSION_STR
             VALUE "InternalName", "wowtype"
+#ifdef WOWTYPE_32BIT
+            VALUE "OriginalFilename", "wowtype32.dll"
+#else
             VALUE "OriginalFilename", "wowtype.dll"
+#endif
             VALUE "ProductName", "WowType"
             VALUE "ProductVersion", WOWTYPE_VERSION_STR
         END

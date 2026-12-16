@@ -2,7 +2,8 @@
 //   1. COM 类：HKCR\CLSID\{文本服务}\InprocServer32 指向这个 DLL（ThreadingModel=Apartment）
 //   2. 输入法配置：ITfInputProcessorProfileMgr::RegisterProfile，简体中文（0804）下的「WowType」
 //   3. 能力类别：键盘输入法、显示属性、沉浸式（UWP / 开始菜单搜索）、系统托盘、不经 COM 也能载入
-// regsvr32 /u 反过来删掉。
+// regsvr32 /u 反过来删掉。64 位 Windows 上的 32 位 DLL（wowtype32.dll）只做 1，写进 32 位的注册表视图；
+// 2、3 两边共用，由 64 位的 wowtype.dll 管（dllmain.cpp 的 underWow64）。
 
 #include <windows.h>
 

@@ -1,4 +1,4 @@
-//! 数值内核：int8 动态量化矩阵乘（aarch64 sdot / x86_64 AVX2 / 标量兜底）与 f32 点积
+//! 数值内核：int8 动态量化矩阵乘（aarch64 sdot / x86、x86_64 AVX2 / 标量兜底）与 f32 点积
 use super::parallel;
 
 /// 按行动态量化到 int8（对称，每行一个 scale）
@@ -68,7 +68,8 @@ fn dot(x: &[i8], xr: usize, w: &[i8], wr: usize, k: usize) -> [[i32; 4]; 2] {
     if k % 16 == 0 {
         return unsafe { neon::dot2x4(xp, wp, k) };
     }
-    #[cfg(target_arch = "x86_64")]
+    // 32 位（Windows 上 32 位应用载入的 wowtype32.dll）也一样走 AVX2
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if k % 32 == 0 {
         match x86_level() {
             X86::Vnni => return unsafe { avx::dot2x4_vnni(xp, wp, k) },
@@ -101,7 +102,7 @@ fn dot1(a: &[i8], b: &[i8]) -> i32 {
             .sum::<i32>()
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum X86 {
     None,
@@ -110,7 +111,7 @@ enum X86 {
     Vnni,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn x86_level() -> X86 {
     static F: std::sync::OnceLock<X86> = std::sync::OnceLock::new();
     *F.get_or_init(|| {
@@ -172,8 +173,11 @@ mod neon {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
@@ -300,7 +304,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
 mod simd_tests {
     use super::*;
 

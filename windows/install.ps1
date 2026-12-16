@@ -6,7 +6,8 @@ WowType 的 Windows 安装 / 卸载脚本（第一阶段，没有图形安装程
   卸载：powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 
 装到 %ProgramFiles%\WowType（商店应用、开始菜单的搜索框只能载入这种位置的输入法），用 regsvr32 注册，
-注册时就默认启用；装好以后用 Win + 空格切到 WowType。正在用着输入法的应用会锁着旧的 wowtype.dll：
+注册时就默认启用；装好以后用 Win + 空格切到 WowType。x64 的包里还有 32 位的 wowtype32.dll（给 32 位的应用用），
+用 32 位的 regsvr32 注册。正在用着输入法的应用会锁着旧的 wowtype.dll / wowtype32.dll：
 旧的改名留着（下次安装时删），新的照样装上，这些应用重开以后用新的。用户数据（%LOCALAPPDATA%\WowType）不动。
 #>
 param(
@@ -23,18 +24,24 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw '要用管理员身份运行（注册输入法要写 HKEY_LOCAL_MACHINE）'
 }
 
-function Invoke-Regsvr32([string[]]$arguments) {
-    $p = Start-Process -FilePath "$env:SystemRoot\System32\regsvr32.exe" -ArgumentList $arguments -Wait -PassThru
-    if ($p.ExitCode -ne 0) { throw "regsvr32 $($arguments -join ' ') 失败：$($p.ExitCode)" }
+function Invoke-Regsvr32([string[]]$arguments, [switch]$x86) {
+    # 32 位的 DLL 用 32 位的 regsvr32（SysWOW64 里的）注册，写进 32 位的注册表视图
+    $exe = if ($x86) { "$env:SystemRoot\SysWOW64\regsvr32.exe" } else { "$env:SystemRoot\System32\regsvr32.exe" }
+    $p = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "$exe $($arguments -join ' ') 失败：$($p.ExitCode)" }
 }
 
 $dll = Join-Path $Target 'wowtype.dll'
+$dll32 = Join-Path $Target 'wowtype32.dll'
 $startMenuLink = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\WowType 设置.lnk'
 
 if ($Uninstall) {
     $settings = Join-Path $Target 'wowtype-settings.exe'
     if (Test-Path $settings) {
         Start-Process $settings -ArgumentList '--disable-input' -Wait
+    }
+    if (Test-Path $dll32) {
+        Invoke-Regsvr32 @('/u', '/s', "`"$dll32`"") -x86
     }
     if (Test-Path $dll) {
         Invoke-Regsvr32 @('/u', '/s', "`"$dll`"")
@@ -55,20 +62,29 @@ foreach ($f in @('wowtype.dll', 'data\lexicon.tsv', 'data\english.txt')) {
 
 New-Item -ItemType Directory -Force -Path (Join-Path $Target 'data') | Out-Null
 # 上次换下来的旧 DLL：现在没人用了就删掉
-Get-ChildItem -Path $Target -Filter 'wowtype.dll.old-*' -ErrorAction SilentlyContinue | ForEach-Object {
+Get-ChildItem -Path $Target -Filter 'wowtype*.dll.old-*' -ErrorAction SilentlyContinue | ForEach-Object {
     try { Remove-Item -Force $_.FullName } catch {}
 }
-if (Test-Path $dll) {
-    # 被应用载入着的 DLL 不能覆盖，但能改名
-    Rename-Item -Path $dll -NewName ("wowtype.dll.old-" + (Get-Date -Format 'yyyyMMddHHmmss'))
+$x86 = Test-Path (Join-Path $source 'wowtype32.dll')
+$names = @('wowtype.dll')
+# 包里没有 32 位的（ARM64 的包）就不动装着的那个
+if ($x86) { $names += 'wowtype32.dll' }
+foreach ($name in $names) {
+    $path = Join-Path $Target $name
+    if (Test-Path $path) {
+        # 被应用载入着的 DLL 不能覆盖，但能改名
+        Rename-Item -Path $path -NewName ("$name.old-" + (Get-Date -Format 'yyyyMMddHHmmss'))
+    }
 }
 Copy-Item -Force (Join-Path $source 'wowtype.dll') $dll
+if ($x86) { Copy-Item -Force (Join-Path $source 'wowtype32.dll') $dll32 }
 Copy-Item -Force -Recurse (Join-Path $source 'data\*') (Join-Path $Target 'data')
 foreach ($f in @('wowtype-settings.exe', 'install.ps1', 'LICENSE', 'README.txt')) {
     if (Test-Path (Join-Path $source $f)) { Copy-Item -Force (Join-Path $source $f) $Target }
 }
 
 Invoke-Regsvr32 @('/s', "`"$dll`"")
+if ($x86) { Invoke-Regsvr32 @('/s', "`"$dll32`"") -x86 }
 # 加进当前用户的键盘列表（和安装程序一样）
 $settings = Join-Path $Target 'wowtype-settings.exe'
 if (Test-Path $settings) {

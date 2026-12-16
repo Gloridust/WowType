@@ -2,7 +2,7 @@
 
 > 状态（2026-11）：**预览版**。CI 的「Windows 输入法（x64）」任务在 `windows-latest`（真的 Windows Server，有桌面）上编核心、输入法 DLL
 > 和设置窗口，跑核心测试、按键测试和设置契约，打 zip 和安装程序，用安装程序真装、升级、卸载一遍，**并在装好的系统上真打字**
-> （[端到端打字测试](#端到端打字测试)）；x64 的安装程序随发版进 Release。还没在很多台电脑、很多种应用里用过，
+> （[端到端打字测试](#端到端打字测试)，64 位、[32 位](#32-位的应用)的应用各打一遍）；x64 的安装程序随发版进 Release。还没在很多台电脑、很多种应用里用过，
 > 见下面[还没验证的](#还没验证的)。
 
 ## 和另两端的关系
@@ -21,7 +21,7 @@ Windows 外壳只做平台的事：把按键翻成会话的键码、照会话给
 | 任务栏「中 / 英」 | `windows/src/tsf/langbar.*` | `GUID_LBI_INPUTMODE` 按钮：左键切中英文，右键菜单切模式、打开设置文件和数据目录 |
 | 设置窗口 | `windows/src/settings/settings_app.cpp` | 单独的 `wowtype-settings.exe`，控件按设置项表生成，写回用 `Config::merged`（macOS `merged(changesFrom:into:)` 的 C++ 版） |
 | 引擎、数据 | `windows/src/tsf/engine_host.*` | 一个进程一份引擎（后台载入），设置文件改了下一次按键生效，学到的词每 20 次上屏存一次 |
-| 注册 | `windows/src/tsf/register.cpp`、`dllmain.cpp` | `regsvr32`：COM 类、简体中文下的输入法配置、能力类别（含沉浸式 / UWP） |
+| 注册 | `windows/src/tsf/register.cpp`、`dllmain.cpp` | `regsvr32`：COM 类、简体中文下的输入法配置、能力类别（含沉浸式 / UWP）；32 位的 `wowtype32.dll` 只注册 COM 类（[32 位的应用](#32-位的应用)） |
 | 测试 | `windows/tests/`、`windows/test.sh` | 按键测试照 `macos/Tests/main.swift`、`fcitx5-addon/test/key_harness.cpp` 的同名用例；Linux 上也能跑 |
 
 核心为了在 Windows 上编过加的东西都在 `core/src/platform.rs`：本地时间用 CRT 的 `localtime_s`，家目录、缓存目录用
@@ -45,6 +45,18 @@ cmake --build build\windows --config Release
 `wowtype-windows-config-dump.exe`（设置契约：`python scripts\test-config-contract.py --windows build\windows\Release\wowtype-windows-config-dump.exe`）。
 核心和 DLL 都静态链 C 运行库，DLL 不依赖 VC++ 运行库。不想自己编的话，用 CI 的 `windows-x64` artifact 里的安装包（见下面）。
 
+32 位的输入法（装成 `wowtype32.dll`，给 [32 位的应用](#32-位的应用)用）：核心按 i686 编，CMake 用 `-A Win32`，
+只编输入法 DLL 和测试（设置窗口只有 x64 的）：
+
+```bat
+rustup target add i686-pc-windows-msvc
+cargo build --release -p wowtype-core --target i686-pc-windows-msvc --target-dir target\windows
+cmake -S windows -B build\windows-x86 -A Win32 -DWOWTYPE_CORE_LIB=%CD%\target\windows\i686-pc-windows-msvc\release\wowtype_core.lib
+cmake --build build\windows-x86 --config Release
+```
+
+打包时 `WOWTYPE_WINDOWS_X86_DLL=build/windows-x86/Release/wowtype.dll windows/package.sh …` 把它放进 x64 的包、改名 `wowtype32.dll`。
+
 和平台无关的部分（组字、设置、按键翻译）在 Linux 上也能测：`windows/test.sh`（要 `c++` 和 Python 3）。
 
 ## 装上试试
@@ -52,14 +64,15 @@ cmake --build build\windows --config Release
 **用安装程序**（推荐）：[Releases](https://github.com/Gloridust/WowType/releases) 里的 `WowType-<版本>-windows-x64-setup.exe`
 （Inno Setup，`windows/installer/wowtype.iss`），双击装，会问一次管理员权限。装到 `%ProgramFiles%\WowType`、用 `DllRegisterServer`
 注册、以装的人自己的身份把 WowType 加进键盘列表（系统 `input.dll` 的 `InstallLayoutOrTip`，没有中文就连中文一起加；
-和 macOS 装完加进输入法、Linux 加进 fcitx5 一样）、开始菜单放「WowType 设置」，「设置 → 应用」里能卸载（学到的词、设置留着）。升级直接装新版：正在用着输入法的应用锁着旧的
-`wowtype.dll`，安装程序把它改名换下来、装上新的，这些应用重开以后用新版；下次安装时删掉换下来的。没有代码签名：第一次运行时
+和 macOS 装完加进输入法、Linux 加进 fcitx5 一样）、开始菜单放「WowType 设置」，「设置 → 应用」里能卸载（学到的词、设置留着）。
+装两个输入法 DLL：`wowtype.dll`（64 位的应用用）和 `wowtype32.dll`（32 位的应用用，见[32 位的应用](#32-位的应用)）。升级直接装新版：正在用着输入法的应用锁着旧的
+`wowtype.dll` / `wowtype32.dll`，安装程序把它改名换下来、装上新的，这些应用重开以后用新版；下次安装时删掉换下来的。没有代码签名：第一次运行时
 SmartScreen 会提示「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」。静默安装：`setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`。
 CI 每次都在 runner 上静默装一遍、建一个文本服务对象、在 DLL 被用着时升级一遍、再卸载，检查注册表、开始菜单和卸载项；
 发版时 x64 的安装程序进 Release（ARM64 的在 `windows-arm64` artifact 里，没有在真机上试过，不进 Release）。
 
 **用 zip**（开发、试用）：CI 每次跑完都有一个 `windows-x64` 的 artifact，里面是 `WowType-<版本>-windows-x64.zip`
-（`windows/package.sh` 打的：`wowtype.dll`、`data\` 下的词库和许可证、`install.ps1`）。解开以后，以管理员身份打开 PowerShell，进到解开的目录：
+（`windows/package.sh` 打的：`wowtype.dll`、`wowtype32.dll`、`data\` 下的词库和许可证、`install.ps1`）。解开以后，以管理员身份打开 PowerShell，进到解开的目录：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1             # 装到 %ProgramFiles%\WowType 并注册
@@ -67,14 +80,16 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall  # 卸载（�
 ```
 
 装好以后在「设置 → 时间和语言 → 语言和区域 → 中文（简体，中国）→ 语言选项 → 键盘」里能看到 **WowType**（注册时默认启用），
-用 `Win + 空格` 切过去。重装、升级直接再跑一遍 `install.ps1`：正在用着输入法的应用锁着旧的 `wowtype.dll`，
+用 `Win + 空格` 切过去。`wowtype32.dll` 用 32 位的 `regsvr32`（`SysWOW64` 里的）注册。重装、升级直接再跑一遍 `install.ps1`：
+正在用着输入法的应用锁着旧的 `wowtype.dll` / `wowtype32.dll`，
 脚本把它改名留着、照样装上新的，这些应用重开以后用新的。装到 `%ProgramFiles%` 是因为商店应用、开始菜单的搜索框
 只能载入这种位置的输入法。CI 每次都用这个脚本在 runner 上真装、建一个文本服务对象、再卸载一遍。
 
 **手动装**（自己编的 DLL）：照 `install.ps1` 的样子放文件，再注册：
 
 ```
-C:\Program Files\WowType\wowtype.dll
+C:\Program Files\WowType\wowtype.dll           64 位的应用用
+C:\Program Files\WowType\wowtype32.dll         32 位的应用用（可选，32 位编的 wowtype.dll 改个名）
 C:\Program Files\WowType\data\lexicon.tsv      词库（必须有）
 C:\Program Files\WowType\data\english.txt      英文词表
 C:\Program Files\WowType\data\words.lm         词级语言模型（可选，没有也能打，候选差一些）
@@ -88,10 +103,35 @@ C:\Program Files\WowType\data\wubi86.tsv       五笔码表（选五笔才要）
 
 ```bat
 regsvr32 "C:\Program Files\WowType\wowtype.dll"
+%SystemRoot%\SysWOW64\regsvr32 "C:\Program Files\WowType\wowtype32.dll"
+%SystemRoot%\SysWOW64\regsvr32 /u "C:\Program Files\WowType\wowtype32.dll"
 regsvr32 /u "C:\Program Files\WowType\wowtype.dll"
 ```
 
 DLL 装进每个应用的进程里，载入以后不会卸载：换 DLL 前先关掉用着输入法的应用（或者像 `install.ps1` 那样先改名）。
+
+## 32 位的应用
+
+64 位 Windows 上，32 位的进程只能载入 32 位的 DLL：只有 64 位的 `wowtype.dll` 时，网易邮箱大师、一些游戏客户端这类
+32 位应用里切不到 WowType（#409）。所以 x64 的安装程序和 zip 里还带一个 32 位编的 `wowtype32.dll`，和 `wowtype.dll`
+在同一个目录、共用 `data\`：
+
+| 文件 | 谁载入 | 怎么注册 |
+|---|---|---|
+| `wowtype.dll` | 64 位的应用 | 64 位的 `regsvr32`：64 位注册表视图里的 COM 类，加上 TSF 的输入法配置、能力类别 |
+| `wowtype32.dll` | 32 位的应用 | 32 位的 `regsvr32`（`SysWOW64\regsvr32.exe`，安装程序里是 Inno 的 `32bit regserver`）：只注册 32 位视图里的 COM 类（`HKLM\SOFTWARE\Classes\WOW6432Node\CLSID\{…}`），指向 `wowtype32.dll` |
+
+TSF 的输入法配置和能力类别（`HKLM\SOFTWARE\Microsoft\CTF\TIP`）在 WOW64 下是 32、64 位共用的一份，32 位应用里的 TSF
+从这里找到 WowType，再按 32 位视图里的 COM 类载入 `wowtype32.dll`。这一份只由 `wowtype.dll` 注册、注销：64 位 Windows 上的
+32 位 DLL 只管自己的 COM 类（`dllmain.cpp` 的 `underWow64`），注销它、它注册失败往回撤，都不会把 64 位那边的输入法删掉。
+卸载时两个都注销。
+
+两个 DLL 是同一份代码，设置、数据目录、学到的词都是同一份：32 位应用里学到的词，几秒以后 64 位的应用里也有，反过来也一样。
+词库快照（`lexicon.tsv.wcache`）全是定长的整数数组，32、64 位同一个格式、同一个文件，谁先载入谁建。
+32 位的进程地址空间只有 2 GB（大地址感知的 4 GB），词库和模型都算在那个应用头上。CI 上量的（打字测试输出里「内存」那几行）：
+32 位的进程载入词库、`words.lm`、整句模型以后，私有内存多了大约 150 MB（载入途中最多大约 200 MB），地址空间从大约 80 MB
+用到大约 430～480 MB，和 64 位的差不多；打字测试查它不到 1 GB，至少留一半给应用自己。设置窗口、跨设备同步的后台进程只有
+64 位的。ARM64 的包不带 32 位的 DLL。
 
 ## 检查更新
 
@@ -172,11 +212,10 @@ Windows 程序（`b12110` 的 CPU 包，钉死 SHA256，解到 `llama\`；PATH �
 
 - 代码签名：现在安装程序和 DLL 都没签，SmartScreen 会拦一下。CI 已经准备好了：在仓库的「Settings → Secrets and variables → Actions」
   里加 `WINDOWS_SIGNING_PFX`（代码签名证书 .pfx 文件的 base64，`base64 -w0 cert.pfx`）和 `WINDOWS_SIGNING_PASSWORD`，
-  之后每次 CI 都用 `signtool` 签 `wowtype.dll`、`wowtype-settings.exe` 和 x64 安装程序（带时间戳）。卸载程序 `unins000.exe` 还不签。
+  之后每次 CI 都用 `signtool` 签 `wowtype.dll`、`wowtype32.dll`、`wowtype-settings.exe` 和 x64 安装程序（带时间戳）。卸载程序 `unins000.exe` 还不签。
   证书要自己买（OV 证书要攒下载量 SmartScreen 才不拦，EV 证书一上来就不拦）
 - ARM64 只编不跑：CI 编出 `WowType-<版本>-windows-arm64.zip`（`windows-arm64` artifact），但没有 ARM64 的机器试过；
-  ARM64 的 Windows 上，原生 ARM64 的应用载入 ARM64 的 DLL，模拟运行的 x64 应用要 x64 的 DLL，两个怎么一起装还没做
-- 32 位
+  ARM64 的 Windows 上，原生 ARM64 的应用载入 ARM64 的 DLL，模拟运行的 x64、32 位应用要 x64、32 位的 DLL，几个怎么一起装还没做
 - 全屏游戏里的候选框（`ITfUIElement`，让游戏自己画）
 
 ## 端到端打字测试
@@ -197,6 +236,10 @@ Windows 程序（`b12110` 的 CPU 包，钉死 SHA256，解到 `llama\`；PATH �
   数字选候选、打字途中按逗号
 - 两个进程（两个应用）之间：B 开着，A 学到 shi 的第三个候选，B 不用重开再打一次就是它；A 用 Ctrl+退格忘掉它，
   B 也忘了，B 存过盘以后 A 也没有回来。清空输入框以后不拿上一次上屏的字当上文（和 fcitx5、macOS 一样）
+- 32 位的应用：同一份测试按 32 位编（`cmake -A Win32`），CI 装好以后先跑它（Edge 那段除外），走的是
+  系统的按键 → TSF → `wowtype32.dll`，查进程里载入的就是 `wowtype32.dll`。这时还没有词库快照，32 位的进程自己建，
+  接着 64 位的测试查它直接读了 32 位建的快照；两个进程学词的测试再跑一轮 32 位学、64 位看。
+  升级时一个 32 位的进程用着 `wowtype32.dll`，看安装程序把它换下来（`windows/tests/load32.ps1`）
 
 启动时已选中 WowType 的首次激活路径可单独检查：先在 Windows 输入法列表中选中 WowType，再运行
 `wowtype-windows-typing-test.exe --startup-profile`。此模式不调用切换 API，也不会在 Edge 测试里用 Win + 空格补切，
@@ -215,6 +258,8 @@ CI 的端到端打字测试在一台 Windows Server 上、三种输入框（EDIT
 
 - 任务栏输入指示器的样子（图标画得清不清楚）、点它切换、右键菜单
 - 别的应用里打字：Word、微信 / QQ、Windows Terminal、商店应用（UWP）
+- 真的 32 位应用（网易邮箱大师、游戏客户端）：CI 里是自己编的 32 位测试程序（EDIT、RichEdit 两种输入框）；
+  32 位的进程里载入词库和模型以后还剩多少地址空间，要看那个应用自己用了多少
 - 编辑区的虚线下划线（显示属性）、光标在编辑区里的位置、选了一半时的编辑区
 - 候选框：多显示器、高 DPI、深色模式、彩色 emoji、鼠标点候选和翻页箭头、滚轮（位置在 EDIT 控件里已经对了）
 - 单按 Shift 的边角：右 Shift、按住不放的自动重复、和 Ctrl / Alt / Win 一起按（左 Shift 单按已经测了）
