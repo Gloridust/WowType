@@ -3307,12 +3307,25 @@ fn protect_exact_input(candidates: &mut Vec<Candidate>) {
     // 切法得是最自然的那种：有个音节更少、够常用的精确整词时（jieran 的「截然」jie ran），
     // 换一种切法才对得上的长词（己二胺 ji er an）不算
     let fewest = fewest_exact_syllables(candidates);
-    let long_word = |c: &Candidate| {
+    let long_enough = |c: &Candidate, freq: Option<f64>| {
         let syllables = c.pinyin.split_whitespace().count();
-        c.words.len() == 1
-            && c.words[0].freq >= EXACT_LONG_MIN_FREQ
+        freq.is_some_and(|f| f >= EXACT_LONG_MIN_FREQ)
             && syllables >= EXACT_LONG_SYLLABLES
             && fewest.is_none_or(|n| syllables <= n)
+    };
+    let long_single = |c: &Candidate| c.words.len() == 1 && long_enough(c, Some(c.words[0].freq));
+    // 束搜索把长词拼成了几个词（我们 | 一 | 到、另一个 | 图），字连起来就是词库里这个读音的词（`BeamPath::word_freq`）：
+    // 没有单个的长词时它也算。以前只认单个整词，它要和别的整句只差最后一个字、被 compose_candidates 去掉，
+    // 再当同音词补回来才排到拼凑的整句前面；不差最后一个字（我们 | 移 | 到）就按分数排在后面。
+    // 有单个的长词时照旧只认单个的：tongziji 拼出来的「同自己」（万象 680）不能挡在「童子鸡」（756）前面。
+    // 只打了首字母的不算：busf 拼出来的「不 | 守法」字连起来也是词（雾凇 655），算的话就排到了「不舒服」前面
+    let by_long_composition = !candidates.iter().any(|c| is_exact(c) && long_single(c));
+    let long_word = |c: &Candidate| {
+        long_single(c)
+            || (by_long_composition
+                && c.words.len() > 1
+                && c.features.full_jianpin == 0.0
+                && long_enough(c, c.features.word_freq))
     };
     let solid_word = |c: &Candidate| {
         is_exact(c)
@@ -4382,12 +4395,17 @@ fn is_abbreviated_word(c: &Candidate) -> bool {
 
 /// 两个候选只差最后一个字（横向候选词 / 横向候选此）。
 ///
-/// 这种候选没必要单独占位置：用户选整句的开头（横向候选），再选最后一个字就行。
+/// 这种候选一般没必要单独占位置：用户选整句的开头（横向候选），再选最后一个字就行。
+/// 四个音节以上的整句留一条（[`TAIL_VARIANT_MIN_SYLLABLES`]）。
 fn differs_only_at_tail(a: &str, b: &str) -> bool {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     a.len() == b.len() && a.len() >= 2 && a[..a.len() - 1] == b[..b.len() - 1]
 }
+
+/// [`compose_candidates`]：几个音节以上的整句，「只差最后一个字」的整句留一条（爬山把 / 爬山吧），不占整句名额。
+/// 短的照旧一条不留：两三个音节的「整句」多半是几个单字硬凑的，换最后一个字的也是。
+const TAIL_VARIANT_MIN_SYLLABLES: usize = 4;
 
 /// 整句候选最多留几个：越长的输入越可能要换个整句，短输入的「整句」多半是两个单字的拼凑。
 fn sentence_cap(syllables: usize) -> usize {
@@ -4467,6 +4485,8 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
     let mut kept: Vec<Candidate> = Vec::new();
     // 名额满了还留着的那条打全了的整句（见下面的 over_cap），放在句首词后面
     let mut spare: Option<Candidate> = None;
+    // 留下了几条「只差最后一个字」的整句（见下面的 tail_of_kept）
+    let mut tails = 0usize;
     let mut sentences = 0usize;
     let mut typed_sentences = 0usize;
     // 第一名是打全了的、词库里的整词（你好；纠错出来的也算：zhognguo -> 中国）时，比它差
@@ -4527,15 +4547,24 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
             let tail_of_kept = kept
                 .iter()
                 .any(|k| trust(k) >= trust(&c) && differs_only_at_tail(&k.text, &c.text));
-            if !first && !tail_of_kept && over_cap && spare_exact {
+            // 四个音节以上的整句留一条：整句最后一个字最没把握（多半是句末的语气词），换掉它的那条常常就是要的
+            // （zhoumoyiqiqupashanba 的「爬山把 / 爬山吧」、nichifanlema 的「吃饭了嘛 / 吃饭了吗」、
+            // zhoumoyaobuyaoyiqiqukanzhan 的「看战 / 看展」）。以前它被去掉，名额给了开头就不一样的「咒魔要不要……」。
+            // 留下的这条不占整句名额（见下面）：它只换了最后一个字，占了名额的话，开头就不一样的整句又少一条
+            // （womenyongkaiyuanmoxingzuoweitiao 留了「作为条 / 作为调」，第三条「做微调」整个没了）
+            let tail_blocked = tail_of_kept && (syllables < TAIL_VARIANT_MIN_SYLLABLES || tails > 0);
+            if !first && !tail_blocked && over_cap && spare_exact {
                 spare = Some(c);
                 continue;
             }
-            if !first && (over_cap || tail_of_kept) {
+            if !first && (over_cap || tail_blocked) {
                 continue;
             }
-            sentences += 1;
-            typed_sentences += usize::from(typed(&c));
+            tails += usize::from(tail_of_kept);
+            if !tail_of_kept {
+                sentences += 1;
+                typed_sentences += usize::from(typed(&c));
+            }
         }
         kept.push(c);
     }
@@ -5116,13 +5145,13 @@ mod tests {
             .iter()
             .filter(|c| c.words.len() >= 2 && c.consumed == 18)
             .count();
-        assert!(sentences <= 3, "整句最多 3 个：{texts:?}");
-        // 只差最后一个字的整句不重复出现
+        assert!(sentences <= 4, "整句最多 3 个，再加一条只差最后一个字的：{texts:?}");
+        // 只差最后一个字的整句最多再留一条（四个音节以上，TAIL_VARIANT_MIN_SYLLABLES），不成片出现；它不占整句名额
         let tail_variants = texts
             .iter()
             .filter(|t| t.starts_with("横向候选") && t.chars().count() == 5)
             .count();
-        assert_eq!(tail_variants, 1, "{texts:?}");
+        assert_eq!(tail_variants, 2, "{texts:?}");
         assert!(texts.contains(&"横向"), "{texts:?}");
         assert!(texts.contains(&"横"), "后面要有单字：{texts:?}");
         let word = texts.iter().position(|t| *t == "横向").unwrap();
@@ -7005,7 +7034,8 @@ mod tests {
         ));
         let list = e.input("qidongqi");
         assert_eq!(list[0].text, "启动器", "{:?}", list.iter().map(|c| &c.text).collect::<Vec<_>>());
-        assert!(list.iter().any(|c| c.text == "启动其"));
+        // 「启动其」和它只差最后一个字，三个音节的整句照旧不留；要它的选句首的「启动」再选「其」
+        assert!(list.iter().any(|c| c.text == "启动"), "{:?}", list.iter().map(|c| &c.text).collect::<Vec<_>>());
     }
 
     #[test]
@@ -8397,6 +8427,76 @@ mod tests {
         completions_after_exact_words(&mut list);
         let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, ["太他", "太太"]);
+    }
+
+    /// 用几个词拼出来的整句（打全了、没纠错），`word_freq` 是字连起来在词库里的词频。
+    fn stitched(words: &[(&str, &str)], word_freq: Option<f64>, score: f64) -> Candidate {
+        let text: String = words.iter().map(|(t, _)| *t).collect();
+        let pinyin = words.iter().map(|(_, p)| *p).collect::<Vec<_>>().join(" ");
+        let consumed = pinyin.replace(' ', "").len();
+        let mut c = ranked(&text, &pinyin, 0.0, consumed);
+        c.words = words
+            .iter()
+            .map(|(t, p)| CandidateWord { text: (*t).into(), pinyin: (*p).into(), freq: 900000.0, known: true })
+            .collect();
+        c.features.word_freq = word_freq;
+        c.score = score;
+        c
+    }
+
+    #[test]
+    fn a_long_word_found_as_a_composition_goes_before_stitched_sentences() {
+        let texts = |list: &[Candidate]| list.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+        // womenyidao：束搜索把「我们一到」（万象 140）拼成了「我们 | 一 | 到」，以前长词只认单个整词，它按分数排在
+        // 读音一样、硬凑的「我们 | 移 | 到」后面（和别的整句只差最后一个字时反倒排第一：被去掉、再当同音词补回来）
+        let mut list = vec![
+            stitched(&[("我们", "wo men"), ("移", "yi"), ("到", "dao")], None, -10.0),
+            stitched(&[("我们", "wo men"), ("一", "yi"), ("到", "dao")], Some(140.0), -11.0),
+        ];
+        protect_exact_input(&mut list);
+        assert_eq!(texts(&list), ["我们一到", "我们移到"]);
+        // 有单个的长词时照旧只认单个的：拼出来的「同自己」（680）不挡在「童子鸡」（756）前面
+        let mut word = ranked("童子鸡", "tong zi ji", 0.0, 8);
+        word.words[0].freq = 756.0;
+        word.score = -12.0;
+        let mut list = vec![stitched(&[("同", "tong"), ("自己", "zi ji")], Some(680.0), -10.0), word];
+        protect_exact_input(&mut list);
+        assert_eq!(texts(&list), ["童子鸡", "同自己"]);
+        // 只打了首字母的不算（busf 的「不 | 守法」）
+        let mut abbreviated = stitched(&[("我们", "wo men"), ("一", "yi"), ("到", "dao")], Some(140.0), -11.0);
+        abbreviated.features.full_jianpin = 1.0;
+        let mut list = vec![stitched(&[("我们", "wo men"), ("移", "yi"), ("到", "dao")], None, -10.0), abbreviated];
+        protect_exact_input(&mut list);
+        assert_eq!(texts(&list), ["我们移到", "我们一到"]);
+    }
+
+    #[test]
+    fn a_long_sentence_keeps_one_variant_of_its_last_character() {
+        // zhoumopashanba：最后一个字最没把握（句末的语气词），「爬山把」排第一时「爬山吧」也得在。
+        // 以前只差最后一个字的一条不留，名额给了开头就不一样的「咒魔爬山把」
+        let words = |head: (&'static str, &'static str), last: &'static str| {
+            [head, ("爬山", "pa shan"), (last, "ba")]
+        };
+        let mut list = vec![
+            stitched(&words(("周末", "zhou mo"), "把"), None, -10.0),
+            stitched(&words(("周末", "zhou mo"), "吧"), None, -10.5),
+            stitched(&words(("咒魔", "zhou mo"), "把"), None, -11.0),
+            stitched(&words(("周末", "zhou mo"), "爸"), None, -11.5),
+            stitched(&words(("州墨", "zhou mo"), "把"), None, -12.0),
+            stitched(&words(("皱眉", "zhou mo"), "把"), None, -12.5),
+        ];
+        compose_candidates(&mut list, Vec::new(), 10);
+        let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
+        // 只留一条；它不占整句名额，开头不一样的照样留三条
+        assert_eq!(texts, ["周末爬山把", "周末爬山吧", "咒魔爬山把", "州墨爬山把"]);
+        // 三个音节以内照旧一条不留：两三个字的「整句」多半是单字硬凑的
+        let mut list = vec![
+            stitched(&[("爬山", "pa shan"), ("把", "ba")], None, -10.0),
+            stitched(&[("爬山", "pa shan"), ("吧", "ba")], None, -10.5),
+        ];
+        compose_candidates(&mut list, Vec::new(), 10);
+        let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["爬山把"]);
     }
 
     #[test]
