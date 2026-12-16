@@ -5,12 +5,14 @@
 
 DIR 里是 tools/nnlm/prep_corpus.py 生成的 wiki.txt、lccc.txt（一行一句的简体纯文本）。要 PyTorch（有 CUDA 更好）。
 
-结构和 nnlm.rs 的推理代码一一对应（和微信输入法自带的那个同样大小，所以每步推理的耗时也一样）：
-3 层 GPT-2，宽 256、4 个头、前馈 1024、最多 512 个位置，LayerNorm 在前，GELU 用 tanh 近似，
+结构和 nnlm.rs 的推理代码一一对应：GPT-2，默认 3 层、宽 256、4 个头、前馈 1024（和微信输入法自带的那个
+同样大小），--layers、--dim、--heads、--ff 可以改；最多 512 个位置，LayerNorm 在前，GELU 用 tanh 近似，
 输出层和字向量共用（logit = wte[字]·y）。编号 0 = 填充，1 = <unk>，2 = <s>（和 nnlm.rs 的约定一样）。
 
 WTNN 格式（小端）：
-    b"WTNN"、u32 版本 1、u32 说明长度 + UTF-8 说明、u32 词表大小 V、u32 字数 N、N 组 (u32 码位, u32 编号)、
+    b"WTNN"、u32 版本、u32 说明长度 + UTF-8 说明、
+    （版本 2 才有）u32 宽 D、u32 头数、u32 前馈宽 FF、u32 层数、u32 最多几个位置（版本 1 是 256、4、1024、3、512）、
+    u32 词表大小 V、u32 字数 N、N 组 (u32 码位, u32 编号)、
     float16 权重：wte[V*D]、wpe[512*D]、每层 ln1_g ln1_b attn_w[3D*D] attn_b[3D] proj_w[D*D] proj_b
     ln2_g ln2_b fc_w[FF*D] fc_b[FF] out_w[D*FF] out_b、最后 lnf_g lnf_b。
 说明的第一行是数据版本标记 `wowtype-data: nnlm.bin <版本> <来源>`（在文件前 4096 字节里，插件和设置界面
@@ -31,38 +33,41 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+# 默认尺寸（WTNN 版本 1 的固定尺寸）；--dim、--heads、--ff、--layers 改了就导出成版本 2
 D, HEADS, FF, LAYERS, MAX_POS = 256, 4, 1024, 3, 512
 PAD, UNK, BOS = 0, 1, 2
 SPECIAL = 3
 
 
 class Block(nn.Module):
-    def __init__(self):
+    def __init__(self, d, heads, ff):
         super().__init__()
-        self.ln1 = nn.LayerNorm(D, eps=1e-5)
-        self.attn = nn.Linear(D, 3 * D)
-        self.proj = nn.Linear(D, D)
-        self.ln2 = nn.LayerNorm(D, eps=1e-5)
-        self.fc = nn.Linear(D, FF)
-        self.out = nn.Linear(FF, D)
+        self.d, self.heads = d, heads
+        self.ln1 = nn.LayerNorm(d, eps=1e-5)
+        self.attn = nn.Linear(d, 3 * d)
+        self.proj = nn.Linear(d, d)
+        self.ln2 = nn.LayerNorm(d, eps=1e-5)
+        self.fc = nn.Linear(d, ff)
+        self.out = nn.Linear(ff, d)
 
     def forward(self, x):
         b, t, _ = x.shape
-        q, k, v = self.attn(self.ln1(x)).split(D, dim=2)
-        shape = (b, t, HEADS, D // HEADS)
+        q, k, v = self.attn(self.ln1(x)).split(self.d, dim=2)
+        shape = (b, t, self.heads, self.d // self.heads)
         q, k, v = (z.view(shape).transpose(1, 2) for z in (q, k, v))
         o = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-        x = x + self.proj(o.transpose(1, 2).reshape(b, t, D))
+        x = x + self.proj(o.transpose(1, 2).reshape(b, t, self.d))
         return x + self.out(F.gelu(self.fc(self.ln2(x)), approximate="tanh"))
 
 
 class Model(nn.Module):
-    def __init__(self, vocab):
+    def __init__(self, vocab, d=D, heads=HEADS, ff=FF, layers=LAYERS):
         super().__init__()
-        self.wte = nn.Embedding(vocab, D)
-        self.wpe = nn.Embedding(MAX_POS, D)
-        self.blocks = nn.ModuleList(Block() for _ in range(LAYERS))
-        self.lnf = nn.LayerNorm(D, eps=1e-5)
+        self.dims = (d, heads, ff, layers, MAX_POS)
+        self.wte = nn.Embedding(vocab, d)
+        self.wpe = nn.Embedding(MAX_POS, d)
+        self.blocks = nn.ModuleList(Block(d, heads, ff) for _ in range(layers))
+        self.lnf = nn.LayerNorm(d, eps=1e-5)
         nn.init.normal_(self.wte.weight, std=0.02)
         nn.init.normal_(self.wpe.weight, std=0.01)
 
@@ -123,7 +128,7 @@ class Stream:
 def export(model, vocab, path, meta):
     sd = {k: v.detach().float().cpu().numpy() for k, v in model.state_dict().items()}
     parts = [sd["wte.weight"], sd["wpe.weight"]]
-    for l in range(LAYERS):
+    for l in range(len(model.blocks)):
         p = f"blocks.{l}."
         parts += [sd[p + "ln1.weight"], sd[p + "ln1.bias"], sd[p + "attn.weight"], sd[p + "attn.bias"],
                   sd[p + "proj.weight"], sd[p + "proj.bias"], sd[p + "ln2.weight"], sd[p + "ln2.bias"],
@@ -133,7 +138,11 @@ def export(model, vocab, path, meta):
     marker = f"wowtype-data: nnlm.bin {meta['version']} wowtype-nnlm LCCC+zhwiki"
     text = (marker + "\n" + json.dumps(meta, ensure_ascii=False)).encode("utf-8")
     blob = bytearray(b"WTNN")
-    blob += struct.pack("<II", 1, len(text)) + text
+    # 默认尺寸照旧导出成版本 1，0.7.17 以前的程序也读得了；别的尺寸是版本 2，文件头里带上尺寸
+    v1 = model.dims == (D, HEADS, FF, LAYERS, MAX_POS)
+    blob += struct.pack("<II", 1 if v1 else 2, len(text)) + text
+    if not v1:
+        blob += struct.pack("<5I", *model.dims)
     blob += struct.pack("<II", vocab_size, len(vocab))
     for ch, i in sorted(vocab.items(), key=lambda kv: kv[1]):
         blob += struct.pack("<II", ord(ch), i)
@@ -160,6 +169,12 @@ def main():
     ap.add_argument("--lccc-weight", type=float, default=0.6, help="每批里对话语料占的比例")
     ap.add_argument("--version", default=time.strftime("%Y.%m.%d.0"))
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--dim", type=int, default=D, help="宽（每个头 dim/heads 维）")
+    ap.add_argument("--heads", type=int, default=HEADS)
+    ap.add_argument("--ff", type=int, default=FF, help="前馈层的宽")
+    ap.add_argument("--layers", type=int, default=LAYERS)
+    ap.add_argument("--warmup", type=int, default=500)
+    ap.add_argument("--resume", action="store_true", help="从 --work 里的 checkpoint.pt 接着训（步数接着 checkpoint.step）")
     ap.add_argument("--export-only", action="store_true", help="不训练，把 --work 里的 checkpoint.pt 导出成 --out")
     args = ap.parse_args()
     work = args.work or args.text
@@ -191,13 +206,16 @@ def main():
         print(f"{name}: {length / 1e6:.0f}M 个字符，{len(starts) / 1e6:.1f}M 句")
 
     vocab_size = SPECIAL + len(vocab)
-    model = Model(vocab_size).to(device)
+    if args.dim % args.heads:
+        ap.error("--dim 要能被 --heads 整除")
+    model = Model(vocab_size, args.dim, args.heads, args.ff, args.layers).to(device)
     meta = {
         "name": "wowtype-nnlm",
         "version": args.version,
         "corpus": "LCCC (thu-coai, MIT) + 中文维基百科 (wikimedia/wikipedia 20231101.zh, CC BY-SA 4.0)",
         "license": "CC BY-SA 4.0",
         "steps": args.steps,
+        "dims": {"dim": args.dim, "heads": args.heads, "ff": args.ff, "layers": args.layers},
     }
     if args.export_only:
         model.load_state_dict(torch.load(os.path.join(work, "checkpoint.pt"), map_location=device))
@@ -209,7 +227,18 @@ def main():
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.05},
                              {"params": no_decay, "weight_decay": 0.0}],
                             lr=args.lr, betas=(0.9, 0.98), fused=device == "cuda")
-    warmup = 500
+    warmup = args.warmup
+    first = 1
+    step_path = os.path.join(work, "checkpoint.step")
+    if args.resume and os.path.exists(step_path):
+        model.load_state_dict(torch.load(os.path.join(work, "checkpoint.pt"), map_location=device))
+        opt_path = os.path.join(work, "optimizer.pt")
+        if os.path.exists(opt_path):
+            opt.load_state_dict(torch.load(opt_path, map_location=device))
+        with open(step_path) as f:
+            first = int(f.read()) + 1
+        rng = np.random.default_rng(args.seed + first)
+        print(f"从第 {first} 步接着训")
 
     def lr_at(step):
         if step < warmup:
@@ -231,7 +260,7 @@ def main():
         return F.cross_entropy(logits.float().reshape(-1, vocab_size), y.reshape(-1), ignore_index=PAD)
 
     started = time.time()
-    for step in range(1, args.steps + 1):
+    for step in range(first, args.steps + 1):
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
         x, y = get_batch()
@@ -247,7 +276,13 @@ def main():
             model.train()
             print(f"step {step} train {loss.item():.3f} valid {vl:.3f} "
                   f"({(time.time() - started) / 60:.1f} 分钟)", flush=True)
-            torch.save(model.state_dict(), os.path.join(work, "checkpoint.pt"))
+            # 先写临时文件再改名：写到一半被打断（或者别的程序正在读）时，旧的检查点还是完整的
+            for obj, name in ((model.state_dict(), "checkpoint.pt"), (opt.state_dict(), "optimizer.pt")):
+                torch.save(obj, os.path.join(work, name + ".tmp"))
+                os.replace(os.path.join(work, name + ".tmp"), os.path.join(work, name))
+            with open(step_path + ".tmp", "w") as f:
+                f.write(str(step))
+            os.replace(step_path + ".tmp", step_path)
 
     export(model, vocab, args.out, meta)
 

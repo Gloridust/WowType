@@ -8,8 +8,12 @@
 //! - 模型是 3 层 GPT-2（d=256，4 头，词表 5594 个字，最长 512 位置），权重全是 float32；
 //! - 字表的值里直接带了字的码位和编号，所以不用重算哈希就能还原出「字 -> 编号」。
 //!
-//! 推理是纯 Rust 的逐字前向（带 KV 缓存），一步约 4M 次乘加。同一个前缀算过就缓存起来，
-//! 用户接着打字时，前面的字不用再算。
+//! WowType 自己的模型 WTNN 版本 1 和微信的一样大；版本 2 的文件头里写着层数、宽度这些尺寸（[`Dims`]），
+//! 可以训得更大。
+//!
+//! 推理是纯 Rust 的逐字前向（带 KV 缓存），3 层、宽 256 时一步约 4M 次乘加。同一个前缀算过就缓存起来，
+//! 用户接着打字时，前面的字不用再算。x86 上有 AVX 和 F16C 时，WTNN 的大矩阵按半精度原样存、
+//! 用手写的 AVX 内核算（[`dots_f16_avx`]），和通用的写法一位不差。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,12 +21,52 @@ use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 
+// 微信的模型和 WTNN 版本 1 的尺寸（[`Dims::V1`]）
 const D: usize = 256;
 const HEADS: usize = 4;
-const HEAD_DIM: usize = 64;
 const FF: usize = 1024;
 const MAX_POS: usize = 512;
 const LAYERS: usize = 3;
+
+/// 模型的尺寸：宽、头数、前馈层的宽、层数、最多几个位置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dims {
+    pub d: usize,
+    pub heads: usize,
+    pub ff: usize,
+    pub layers: usize,
+    pub max_pos: usize,
+}
+
+impl Dims {
+    /// 微信输入法的模型、WTNN 版本 1。
+    pub const V1: Dims = Dims {
+        d: D,
+        heads: HEADS,
+        ff: FF,
+        layers: LAYERS,
+        max_pos: MAX_POS,
+    };
+
+    fn head_dim(&self) -> usize {
+        self.d / self.heads
+    }
+
+    /// 文件头里的尺寸说得通（不会让后面按尺寸切权重时越界、除零，也不会大到要几 GB 内存）。
+    fn check(&self) -> Result<()> {
+        let ok = (32..=2048).contains(&self.d)
+            && (1..=32).contains(&self.heads)
+            && self.d % self.heads == 0
+            && self.head_dim() % 8 == 0
+            && (self.d..=8 * self.d).contains(&self.ff)
+            && (1..=24).contains(&self.layers)
+            && (64..=4096).contains(&self.max_pos);
+        if !ok {
+            bail!("WTNN 尺寸不对：{self:?}");
+        }
+        Ok(())
+    }
+}
 
 /// 特殊编号（模型训练时的约定）。
 pub const UNK: u32 = 1;
@@ -30,37 +74,101 @@ pub const BOS: u32 = 2;
 
 /// 上下文最多取光标前多少个字。
 const MAX_CONTEXT: usize = 24;
-/// 前缀缓存最多存多少个状态（每个约 7 KB）。
-const CACHE_CAP: usize = 6000;
+/// 前缀缓存最多占多少字节（不算哈希表本身）：3 层、宽 256 的模型一个状态约 7 KB，存 6000 个。
+/// 大一点的模型状态也大，按这个预算少存几个（[`Nnlm::cache_cap`]）。
+const CACHE_BYTES: usize = 6000 * 7 * 1024;
+
+/// 一个权重矩阵，按 [输出, 输入] 一行一行存。
+enum Mat {
+    F32(Vec<f32>),
+    /// WTNN 的权重本来就是半精度：原样存着，用的时候再转成单精度（[`dots_f16_avx`] 在寄存器里转）。
+    /// 半精度转单精度是精确的，转完以后的乘加和 F32 一模一样，算出来一位不差。好处是占的内存少一半
+    /// （宽 384、4 层的模型 40 MB → 20 MB；Windows 上每个应用进程各载一份），一次只算一两个字时要从内存里
+    /// 读的也少一半。只在转得快的机器上这样存（[`fast_widen`]），别的载入时就转好。
+    F16(Vec<u16>),
+}
+
+impl Mat {
+    /// 第 i 个数。
+    #[inline(always)]
+    fn get(&self, i: usize) -> f32 {
+        match self {
+            Mat::F32(w) => w[i],
+            Mat::F16(w) => f16_to_f32(w[i]),
+        }
+    }
+
+    fn all_finite(&self) -> bool {
+        match self {
+            Mat::F32(w) => w.iter().all(|v| v.is_finite()),
+            // 指数全是 1 的是无穷和 NaN
+            Mat::F16(w) => w.iter().all(|h| h & 0x7c00 != 0x7c00),
+        }
+    }
+
+    /// 每行 n 个数，按 [`ROWS`] 行一组、单精度交给 `f(第几行起, 这几行)`；最后凑不满一组的一行一行给。
+    #[inline(always)]
+    fn blocks(&self, n: usize, mut f: impl FnMut(usize, &[f32])) {
+        let mut r = 0;
+        match self {
+            Mat::F32(w) => {
+                let mut blocks = w.chunks_exact(n * ROWS);
+                for block in blocks.by_ref() {
+                    f(r, block);
+                    r += ROWS;
+                }
+                for row in blocks.remainder().chunks_exact(n) {
+                    f(r, row);
+                    r += 1;
+                }
+            }
+            Mat::F16(w) => {
+                let mut buf = vec![0.0f32; n * ROWS];
+                let mut blocks = w.chunks_exact(n * ROWS);
+                for block in blocks.by_ref() {
+                    widen(block, &mut buf);
+                    f(r, &buf);
+                    r += ROWS;
+                }
+                for row in blocks.remainder().chunks_exact(n) {
+                    widen(row, &mut buf[..n]);
+                    f(r, &buf[..n]);
+                    r += 1;
+                }
+            }
+        }
+    }
+}
 
 struct Layer {
     ln1_g: Vec<f32>,
     ln1_b: Vec<f32>,
-    attn_w: Vec<f32>, // [3D, D]
+    attn_w: Mat, // [3D, D]
     attn_b: Vec<f32>,
-    proj_w: Vec<f32>, // [D, D]
+    proj_w: Mat, // [D, D]
     proj_b: Vec<f32>,
     ln2_g: Vec<f32>,
     ln2_b: Vec<f32>,
-    fc_w: Vec<f32>, // [FF, D]
+    fc_w: Mat, // [FF, D]
     fc_b: Vec<f32>,
-    out_w: Vec<f32>, // [D, FF]
+    out_w: Mat, // [D, FF]
     out_b: Vec<f32>,
 }
 
 /// 一个前缀算完后留下的东西：最后一个字在各层的 k、v，以及最后一层的输出和 log-sum-exp。
 /// 下一个字的 log 概率 = wte[字]·y - lse。
 struct State {
-    kv: Vec<f32>, // [LAYERS][2][D]
+    kv: Vec<f32>, // [层][2][宽]
     y: Vec<f32>,  // [D]
     lse: f32,
     used: u64,
 }
 
 pub struct Nnlm {
+    dims: Dims,
     vocab: HashMap<char, u32>,
-    wte: Vec<f32>, // [V, D]
-    wpe: Vec<f32>, // [MAX_POS, D]
+    wte: Mat,      // [V, 宽]
+    wpe: Vec<f32>, // [最多几个位置, 宽]
     layers: Vec<Layer>,
     lnf_g: Vec<f32>,
     lnf_b: Vec<f32>,
@@ -69,6 +177,8 @@ pub struct Nnlm {
     /// 微信的模型没有。
     meta: Option<String>,
     cache: Mutex<Cache>,
+    /// 前缀缓存最多存几个状态（[`CACHE_BYTES`] 除以一个状态的大小）。
+    cache_cap: usize,
 }
 
 #[derive(Default)]
@@ -134,23 +244,24 @@ impl Nnlm {
             layers.push(Layer {
                 ln1_g: take(&[h, "ln_1/batchnorm/mul/"], &[D])?,
                 ln1_b: take(&[h, "ln_1/batchnorm/ReadVariableOp/"], &[D])?,
-                attn_w: take(&[h, "attn/c_attn/MatMul"], &[3 * D, D])?,
+                attn_w: Mat::F32(take(&[h, "attn/c_attn/MatMul"], &[3 * D, D])?),
                 attn_b: take(&[h, "attn/c_attn/add/"], &[3 * D])?,
-                proj_w: take(&[h, "attn/c_proj/MatMul"], &[D, D])?,
+                proj_w: Mat::F32(take(&[h, "attn/c_proj/MatMul"], &[D, D])?),
                 proj_b: take(&[h, "attn/c_proj/add/"], &[D])?,
                 ln2_g: take(&[h, "ln_2/batchnorm/mul/"], &[D])?,
                 ln2_b: take(&[h, "ln_2/batchnorm/ReadVariableOp/"], &[D])?,
-                fc_w: take(&[h, "mlp/c_fc/MatMul"], &[FF, D])?,
+                fc_w: Mat::F32(take(&[h, "mlp/c_fc/MatMul"], &[FF, D])?),
                 fc_b: take(&[h, "mlp/c_fc/add/"], &[FF])?,
-                out_w: take(&[h, "mlp/c_proj/MatMul"], &[D, FF])?,
+                out_w: Mat::F32(take(&[h, "mlp/c_proj/MatMul"], &[D, FF])?),
                 out_b: take(&[h, "mlp/c_proj/add/"], &[D])?,
             });
         }
         let lnf_g = take(&[&format!("{P}ln_f/batchnorm/mul/")], &[D])?;
         let lnf_b = take(&[&format!("{P}ln_f/batchnorm/ReadVariableOp/")], &[D])?;
         Ok(Self {
+            dims: Dims::V1,
             vocab,
-            wte,
+            wte: Mat::F32(wte),
             wpe,
             layers,
             lnf_g,
@@ -158,16 +269,18 @@ impl Nnlm {
             vocab_size,
             meta: None,
             cache: Mutex::new(Cache::default()),
+            cache_cap: cache_cap(Dims::V1),
         })
     }
 
     /// WowType 自己的格式（`tools/nnlm/train.py` 导出）：
     /// `WTNN`、u32 版本、u32 说明长度 + 说明（第一行是 `wowtype-data:` 版本标记，后面是 JSON）、
+    /// （版本 2 才有）u32 宽、头数、前馈层的宽、层数、最多几个位置（[`Dims`]，版本 1 是 [`Dims::V1`]）、
     /// u32 词表大小 V、u32 字数 N、N 组 (u32 码位, u32 编号)、
     /// float16 权重（wte、wpe、每层 12 个、ln_f 两个，顺序和形状同推理代码）。
     fn from_wtnn(data: &[u8]) -> Result<Self> {
         let version = u32_at(data, 4)?;
-        if version != 1 {
+        if version != 1 && version != 2 {
             bail!("WTNN 版本 {version} 不认识");
         }
         let meta_len = u32_at(data, 8)? as usize;
@@ -176,6 +289,28 @@ impl Nnlm {
             .context("WTNN 说明越界")?;
         let meta = std::str::from_utf8(meta).ok().map(str::to_owned);
         let mut at = 12 + meta_len;
+        let dims = if version == 2 {
+            let field = |i: usize| u32_at(data, at + 4 * i).map(|v| v as usize);
+            let dims = Dims {
+                d: field(0)?,
+                heads: field(1)?,
+                ff: field(2)?,
+                layers: field(3)?,
+                max_pos: field(4)?,
+            };
+            at += 20;
+            dims
+        } else {
+            Dims::V1
+        };
+        dims.check()?;
+        let Dims {
+            d,
+            ff,
+            layers: n_layers,
+            max_pos,
+            ..
+        } = dims;
         let vocab_size = u32_at(data, at)? as usize;
         let n = u32_at(data, at + 4)? as usize;
         if !(1000..65536).contains(&vocab_size) || n > vocab_size {
@@ -194,39 +329,50 @@ impl Nnlm {
                 vocab.insert(ch, id);
             }
         }
-        let mut take = |len: usize| -> Result<Vec<f32>> {
+        // 大矩阵转得快的机器上按半精度原样存（Mat::F16），别的、还有偏置和 LayerNorm 这些小的转成单精度
+        let half = fast_widen();
+        let mut raw = |len: usize| -> Result<Vec<u16>> {
             let bytes = data.get(at..at + 2 * len).context("WTNN 权重不完整")?;
             at += 2 * len;
             Ok(bytes
                 .chunks_exact(2)
-                .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
                 .collect())
         };
-        let wte = take(vocab_size * D)?;
-        let wpe = take(MAX_POS * D)?;
-        let mut layers = Vec::with_capacity(LAYERS);
-        for _ in 0..LAYERS {
+        let widened = |bits: Vec<u16>| -> Vec<f32> { bits.into_iter().map(f16_to_f32).collect() };
+        let mat = |bits: Vec<u16>| -> Mat {
+            if half {
+                Mat::F16(bits)
+            } else {
+                Mat::F32(widened(bits))
+            }
+        };
+        let wte = mat(raw(vocab_size * d)?);
+        let wpe = widened(raw(max_pos * d)?);
+        let mut layers = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
             layers.push(Layer {
-                ln1_g: take(D)?,
-                ln1_b: take(D)?,
-                attn_w: take(3 * D * D)?,
-                attn_b: take(3 * D)?,
-                proj_w: take(D * D)?,
-                proj_b: take(D)?,
-                ln2_g: take(D)?,
-                ln2_b: take(D)?,
-                fc_w: take(FF * D)?,
-                fc_b: take(FF)?,
-                out_w: take(D * FF)?,
-                out_b: take(D)?,
+                ln1_g: widened(raw(d)?),
+                ln1_b: widened(raw(d)?),
+                attn_w: mat(raw(3 * d * d)?),
+                attn_b: widened(raw(3 * d)?),
+                proj_w: mat(raw(d * d)?),
+                proj_b: widened(raw(d)?),
+                ln2_g: widened(raw(d)?),
+                ln2_b: widened(raw(d)?),
+                fc_w: mat(raw(ff * d)?),
+                fc_b: widened(raw(ff)?),
+                out_w: mat(raw(d * ff)?),
+                out_b: widened(raw(d)?),
             });
         }
-        let lnf_g = take(D)?;
-        let lnf_b = take(D)?;
-        if [&wte, &wpe, &lnf_g].iter().any(|w| w.iter().any(|v| !v.is_finite())) {
+        let lnf_g = widened(raw(d)?);
+        let lnf_b = widened(raw(d)?);
+        if !wte.all_finite() || [&wpe, &lnf_g].iter().any(|w| w.iter().any(|v| !v.is_finite())) {
             bail!("WTNN 权重里有非有限数");
         }
         Ok(Self {
+            dims,
             vocab,
             wte,
             wpe,
@@ -236,11 +382,17 @@ impl Nnlm {
             vocab_size,
             meta,
             cache: Mutex::new(Cache::default()),
+            cache_cap: cache_cap(dims),
         })
     }
 
     pub fn vocab_size(&self) -> usize {
         self.vocab_size
+    }
+
+    /// 模型的尺寸（层数、宽……）。
+    pub fn dims(&self) -> Dims {
+        self.dims
     }
 
     /// 模型自带的说明（WTNN 的版本标记和 JSON）；微信的模型是 None。
@@ -311,12 +463,13 @@ impl Nnlm {
             }
             let mut seq: Vec<u32> = prefix.to_vec();
             // 太长就截掉开头的上下文（保留 <s>）
-            let over = (seq.len() + tokens.len()).saturating_sub(MAX_POS);
+            let max_pos = self.dims.max_pos;
+            let over = (seq.len() + tokens.len()).saturating_sub(max_pos);
             if over > 0 {
                 let keep = seq.len().saturating_sub(over).max(1);
                 let cut = seq.len() - keep;
                 seq.drain(1..1 + cut.min(seq.len() - 1));
-                if seq.len() + tokens.len() > MAX_POS {
+                if seq.len() + tokens.len() > max_pos {
                     continue;
                 }
             }
@@ -342,7 +495,7 @@ impl Nnlm {
             }
             out[*i] = total;
         }
-        if cache.states.len() > CACHE_CAP {
+        if cache.states.len() > self.cache_cap {
             cache.evict();
         }
         out
@@ -351,7 +504,7 @@ impl Nnlm {
     /// 接在 prefix 后面、下一个字是 ch 的 log 概率（只算一步，同一个前缀算过就是查表）。
     /// 联想用它按「接得上」排候选词：只看词的第一个字，几十个候选也只算一次前向。
     pub fn next_char_logprob(&self, prefix: &[u32], ch: char) -> f32 {
-        if prefix.is_empty() || prefix.len() >= MAX_POS {
+        if prefix.is_empty() || prefix.len() >= self.dims.max_pos {
             return 0.0;
         }
         let Ok(mut cache) = self.cache.lock() else {
@@ -363,7 +516,7 @@ impl Nnlm {
             return 0.0;
         };
         let lp = self.logit(self.token(ch), &state.y) - state.lse;
-        if cache.states.len() > CACHE_CAP {
+        if cache.states.len() > self.cache_cap {
             cache.evict();
         }
         lp
@@ -389,8 +542,16 @@ impl Nnlm {
     }
 
     fn logit(&self, tok: u32, y: &[f32]) -> f32 {
+        let d = self.dims.d;
         let t = (tok as usize).min(self.vocab_size - 1);
-        dot(&self.wte[t * D..(t + 1) * D], y)
+        match &self.wte {
+            Mat::F32(w) => dot(&w[t * d..(t + 1) * d], y),
+            Mat::F16(w) => {
+                let mut row = vec![0.0f32; d];
+                widen(&w[t * d..(t + 1) * d], &mut row);
+                dot(&row, y)
+            }
+        }
     }
 
     /// 保证 seq 和它所有前缀的状态都在缓存里。
@@ -479,31 +640,32 @@ impl Nnlm {
     #[inline(always)]
     fn step_many_impl(&self, items: &[(u32, Vec<&State>)], pos: usize, clock: u64) -> Vec<State> {
         let k = items.len();
+        let Dims { d, ff, .. } = self.dims;
         let mut x: Vec<Vec<f32>> = items
             .iter()
             .map(|(tok, _)| {
                 let t = (*tok as usize).min(self.vocab_size - 1);
-                (0..D)
-                    .map(|i| self.wte[t * D + i] + self.wpe[pos * D + i])
+                (0..d)
+                    .map(|i| self.wte.get(t * d + i) + self.wpe[pos * d + i])
                     .collect()
             })
             .collect();
-        let mut kv = vec![vec![0.0f32; LAYERS * 2 * D]; k];
-        let mut a = vec![vec![0.0f32; D]; k];
-        let mut qkv = vec![vec![0.0f32; 3 * D]; k];
-        let mut o = vec![vec![0.0f32; D]; k];
-        let mut h = vec![vec![0.0f32; FF]; k];
+        let mut kv = vec![vec![0.0f32; self.layers.len() * 2 * d]; k];
+        let mut a = vec![vec![0.0f32; d]; k];
+        let mut qkv = vec![vec![0.0f32; 3 * d]; k];
+        let mut o = vec![vec![0.0f32; d]; k];
+        let mut h = vec![vec![0.0f32; ff]; k];
         for (l, layer) in self.layers.iter().enumerate() {
             for b in 0..k {
                 layer_norm(&x[b], &layer.ln1_g, &layer.ln1_b, &mut a[b]);
             }
             matvec_many(&layer.attn_w, &layer.attn_b, &a, &mut qkv, false);
             for (b, (_, past)) in items.iter().enumerate() {
-                let (q, rest) = qkv[b].split_at(D);
-                let (key, v) = rest.split_at(D);
-                kv[b][(l * 2) * D..(l * 2 + 1) * D].copy_from_slice(key);
-                kv[b][(l * 2 + 1) * D..(l * 2 + 2) * D].copy_from_slice(v);
-                attend(l, q, key, v, past, &mut o[b]);
+                let (q, rest) = qkv[b].split_at(d);
+                let (key, v) = rest.split_at(d);
+                kv[b][(l * 2) * d..(l * 2 + 1) * d].copy_from_slice(key);
+                kv[b][(l * 2 + 1) * d..(l * 2 + 2) * d].copy_from_slice(v);
+                attend(&self.dims, l, q, key, v, past, &mut o[b]);
             }
             matvec_many(&layer.proj_w, &layer.proj_b, &o, &mut x, true);
             for b in 0..k {
@@ -515,38 +677,23 @@ impl Nnlm {
             }
             matvec_many(&layer.out_w, &layer.out_b, &h, &mut x, true);
         }
-        let mut y = vec![vec![0.0f32; D]; k];
+        let mut y = vec![vec![0.0f32; d]; k];
         for b in 0..k {
             layer_norm(&x[b], &self.lnf_g, &self.lnf_b, &mut y[b]);
         }
         // log-sum-exp over 全部词表
-        let mut max = vec![f32::NEG_INFINITY; k];
-        let mut logits = vec![Vec::with_capacity(self.vocab_size); k];
-        let mut rows = self.wte.chunks_exact(D * ROWS);
-        for block in rows.by_ref() {
-            for b in 0..k {
-                for v in dot_rows(block, &y[b]) {
-                    max[b] = max[b].max(v);
-                    logits[b].push(v);
-                }
-            }
-        }
-        for row in rows.remainder().chunks_exact(D) {
-            for b in 0..k {
-                let v = dot(row, &y[b]);
-                max[b] = max[b].max(v);
-                logits[b].push(v);
-            }
-        }
+        let mut logits = vec![vec![0.0f32; self.vocab_size]; k];
+        mat_dots(&self.wte, &y, &mut logits);
         kv.into_iter()
             .zip(y)
-            .enumerate()
-            .map(|(b, (kv, y))| {
-                let sum: f32 = logits[b].iter().map(|v| (v - max[b]).exp()).sum();
+            .zip(logits)
+            .map(|((kv, y), logits)| {
+                let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum: f32 = logits.iter().map(|v| (v - max).exp()).sum();
                 State {
                     kv,
                     y,
-                    lse: max[b] + sum.ln(),
+                    lse: max + sum.ln(),
                     used: clock,
                 }
             })
@@ -556,16 +703,20 @@ impl Nnlm {
 
 /// 第 l 层一步的自注意力：q、k、v 是这一步的，past 是前面各字的状态；结果写进 o。
 #[inline(always)]
-fn attend(l: usize, q: &[f32], k: &[f32], v: &[f32], past: &[&State], o: &mut [f32]) {
+fn attend(dims: &Dims, l: usize, q: &[f32], k: &[f32], v: &[f32], past: &[&State], o: &mut [f32]) {
+    let d = dims.d;
+    let head_dim = dims.head_dim();
+    // 1/√每个头的维数；64 维时正好是 0.125（和以前写死的一位不差）
+    let scale = 1.0 / (head_dim as f32).sqrt();
     let mut scores = vec![0.0f32; past.len() + 1];
-    for head in 0..HEADS {
-        let r = head * HEAD_DIM..(head + 1) * HEAD_DIM;
+    for head in 0..dims.heads {
+        let r = head * head_dim..(head + 1) * head_dim;
         let qh = &q[r.clone()];
         for (j, p) in past.iter().enumerate() {
-            let pk = &p.kv[(l * 2) * D..(l * 2 + 1) * D];
-            scores[j] = dot(qh, &pk[r.clone()]) * 0.125;
+            let pk = &p.kv[(l * 2) * d..(l * 2 + 1) * d];
+            scores[j] = dot(qh, &pk[r.clone()]) * scale;
         }
-        scores[past.len()] = dot(qh, &k[r.clone()]) * 0.125;
+        scores[past.len()] = dot(qh, &k[r.clone()]) * scale;
         let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mut sum = 0.0;
         for s in scores.iter_mut() {
@@ -575,7 +726,7 @@ fn attend(l: usize, q: &[f32], k: &[f32], v: &[f32], past: &[&State], o: &mut [f
         let oh = &mut o[r.clone()];
         oh.iter_mut().for_each(|x| *x = 0.0);
         for (j, p) in past.iter().enumerate() {
-            let pv = &p.kv[(l * 2 + 1) * D..(l * 2 + 2) * D];
+            let pv = &p.kv[(l * 2 + 1) * d..(l * 2 + 2) * d];
             let w = scores[j] / sum;
             for (dst, src) in oh.iter_mut().zip(&pv[r.clone()]) {
                 *dst += w * src;
@@ -591,33 +742,208 @@ fn attend(l: usize, q: &[f32], k: &[f32], v: &[f32], past: &[&State], o: &mut [f
 /// 对每个 b：out[b] = W·x[b] + b（`add` 时 out[b] += W·x[b] + b），W 按 [out, in] 行存。
 /// 每个 out[b][r] 都是 `dot(W 第 r 行, x[b]) + b[r]`，和一个一个乘结果一样，只是每行权重读一次给所有 x 用。
 #[inline(always)]
-fn matvec_many(w: &[f32], bias: &[f32], x: &[Vec<f32>], out: &mut [Vec<f32>], add: bool) {
+fn matvec_many(w: &Mat, bias: &[f32], x: &[Vec<f32>], out: &mut [Vec<f32>], add: bool) {
+    if x.is_empty() {
+        return;
+    }
+    let mut dots = vec![vec![0.0f32; bias.len()]; x.len()];
+    mat_dots(w, x, &mut dots);
+    for (ob, db) in out.iter_mut().zip(&dots) {
+        for ((o, &v), &b) in ob.iter_mut().zip(db).zip(bias) {
+            if add {
+                *o += v + b;
+            } else {
+                *o = v + b;
+            }
+        }
+    }
+}
+
+/// out[b][r] = `dot(W 第 r 行, x[b])`（W 按 [out, in] 行存，每行和 x[b] 一样长，out[b] 和 W 的行数一样长）。
+/// 每个数都和单独调 [`dot`] 一位不差，只是几行、几个 x 一起算，每行权重读一次给所有 x 用。
+/// 半精度存的权重在有 AVX 的 x86 上直接在寄存器里转、一次乘 8 个数（[`dots_f16_avx`]），
+/// 别的按 [`ROWS`] 行一组交给编译器自己向量化。
+#[inline(always)]
+fn mat_dots(w: &Mat, x: &[Vec<f32>], out: &mut [Vec<f32>]) {
     let Some(first) = x.first() else {
         return;
     };
     let n = first.len();
-    let put = |ob: &mut Vec<f32>, r: usize, v: f32| {
-        if add {
-            ob[r] += v;
-        } else {
-            ob[r] = v;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if let Mat::F16(bits) = w {
+        if fast_widen() {
+            // SAFETY: 刚查过这台机器支持 AVX 和 F16C；行数、长度在里面按切片检查
+            unsafe { dots_f16_avx(bits, n, x, out) };
+            return;
         }
-    };
-    let mut blocks = w.chunks_exact(n * ROWS);
-    let mut r = 0;
-    for block in blocks.by_ref() {
-        for (xb, ob) in x.iter().zip(out.iter_mut()) {
-            for (j, v) in dot_rows(block, xb).into_iter().enumerate() {
-                put(ob, r + j, v + bias[r + j]);
+    }
+    w.blocks(n, |r, block| {
+        if block.len() == n * ROWS {
+            for (xb, ob) in x.iter().zip(out.iter_mut()) {
+                for (j, v) in dot_rows(block, xb).into_iter().enumerate() {
+                    ob[r + j] = v;
+                }
+            }
+        } else {
+            for (xb, ob) in x.iter().zip(out.iter_mut()) {
+                ob[r] = dot(block, xb);
             }
         }
-        r += ROWS;
+    });
+}
+
+/// [`mat_dots`] 的 AVX 版，权重是半精度：每次读 4 行各 8 个数、转成单精度，乘给两个 x（8 个累加器）。
+/// 和 [`dot`] 一位不差：每行、每个 x 各有自己的 8 路累加，乘完再加（不用 FMA，舍入和分开算一样），
+/// 8 路按顺序加起来，再按顺序加上不满 8 个的尾巴。
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx,f16c")]
+unsafe fn dots_f16_avx(w: &[u16], n: usize, x: &[Vec<f32>], out: &mut [Vec<f32>]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{__m128i, __m256, _mm256_add_ps, _mm256_cvtph_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps, _mm_loadu_si128};
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{
+        __m128i, __m256, _mm256_add_ps, _mm256_cvtph_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps, _mm_loadu_si128,
+    };
+    if n == 0 {
+        return;
     }
-    for row in blocks.remainder().chunks_exact(n) {
-        for (xb, ob) in x.iter().zip(out.iter_mut()) {
-            put(ob, r, dot(row, xb) + bias[r]);
+    let rows = w.len() / n;
+    let len = n / 8 * 8;
+    let k = x.len();
+    // 下面用指针读，先把长度都核对好：每个 x 正好 n 个数，每个 out 至少 rows 个
+    assert!(out.len() >= k && x.iter().all(|v| v.len() == n) && out[..k].iter().all(|o| o.len() >= rows));
+    let wp = w.as_ptr();
+    // 8 路累加器收尾：和 dot 一样，先按顺序把 8 路加起来，再按顺序加上尾巴
+    let finish = |acc: __m256, row: usize, xb: &[f32]| -> f32 {
+        // SAFETY: __m256 就是 8 个 f32
+        let lanes: [f32; 8] = unsafe { std::mem::transmute(acc) };
+        let mut s: f32 = lanes.iter().sum();
+        for (&h, &v) in w[row * n + len..(row + 1) * n].iter().zip(&xb[len..]) {
+            s += f16_to_f32(h) * v;
+        }
+        s
+    };
+    // SAFETY（下面所有的读）：r + j < rows，所以 (r + j) * n + i + 8 <= (r + j) * n + len <= w.len()；
+    // i + 8 <= len <= n == x[b].len()。都不要求对齐
+    let mut r = 0;
+    while r + 4 <= rows {
+        let p = [0, 1, 2, 3].map(|j| unsafe { wp.add((r + j) * n) });
+        let mut b = 0;
+        while b + 2 <= k {
+            let (x0, x1) = (x[b].as_ptr(), x[b + 1].as_ptr());
+            let mut a = [_mm256_setzero_ps(); 8];
+            let mut i = 0;
+            while i < len {
+                unsafe {
+                    let v0 = _mm256_loadu_ps(x0.add(i));
+                    let v1 = _mm256_loadu_ps(x1.add(i));
+                    for j in 0..4 {
+                        let wj = _mm256_cvtph_ps(_mm_loadu_si128(p[j].add(i) as *const __m128i));
+                        a[2 * j] = _mm256_add_ps(a[2 * j], _mm256_mul_ps(wj, v0));
+                        a[2 * j + 1] = _mm256_add_ps(a[2 * j + 1], _mm256_mul_ps(wj, v1));
+                    }
+                }
+                i += 8;
+            }
+            for j in 0..4 {
+                out[b][r + j] = finish(a[2 * j], r + j, &x[b]);
+                out[b + 1][r + j] = finish(a[2 * j + 1], r + j, &x[b + 1]);
+            }
+            b += 2;
+        }
+        if b < k {
+            let x0 = x[b].as_ptr();
+            let mut a = [_mm256_setzero_ps(); 4];
+            let mut i = 0;
+            while i < len {
+                unsafe {
+                    let v0 = _mm256_loadu_ps(x0.add(i));
+                    for j in 0..4 {
+                        let wj = _mm256_cvtph_ps(_mm_loadu_si128(p[j].add(i) as *const __m128i));
+                        a[j] = _mm256_add_ps(a[j], _mm256_mul_ps(wj, v0));
+                    }
+                }
+                i += 8;
+            }
+            for (j, &aj) in a.iter().enumerate() {
+                out[b][r + j] = finish(aj, r + j, &x[b]);
+            }
+        }
+        r += 4;
+    }
+    while r < rows {
+        let pr = unsafe { wp.add(r * n) };
+        for b in 0..k {
+            let x0 = x[b].as_ptr();
+            let mut a = _mm256_setzero_ps();
+            let mut i = 0;
+            while i < len {
+                unsafe {
+                    let wv = _mm256_cvtph_ps(_mm_loadu_si128(pr.add(i) as *const __m128i));
+                    a = _mm256_add_ps(a, _mm256_mul_ps(wv, _mm256_loadu_ps(x0.add(i))));
+                }
+                i += 8;
+            }
+            out[b][r] = finish(a, r, &x[b]);
         }
         r += 1;
+    }
+}
+
+/// 一个前缀状态占多少字节（各层的 k、v 和最后一层的输出）能存几个：[`CACHE_BYTES`] 的预算，至少 500 个。
+fn cache_cap(dims: Dims) -> usize {
+    let state = 4 * (dims.layers * 2 * dims.d + dims.d);
+    (CACHE_BYTES / state.max(1)).max(500)
+}
+
+/// 半精度能不能存着、用的时候再转（[`Mat::F16`]）：x86 上 CPU 有 F16C（2013 年以后的几乎都有）。
+/// 别的机器上逐个软件转太慢，载入时就转成单精度。
+fn fast_widen() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("f16c") && std::arch::is_x86_feature_detected!("avx")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// 半精度转单精度（精确），dst 和 src 一样长。有 F16C 时一次转 8 个，没有就逐个转（只有测试会走到）。
+#[inline]
+fn widen(src: &[u16], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if fast_widen() {
+        // SAFETY: 刚查过这台机器支持 F16C 和 AVX
+        unsafe { widen_f16c(src, dst) };
+        return;
+    }
+    for (d, &h) in dst.iter_mut().zip(src) {
+        *d = f16_to_f32(h);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx,f16c")]
+unsafe fn widen_f16c(src: &[u16], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{__m128i, _mm256_cvtph_ps, _mm256_storeu_ps, _mm_loadu_si128};
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::{__m128i, _mm256_cvtph_ps, _mm256_storeu_ps, _mm_loadu_si128};
+    let n = src.len().min(dst.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        // SAFETY: i + 8 <= n，读 8 个 u16、写 8 个 f32 都在两个切片里
+        unsafe {
+            let h = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+            _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_cvtph_ps(h));
+        }
+        i += 8;
+    }
+    while i < n {
+        dst[i] = f16_to_f32(src[i]);
+        i += 1;
     }
 }
 
@@ -916,13 +1242,25 @@ mod tests {
 
     /// 随机权重的 WTNN 文件：字表只有「你」「好」「我」「说」。
     fn random_wtnn() -> Vec<u8> {
+        random_wtnn_with(Dims::V1)
+    }
+
+    /// 同 [`random_wtnn`]，尺寸不是 [`Dims::V1`] 时写成版本 2。
+    fn random_wtnn_with(dims: Dims) -> Vec<u8> {
+        let Dims { d, ff, layers, max_pos, .. } = dims;
         let vocab_size = 1100usize;
         let mut blob = Vec::new();
         blob.extend_from_slice(b"WTNN");
-        blob.extend_from_slice(&1u32.to_le_bytes());
+        let v1 = dims == Dims::V1;
+        blob.extend_from_slice(&(if v1 { 1u32 } else { 2 }).to_le_bytes());
         let meta = "wowtype-data: nnlm.bin 2026.1.1.0 test\n{\"name\":\"wowtype-nnlm\"}".as_bytes();
         blob.extend_from_slice(&(meta.len() as u32).to_le_bytes());
         blob.extend_from_slice(meta);
+        if !v1 {
+            for v in [d, dims.heads, ff, layers, max_pos] {
+                blob.extend_from_slice(&(v as u32).to_le_bytes());
+            }
+        }
         for v in [vocab_size as u32, 4] {
             blob.extend_from_slice(&v.to_le_bytes());
         }
@@ -930,8 +1268,8 @@ mod tests {
             blob.extend_from_slice(&cp.to_le_bytes());
             blob.extend_from_slice(&id.to_le_bytes());
         }
-        let per_layer = 4 * D + 3 * D * D + 3 * D + D * D + D + 2 * FF * D + FF + D;
-        let total = vocab_size * D + MAX_POS * D + LAYERS * per_layer + 2 * D;
+        let per_layer = 4 * d + 3 * d * d + 3 * d + d * d + d + 2 * ff * d + ff + d;
+        let total = vocab_size * d + max_pos * d + layers * per_layer + 2 * d;
         let mut seed = 7u32;
         for _ in 0..total {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
@@ -958,6 +1296,117 @@ mod tests {
         let mut bad = blob.clone();
         bad[4] = 9;
         assert!(Nnlm::from_bytes(&bad).is_err());
+    }
+
+    /// 版本 2：文件头里带尺寸，别的尺寸也读得出来、打分正常；尺寸说不通的不读。
+    #[test]
+    fn reads_wtnn_v2() {
+        let dims = Dims {
+            d: 96,
+            heads: 3,
+            ff: 192,
+            layers: 2,
+            max_pos: 128,
+        };
+        let blob = random_wtnn_with(dims);
+        assert_eq!(u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]), 2);
+        let model = Nnlm::from_bytes(&blob).expect("读得出来");
+        assert_eq!(model.dims(), dims);
+        assert_eq!(model.token('好'), 4);
+        let ctx = model.context_tokens("我说");
+        let s = model.score(&ctx, "你好");
+        assert!(s.is_finite() && s < 0.0, "{s}");
+        // 一起算和一句一句算一位不差
+        let texts = ["你好", "你好我说", "说"];
+        let together = model.score_many(&ctx, &texts);
+        for (t, v) in texts.iter().zip(&together) {
+            let fresh = Nnlm::from_bytes(&blob).unwrap();
+            assert_eq!(v.to_bits(), fresh.score(&ctx, t).to_bits(), "{t}");
+        }
+        assert!(Nnlm::from_bytes(&blob[..blob.len() - 2]).is_err());
+        // 头数除不尽宽、层数是 0：报错，不越界
+        for bad in [Dims { heads: 5, ..dims }, Dims { layers: 0, ..dims }] {
+            assert!(Nnlm::from_bytes(&random_wtnn_with(bad)).is_err(), "{bad:?}");
+        }
+        // 版本 1 的模型尺寸还是 V1
+        assert_eq!(Nnlm::from_bytes(&random_wtnn()).unwrap().dims(), Dims::V1);
+    }
+
+    /// 权重按半精度原样存（Mat::F16）和载入时转成单精度（Mat::F32），算出来一位不差；转换本身和软件转的一样。
+    #[test]
+    fn half_storage_matches_f32() {
+        for dims in [
+            Dims::V1,
+            // 前馈宽 203：第二个矩阵每行不是 8 的倍数、第一个的行数不是 4 的倍数
+            Dims {
+                d: 96,
+                heads: 3,
+                ff: 203,
+                layers: 2,
+                max_pos: 128,
+            },
+        ] {
+            let blob = random_wtnn_with(dims);
+            let model = Nnlm::from_bytes(&blob).unwrap();
+            let mut f32_model = Nnlm::from_bytes(&blob).unwrap();
+            let to_f32 = |m: &mut Mat| {
+                if let Mat::F16(w) = m {
+                    *m = Mat::F32(w.iter().map(|&h| f16_to_f32(h)).collect());
+                }
+            };
+            to_f32(&mut f32_model.wte);
+            for l in &mut f32_model.layers {
+                to_f32(&mut l.attn_w);
+                to_f32(&mut l.proj_w);
+                to_f32(&mut l.fc_w);
+                to_f32(&mut l.out_w);
+            }
+            let ctx = model.context_tokens("我说");
+            let texts = ["你好", "你好我说", "说说你我好"];
+            let a = model.score_many(&ctx, &texts);
+            let b = f32_model.score_many(&ctx, &texts);
+            assert_eq!(
+                a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{dims:?}"
+            );
+            assert_eq!(model.next_char_logprob(&ctx, '好').to_bits(), f32_model.next_char_logprob(&ctx, '好').to_bits());
+        }
+        // 转换：所有有限的半精度数，快的和软件转的一样
+        let all: Vec<u16> = (0..=u16::MAX).filter(|h| h & 0x7c00 != 0x7c00).collect();
+        let mut fast = vec![0.0f32; all.len()];
+        widen(&all, &mut fast);
+        for (h, v) in all.iter().zip(&fast) {
+            assert_eq!(v.to_bits(), f16_to_f32(*h).to_bits(), "{h:#06x}");
+        }
+    }
+
+    /// 几行、几个 x 一起算的点积（半精度权重走 AVX，单精度走 ROWS 行一组）和一行一行用 dot 算的一位不差：
+    /// 行数不是 4 的倍数、长度不是 8 的倍数、x 是单数个时也是。
+    #[test]
+    fn mat_dots_matches_dot() {
+        let mut seed = 5u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            ((seed >> 8) % 20001) as f32 / 4000.0 - 2.5
+        };
+        for (rows, n) in [(1usize, 8usize), (3, 5), (4, 16), (9, 13), (17, 203), (64, 384)] {
+            let bits: Vec<u16> = (0..rows * n).map(|_| f32_to_f16(next())).collect();
+            let wide: Vec<f32> = bits.iter().map(|&h| f16_to_f32(h)).collect();
+            for k in 1..=5 {
+                let x: Vec<Vec<f32>> = (0..k).map(|_| (0..n).map(|_| next()).collect()).collect();
+                for w in [Mat::F16(bits.clone()), Mat::F32(wide.clone())] {
+                    let mut out = vec![vec![0.0f32; rows]; k];
+                    mat_dots(&w, &x, &mut out);
+                    for b in 0..k {
+                        for r in 0..rows {
+                            let want = dot(&wide[r * n..(r + 1) * n], &x[b]);
+                            assert_eq!(out[b][r].to_bits(), want.to_bits(), "rows {rows} n {n} k {k} b {b} r {r}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// 几行一起算的点积和一行一行算的一位不差（长度不是 8 的倍数时也是）。

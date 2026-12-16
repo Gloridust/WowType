@@ -320,6 +320,9 @@ macOS `AppState.nnlmPath`）。
   和微信的模型一样大，每步推理的耗时也一样。字表 6995 个字（出现 50 次以上、最多 7000 个），覆盖语料 99.59%。
 - 格式：`WTNN`（`core/src/nnlm.rs` 的 `from_wtnn`，格式写在 `tools/nnlm/train.py` 文件头），权重 float16，8.6 MB
   （xz 压缩后 7.7 MB）。文件头的说明第一行是版本标记 `wowtype-data: nnlm.bin <版本> <来源>`（§3.4），后面是 JSON。
+  版本 1 的尺寸固定是上面这些；版本 2 在说明后面多 5 个 u32（宽、头数、前馈宽、层数、最多几个位置），
+  `train.py` 的 `--dim`、`--heads`、`--ff`、`--layers` 不是默认值时就导出成版本 2。读得懂版本 2 的插件才能用这种文件，
+  旧插件读到会报「WTNN 版本 2 不认识」、不用它（照常打字，只是没有整句增强）。
 - 语料：[LCCC](https://huggingface.co/datasets/thu-coai/lccc)（清华 CoAI 组，MIT，2.4 亿字、1760 万句）
   和中文维基百科（Hugging Face `wikimedia/wikipedia` 的 `20231101.zh`，CC BY-SA 4.0，7.9 亿字、2820 万句）；
   每批里对话语料占 0.6。模型由维基的内容训练而来，按 CC BY-SA 4.0 发布。
