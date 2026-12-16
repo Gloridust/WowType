@@ -9,6 +9,7 @@
 //!   --s2t s2t.tsv 载入简繁表并打开繁体输出
 //!   --dump out.txt 不计时，把每个前缀的前 50 个候选写进 out.txt（改性能前后各跑一次 diff，候选必须一个不差）
 //!   --histories N 束搜索里同一个末词留几条历史（BeamConfig::histories_per_word，对比它的开销）
+//!   --nnlm-rerank N 整句增强模型给几条整句重排（EngineConfig::nnlm_rerank，对比它的开销）
 //!   --fuzzy 分组 打开模糊音（分组是 syllable::fuzzy 的位掩码，比如 0xFFFF 是全部分组）
 //! 五笔：... -- --lexicon lexicon.tsv --wubi wubi86.tsv
 //!   码表载入耗时和内存；按输入会话逐键打码表里的码（四码唯一上屏、顶字都照真的走）和几句 z 临时拼音，
@@ -30,6 +31,7 @@ fn main() {
     let mut domain_lm_path: Option<String> = None;
     let mut max_candidates: Option<usize> = None;
     let mut histories: Option<usize> = None;
+    let mut nnlm_rerank: Option<usize> = None;
     let mut nnlm_path: Option<String> = None;
     let mut lm_path: Option<String> = None;
     let mut s2t_path: Option<String> = None;
@@ -71,6 +73,10 @@ fn main() {
             "--histories" => {
                 i += 1;
                 histories = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--nnlm-rerank" => {
+                i += 1;
+                nnlm_rerank = args.get(i).and_then(|v| v.parse().ok());
             }
             "--max" => {
                 i += 1;
@@ -153,6 +159,9 @@ fn main() {
     };
     let lex: Arc<dyn Lexicon> = Arc::new(lexicon);
     let mut config = EngineConfig::default();
+    if let Some(n) = nnlm_rerank {
+        config.nnlm_rerank = n;
+    }
     if let Some(n) = histories {
         config.beam.histories_per_word = n.max(1);
     }
