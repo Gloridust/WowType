@@ -137,6 +137,12 @@ pub struct EngineConfig {
     pub more_candidates: bool,
     /// 有神经语言模型时，按束搜索分数取前几条整句用它重排（0 表示不用）。
     pub nnlm_rerank: usize,
+    /// 字级模型给整句打分时，「在这儿停下」（下一个是句子分隔或标点）的 log 概率乘几加进去（0 不加）。
+    ///
+    /// 字级模型只算每个字接在前面后面有多顺，不管句子停在这儿通不通：「周末的英语教」是「英语教学」的开头，
+    /// 比「英语角」高 6 个 nat。用户打完一段才选，所以按「这串字，而且在这儿停下」的概率比较（权重 1 就是这个概率）。
+    /// 只给 5 个音节以上的输入加（[`NNLM_MIN_SYLLABLES`]）：接着上文逐词打的短词后面往往还有话。
+    pub nnlm_end_weight: f32,
 }
 
 /// 上文末尾和候选连起来本身是一个词（我 + 要 = 我要）时，上文排序特征至少给这么多
@@ -186,6 +192,7 @@ impl Default for EngineConfig {
             prefix_candidates: 16,
             more_candidates: true,
             nnlm_rerank: 8,
+            nnlm_end_weight: 1.0,
         }
     }
 }
@@ -2756,10 +2763,25 @@ impl Engine {
         let before = self.context();
         let context = model.context_tokens(&before);
         let texts: Vec<&str> = picked.iter().map(|&i| paths[i].text.as_str()).collect();
+        // 「在这儿停下」只给整句输入加：用户打完一整段才选，短词（接着上文逐词打）后面往往还有话
+        let end_weight = if syllables >= NNLM_MIN_SYLLABLES {
+            f64::from(self.config.nnlm_end_weight)
+        } else {
+            0.0
+        };
+        let model_scores: Vec<f64> = if end_weight > 0.0 {
+            model
+                .score_many_end(&context, &texts)
+                .into_iter()
+                .map(|(s, stop)| s + end_weight * stop)
+                .collect()
+        } else {
+            model.score_many(&context, &texts)
+        };
         let scored: Vec<(usize, f64)> = picked
             .iter()
             .copied()
-            .zip(model.score_many(&context, &texts))
+            .zip(model_scores)
             .map(|(i, s)| (i, s + self.reading_cost(&before, &paths[i])))
             .collect();
         let max_of = |it: &mut dyn Iterator<Item = f64>| it.fold(f64::NEG_INFINITY, f64::max);

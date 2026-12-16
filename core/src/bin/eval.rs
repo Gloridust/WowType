@@ -260,6 +260,7 @@ fn main() {
     let mut show_top1 = false;
     let mut nnlm_path: Option<String> = None;
     let mut nnlm_rerank: Option<usize> = None;
+    let mut nnlm_end: Option<f32> = None;
     let mut lm_weight: Option<f64> = None;
     let mut learn = false;
     let mut learn_from = String::new();
@@ -334,6 +335,7 @@ fn main() {
             "--nnlm" => nnlm_path = Some(value(&mut i, "--nnlm")),
             "--lm-weight" => lm_weight = value(&mut i, "--lm-weight").parse().ok(),
             "--nnlm-rerank" => nnlm_rerank = value(&mut i, "--nnlm-rerank").parse().ok(),
+            "--nnlm-end" => nnlm_end = value(&mut i, "--nnlm-end").parse().ok(),
             "--learn" => learn = true,
             "--learn-from" => {
                 learn_from = value(&mut i, "--learn-from");
@@ -481,6 +483,9 @@ fn main() {
     }
     if let Some(w) = lm_weight {
         config.beam.lm_weight = w;
+    }
+    if let Some(w) = nnlm_end {
+        config.nnlm_end_weight = w;
     }
     if let Some(n) = nnlm_rerank {
         config.nnlm_rerank = n;
