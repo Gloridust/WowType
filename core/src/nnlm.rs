@@ -458,7 +458,8 @@ impl Nnlm {
     /// 每步的每个数和单独算时完全一样（同样的运算、同样的先后），只是矩阵乘时每行权重读一次、
     /// 给这几步各乘一遍：权重十几 MB，一步一步算时每步都要从内存里重新读一遍。
     fn step_many(&self, items: &[(u32, Vec<&State>)], pos: usize, clock: u64) -> Vec<State> {
-        #[cfg(target_arch = "x86_64")]
+        // 32 位（Windows 上 32 位应用载入的 wowtype32.dll）也一样走 AVX
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("avx") {
             // SAFETY: 刚查过这台机器支持 AVX
             return unsafe { self.step_many_avx(items, pos, clock) };
@@ -469,7 +470,7 @@ impl Nnlm {
     /// 同 [`Nnlm::step_many_impl`]，按 AVX 编译：点积的 8 路累加正好是一个 256 位寄存器，一次乘、一次加，
     /// 不用 SSE 的两个 128 位寄存器各来一遍。只是向量宽了，每路的乘、加和先后都没变（Rust 不会自己把乘加
     /// 并成 FMA），算出来一位不差。
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[target_feature(enable = "avx")]
     unsafe fn step_many_avx(&self, items: &[(u32, Vec<&State>)], pos: usize, clock: u64) -> Vec<State> {
         self.step_many_impl(items, pos, clock)

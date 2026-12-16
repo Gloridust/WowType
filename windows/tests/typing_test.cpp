@@ -6,11 +6,15 @@
 //
 // 要已经注册好输入法（安装程序或 regsvr32）、装了真实词库；要有能用的桌面（GitHub 的 Windows runner 有）。
 // 结果一行一个 ok / FAIL，退出码是没过的条数。
+//
+// 也按 32 位编一份（cmake -A Win32，CI 装完以后先跑它）：32 位的进程里 TSF 载入的是 32 位的 wowtype32.dll，
+// 和网易邮箱大师、一些游戏客户端这类 32 位应用走的是同一条路。两份都把载入词库前后占的内存打出来。
 
 #include <windows.h>
 
 #include <ctfutb.h>
 #include <msctf.h>
+#include <psapi.h>
 #include <richedit.h>
 #include <wrl/client.h>
 
@@ -28,6 +32,9 @@ namespace {
 const CLSID kClsid = {0xa895b83f, 0x8f60, 0x4990, {0xa4, 0x8f, 0x17, 0x82, 0x1e, 0x3b, 0xc1, 0x4a}};
 const GUID kProfile = {0x8106db80, 0x2dc6, 0x4558, {0xb3, 0x68, 0x86, 0xd2, 0x6f, 0x78, 0xec, 0x68}};
 constexpr LANGID kLangId = MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED);
+
+/// 32 位的测试程序（走 wowtype32.dll）
+constexpr bool k32Bit = sizeof(void *) == 4;
 
 HWND g_window = nullptr;
 HWND g_edit = nullptr;
@@ -137,6 +144,32 @@ void focus() {
 }
 
 HWND candidateWindow() { return FindWindowW(L"WowTypeCandidateWindow", nullptr); }
+
+/// 这个进程用掉的地址空间（MB）。32 位的进程总共只有 2 GB（大地址感知的 4 GB），输入法装在别人的进程里，
+/// 词库、模型占的都算在那个应用头上。
+double addressSpaceMb() {
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof status;
+    GlobalMemoryStatusEx(&status);
+    return static_cast<double>(status.ullTotalVirtual - status.ullAvailVirtual) / (1024.0 * 1024.0);
+}
+
+/// 打一行这个进程现在占的内存（CI 的日志里看 32 位、64 位的输入法载入词库和模型以后各占多少）。
+void printMemory(const char *when) {
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof counters;
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&counters), sizeof counters);
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof status;
+    GlobalMemoryStatusEx(&status);
+    constexpr double mb = 1024.0 * 1024.0;
+    std::printf("内存（%d 位，%s）：私有 %.0f MB（最多 %.0f MB），工作集 %.0f MB（最多 %.0f MB），地址空间用了 %.0f / %.0f MB\n",
+                k32Bit ? 32 : 64, when, static_cast<double>(counters.PrivateUsage) / mb,
+                static_cast<double>(counters.PeakPagefileUsage) / mb, static_cast<double>(counters.WorkingSetSize) / mb,
+                static_cast<double>(counters.PeakWorkingSetSize) / mb, addressSpaceMb(),
+                static_cast<double>(status.ullTotalVirtual) / mb);
+    std::fflush(stdout);
+}
 
 /// 截一张屏幕上 rect 那一块存成 BMP（WOWTYPE_SCREENSHOT_DIR 设了才截，CI 把它们传上去看候选框画得对不对）。
 void screenshot(RECT rect, const wchar_t *name) {
@@ -594,6 +627,7 @@ int main(int argc, char **argv) {
     g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL, 10, 10,
                              600, 160, g_window, nullptr, wc.hInstance, nullptr);
     focus();
+    printMemory("还没切到 WowType");
 
     // 安装程序已经把 WowType 加进了当前用户的键盘列表；再加一次也没关系（runner 上可能是别的用户装的）
     {
@@ -718,6 +752,19 @@ int main(int argc, char **argv) {
         }
     }
     check(loaded, "nihao 空格 → 你好（词库载好、按键经过 TSF、上屏到输入框）", text());
+    {
+        // 32 位的进程载入的是 32 位的 wowtype32.dll（安装程序用 32 位的 regsvr32 注册的），64 位的是 wowtype.dll
+        const wchar_t *name = k32Bit ? L"wowtype32.dll" : L"wowtype.dll";
+        const HMODULE module = GetModuleHandleW(name);
+        wchar_t path[MAX_PATH] = {};
+        if (module) {
+            GetModuleFileNameW(module, path, MAX_PATH);
+        }
+        std::printf("输入法 DLL：%s\n", narrow(path).c_str());
+        check(module != nullptr,
+              k32Bit ? "32 位的进程里载入的是 wowtype32.dll" : "64 位的进程里载入的是 wowtype.dll", name);
+    }
+    printMemory("词库、模型载好以后");
     if (argc == 3 && (std::string(argv[1]) == "--peer-wait" || std::string(argv[1]) == "--peer-learn")) {
         const int n = MultiByteToWideChar(CP_ACP, 0, argv[2], -1, nullptr, 0);
         std::wstring dir(static_cast<std::size_t>(n), L'\0');
@@ -880,11 +927,14 @@ int main(int argc, char **argv) {
         g_edit = plain;
     }
 
+    printMemory("打完一轮以后");
     DestroyWindow(g_window);
     pump(500);
 
-    // Edge：另一个进程，用户的切法（Win + 空格）
-    edgeTest();
+    // Edge：另一个进程，用户的切法（Win + 空格）。Edge 是 64 位的：32 位的测试程序不再跑一遍
+    if constexpr (!k32Bit) {
+        edgeTest();
+    }
 
     std::printf(g_failures ? "\n%d 项没过\n" : "\nwindows typing ok\n", g_failures);
     legacy.Reset();

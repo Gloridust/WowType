@@ -1,7 +1,8 @@
 ﻿; WowType 的 Windows 安装程序（Inno Setup 6）。双击 → 系统问一次管理员权限 → 装到 Program Files、注册输入法、
 ; 开始菜单放「WowType 设置」；「设置 → 应用」里能卸载。升级直接再装一次新版。
 ;
-; windows/package.sh 先拼好安装包目录（wowtype.dll、wowtype-settings.exe、data\），再用 ISCC 编（CI 的 Windows 任务）：
+; windows/package.sh 先拼好安装包目录（wowtype.dll、wowtype-settings.exe、data\；x64 的还有 32 位的 wowtype32.dll），
+; 再用 ISCC 编（CI 的 Windows 任务）：
 ;   ISCC /DAppVersion=0.6.0 /DArch=x64 /DSourceDir=<安装包目录> /DOutputDir=<输出目录> windows\installer\wowtype.iss
 ; 产物：WowType-<版本>-windows-<架构>-setup.exe。没有代码签名：下载后第一次运行 SmartScreen 会拦一下（docs/WINDOWS.md）。
 ;
@@ -115,11 +116,17 @@ OnlyOnTheseArchitectures=这个安装程序只能装在这些处理器的 Window
 [InstallDelete]
 ; 以前升级时换下来的旧文件：现在没人用了就删掉（还被用着的删不掉，留到下一次）
 Type: files; Name: "{app}\wowtype.dll.old-*"
+Type: files; Name: "{app}\wowtype32.dll.old-*"
 Type: files; Name: "{app}\wowtype-settings.exe.old-*"
 
 [Files]
 ; regserver：装好后调 DllRegisterServer（COM 类、简体中文的输入法配置、能力类别），卸载时先注销
 Source: "{#SourceDir}\wowtype.dll"; DestDir: "{app}"; Flags: ignoreversion regserver uninsrestartdelete
+#if Arch == "x64"
+; 32 位的应用（64 位 Windows 上它们只能载入 32 位的 DLL）用的：32 位的 regsvr32 注册，进 32 位的注册表视图。
+; 它只注册自己的 COM 类，输入法配置是两边共用的、由上面的 wowtype.dll 注册（windows/src/tsf/dllmain.cpp）
+Source: "{#SourceDir}\wowtype32.dll"; DestDir: "{app}"; Flags: ignoreversion regserver 32bit uninsrestartdelete
+#endif
 Source: "{#SourceDir}\wowtype-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs
@@ -138,10 +145,11 @@ Filename: "{app}\wowtype-settings.exe"; Parameters: "--disable-input"; RunOnceId
 
 [UninstallDelete]
 Type: files; Name: "{app}\wowtype.dll.old-*"
+Type: files; Name: "{app}\wowtype32.dll.old-*"
 Type: files; Name: "{app}\wowtype-settings.exe.old-*"
 
 [Code]
-// 正在用着输入法的应用锁着旧的 wowtype.dll：不能覆盖，但能改名。改了名，新的照样装上，
+// 正在用着输入法的应用锁着旧的 wowtype.dll（32 位的应用锁着 wowtype32.dll）：不能覆盖，但能改名。改了名，新的照样装上，
 // 这些应用重开以后用新的（和 install.ps1 一样）。
 // 开着的设置窗口（设置窗口里点「下载并安装」时它自己先退出，手动运行安装程序时可能还开着）也一样换下来。
 procedure MoveAside(const Name: String);
@@ -162,6 +170,7 @@ begin
   if CurStep = ssInstall then
   begin
     MoveAside('wowtype.dll');
+    MoveAside('wowtype32.dll');
     MoveAside('wowtype-settings.exe');
   end;
 end;
