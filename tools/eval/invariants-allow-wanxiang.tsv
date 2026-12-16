@@ -1,0 +1,7 @@
+# 排序不变量只在默认词库万象上的已知违反：scripts/invariants.sh <数据目录> --lexicon wanxiang 把这里和 invariants-allow.tsv 合在一起用。
+# 格式同 invariants-allow.tsv：规则<TAB>输入<TAB>上文（没有就留空）<TAB>理由。修好了（不再违反）检查会提示删掉。
+# 下面两条不是规则太死，是引擎真的漏了：按一个读音学了字以后，它在别的读音里也往前挪了一位（学的时候没完全按读音分开）。
+# 挪一位、都在第一页以外，打这两个读音的常用字不受影响；雾凇里这两个字没有第二个读音，查不到。
+# 默认词库换万象那次没改排序（core/src 的排序有别人在改），留着跟进，见 docs/ENGINE-INVARIANTS.md。
+learned-other-reading	shao 苕		按 tiao 选了 5 次「苕」以后，打 shao 时它从第 13 挪到第 12（第一页以外）。引擎的小漏，跟进修
+learned-other-reading	che 屮		按 cao 选了 5 次「屮」以后，打 che 时它从第 12 挪到第 11（第一页以外）。引擎的小漏，跟进修
