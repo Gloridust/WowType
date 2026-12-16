@@ -216,7 +216,7 @@ TypingStats=False
 DeveloperMode=False
 SettingsTheme=System
 SettingsAccent=Green
-Lexicon=
+Lexicon=wanxiang
 ```
 
 | 键 | 取值 |

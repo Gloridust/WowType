@@ -336,7 +336,7 @@ jobs:
           }
           # 64 位的直接读了 32 位建的快照（同一个格式），没有再建一遍
           if (((Get-Snapshots) -join "`n") -ne ($snapshots -join "`n")) { Get-Snapshots; throw '64 位的没读 32 位建的词库快照，又建了一遍' }
-          # 两个进程（两个应用）之间的学习：B 开着，A 学到 shi 的第三个候选；B 不用重开，再打一次就是 A 学到的
+          # 两个进程（两个应用）之间的学习：B 开着，A 学到 ta 的第三个候选（「它」）；B 不用重开，再打一次就是 A 学到的
           # 接着 A 用 Ctrl+退格忘掉它：B 也忘了；B 存过盘以后 A 再合并也不会回来
           $peer = Join-Path $env:RUNNER_TEMP 'peer'
           New-Item -ItemType Directory -Force -Path $peer | Out-Null
