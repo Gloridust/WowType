@@ -1,0 +1,16 @@
+# 排序评测基线：scripts/eval.sh 用当时的代码跑出来的（各列是条数）。
+# 改了排序、要更新它：scripts/eval.sh <数据目录> --update-baseline，提交说明里贴前后对比（见 tools/eval/README.md）。
+# 数据	2026.12.16.1	5cfe4279cfffa8a1f97208c5865a33bab350cc27
+# 组	用例	top1	top3	top9	通过
+regress	150	107	137	146	136
+common	1000	940	995	999	940
+mid	1000	848	946	960	848
+rare	1000	680	740	748	680
+jianpin	1000	540	752	885	540
+mixed	1000	734	876	949	734
+trunc	1000	797	943	979	797
+trunc_exact	1000	784	884	954	784
+homophone2	300	292	298	299	224
+homophone3	200	192	199	199	191
+daily	138	120	130	131	120
+context	533	483	527	531	483

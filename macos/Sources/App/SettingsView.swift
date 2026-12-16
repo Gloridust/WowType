@@ -419,41 +419,30 @@ private struct InputPage: View {
 
     var body: some View {
         PrefGroup("词库", info: "换词库几秒后生效，自定义词和学到的习惯都会保留。\n\n"
-                  + "雾凇拼音在安装包里，跟着 WowType 一起更新。\n\n"
-                  + "万象拼音词更多，比雾凇多占约 60 MB 内存；从 amzxyz/rime_wanxiang（CC BY 4.0）转换，只用了它的词条。"
-                  + "装在 ~/Library/Application Support/WowType/dicts/wanxiang。",
-                  links: [("万象拼音项目主页", URL(string: "https://github.com/amzxyz/rime_wanxiang")!)]) {
-            RadioRow(title: "雾凇拼音（默认）", subtitle: "在安装包里，不用下载", selected: model.lexiconKind == .rimeIce) {
-                model.useRimeIce()
+                  + "两个词库都在安装包里，跟着 WowType 一起更新。万象拼音是默认的，词更多，比雾凇多占约 60 MB 内存；"
+                  + "雾凇拼音是 0.7.18 及以前的默认词库。都只用了它们的词条：万象从 amzxyz/rime_wanxiang（CC BY 4.0）转换，"
+                  + "雾凇从 iDvel/rime-ice（GPL-3.0）转换。",
+                  links: [("万象拼音项目主页", URL(string: "https://github.com/amzxyz/rime_wanxiang")!),
+                          ("雾凇拼音项目主页", URL(string: "https://github.com/iDvel/rime-ice")!)]) {
+            RadioRow(title: "万象拼音", subtitle: lexiconSubtitle("wanxiang", "词更多（默认）"),
+                     selected: model.lexiconKind == .wanxiang) {
+                if model.lexiconKind != .wanxiang { model.useLexicon("wanxiang") }
             }
-            .disabled(model.lexiconBusy)
+            .disabled(model.bundledLexicons["wanxiang"] == nil)
             RowDivider()
-            RadioRow(title: "万象拼音", subtitle: wanxiangSubtitle, selected: model.lexiconKind == .wanxiang) {
-                if model.lexiconKind != .wanxiang { model.useWanxiang() }
-            } trailing: {
-                if !model.lexiconBusy {
-                    // 发布页上没有万象包时不显示「下载」（和 Linux 一样，可以从文件安装）
-                    let noAsset = model.release != nil && model.release?.wanxiang == nil
-                    if (model.wanxiangVersion == nil || model.wanxiangUpdate != nil) && !noAsset {
-                        Button(model.wanxiangVersion == nil ? "下载" : "更新") { model.installWanxiang() }
-                    }
-                    IconButton(symbol: "folder", help: "从文件安装（wowtype-data-wanxiang-*.tar.gz）") { model.chooseWanxiangFile() }
-                    if model.wanxiangVersion != nil && model.lexiconKind != .wanxiang {
-                        IconButton(symbol: "trash", help: "删除万象拼音") { model.removeWanxiang() }
-                    }
-                }
+            RadioRow(title: "雾凇拼音", subtitle: lexiconSubtitle("rime-ice", "0.7.18 及以前的默认词库，占的内存少"),
+                     selected: model.lexiconKind == .rimeIce) {
+                if model.lexiconKind != .rimeIce { model.useLexicon("rime-ice") }
             }
-            .disabled(model.lexiconBusy)
+            .disabled(model.bundledLexicons["rime-ice"] == nil)
             RowDivider()
-            RadioRow(title: "自定义词库", subtitle: lexiconSubtitle, subtitleColor: lexiconColor,
+            RadioRow(title: "自定义词库", subtitle: customLexiconSubtitle, subtitleColor: lexiconColor,
                      selected: model.lexiconKind == .custom) {
                 if model.lexiconKind != .custom { model.chooseLexicon() }
             } trailing: {
                 Button("选择…") { model.chooseLexicon() }
             }
-            .disabled(model.lexiconBusy)
         }
-        .onAppear { model.checkRelease() }
 
         NnlmGroup(nnlm: model.nnlm)
 
@@ -626,25 +615,16 @@ private struct InputPage: View {
         return shuangpinSchemes + [("其他（\(current)）", current)]
     }
 
-    /// 和 Linux 设置里的一样：装了的版本、有没有新版、下载进度
-    private var wanxiangSubtitle: String {
-        if let progress = model.lexiconProgress {
-            return progress
-        }
-        if let version = model.wanxiangVersion {
-            return "已下载 \(version)" + (model.wanxiangUpdate.map { "，有新版 \($0)" } ?? "")
-        }
-        if let release = model.release, release.wanxiang == nil {
-            return "暂时没有下载包，可以从文件安装"
-        }
-        return "词更多，要下载约 20 MB"
+    /// 安装包里没有这个词库（自己编的、只带了一个词库）时说一声，选了也会用另一个
+    private func lexiconSubtitle(_ id: String, _ text: String) -> String {
+        model.bundledLexicons[id] == nil ? "安装包里没有" : text
     }
 
     /// 没选时不写（文件格式在选文件的对话框里说）
-    private var lexiconSubtitle: String? {
+    private var customLexiconSubtitle: String? {
         guard model.lexiconKind == .custom else { return nil }
         let path = model.config.lexicon
-        return model.customLexiconMissing ? "找不到 \(path)，现在用的是雾凇拼音" : path
+        return model.customLexiconMissing ? "找不到 \(path)，现在用的是默认的词库" : path
     }
 
     private var lexiconColor: Color? {

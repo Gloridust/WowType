@@ -4,7 +4,7 @@
 //   … --register | --enable | --select | --disable  向系统登记 / 打开 / 切换 / 关闭（install.sh 用）
 //   … --selftest                                    载入安装包里的词库打一句话，CI 用来检查链接和资源
 //   … --settings [general|input|emoji|voice|translate|words] 设置窗口（另一个进程，输入法菜单里「设置…」开的就是它）
-//   … --install-lexicon [wanxiang | 文件.tar.gz]      装万象词库并切过去；--use-lexicon rime-ice|wanxiang 切换
+//   … --use-lexicon wanxiang|rime-ice                换词库（两个都在安装包里）
 //   … --download-model                             下载本地翻译模型（缺 llama-server 时一起下）
 //   … --uninstall                                   卸载（关掉、去掉登记、删掉程序；用户数据留着）
 //   … --mode [zh|en|translate|toggle]                 查 / 切最近用过的输入框的中英文（vim 用，同 Linux 的 org.wowtype.Input）
@@ -28,7 +28,7 @@ func selfTest() -> Bool {
     print("WowType \(appVersion)，核心接口版本 \(Engine.abiVersion)")
     print("资源目录 \(AppState.shared.resourceDir.path)")
     print("数据目录 \(AppState.shared.supportDir.path)")
-    for name in ["lexicon.tsv", "english.txt", "words.lm", "s2t.tsv", "wubi86.tsv", "nnlm.bin"] {
+    for name in ["wanxiang/lexicon.tsv", "lexicon.tsv", "english.txt", "words.lm", "s2t.tsv", "wubi86.tsv", "nnlm.bin"] {
         print("  \(name)：\(AppState.shared.resource(name) == nil ? "没有" : "有")")
     }
     let start = Date()
@@ -66,49 +66,24 @@ func selfTest() -> Bool {
     return wubiClient.committed == "你好"
 }
 
-/// 和 Linux 的 wowtype-config 一样：--install-lexicon wanxiang|<文件.tar.gz> 下载 / 装上万象并切过去，
-/// --use-lexicon rime-ice|wanxiang 切换。改的是 wowtype.conf 的 Lexicon，输入法下一次按键时换词库。
+/// 和 Linux 的 wowtype-config 一样：--use-lexicon wanxiang|rime-ice 换词库（两个都在安装包里）。
+/// 改的是 wowtype.conf 的 Lexicon，输入法下一次按键时换词库。0.7.18 及以前的 --install-lexicon 只说一声不用下载了。
 func lexiconCommand(_ args: [String]) -> Bool {
     let state = AppState.shared
-    let wanxiang = LexiconPackInstaller.lexicon(in: state.supportDir)
-    let lexicon: String
-    if args[0] == "--use-lexicon" {
-        guard args.count == 2, ["rime-ice", "wanxiang"].contains(args[1]) else {
-            print("用法：WowType --use-lexicon rime-ice|wanxiang")
-            return false
-        }
-        if args[1] == "wanxiang" && LexiconPack.installedVersion(folder: LexiconPackInstaller.folder(in: state.supportDir).path) == nil {
-            print("还没装万象词库，先运行 WowType --install-lexicon wanxiang")
-            return false
-        }
-        lexicon = args[1] == "wanxiang" ? wanxiang : ""
-    } else {
-        let source = args.count > 1 ? args[1] : "wanxiang"
-        do {
-            let file: URL
-            if source == "wanxiang" {
-                let release = try LexiconPackInstaller.fetchLatest()
-                guard let pack = release.wanxiang else {
-                    print("最新版 \(release.tag) 的发布页上还没有万象词库包")
-                    return false
-                }
-                file = try LexiconPackInstaller.download(release) { done, total in
-                    let text = total > 0 ? "\(done / 1_048_576) / \(total / 1_048_576) MB" : "\(done / 1_048_576) MB"
-                    print("\r下载 \(pack.name)：\(text)   ", terminator: "")
-                    fflush(stdout)
-                }
-                print()
-            } else {
-                file = URL(fileURLWithPath: source)
-            }
-            defer { if source == "wanxiang" { try? FileManager.default.removeItem(at: file) } }
-            let version = try LexiconPackInstaller.install(file, supportDir: state.supportDir)
-            print("万象词库 \(version) 装好了：\(LexiconPackInstaller.folder(in: state.supportDir).path)")
-        } catch {
-            print("万象词库没装好：\(error)")
-            return false
-        }
-        lexicon = wanxiang
+    if args[0] == "--install-lexicon" {
+        print("万象拼音现在就在安装包里，不用下载了。切过去：WowType --use-lexicon wanxiang")
+        return false
+    }
+    let ids = WowtypeConfig.bundledLexicons.map(\.id)
+    guard args.count == 2, ids.contains(args[1]) else {
+        print("用法：WowType --use-lexicon " + ids.joined(separator: "|"))
+        return false
+    }
+    let lexicon = args[1]
+    let name = WowtypeConfig.bundledLexicons.first(where: { $0.id == lexicon })?.name ?? lexicon
+    guard state.bundledLexiconPath(lexicon) != nil else {
+        print("安装包里没有\(name)")
+        return false
     }
     do {
         try state.setLexicon(lexicon)
@@ -116,7 +91,7 @@ func lexiconCommand(_ args: [String]) -> Bool {
         print("wowtype.conf 写不进去：\(error.localizedDescription)")
         return false
     }
-    print("已切到" + (lexicon.isEmpty ? "雾凇拼音（默认）" : "万象拼音") + "，输入法下一次按键时换词库（载入要几秒）")
+    print("已切到\(name)，输入法下一次按键时换词库（载入要几秒）")
     return true
 }
 
@@ -291,7 +266,7 @@ if arguments.count > 1 {
     case "--mode": ok = modeCommand(Array(arguments.dropFirst()))
     default:
         print("用法：WowType [--register | --enable | --select | --disable | --selftest | --settings [页面] | --version |\n"
-              + "              --install-lexicon [wanxiang | 文件.tar.gz] | --use-lexicon rime-ice|wanxiang |\n"
+              + "              --use-lexicon wanxiang|rime-ice |\n"
               + "              --download-model | --install-voice-model [语音包.apk] |\n"
               + "              --remove-voice-model | --voice-test 说的话.wav | --uninstall |\n"
               + "              --mode [zh | en | translate | toggle]]")
@@ -338,6 +313,8 @@ let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
+// 0.7.18 及以前下载的万象词库包换成安装包里的，先于读设置
+AppState.shared.migrateLexiconPack()
 AppState.shared.loadEngineInBackground()
 // macOS 26+ 程序化切走输入法时 deactivateServer 不来的兜底（#302）
 AppState.shared.watchInputSourceChanges()

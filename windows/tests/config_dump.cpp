@@ -7,6 +7,8 @@
 //   wowtype-windows-config-dump --translate         「翻译引擎」的选项和哔哩哔哩的地址、模型：{"engines": [...], "bilibili": {...}}
 //   wowtype-windows-config-dump --engine k=v ...    这几行当 wowtype.conf 读出来时选中的引擎：{"engine": "local"}
 //   wowtype-windows-config-dump --voice             「停顿多久自动结束」的名字、说明、选项：{"silenceTitle": ..., "silenceChoices": [...]}
+//   wowtype-windows-config-dump --lexicon [值]       文件里 Lexicon 是这个值（不给是没写这一行）时用哪个词库：{"lexicon": "wanxiang"}；
+//                                                   --lexicon --items 安装包带的词库：{"items": [{id, name, file}]}
 
 #include <cstdio>
 #include <fstream>
@@ -154,6 +156,23 @@ int main(int argc, char **argv) {
         std::printf("{\"engine\": %s}\n", json(translate::engines()[static_cast<std::size_t>(engine)].id).c_str());
         return 0;
     }
+    if (mode == "--lexicon" && argc == 3 && std::string(argv[2]) == "--items") {
+        std::string out = "{\"items\": [";
+        for (std::size_t i = 0; i < bundledLexicons().size(); ++i) {
+            const auto &item = bundledLexicons()[i];
+            out += std::string(i ? ", " : "") + "{\"id\": " + json(item.id) + ", \"name\": " + json(item.name) +
+                   ", \"file\": " + json(item.file) + "}";
+        }
+        std::printf("%s]}\n", out.c_str());
+        return 0;
+    }
+    if (mode == "--lexicon" && argc <= 3) {
+        const std::string text = argc == 3 ? "Lexicon=" + std::string(argv[2]) + "\n" : "PageSize=5\n";
+        const char *names[] = {"wanxiang", "rime-ice", "file"};
+        std::printf("{\"lexicon\": %s}\n",
+                    json(names[static_cast<int>(lexiconChoice(Config::parse(text).value("Lexicon")))]).c_str());
+        return 0;
+    }
     if (mode == "--load-file" && argc == 3) {
         std::ifstream in(argv[2], std::ios::binary);
         if (!in) {
@@ -164,6 +183,6 @@ int main(int argc, char **argv) {
         dumpValues(Config::parse(text));
         return 0;
     }
-    std::fprintf(stderr, "用法：wowtype-windows-config-dump [--load k=v ... | --load-file <path> | --look | --translate | --engine k=v ...]\n");
+    std::fprintf(stderr, "用法：wowtype-windows-config-dump [--load k=v ... | --load-file <path> | --look | --translate | --engine k=v ... | --lexicon [值]]\n");
     return 2;
 }

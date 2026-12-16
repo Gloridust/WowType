@@ -174,12 +174,13 @@ scripts/make-data.sh "" dist/data
 scripts/make-wubi.sh "" dist/data
 ```
 
-词库脚本下载并转换 rime-ice，合并项目热词，下载经过固定 SHA256 校验的语言模型和整句增强模型。
-输出包含 `lexicon.tsv`、`english.txt`、`words.lm`、`nnlm.bin` 和许可证、来源信息
+词库脚本下载并转换默认词库万象拼音（rime_wanxiang，放在 `wanxiang/` 下）和雾凇拼音（rime-ice），合并项目热词，
+下载经过固定 SHA256 校验的语言模型和整句增强模型。
+输出包含 `wanxiang/`（`lexicon.tsv` 和万象的许可证、来源）、`lexicon.tsv`、`english.txt`、`words.lm`、`nnlm.bin` 和许可证、来源信息
 （整句增强模型下载不到时只警告、不带 `nnlm.bin`，见 [DATA.md §3.5](DATA.md#35-wowtype-自己的整句增强模型-nnlmbin)）。
 五笔脚本按钉死的提交下载 rime-wubi（LGPL-3.0），核对 SHA256 后生成五笔码表 `wubi86.tsv`
 和 `WUBI-LICENSE`、`WUBI-AUTHORS`、`WUBI-SOURCE.txt`；各发行版的打包脚本都要这几个文件。
-已有 rime-ice checkout 时可传入其路径，避免重复下载。
+已有 rime-ice checkout 时可传入其路径，已有 rime_wanxiang 的用 `WOWTYPE_WANXIANG=<目录>`，避免重复下载。
 默认还会融进仓库里的语料词频表 `data/tatoeba-freq.tsv`（不联网），得到的词库和发布的一样，
 见 [CONFIG.md](CONFIG.md) 的「语料词频」。
 
@@ -402,7 +403,7 @@ curl -fsSL https://raw.githubusercontent.com/Gloridust/WowType/pre-release/insta
   两次发版之间改过 CI 时会失败并在 Actions 里留下提醒，此时在本机运行
   `git push --force origin v<版本>^{commit}:refs/heads/release`。
   想全自动，在仓库 Secrets 里加 `RELEASE_BRANCH_TOKEN`：细粒度 PAT，只给本仓库，权限 Contents 和 Workflows 读写。
-- 词库换了版本（rime-ice 更新，或 `scripts/make-data.sh` 的 REV 加一）时，新词库包要等发版后才有下载地址，
+- 词库换了版本（rime-ice、万象更新，或 `scripts/make-data.sh` 的 REV 加一）时，新词库包要等发版后才有下载地址，
   发布 job 会自动改好 `nix/package.nix` 里的 `dataVersion`、`url`、`hash`，推到 `bot/nix-data-<词库版本>` 分支并开 PR 到 main，
   合并就行。这要在仓库设置 Actions → General 里勾上「Allow GitHub Actions to create and approve pull requests」；
   没勾时退回开 issue，issue 里有开 PR 的链接。Actions 开的 PR 不会自动跑 CI，要跑就关掉再重新打开。

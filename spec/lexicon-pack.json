@@ -1,11 +1,10 @@
 {
   "$comment": [
-    "可选词库包（万象拼音）的规矩。CI 用 scripts/make-wanxiang.sh 打包放到 Release 上，用户在设置里下载切换。",
-    "改这些规矩要先改这里，两端的测试拿它对照：",
-    "  settings settings/wowtype-config 的 WANXIANG_ASSET、LEXICON_PACK_FILES、LEXICON_PACK_MIN、find_lexicon_asset、",
-    "           download_updates（SHA256SUMS）、install_lexicon_pack、lexicon_pack_version（scripts/test-config-contract.py）",
-    "  macos    macos/Sources/Shared/LexiconPack.swift（macos/test.sh）",
-    "fcitx5 插件不管词库包，只读 wowtype.conf 里的 Lexicon 路径。",
+    "给 0.7.18 及以前的版本下载的万象拼音词库包（wowtype-data-wanxiang-<版本>.tar.gz）的规矩。0.7.18 以后万象直接在安装包里（spec/config.json 的 lexicons），",
+    "设置里不再下载；CI 照旧用 scripts/make-wanxiang.sh 打这个包放到 Release 上，还没升级的旧版能接着更新万象，包的样子不能变。",
+    "还在用这里规矩的：",
+    "  settings settings/wowtype-config 的 download_updates（SHA256SUMS，应用内更新也用它；scripts/test-config-contract.py）",
+    "  macos    macos/Sources/Shared/LexiconPack.swift（compareVersions、checksums 应用内更新也用；macos/test.sh）",
     "cases 是两端都要跑一遍的例子，结果要和这里写的一样。"
   ],
   "version": 1,

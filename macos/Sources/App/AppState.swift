@@ -227,8 +227,8 @@ final class AppState: NSObject {
     var syncRelayKeyPath: String { supportDir.appendingPathComponent("sync-relay.key").path }
     /// ClipboardSyncDeviceName 留空时用的名字：「系统设置 → 通用 → 关于本机」里的电脑名
     var syncHostName: String { Host.current().localizedName ?? ProcessInfo.processInfo.hostName }
-    /// 改 wowtype.conf 的 Lexicon，只动这一项（命令行 --install-lexicon / --use-lexicon 用）。
-    /// 输入法按键时看到文件变了就换词库；万象包更新了、路径没变时，词库文件的大小、时间变了也会重载。
+    /// 改 wowtype.conf 的 Lexicon，只动这一项，写明（命令行 --use-lexicon、迁移旧的万象词库包用）。
+    /// 输入法按键时看到文件变了就换词库。
     func setLexicon(_ path: String) throws {
         let text = readText(configPath)
         let base = WowtypeConfig.parse(text ?? "")
@@ -255,10 +255,17 @@ final class AppState: NSObject {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? ""
     }
 
-    /// 实际用哪个词库：设置里的 Lexicon（文件在才用）> 安装包里的雾凇词库。
+    /// 实际用哪个词库（和 Linux 插件的 resolveLexicon 一样，规矩在 spec/config.json 的 lexicons）：
+    /// Lexicon 是 wanxiang / rime-ice 用安装包里的那个；是文件路径、文件在就用它。要的不在依次退到万象、雾凇。
     func lexiconPath() -> String? {
-        let configured = config.lexicon
-        if !configured.isEmpty {
+        lexiconPath(for: config.lexicon)
+    }
+
+    /// Lexicon 是 configured 时用哪个词库文件（设置窗口、诊断信息也用）
+    func lexiconPath(for configured: String) -> String? {
+        var wanted: [String] = []
+        switch WowtypeConfig.lexiconChoice(configured) {
+        case .file:
             let path = (configured as NSString).expandingTildeInPath
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue {
@@ -268,16 +275,29 @@ final class AppState: NSObject {
                 missingLexiconLogged = path
                 NSLog("WowType: 设置里的词库 %@ 不在，用自带的词库", path)
             }
+        case let choice:
+            wanted.append(choice.rawValue)
         }
-        return bundledLexiconPath()
+        for id in wanted + WowtypeConfig.lexiconFallback {
+            if let path = bundledLexiconPath(id) {
+                if let first = wanted.first, id != first, missingLexiconLogged != first {
+                    missingLexiconLogged = first
+                    NSLog("WowType: 安装包里没有词库 %@，用 %@", first, id)
+                }
+                return path
+            }
+        }
+        return nil
     }
 
-    /// 安装包里的词库。词库旁边会写一份快照（.wcache，下次启动快很多）；安装包是签过名的，
-    /// 不能往里写，所以在数据目录放一个指向安装包里词库的链接，快照就落在数据目录。
-    private func bundledLexiconPath() -> String? {
-        let bundled = resourceDir.appendingPathComponent("lexicon.tsv")
+    /// 安装包里的词库（id 是 wanxiang、rime-ice），安装包里没有是 nil。词库旁边会写一份快照（.wcache，下次启动快很多）；
+    /// 安装包是签过名的，不能往里写，所以在数据目录放一个指向安装包里词库的链接，快照就落在数据目录。
+    /// 雾凇的链接是 lexicon.tsv（0.7.18 及以前就是这个名字），万象的是 lexicon-wanxiang.tsv。
+    func bundledLexiconPath(_ id: String) -> String? {
+        guard let file = WowtypeConfig.bundledLexiconFile(id) else { return nil }
+        let bundled = resourceDir.appendingPathComponent(file)
         guard FileManager.default.fileExists(atPath: bundled.path) else { return nil }
-        let link = supportDir.appendingPathComponent("lexicon.tsv")
+        let link = supportDir.appendingPathComponent(id == "rime-ice" ? "lexicon.tsv" : "lexicon-\(id).tsv")
         let fm = FileManager.default
         // 第一次启动时数据目录还没有：先建，不然链接建不成，快照就写进安装包了
         try? fm.createDirectory(at: supportDir, withIntermediateDirectories: true)
@@ -288,6 +308,51 @@ final class AppState: NSObject {
             }
         }
         return link.path
+    }
+
+    /// 数据目录里有 dicts/：0.7.18 及以前在设置里下载过万象词库包（下载时建，删包只删 dicts/wanxiang）。
+    /// 那时想用雾凇只能先下万象再选回来，选回来写的是空值：这时 Lexicon 空着或没写读成雾凇（WowtypeConfig.parse）
+    var hasLegacyLexiconDir: Bool {
+        var isDir: ObjCBool = false
+        let dicts = supportDir.appendingPathComponent(WowtypeConfig.legacyLexiconDir).path
+        return FileManager.default.fileExists(atPath: dicts, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    /// 0.7.18 及以前下载的万象词库包换成安装包里的（和 Linux 设置的 migrate_lexicon_pack 一样）：安装包里有万象、
+    /// 有 dicts/ 时，Lexicon 指着包里的词库改成 wanxiang，空着或没写（下过万象又选回雾凇）写明 rime-ice，
+    /// 再删掉 dicts/ 下旧版建的几个目录，dicts/ 空了也删。先写好设置再删：写不了什么都不删，下次再试。
+    func migrateLexiconPack() {
+        guard hasLegacyLexiconDir, WowtypeConfig.bundledLexiconFile("wanxiang").flatMap({ resource($0) }) != nil else { return }
+        let fm = FileManager.default
+        let raw = readText(configPath).flatMap { WowtypeConfig.rawValue(forKey: "Lexicon", in: $0) } ?? ""
+        let pack = (LexiconPackInstaller.lexicon(in: supportDir) as NSString).standardizingPath
+        var value = raw
+        if raw.isEmpty {
+            value = WowtypeConfig.legacyLexiconValue
+        } else if ((raw as NSString).expandingTildeInPath as NSString).standardizingPath == pack {
+            value = "wanxiang"
+        }
+        if value != raw {
+            do {
+                try setLexicon(value)
+            } catch {
+                NSLog("WowType: 改不了词库设置，下载的万象词库包先留着：%@", String(describing: error))
+                return
+            }
+        }
+        var freed: Int64 = 0
+        for dir in WowtypeConfig.legacyPackDirs {
+            let url = supportDir.appendingPathComponent(dir)
+            guard (try? fm.destinationOfSymbolicLink(atPath: url.path)) == nil, fm.fileExists(atPath: url.path) else { continue }
+            freed += LexiconPackInstaller.folderSize(url)
+            try? fm.removeItem(at: url)
+        }
+        let dicts = supportDir.appendingPathComponent(WowtypeConfig.legacyLexiconDir)
+        if (try? fm.contentsOfDirectory(atPath: dicts.path))?.isEmpty == true {
+            try? fm.removeItem(at: dicts)  // 里面还有别的（用户自己放的）就留着
+        }
+        NSLog("WowType: 0.7.18 及以前下载的万象词库包换成安装包里的（空出 %lld 字节）%@", freed,
+              value != raw ? "，词库写明 \(value)" : "")
     }
 
     /// 整句增强模型（字级神经语言模型）：设置窗口导入的微信输入法模型优先，没有再用安装包里的 nnlm.bin
@@ -308,7 +373,7 @@ final class AppState: NSObject {
     /// 读设置文件。没有就用默认值（和 Linux 一样，不自动建文件；设置窗口改了设置、或者用文本编辑打开时才建）。
     func loadConfig() {
         configStamp = FileStamp(configPath)
-        let loaded = WowtypeConfig.load(path: configPath)
+        let loaded = WowtypeConfig.load(path: configPath, legacyLexiconDir: hasLegacyLexiconDir)
         if loaded != config || configGeneration == 0 {
             config = loaded
             configGeneration += 1
@@ -320,7 +385,7 @@ final class AppState: NSObject {
                   config.horizontal ? "横排" : "竖排", config.pageSize, config.fuzzy ? 1 : 0, config.fuzzyGroups,
                   config.typoCorrection ? 1 : 0, config.shuangpin ? 1 : 0, config.shuangpinScheme, config.wubi ? 1 : 0,
                   config.shiftToggle.rawValue, config.traditional ? 1 : 0, config.halfwidthPunct ? 1 : 0,
-                  config.candidateFontSize, config.lexicon.isEmpty ? "自带" : config.lexicon,
+                  config.candidateFontSize, config.lexicon,
                   config.toolbar ? 1 : 0, config.clipboardHistory ? 1 : 0, config.emojiKey?.name ?? "不用",
                   translateSummary())
         }
@@ -489,7 +554,7 @@ final class AppState: NSObject {
     func makeConfiguredEngine() -> Engine? {
         loadConfig()
         guard let lexicon = lexiconPath() else {
-            NSLog("WowType: 安装包里没有 lexicon.tsv")
+            NSLog("WowType: 安装包里没有词库")
             return nil
         }
         guard let engine = makeEngine(lexicon: lexicon) else { return nil }
@@ -507,16 +572,15 @@ final class AppState: NSObject {
             return
         }
         guard let lexicon = lexiconPath() else {
-            NSLog("WowType: 安装包里没有 lexicon.tsv")
+            NSLog("WowType: 安装包里没有词库")
             return
         }
         // 换词库：新引擎要读学习数据，先把旧引擎学到的存下来、等写完（载入途中学的就丢了，最多几秒）
         save(force: true, wait: true)
         loading = true
         let stamp = FileStamp(lexicon)
-        // 设置里指定的词库在、但读不出来（格式不对、没权限）：改载自带的，不然只能打英文
-        let bundled = bundledLexiconPath()
-        let fallback = bundled == lexicon ? nil : bundled
+        // 设置里指定的词库在、但读不出来（格式不对、没权限）：改载自带的（万象、雾凇里第一个不是它的），不然只能打英文
+        let fallback = WowtypeConfig.lexiconFallback.lazy.compactMap { self.bundledLexiconPath($0) }.first { $0 != lexicon }
         let fallbackStamp = fallback.flatMap { FileStamp($0) }
         // makeEngine 里载入的整句增强模型：记下是哪个、什么时候的（载没载上都记，不然载不上时每秒重载）
         let nnlm = nnlmPath()
@@ -699,46 +763,6 @@ final class AppState: NSObject {
                 self.noteLatest(release.tag)
                 if let version = self.availableUpdate {
                     NSLog("WowType: 有新版本 %@（现在 %@）", version, appVersion)
-                }
-                self.autoUpdateLexicon(release)
-            }
-        }
-    }
-
-    /// 后台更新万象词库没成功的那一版和时刻（Unix 秒）：一天以内不再试（只记在这个进程里）
-    private var lexiconFailed: (version: String, at: Int64)?
-    private var lexiconUpdating = false
-
-    /// 检查更新顺带：正在用的万象词库在发布页上有新版，就在后台下载、按 SHA256SUMS 校验、整个换进去
-    /// （和 Linux 的 auto_update_lexicon 一样，不打扰用户）。词库文件变了，下一次按键时在后台换上新的。
-    private func autoUpdateLexicon(_ release: LexiconPackInstaller.Release) {
-        let dir = supportDir
-        let wanxiang = LexiconPackInstaller.lexicon(in: dir)
-        let inUse = !config.lexicon.isEmpty && (config.lexicon as NSString).expandingTildeInPath == wanxiang
-        let now = Int64(Date().timeIntervalSince1970)
-        guard !lexiconUpdating,
-              let version = LexiconPack.autoUpdate(
-                installed: LexiconPack.installedVersion(folder: LexiconPackInstaller.folder(in: dir).path),
-                inUse: inUse, available: release.wanxiang?.version,
-                failedVersion: lexiconFailed?.version, failedAt: lexiconFailed?.at ?? 0, now: now)
-        else { return }
-        lexiconUpdating = true
-        NSLog("WowType: 万象词库有新版 %@，在后台更新", version)
-        DispatchQueue.global(qos: .utility).async {
-            let result = Result { () -> String in
-                let tarball = try LexiconPackInstaller.download(release) { _, _ in }
-                defer { try? FileManager.default.removeItem(at: tarball) }
-                return try LexiconPackInstaller.install(tarball, supportDir: dir)
-            }
-            DispatchQueue.main.async {
-                self.lexiconUpdating = false
-                switch result {
-                case .success(let installed):
-                    self.lexiconFailed = nil
-                    NSLog("WowType: 万象词库更新到 %@", installed)
-                case .failure(let error):
-                    self.lexiconFailed = (version, now)
-                    NSLog("WowType: 万象词库 %@ 没更新好：%@", version, String(describing: error))
                 }
             }
         }

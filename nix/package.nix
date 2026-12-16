@@ -103,6 +103,13 @@ stdenv.mkDerivation {
     mkdir -p data
     tar -xzf ${data} -C data
     install -Dm644 -t "$out/share/wowtype" data/lexicon.tsv data/english.txt data/words.lm
+    # 默认词库万象拼音（CC BY 4.0）：数据版本 REV=10 起词库包里才有 wanxiang/。钉的还是旧包时没有它，
+    # 插件照旧用雾凇（Lexicon 的默认值 wanxiang 找不到文件时退到雾凇）；发版后 nix-data-pr.sh 换成新包，就自动带上
+    if [ -f data/wanxiang/lexicon.tsv ]; then
+      install -Dm644 -t "$out/share/wowtype/wanxiang" \
+        data/wanxiang/lexicon.tsv data/wanxiang/LICENSE data/wanxiang/SOURCE.txt data/wanxiang/VERSION
+      install -Dm644 data/wanxiang/LICENSE "$out/share/licenses/wowtype/LICENSE.wanxiang"
+    fi
     # 数据清单（docs/DATA.md「数据版本标记」）：REV=6 起的词库包里才有，钉的还是旧包时没有
     if [ -f data/DATA-MANIFEST ]; then
       install -Dm644 -t "$out/share/wowtype" data/DATA-MANIFEST
@@ -149,7 +156,8 @@ stdenv.mkDerivation {
       mit
       asl20
       unicode-30
-      gpl3Only # 词库（rime-ice）
+      cc-by-40 # 默认词库（万象拼音 rime_wanxiang）
+      gpl3Only # 雾凇词库（rime-ice）
       cc-by-sa-40 # 词级语言模型 words.lm、整句增强模型 nnlm.bin
       lgpl3Only # 五笔码表 wubi86.tsv（rime-wubi）
     ];

@@ -16,6 +16,57 @@
 
 namespace wowtype {
 
+// ---------------------------------------------------------------- 用哪个词库
+//
+// 设置里 Lexicon 的值（spec/config.json 的 lexicons，Linux 设置界面、macOS、Windows 同一套）：
+// wanxiang 是默认的万象拼音（系统数据目录的 wanxiang/lexicon.tsv），rime-ice 是雾凇拼音（lexicon.tsv），
+// 两个都在安装包里；空值和没有这一行一样是默认的万象；别的值都是词库文件的路径。区分大小写。
+// 老用户（0.7.18 及以前默认是雾凇，空着就是默认）：没动过词库的跟着新默认值用万象；
+// 用户数据目录里有 dicts/（kLegacyLexiconDir）的下过万象词库包，Lexicon 空着或没有就是又选回了雾凇
+// （那时选回雾凇写的是空值，Linux 的设置干脆删掉这一行，只能靠这个目录认），留在雾凇。
+// 这条在 loadWowtypeConfig 里做，读出来就是 rime-ice。
+
+/// 0.7.18 及以前的设置里下载的万象词库包放在用户数据目录的 dicts/wanxiang/；dicts/ 在就是下过（删包时只删 wanxiang/）。
+inline constexpr std::string_view kLegacyLexiconDir = "dicts";
+
+enum class LexiconChoice { Wanxiang, RimeIce, File };
+
+inline LexiconChoice lexiconChoice(std::string_view value) {
+    if (value == "wanxiang") {
+        return LexiconChoice::Wanxiang;
+    }
+    if (value == "rime-ice") {
+        return LexiconChoice::RimeIce;
+    }
+    return value.empty() ? LexiconChoice::Wanxiang : LexiconChoice::File;
+}
+
+/// 规格里的名字：wanxiang、rime-ice、file。
+inline const char *lexiconChoiceName(LexiconChoice choice) {
+    switch (choice) {
+    case LexiconChoice::Wanxiang:
+        return "wanxiang";
+    case LexiconChoice::RimeIce:
+        return "rime-ice";
+    case LexiconChoice::File:
+        break;
+    }
+    return "file";
+}
+
+/// 安装包带的词库在数据目录里的位置（File 返回空）。
+inline const char *bundledLexiconFile(LexiconChoice choice) {
+    switch (choice) {
+    case LexiconChoice::Wanxiang:
+        return "wanxiang/lexicon.tsv";
+    case LexiconChoice::RimeIce:
+        return "lexicon.tsv";
+    case LexiconChoice::File:
+        break;
+    }
+    return "";
+}
+
 // ---------------------------------------------------------------- 数据版本标记
 //
 // 和 core/src/datamark.rs、settings/wowtype-config、tools/datamark.py 同一套规则（docs/DATA.md「数据版本标记」）：
@@ -209,12 +260,12 @@ inline std::string_view officialLmVersion(const std::filesystem::path &file) {
 
 inline bool isOfficialLm(const std::filesystem::path &file) { return !officialLmVersion(file).empty(); }
 
-/// 数据文件是哪一版：带标记（名字要和 fileName 的文件名一样）就是标记里的版本；
+/// 数据文件是哪一版：带标记（名字要和 fileName 一样，万象是 wanxiang/lexicon.tsv）就是标记里的版本；
 /// 没有标记的 words.lm 字节数是某一版官方发布的就是那一版；都不是返回空。
 inline std::string dataFileVersion(const std::filesystem::path &file, std::string_view fileName) {
     const std::string base = std::filesystem::path(fileName).filename().string();
     if (const auto marker = readDataMarker(file)) {
-        return marker->name == base ? marker->version : std::string{};
+        return marker->name == fileName ? marker->version : std::string{};
     }
     if (base == "words.lm") {
         return std::string(officialLmVersion(file));
@@ -243,7 +294,7 @@ inline bool isStaleBundledCopy(const std::filesystem::path &user, const std::fil
         return false;
     }
     if (const auto marker = readDataMarker(user)) {
-        if (marker->name != std::filesystem::path(fileName).filename().string()) {
+        if (marker->name != fileName) { // 万象是 wanxiang/lexicon.tsv，和雾凇的 lexicon.tsv 分得开
             return false;
         }
         const std::string systemVersion = dataFileVersion(system, fileName);

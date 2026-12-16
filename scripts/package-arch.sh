@@ -16,7 +16,8 @@ VERSION=${1:?用法: package-arch.sh <版本> [输出目录]}
 command -v makepkg >/dev/null || { echo "需要 Arch Linux 的 makepkg（pacman/base-devel）" >&2; exit 1; }
 OUT=$(realpath -m "${2:-dist}")
 DATA=$(realpath -m "${WOWTYPE_DATA_DIR:-dist/data}")
-for f in lexicon.tsv english.txt words.lm LICENSE SOURCE.txt; do
+for f in wanxiang/lexicon.tsv wanxiang/LICENSE wanxiang/SOURCE.txt wanxiang/VERSION \
+         lexicon.tsv english.txt words.lm LICENSE SOURCE.txt; do
   [[ -s "$DATA/$f" ]] || { echo "缺 $DATA/${f}，先跑 scripts/make-data.sh" >&2; exit 1; }
 done
 for f in wubi86.tsv WUBI-LICENSE WUBI-SOURCE.txt WUBI-AUTHORS; do
@@ -28,10 +29,11 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # 只打包构建输入，不带现有 target/、CMake 缓存或 .git。makepkg 在独立目录重建，
 # 不依赖按键测试留下的二进制，也不往 checkout 写 root 所有的构建文件。
-mkdir -p "$work/source/dist/data"
+mkdir -p "$work/source/dist/data/wanxiang"
 tar --exclude=target --exclude='build*' -cf - \
   Cargo.toml Cargo.lock core voice voice-daemon sync fcitx5-addon icons themes settings README.md |
   tar -xf - -C "$work/source"
+cp "$DATA"/wanxiang/{lexicon.tsv,LICENSE,SOURCE.txt,VERSION} "$work/source/dist/data/wanxiang/"
 cp "$DATA"/{lexicon.tsv,english.txt,words.lm,LICENSE,SOURCE.txt} "$work/source/dist/data/"
 cp "$DATA"/{wubi86.tsv,WUBI-LICENSE,WUBI-SOURCE.txt,WUBI-AUTHORS} "$work/source/dist/data/"
 if [[ -f "$DATA/DATA-MANIFEST" ]]; then
@@ -56,7 +58,7 @@ pkgrel=1
 pkgdesc='WeChat-style pinyin input method for fcitx5, with bundled dictionaries and language model'
 arch=('x86_64')
 url='https://github.com/Gloridust/WowType'
-license=('MIT' 'Apache-2.0' 'GPL-3.0-only' 'CC-BY-SA-4.0' 'Unicode-3.0' 'LGPL-3.0-only')
+license=('MIT' 'Apache-2.0' 'CC-BY-4.0' 'GPL-3.0-only' 'CC-BY-SA-4.0' 'Unicode-3.0' 'LGPL-3.0-only')
 # 设置界面（python-gobject、gtk4、libadwaita）和 GTK / Qt 程序里打字要的 fcitx5-gtk、fcitx5-qt 都是硬依赖
 depends=('fcitx5' 'fcitx5-gtk' 'fcitx5-qt' 'alsa-lib' 'gcc-libs' 'glibc' 'python'
          'python-gobject' 'gtk4' 'libadwaita')
@@ -96,6 +98,8 @@ package() {
     install -Dm755 "target/release/$bin" "$pkgdir/usr/bin/$bin"
   done
   install -m644 dist/data/{lexicon.tsv,english.txt,words.lm,wubi86.tsv} "$pkgdir/usr/share/wowtype/"
+  # 默认词库万象（许可证、来源说明在同一个目录）
+  install -Dm644 -t "$pkgdir/usr/share/wowtype/wanxiang" dist/data/wanxiang/{lexicon.tsv,LICENSE,SOURCE.txt,VERSION}
   # 数据清单：各数据文件的名字、版本、来源（docs/DATA.md「数据版本标记」）
   if [[ -f dist/data/DATA-MANIFEST ]]; then
     install -m644 dist/data/DATA-MANIFEST "$pkgdir/usr/share/wowtype/"
@@ -111,6 +115,7 @@ package() {
   if [[ -f dist/data/VERSION ]]; then
     install -Dm644 dist/data/VERSION "$pkgdir/usr/share/doc/wowtype/DATA-VERSION"
   fi
+  install -Dm644 dist/data/wanxiang/LICENSE "$pkgdir/usr/share/licenses/wowtype/LICENSE.wanxiang"
   install -Dm644 dist/data/LICENSE "$pkgdir/usr/share/licenses/wowtype/LICENSE.rime-ice"
   install -Dm644 dist/data/WUBI-LICENSE "$pkgdir/usr/share/licenses/wowtype/LICENSE.rime-wubi"
 }

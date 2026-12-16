@@ -49,7 +49,7 @@ if ($Uninstall) {
     return
 }
 
-foreach ($f in @('wowtype.dll', 'data\lexicon.tsv', 'data\english.txt')) {
+foreach ($f in @('wowtype.dll', 'data\wanxiang\lexicon.tsv', 'data\lexicon.tsv', 'data\english.txt')) {
     if (-not (Test-Path (Join-Path $source $f))) { throw "安装包里没有 $f" }
 }
 

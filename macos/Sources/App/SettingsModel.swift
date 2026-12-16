@@ -83,15 +83,10 @@ final class SettingsModel: ObservableObject {
     let defaultLocalModel: String
     /// 互译的 API Key 有没有设置（不读出来显示）
     @Published private(set) var translateKeySet = false
-    /// 万象词库：装好的版本（没装 nil）、最新发布页（查过才有）、正在下载 / 安装时的进度
-    @Published private(set) var wanxiangVersion: String?
-    @Published private(set) var release: LexiconPackInstaller.Release?
-    @Published private(set) var releaseError: String?
-    @Published private(set) var lexiconProgress: String?
-    var lexiconBusy: Bool { lexiconProgress != nil }
-    private var releaseChecking = false
-    /// 安装包里的雾凇词库（猜拼音用；设置里换了词库就用换的那个）
-    private let bundledLexicon: String?
+    /// 安装包里带的词库（id → 文件；猜拼音用，没有的那个在「输入」页灰掉）
+    let bundledLexicons: [String: String]
+    /// 读设置时 Lexicon 空着或没写算雾凇（0.7.18 及以前下过万象词库包，见 AppState.hasLegacyLexiconDir）
+    private let legacyLexiconDir: Bool
     /// 安装包里有五笔码表（wubi86.tsv）：没有时「五笔输入」灰掉，说为什么（和 Linux 设置一样）
     let wubiTableAvailable: Bool
     /// 「输入」页的整句增强模型、「常规」页的更新（SettingsExtras.swift）
@@ -117,13 +112,18 @@ final class SettingsModel: ObservableObject {
         translateKeyPath = state.translateKeyPath
         defaultLocalModel = state.localModelPath
         translateKeySet = !TranslateKeyFile.read(state.translateKeyPath).isEmpty
-        wanxiangVersion = LexiconPack.installedVersion(folder: LexiconPackInstaller.folder(in: state.supportDir).path)
-        bundledLexicon = state.resource("lexicon.tsv")
+        // 0.7.18 及以前下载的万象词库包换成安装包里的（输入法启动时也换），先于读设置
+        state.migrateLexiconPack()
+        let legacy = state.hasLegacyLexiconDir
+        legacyLexiconDir = legacy
+        bundledLexicons = Dictionary(uniqueKeysWithValues: WowtypeConfig.bundledLexicons.compactMap { item in
+            state.resource(item.file).map { (item.id, $0) }
+        })
         wubiTableAvailable = state.resource("wubi86.tsv") != nil
         nnlm = NnlmModel(supportDir: state.supportDir, bundled: state.resource("nnlm.bin"))
         updater = UpdateModel(supportDir: state.supportDir)
         configStamp = FileStamp(state.configPath)
-        let loaded = WowtypeConfig.parse(readText(state.configPath) ?? "")
+        let loaded = WowtypeConfig.parse(readText(state.configPath) ?? "", legacyLexiconDir: legacy)
         saved = loaded
         config = loaded
         customStamp = FileStamp(state.customWordsPath)
@@ -153,7 +153,7 @@ final class SettingsModel: ObservableObject {
         translateKeySet = !TranslateKeyFile.read(translateKeyPath).isEmpty
         if FileStamp(configPath) != configStamp {
             configStamp = FileStamp(configPath)
-            let loaded = WowtypeConfig.parse(readText(configPath) ?? "")
+            let loaded = WowtypeConfig.parse(readText(configPath) ?? "", legacyLexiconDir: legacyLexiconDir)
             saved = loaded
             quietly { config = loaded }
         }
@@ -205,7 +205,7 @@ final class SettingsModel: ObservableObject {
             return
         }
         configStamp = FileStamp(configPath)
-        let now = WowtypeConfig.parse(out)
+        let now = WowtypeConfig.parse(out, legacyLexiconDir: legacyLexiconDir)
         saved = now
         if now != config {
             quietly { config = now }
@@ -221,127 +221,48 @@ final class SettingsModel: ObservableObject {
         showToast("已恢复默认设置")
     }
 
-    /// 词库：设置里的文件在就用它，不然用安装包里的（和输入法的 AppState.lexiconPath 一样）。
-    var customLexiconMissing: Bool {
-        !config.lexicon.isEmpty && !isFile(expand(config.lexicon))
-    }
-
-    private var lexiconForGuess: String? {
-        if !config.lexicon.isEmpty, isFile(expand(config.lexicon)) {
-            return expand(config.lexicon)
-        }
-        return bundledLexicon
-    }
-
-    // MARK: 万象词库（和 Linux 设置的「万象拼音」一样）
+    // MARK: 词库（和 Linux 设置的「词库」一样：万象、雾凇都在安装包里，也可以选自己的文件）
 
     enum LexiconKind { case rimeIce, wanxiang, custom }
 
-    var wanxiangLexicon: String { LexiconPackInstaller.lexicon(in: supportDir) }
-
     var lexiconKind: LexiconKind {
-        if config.lexicon.isEmpty { return .rimeIce }
-        return expand(config.lexicon) == wanxiangLexicon ? .wanxiang : .custom
+        switch WowtypeConfig.lexiconChoice(config.lexicon) {
+        case .wanxiang: return .wanxiang
+        case .rimeIce: return .rimeIce
+        case .file: return .custom
+        }
     }
 
-    /// 发布页上有比装着的更新的万象包
-    var wanxiangUpdate: String? {
-        guard let installed = wanxiangVersion, let latest = release?.wanxiang?.version,
-              LexiconPack.compareVersions(latest, installed) > 0 else { return nil }
-        return latest
+    /// 自定义词库的文件不在（输入法用的是默认的）
+    var customLexiconMissing: Bool {
+        lexiconKind == .custom && !isFile(expand(config.lexicon))
     }
 
-    /// 打开「输入」页时看一眼发布页（有没有万象包、有没有新版）；只看一次
-    func checkRelease() {
-        guard release == nil, !releaseChecking else { return }
-        releaseChecking = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let result = Result { try LexiconPackInstaller.fetchLatest() }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.releaseChecking = false
-                switch result {
-                case .success(let release): self.release = release
-                case .failure(let error): self.releaseError = "\(error.localizedDescription)"
-                }
+    /// 猜拼音用的词库：和输入法的 AppState.lexiconPath 一样，要的不在依次退到万象、雾凇
+    private var lexiconForGuess: String? {
+        var wanted: [String] = []
+        switch WowtypeConfig.lexiconChoice(config.lexicon) {
+        case .file:
+            if isFile(expand(config.lexicon)) {
+                return expand(config.lexicon)
+            }
+        case let choice:
+            wanted.append(choice.rawValue)
+        }
+        for id in wanted + WowtypeConfig.lexiconFallback {
+            if let path = bundledLexicons[id] {
+                return path
             }
         }
+        return nil
     }
 
-    func useRimeIce() {
-        config.lexicon = ""
-        showToast("已切回雾凇拼音，几秒后生效")
-    }
-
-    /// 选万象：装了就切过去，没装先下载
-    func useWanxiang() {
-        if wanxiangVersion == nil {
-            installWanxiang()
-        } else {
-            config.lexicon = wanxiangLexicon
-            showToast("已切到万象拼音，几秒后生效")
-        }
-    }
-
-    /// 下载（或从 file）装万象，装好切过去。
-    func installWanxiang(from file: URL? = nil) {
-        guard !lexiconBusy else { return }
-        lexiconProgress = file == nil ? "正在连接…" : "正在安装…"
-        let supportDir = self.supportDir
-        let known = release
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { () -> (String, LexiconPackInstaller.Release?) in
-                guard let file else {
-                    let latest = try known ?? LexiconPackInstaller.fetchLatest()
-                    let tarball = try LexiconPackInstaller.download(latest) { done, total in
-                        let text = total > 0
-                            ? "正在下载：\(LocalModel.sizeText(done)) / \(LocalModel.sizeText(total))（\(done * 100 / total)%）"
-                            : "正在下载：\(LocalModel.sizeText(done))"
-                        DispatchQueue.main.async { [weak self] in self?.lexiconProgress = text }
-                    }
-                    defer { try? FileManager.default.removeItem(at: tarball) }
-                    DispatchQueue.main.async { [weak self] in self?.lexiconProgress = "正在安装…" }
-                    return (try LexiconPackInstaller.install(tarball, supportDir: supportDir), latest)
-                }
-                return (try LexiconPackInstaller.install(file, supportDir: supportDir), nil)
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.lexiconProgress = nil
-                self.wanxiangVersion = LexiconPack.installedVersion(folder: LexiconPackInstaller.folder(in: supportDir).path)
-                switch result {
-                case .success(let (version, latest)):
-                    if let latest { self.release = latest }
-                    self.config.lexicon = self.wanxiangLexicon
-                    self.save() // 路径没变（更新了词库包）也写一次；输入法看到词库文件变了就重载
-                    self.showToast("已装好万象拼音 \(version)，几秒后生效")
-                case .failure(let error):
-                    self.showToast("万象拼音没装好：\(error)")
-                }
-            }
-        }
-    }
-
-    func chooseWanxiangFile() {
-        let panel = NSOpenPanel()
-        panel.title = "安装万象词库包"
-        panel.message = "选 wowtype-data-wanxiang-<版本>.tar.gz"
-        panel.prompt = "安装"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        present(panel) { [weak self] url in
-            guard let self, let url else { return }
-            self.installWanxiang(from: url)
-        }
-    }
-
-    /// 删掉万象（正在用时不让删，和 Linux 一样）
-    func removeWanxiang() {
-        guard lexiconKind != .wanxiang, !lexiconBusy else { return }
-        let freed = LexiconPackInstaller.remove(supportDir: supportDir)
-        wanxiangVersion = nil
-        showToast("已删除万象拼音，空出 \(LocalModel.sizeText(freed))")
+    /// 换成安装包里的词库（id 是 wanxiang、rime-ice）：写明，以后改了默认词库也不跟着换
+    func useLexicon(_ id: String) {
+        guard bundledLexicons[id] != nil else { return }
+        config.lexicon = id
+        let name = WowtypeConfig.bundledLexicons.first(where: { $0.id == id })?.name ?? id
+        showToast("已切到\(name)，几秒后生效")
     }
 
     func chooseLexicon() {
@@ -352,7 +273,7 @@ final class SettingsModel: ObservableObject {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        if !config.lexicon.isEmpty {
+        if lexiconKind == .custom {
             panel.directoryURL = URL(fileURLWithPath: expand(config.lexicon)).deletingLastPathComponent()
         }
         present(panel) { [weak self] url in

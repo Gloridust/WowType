@@ -75,7 +75,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall  # 卸载（�
 
 ```
 C:\Program Files\WowType\wowtype.dll
-C:\Program Files\WowType\data\lexicon.tsv      词库（必须有）
+C:\Program Files\WowType\data\wanxiang\       默认词库万象拼音（lexicon.tsv、LICENSE、SOURCE.txt、VERSION，安装包带的）
+C:\Program Files\WowType\data\lexicon.tsv      雾凇拼音词库（必须有；设置里 Lexicon=rime-ice 时用，没有万象时也用它）
 C:\Program Files\WowType\data\english.txt      英文词表
 C:\Program Files\WowType\data\words.lm         词级语言模型（可选，没有也能打，候选差一些）
 C:\Program Files\WowType\data\nnlm.bin         整句增强模型（可选）

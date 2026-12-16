@@ -4,7 +4,10 @@
 # tools/eval/invariants-allow.tsv 里写明了理由的除外。规则见 core/src/bin/common/invariants.rs、
 # docs/ENGINE-INVARIANTS.md。CI 的「排序不变量」任务跑的就是它。
 #
-#   scripts/invariants.sh <数据目录> [--nnlm <nnlm.bin>] [wowtype-eval 的其它参数，比如 --inv-limit 0]
+#   scripts/invariants.sh <数据目录> [--lexicon rime-ice|wanxiang] [--nnlm <nnlm.bin>] [wowtype-eval 的其它参数，比如 --inv-limit 0]
+#
+# 默认查雾凇（数据目录的 lexicon.tsv）；--lexicon wanxiang 查默认词库万象（wanxiang/lexicon.tsv），
+# 除了 tools/eval/invariants-allow.tsv 再加上 invariants-allow-wanxiang.tsv（只在万象上有的）。
 #
 # 每个前缀没有上文查一次、带用例自带的上文和下面 CONTEXTS 里的上文各查一次；给了 --nnlm 时每种再带上
 # 神经语言模型查一次（慢一倍多）。
@@ -14,7 +17,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DATA=${1:?用法：scripts/invariants.sh <数据目录> [--nnlm <nnlm.bin>] [wowtype-eval 的参数]}
+DATA=${1:?用法：scripts/invariants.sh <数据目录> [--lexicon rime-ice|wanxiang] [--nnlm <nnlm.bin>] [wowtype-eval 的参数]}
 shift
 EVAL_DIR=tools/eval
 ALLOW=$EVAL_DIR/invariants-allow.tsv
@@ -22,7 +25,18 @@ SETS=(regress common mid rare jianpin mixed trunc trunc_exact homophone2 homopho
 # 每个前缀都带着查一次的上文：72bf8e2 修的 cehaohou 就是接着「我本地」打时整个没了「测好」
 CONTEXTS=(我本地)
 
-for f in lexicon.tsv words.lm english.txt; do
+LEX=lexicon.tsv
+allow_more=
+if [[ "${1:-}" == "--lexicon" ]]; then
+  case "${2:-}" in
+    rime-ice) ;;
+    wanxiang) LEX=wanxiang/lexicon.tsv; allow_more=$EVAL_DIR/invariants-allow-wanxiang.tsv ;;
+    *) echo "--lexicon 只认 rime-ice、wanxiang" >&2; exit 2 ;;
+  esac
+  shift 2
+fi
+
+for f in "$LEX" words.lm english.txt; do
   if [[ ! -s "$DATA/$f" ]]; then
     echo "数据目录 ${DATA} 里没有 ${f}（要 scripts/make-data.sh 的输出）" >&2
     exit 1
@@ -31,12 +45,17 @@ done
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-if [[ ! -w "$DATA" ]]; then
-  mkdir "$tmp/data"
-  for f in lexicon.tsv words.lm english.txt VERSION SOURCE.txt; do
-    [[ -f "$DATA/$f" ]] && cp "$DATA/$f" "$tmp/data/"
+# 载入词库会在它旁边写 .wcache
+if [[ ! -w "$(dirname "$DATA/$LEX")" ]]; then
+  mkdir -p "$(dirname "$tmp/data/$LEX")"
+  for f in "$LEX" words.lm english.txt "$(dirname "$LEX")/VERSION" "$(dirname "$LEX")/SOURCE.txt"; do
+    [[ -f "$DATA/$f" ]] && cp "$DATA/$f" "$tmp/data/$f"
   done
   DATA=$tmp/data
+fi
+if [[ -n "$allow_more" && -f "$allow_more" ]]; then
+  cat "$ALLOW" "$allow_more" > "$tmp/allow.tsv" 2>/dev/null || cp "$allow_more" "$tmp/allow.tsv"
+  ALLOW=$tmp/allow.tsv
 fi
 
 extra=()
@@ -62,7 +81,8 @@ if [[ -z "$BIN" ]]; then
   BIN=${CARGO_TARGET_DIR:-target}/release/wowtype-eval
 fi
 
-args=(--data "$DATA" --invariants --inv-out "$tmp/violations.tsv")
+# words.lm、english.txt 照插件的找法：数据目录里的（万象的词库在子目录里，旁边没有）
+args=(--lexicon "$DATA/$LEX" --lm "$DATA/words.lm" --english "$DATA/english.txt" --invariants --inv-out "$tmp/violations.tsv")
 for name in "${SETS[@]}"; do
   args+=(--eval "$EVAL_DIR/$name.tsv")
 done

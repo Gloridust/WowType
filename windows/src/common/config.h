@@ -32,6 +32,20 @@ struct SettingDef {
 /// Windows 认的全部设置项，顺序同 spec/config.json。
 const std::vector<SettingDef> &settingDefs();
 
+/// 词库（spec/config.json 的 lexicons，Linux 插件的 data_files.h、macOS 的 WowtypeConfig 一样）：
+/// Lexicon 是 wanxiang 万象拼音（默认）、rime-ice 雾凇拼音（都在安装目录 data\ 里），别的值是词库文件的路径。
+/// 区分大小写；空串和没写一样是默认的万象。Windows 没有下载过万象词库包，不用认 0.7.18 及以前的老用户。
+enum class LexiconChoice { Wanxiang, RimeIce, File };
+LexiconChoice lexiconChoice(const std::string &value);
+
+/// 安装包带的词库：Lexicon 的值、名字、在 data\ 下的位置（/ 分隔，同规格）。要的词库文件不在时按这个顺序退
+struct BundledLexicon {
+    const char *id;
+    const char *name;
+    const char *file;
+};
+const std::vector<BundledLexicon> &bundledLexicons();
+
 /// 「停顿多久自动结束」（VoiceSilenceTimeout，毫秒，#285）：设置窗口语音页的下拉框。名字、选项、说明和
 /// Linux、macOS 的设置一样（spec/config.json 的 title、info、choices，契约测试拿 config_dump --voice 对照）。
 struct IntChoice {

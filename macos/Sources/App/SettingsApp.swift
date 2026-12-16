@@ -184,7 +184,7 @@ final class SettingsAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     @objc private func showAbout() {
         let credits = NSAttributedString(
-            string: "好用的拼音输入法：整句、简拼、按错键纠正。\n代码按 MIT 或 Apache-2.0 双许可证发布。\n词库数据来自 rime-ice（GPL-3.0）。",
+            string: "好用的拼音输入法：整句、简拼、按错键纠正。\n代码按 MIT 或 Apache-2.0 双许可证发布。\n词库数据来自 rime_wanxiang（CC BY 4.0）和 rime-ice（GPL-3.0）。",
             attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
                          .foregroundColor: NSColor.secondaryLabelColor])
         NSApp.orderFrontStandardAboutPanel(options: [

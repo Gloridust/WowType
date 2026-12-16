@@ -7,7 +7,7 @@
 // 能在几个线程里同时用，见 docs/ABI.md「线程」）。
 //
 // 数据放在哪：
-//   安装目录（DLL 旁边的 data\）  lexicon.tsv、english.txt、words.lm、s2t.tsv、wubi86.tsv、nnlm.bin（安装包带的）
+//   安装目录（DLL 旁边的 data\）  wanxiang\lexicon.tsv（万象，默认）、lexicon.tsv（雾凇）、english.txt、words.lm、s2t.tsv、wubi86.tsv、nnlm.bin（安装包带的）
 //   %LOCALAPPDATA%\WowType\        wowtype.conf、user.tsv、history.tsv、custom.tsv、emoji-recent.txt、translate.key、
 //                                   words.domain.lm、wetype\nlrgpt2_nnlm.bin、models\、llama\、wowtype.log
 //   （测试时 WOWTYPE_DATA_DIR 可以换数据目录，和 macOS 一样）

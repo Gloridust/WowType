@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# 从雾凇拼音（rime-ice）生成 WowType 用的词库和英文词表。
+# 生成 WowType 安装包里的数据：万象拼音（默认词库）、雾凇拼音（rime-ice）词库和英文词表、语言模型。
 #
 #   scripts/make-data.sh [rime-ice 目录] [输出目录]
 #
 # 不给 rime-ice 目录时自动 git clone 一份（--depth 1）。输出：
-#   lexicon.tsv   中文词库（条数生成时打出来）
-#   english.txt   英文词表
+#   wanxiang/     默认词库万象拼音：lexicon.tsv、LICENSE（CC BY 4.0）、SOURCE.txt、VERSION，
+#                 scripts/make-wanxiang.sh 生成。万象的目录用 WOWTYPE_WANXIANG=<rime_wanxiang 目录> 指定，
+#                 不给时自动 git clone；WOWTYPE_NO_WANXIANG=1 不生成（只要雾凇的时候，比如钉着雾凇提交的排序评测）
+#   lexicon.tsv   雾凇词库（条数生成时打出来），设置里选「雾凇拼音」时用它
+#   english.txt   英文词表（雾凇的）
 #   LICENSE       rime-ice 的许可证（GPL-3.0），随数据一起分发
 #   words.lm      词级语言模型（从 GitHub Release 下载，见下面 LM_URL）
 #   nnlm.bin      整句增强模型：WowType 自己的字级神经语言模型（WTNN，从 GitHub Release 下载，见下面 NNLM_URL；
 #                 下载不到时只警告，不带它照样出别的文件）
 #   SOURCE.txt    数据来源与版本
-#   VERSION       词库版本（rime-ice 日期 + 修订号，如 2026.11.14.6）
+#   VERSION       数据版本（rime-ice、万象两个日期里较新的那个 + 修订号，如 2026.11.14.6）
 #   DATA-MANIFEST 数据清单：每个数据文件的名字、版本、sha256、来源（tools/datamark.py manifest），
-#                 装进安装包的系统数据目录；也列上 core/data/s2t.tsv 和同一目录里的 wubi86.tsv（make-wubi.sh）
+#                 装进安装包的系统数据目录；也列上 wanxiang/lexicon.tsv、core/data/s2t.tsv 和同一目录里的 wubi86.tsv（make-wubi.sh）
 #
 # 每个数据文件带版本标记（docs/DATA.md「数据版本标记」）：lexicon.tsv、english.txt 在这里写进头部注释，
 # 版本就是 VERSION；words.lm 的标记在发布模型时就写好了（加标记以前的 lm-2026.11.09 按字节数认）。
@@ -142,6 +145,19 @@ rm "$OUT/lexicon.rime.tsv" "$OUT/lexicon.hot.tsv"
 cat "$RIME/en_dicts/en.dict.yaml" "$RIME/en_dicts/en_ext.dict.yaml" > "$OUT/english.txt"
 cp "$RIME/LICENSE" "$OUT/LICENSE"
 
+# 默认词库万象拼音（CC BY 4.0），放在 wanxiang/ 下，许可证、来源说明跟着它（make-wanxiang.sh）
+rm -rf "$OUT/wanxiang"
+WANXIANG_NOTE=""
+if [[ "${WOWTYPE_NO_WANXIANG:-}" == "1" ]]; then
+  echo "不生成万象词库（WOWTYPE_NO_WANXIANG=1）" >&2
+else
+  scripts/make-wanxiang.sh "${WOWTYPE_WANXIANG:-}" "$OUT/wanxiang"
+  WANXIANG_NOTE="
+wanxiang/ 是默认词库万象拼音 rime_wanxiang（https://github.com/amzxyz/rime_wanxiang，作者 amzxyz），
+许可证 CC BY 4.0，版本、来源和 WowType 做的改动见 wanxiang/SOURCE.txt，许可证全文见 wanxiang/LICENSE。
+"
+fi
+
 # 词级语言模型，训练语料与命令见 Release 说明。换模型时：
 #   1. 训练出的 words.lm 先加版本标记再上传 Release（lm-<日期>），版本比上一版大：
 #        python3 tools/datamark.py stamp words.lm words.lm <日期>.0 --source "lm-<日期>"
@@ -213,15 +229,21 @@ fi
 
 COMMIT=$(git -C "$RIME" rev-parse HEAD 2>/dev/null || echo unknown)
 DATE=$(git -C "$RIME" log -1 --format=%cs 2>/dev/null || date +%F)
-# 词库版本 = rime-ice 日期 + WowType 自己的修订号；只改了热词表等、rime-ice 没变时加 REV，
-# 否则同版本号的包 apt 不会更新、插件也分不出新旧。rime-ice 换新日期时 REV 归 0。
+DATA_DATE=$DATE
+if [[ -f "$OUT/wanxiang/VERSION" ]]; then
+  wanxiang_date=$(sed -n 's/^\([0-9]*\)\.\([0-9]*\)\.\([0-9]*\)\..*/\1-\2-\3/p' "$OUT/wanxiang/VERSION")
+  if [[ "$wanxiang_date" > "$DATA_DATE" ]]; then DATA_DATE=$wanxiang_date; fi
+fi
+# 数据版本 = rime-ice、万象两个提交日期里较新的那个 + WowType 自己的修订号：两个词库哪个换了新日期，版本都变大。
+# 只改了热词表等、两个词库都没变时加 REV，否则同版本号的包 apt 不会更新、插件也分不出新旧。日期变了时 REV 可以归 0。
 # 5：默认融进 Tatoeba 语料词频（data/tatoeba-freq.tsv）；数据压缩包里加上五笔码表。
 # 6：数据文件带版本标记（wowtype-data），多了 DATA-MANIFEST；VERSION 全用点分隔（2026.11.14.6）。
 # 7：占位词频换成语料词频（data/placeholder-freq.tsv）。
 # 8：热词表加词（箱唛，#232）。
 # 9：「嗯」加读音 ng（#390）。
-REV=9
-VERSION="${DATE//-/.}.$REV"
+# 10：默认词库换成万象拼音（数据目录里加 wanxiang/），日期取 rime-ice、万象较新的那个。
+REV=10
+VERSION="${DATA_DATE//-/.}.$REV"
 echo "$VERSION" > "$OUT/VERSION"
 # 版本标记：插在第一行注释后面（插件和设置界面按它认用户目录里的旧副本，见 docs/DATA.md）
 python3 tools/datamark.py stamp "$OUT/lexicon.tsv" lexicon.tsv "$VERSION" --source "rime-ice ${COMMIT:0:12} (${DATE})"
@@ -235,7 +257,7 @@ lexicon.tsv 由 WowType 的 tools/rime2tsv.py 转换自 rime_ice.dict.yaml 及�
 再用 tools/add_hotwords.py 合进 WowType 的热词表 data/hotwords.tsv、按 data/rime-ice-freq.tsv 修正几个常用词的词频、
 去掉 data/blocklist.tsv 里的错条目；
 english.txt 是 en_dicts/en.dict.yaml 与 en_dicts/en_ext.dict.yaml 原样拼接。
-${CORPUS_NOTE}${PLACEHOLDER_NOTE}
+${CORPUS_NOTE}${PLACEHOLDER_NOTE}${WANXIANG_NOTE}
 words.lm 是 WowType 的词级语言模型，由 wowtype-lmbuild 从下列语料统计生成，许可证 CC BY-SA 4.0：
   LCCC（https://huggingface.co/datasets/thu-coai/lccc，清华大学 CoAI 组，MIT）
   中文维基百科（https://zh.wikipedia.org/，CC BY-SA 4.0）
@@ -248,7 +270,7 @@ EOF
 python3 tools/datamark.py manifest "$OUT" core/data/s2t.tsv
 
 LINES=$(grep -vc '^#' "$OUT/lexicon.tsv" || true)
-echo "词库 $LINES 条 -> $OUT/lexicon.tsv（rime-ice ${DATE}，修订 ${REV}）"
+echo "雾凇词库 $LINES 条 -> $OUT/lexicon.tsv（rime-ice ${DATE}，数据版本 ${VERSION}）"
 if (( LINES < 100000 )); then
   echo "词库条数太少，rime-ice 的目录结构可能变了" >&2
   exit 1

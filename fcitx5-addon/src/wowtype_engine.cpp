@@ -96,6 +96,14 @@ std::string userDataDir() {
     return base + "/wowtype";
 }
 
+/// 用户数据目录里有没有 dicts/（0.7.18 及以前下过万象词库包的痕迹，读 Lexicon 时用，见 loadWowtypeConfig）。
+bool hasLegacyLexiconDir() {
+    const std::string dir = userDataDir();
+    std::error_code ec;
+    return !dir.empty() &&
+           std::filesystem::is_directory(dir + "/" + std::string(wowtype::kLegacyLexiconDir), ec);
+}
+
 /// 语音模型下载好了没有：和核心的 wtlocal::download::is_ready 一样，模型目录里有 dict.decoder.utf8.txt 和 .xnet。
 /// 目录和 wowtype_voice_new 用的一样：WOWTYPE_VOICE_MODEL_DIR，没设就是数据目录下的 wtlocal。
 bool voiceModelReady() {
@@ -278,33 +286,49 @@ std::string historyPathFor(const std::string &userDict) {
     return (std::filesystem::path(userDict).parent_path() / "history.tsv").string();
 }
 
-/// 默认词库：用户数据目录或系统目录里的 lexicon.tsv（雾凇），都没有就用 demo 词典。
-std::string defaultLexicon() {
-    std::string lexicon = findDataFile("WOWTYPE_LEXICON", "lexicon.tsv");
-    if (lexicon.empty()) {
-        lexicon = std::string(kSystemDataDir) + "/demo_lexicon.tsv";
-    }
-    return lexicon;
+/// 安装包带的词库（万象在数据目录的 wanxiang/lexicon.tsv，雾凇是 lexicon.tsv），用户目录里有同名文件时
+/// 按 findDataFile 的规矩挑；不在返回空。
+std::string bundledLexicon(wowtype::LexiconChoice which) {
+    return findDataFile("", wowtype::bundledLexiconFile(which));
 }
 
-/// 实际用哪个词库：环境变量 WOWTYPE_LEXICON > 配置里的 Lexicon（文件在才用）> 默认。
+/// 要的词库不在时退到哪个：先万象，再雾凇（spec/config.json 的 lexicons.fallback；旧的数据包、
+/// 自己编的可能没有万象），都没有就用 demo 词典。
+std::string defaultLexicon() {
+    for (const auto which : {wowtype::LexiconChoice::Wanxiang, wowtype::LexiconChoice::RimeIce}) {
+        if (std::string lexicon = bundledLexicon(which); !lexicon.empty()) {
+            return lexicon;
+        }
+    }
+    return std::string(kSystemDataDir) + "/demo_lexicon.tsv";
+}
+
+/// 实际用哪个词库：环境变量 WOWTYPE_LEXICON > 配置里的 Lexicon（wanxiang、rime-ice、空值和没写一样是万象、
+/// 别的是文件路径，文件在才用）> 默认（万象，没有再雾凇）。
 std::string resolveLexicon(const std::string &configured) {
     if (const char *env = std::getenv("WOWTYPE_LEXICON"); env && *env) {
         return env;
     }
-    if (!configured.empty()) {
-        std::string path = configured;
-        if (path.rfind("~/", 0) == 0) {
-            if (const char *home = std::getenv("HOME"); home && *home) {
-                path = std::string(home) + path.substr(1);
-            }
+    const wowtype::LexiconChoice choice = wowtype::lexiconChoice(configured);
+    if (choice != wowtype::LexiconChoice::File) {
+        if (std::string lexicon = bundledLexicon(choice); !lexicon.empty()) {
+            return lexicon;
         }
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(path, ec)) {
-            return path;
-        }
-        WLOG_W() << "WowType: 配置里的词库 " << path << " 不在，用默认词库";
+        WLOG_W() << "WowType: 没有 " << wowtype::lexiconChoiceName(choice) << " 词库（"
+                 << kSystemDataDir << "/" << wowtype::bundledLexiconFile(choice) << "），用别的";
+        return defaultLexicon();
     }
+    std::string path = configured;
+    if (path.rfind("~/", 0) == 0) {
+        if (const char *home = std::getenv("HOME"); home && *home) {
+            path = std::string(home) + path.substr(1);
+        }
+    }
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(path, ec)) {
+        return path;
+    }
+    WLOG_W() << "WowType: 配置里的词库 " << path << " 不在，用默认词库";
     return defaultLexicon();
 }
 
@@ -409,12 +433,15 @@ WowtypeLoaded loadCore(const std::string &userDict, std::string lexicon) {
     const std::string lmFile = lm;
     const auto started = std::chrono::steady_clock::now();
     WowtypeEngineHandle *core = openCore(lexicon, lm);
-    if (!core) {
-        // 选的词库（比如下载的万象）坏了：退回默认词库，别让输入法用不了
-        if (const std::string fallback = defaultLexicon(); fallback != lexicon) {
+    // 选的词库坏了（自己指定的文件格式不对、安装包里的被改坏了）：依次退到万象、雾凇，别让输入法用不了
+    for (const auto which : {wowtype::LexiconChoice::Wanxiang, wowtype::LexiconChoice::RimeIce}) {
+        if (core) {
+            break;
+        }
+        if (const std::string fallback = bundledLexicon(which); !fallback.empty() && fallback != lexicon) {
             WLOG_W() << "WowType: 词库 " << lexicon << " 载入失败（"
                          << (wowtype_last_error() ? wowtype_last_error() : "unknown")
-                         << "），改用默认词库 " << fallback;
+                         << "），改用 " << fallback;
             lexicon = fallback;
             lm = lmFile;
             core = openCore(lexicon, lm);
@@ -931,7 +958,7 @@ WowtypeEngine::WowtypeEngine(fcitx::Instance *instance)
              << "）";
     fcitx::RawConfig raw;
     fcitx::readAsIni(raw, kConfigFile);
-    loadWowtypeConfig(config_, raw);
+    loadWowtypeConfig(config_, raw, hasLegacyLexiconDir());
     // 全量词库载入要几百毫秒，放后台，别卡住 fcitx 启动
     lexicon_ = wantedLexicon_ = resolveLexicon(*config_.lexicon);
     lexiconStamp_ = fileStamp(lexicon_);
@@ -1402,7 +1429,7 @@ void WowtypeEngine::reloadConfig() {
     config_ = WowtypeConfig();
     fcitx::RawConfig raw;
     fcitx::readAsIni(raw, kConfigFile);
-    loadWowtypeConfig(config_, raw);
+    loadWowtypeConfig(config_, raw, hasLegacyLexiconDir());
     applyConfig();
     wantedLexicon_ = resolveLexicon(*config_.lexicon);
     maybeSwitchLexicon();

@@ -16,7 +16,7 @@ enum Diagnostics {
         let fm = FileManager.default
         let support = state.supportDir
         let configText = readText(state.configPath)
-        let config = WowtypeConfig.parse(configText ?? "")
+        let config = WowtypeConfig.parse(configText ?? "", legacyLexiconDir: state.hasLegacyLexiconDir)
         var out: [String] = []
         func add(_ line: String) { out.append(line) }
 
@@ -58,20 +58,13 @@ enum Diagnostics {
         add("")
 
         add("## 数据文件")
-        let wanxiang = LexiconPackInstaller.lexicon(in: support)
-        let configured = (config.lexicon as NSString).expandingTildeInPath
-        if config.lexicon.isEmpty {
-            add("  词库：雾凇（自带）")
-        } else {
-            let kind = configured == wanxiang ? "万象" : "自己指定"
-            let missing = fm.fileExists(atPath: configured) ? "" : "（文件不在，用的是自带的）"
-            add("  词库：\(kind)，\(configured)\(missing)")
-        }
-        add("  万象词库包：\(LexiconPack.installedVersion(folder: LexiconPackInstaller.folder(in: support).path) ?? "没装")")
-        let resources = ["lexicon.tsv", "english.txt", "words.lm", "s2t.tsv", "wubi86.tsv", "nnlm.bin"]
+        add("  词库：Lexicon=\(config.lexicon)，用的是 \(state.lexiconPath(for: config.lexicon) ?? "（没有）")")
+        let resources = ["wanxiang/lexicon.tsv", "wanxiang/VERSION", "lexicon.tsv", "english.txt", "words.lm", "s2t.tsv",
+                         "wubi86.tsv", "nnlm.bin"]
             .map { state.resourceDir.appendingPathComponent($0).path }
-        let data = ["lexicon.tsv", "lexicon.tsv.wcache", "words.domain.lm", "wetype/\(NnlmInstaller.fileName)",
-                    LexiconPack.folderName, LexiconPack.folderName + "/lexicon.tsv.wcache",
+        // dicts/wanxiang 是 0.7.18 及以前下载的万象词库包，输入法启动时换成安装包里的、删掉
+        let data = ["lexicon.tsv", "lexicon.tsv.wcache", "lexicon-wanxiang.tsv", "lexicon-wanxiang.tsv.wcache",
+                    "words.domain.lm", "wetype/\(NnlmInstaller.fileName)", WowtypeConfig.legacyLexiconDir,
                     "wtlocal", "models/\(LocalModel.fileName)", "models/\(LocalModel.legacyFileName)", "llama", "update-state"]
             .map { support.appendingPathComponent($0).path }
         for path in resources + data {

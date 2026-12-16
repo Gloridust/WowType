@@ -2977,7 +2977,7 @@ void runCases(Instance &instance) {
     // 换词库（设置里切到万象就是写 Lexicon=）：reloadConfig 后在后台换，换好前按键照常进编辑区
     {
         const std::string dictFile =
-            std::string(std::getenv("XDG_DATA_HOME")) + "/wowtype/dicts/harness/lexicon.tsv";
+            std::string(std::getenv("XDG_DATA_HOME")) + "/wowtype/harness-lexicon/lexicon.tsv";
         std::filesystem::create_directories(std::filesystem::path(dictFile).parent_path());
         std::ofstream(dictFile) << "ping guo\t平锅\t1000000\nce shi ci ku\t测试词库\t100\n";
         // 环境变量 WOWTYPE_LEXICON 优先于配置，测配置时先拿掉
@@ -3094,6 +3094,38 @@ void runCases(Instance &instance) {
                   "新学到的另存成好的文件（第 " + std::to_string(round) + " 次存）");
         }
         fresh(ic.get());
+        // 安装包带的两个词库（spec/config.json 的 lexicons）：万象在数据目录的 wanxiang/lexicon.tsv，雾凇是 lexicon.tsv。
+        // 测试的系统数据目录是空的，两个假词库放在用户数据目录里（findDataFile 一样找得到）
+        {
+            const std::filesystem::path dataDir = std::filesystem::path(std::getenv("XDG_DATA_HOME")) / "wowtype";
+            const std::filesystem::path wanxiang = dataDir / "wanxiang" / "lexicon.tsv";
+            const std::filesystem::path rimeIce = dataDir / "lexicon.tsv";
+            std::filesystem::create_directories(wanxiang.parent_path());
+            std::ofstream(wanxiang) << "ce shi ci ku\t测试万象\t100\n";
+            std::ofstream(rimeIce) << "ce shi ci ku\t测试雾凇\t100\n";
+            const auto useConfig = [&](const std::string &lines, const std::string &want, const std::string &what) {
+                std::ofstream(configDir + "/wowtype.conf") << lines << "EmojiSuggest=False\n";
+                addon->reloadConfig();
+                const bool ok = waitFor("ceshiciku", want);
+                check(ok, what + "：" + join(page(ic.get())));
+                fresh(ic.get());
+            };
+            useConfig("", "测试万象", "文件里没有 Lexicon（没动过词库）：用默认的万象");
+            useConfig("Lexicon=\n", "测试万象", "Lexicon 是空的（fcitx5-configtool 存过）：和没写一样用万象");
+            useConfig("Lexicon=wanxiang\n", "测试万象", "Lexicon=wanxiang 用万象");
+            useConfig("Lexicon=rime-ice\n", "测试雾凇", "Lexicon=rime-ice 用雾凇");
+            useConfig("Lexicon=" + (dataDir / "nope.tsv").string() + "\n", "测试万象", "Lexicon 指的文件不在：用默认的万象");
+            // 0.7.18 及以前下过万象词库包（用户数据目录里有 dicts/）又选回雾凇：那时写的是空值，Linux 的设置删掉这一行。留在雾凇
+            std::filesystem::create_directories(dataDir / "dicts");
+            useConfig("", "测试雾凇", "没有 Lexicon、有 dicts/（0.7.18 及以前下过万象又选回雾凇）：雾凇");
+            useConfig("Lexicon=\n", "测试雾凇", "Lexicon 是空的、有 dicts/：雾凇");
+            useConfig("Lexicon=wanxiang\n", "测试万象", "有 dicts/ 也照写明的 Lexicon=wanxiang");
+            std::filesystem::remove_all(dataDir / "dicts");
+            // 正在用万象时万象的文件没了（旧的 Nix 数据包、自己编的都没有万象）：退到雾凇
+            std::filesystem::remove_all(wanxiang.parent_path());
+            useConfig("Lexicon=wanxiang\n", "测试雾凇", "没有万象的文件：Lexicon=wanxiang 退到雾凇");
+            std::filesystem::remove(rimeIce);
+        }
         // 换回来
         std::filesystem::remove(configDir + "/wowtype.conf");
         if (!savedLexicon.empty()) {
@@ -4711,6 +4743,14 @@ void runDataFileCase() {
     check(wowtype::dataFileVersion(user, "lexicon.tsv") == "2026.11.14.5" &&
               wowtype::dataFileVersion(system, "lexicon.tsv").empty(),
           "数据文件的版本：带标记的读标记，没有的是空");
+    // 万象在数据目录的 wanxiang/ 下，标记名字是 wanxiang/lexicon.tsv：和雾凇的 lexicon.tsv 分开认
+    fs::create_directories(root / "user" / "wanxiang");
+    fs::create_directories(root / "system" / "wanxiang");
+    write(root / "system" / "wanxiang" / "lexicon.tsv", marked("wanxiang/lexicon.tsv", "2026.12.16.1", "ni hao\t你好\t2\n"), 2);
+    write(root / "user" / "wanxiang" / "lexicon.tsv", marked("wanxiang/lexicon.tsv", "2026.12.06.0", "ni hao\t你好\t1\n"), 0);
+    check(stale("wanxiang/lexicon.tsv"), "万象：带标记、版本比安装包旧的是旧副本");
+    write(root / "user" / "wanxiang" / "lexicon.tsv", marked("lexicon.tsv", "2026.12.06.0", "ni hao\t你好\t1\n"), 0);
+    check(!stale("wanxiang/lexicon.tsv"), "万象的位置放的是雾凇（标记名字不一样）：照旧优先");
     write(root / "system" / "wubi86.tsv", "# wowtype-data: wubi86.tsv 2023.10.25.1 rime-wubi\na\t工\t99454797\n", 2);
     write(root / "user" / "wubi86.tsv", "# wowtype-data: wubi86.tsv 2023.10.25.0 rime-wubi\na\t工\t99454797\n", 0);
     check(stale("wubi86.tsv"), "五笔码表按版本认旧副本");

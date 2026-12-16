@@ -1,7 +1,8 @@
 # 排序评测
 
 排序（候选顺序）是输入法的核心。这里放仓库里固定的评测集、回归集和基线；CI 的「排序评测」任务每次都用真实词库跑一遍，
-回归集必须全过、其余各组不许比基线差。改排序的 PR 照这里在本地跑同一套，提交说明里贴前后对比。
+两个词库各一遍：雾凇的回归集必须全过、其余各组不许比基线差；默认词库万象和自己的基线比，哪一组都不许变差（见下面[万象](#万象)）。
+改排序的 PR 照这里在本地跑同一套，提交说明里贴前后对比。
 
 ## 一条命令跑全套
 
@@ -9,6 +10,7 @@
 scripts/eval.sh <数据目录>                    # 和 CI 一样：回归集必须全过，其余各组和 baseline.tsv 比
 scripts/eval.sh <数据目录> --misses           # 再列出每组没通过的用例（其它参数原样交给 wowtype-eval）
 scripts/eval.sh <数据目录> --update-baseline  # 打印和旧基线的对比，再把这次的数字写进 baseline.tsv
+scripts/eval.sh <数据目录> --lexicon wanxiang # 默认词库万象（数据目录的 wanxiang/lexicon.tsv），和 baseline-wanxiang.tsv 比
 ```
 
 数据目录是 `scripts/make-data.sh` 的输出（`lexicon.tsv`、`words.lm`、`english.txt`，有 `VERSION`、`SOURCE.txt` 更好），
@@ -136,14 +138,43 @@ scripts/eval.sh /usr/share/wowtype
 3. 把它打印的对比表（「基线 top1」「差」两列）贴进提交说明，和 `baseline.tsv` 的改动放在同一个提交里。
 
 换了数据（rime-ice 提交、`data/` 下的热词和词频表、`words.lm`）也要重写基线，提交说明里写清是数据变了。
-评测集本身改了（重新生成、加了用例）同样要重写基线，前后数字不能直接比。
+评测集本身改了（重新生成、加了用例）同样要重写基线，前后数字不能直接比。改了排序时两个词库的基线都要看、都要更新。
+
+### 万象
+
+0.7.18 以后默认词库是万象拼音（数据目录的 `wanxiang/lexicon.tsv`，`scripts/make-wanxiang.sh` 生成），
+`--lexicon wanxiang` 测它，`words.lm`、`english.txt` 还是数据目录里的（和插件一样）。基线是 `baseline-wanxiang.tsv`，
+「数据」一行记的是万象的版本和 rime_wanxiang 提交，CI 照样钉在这个提交上重新生成。
+
+评测集是照雾凇写的：`common` 到 `homophone3` 是从雾凇的词库里摘的词、按雾凇的词频分的组，`regress` 也是照雾凇调出来的，
+所以万象上的数字低不说明万象更差（雾凇里有、万象里没有的词，万象上就打不出来）。万象上 `regress` 不要求全过，
+和其余各组一样只看有没有比基线差。
+
+当前万象基线（2026-12-16，rime_wanxiang 5cfe427、万象版本 2026.12.16.1，其余和上面雾凇的一样）：
+
+| 组 | 用例 | top1 | top3 | top9 | 通过 |
+|---|---:|---:|---:|---:|---:|
+| regress | 150 | 71.3% | 91.3% | 97.3% | 90.7% |
+| common | 1000 | 94.0% | 99.5% | 99.9% | 94.0% |
+| mid | 1000 | 84.8% | 94.6% | 96.0% | 84.8% |
+| rare | 1000 | 68.0% | 74.0% | 74.8% | 68.0% |
+| jianpin | 1000 | 54.0% | 75.2% | 88.5% | 54.0% |
+| mixed | 1000 | 73.4% | 87.6% | 94.9% | 73.4% |
+| trunc | 1000 | 79.7% | 94.3% | 97.9% | 79.7% |
+| trunc_exact | 1000 | 78.4% | 88.4% | 95.4% | 78.4% |
+| homophone2 | 300 | 97.3% | 99.3% | 99.7% | 74.7% |
+| homophone3 | 200 | 96.0% | 99.5% | 99.5% | 95.5% |
+| daily | 138 | 87.0% | 94.2% | 94.9% | 87.0% |
+| context | 533 | 90.6% | 98.9% | 99.6% | 90.6% |
+
+WowType 自己写的两组里，带上文的 `context` 万象比雾凇好（90.6% 对 88.4%），日常整句 `daily` 差一些（87.0% 对 92.0%）。
 
 ## 排序不变量
 
 排序评测只量「第一个对不对」，量不出「这种结果永远不许有」（`cehaohou` 只剩两个纠错候选时 top1 统计里只少一条）。
-`scripts/invariants.sh <数据目录> [--nnlm nnlm.bin]` 把这里全部用例逐键打一遍，检查硬规则：
+`scripts/invariants.sh <数据目录> [--lexicon wanxiang] [--nnlm nnlm.bin]` 把这里全部用例逐键打一遍，检查硬规则：
 打对了的拼音第一个不是纠错出来的、第一个音节的单字一直在、候选不会只剩几个、加了上文或神经语言模型照着打的读法还在……
-一条都不许违反（`invariants-allow.tsv` 里写明了理由的除外）。CI 在排序评测后面跑它。规则和来历见
+一条都不许违反（`invariants-allow.tsv` 里写明了理由的除外；万象再加上 `invariants-allow-wanxiang.tsv`）。CI 在排序评测后面两个词库各跑一遍。规则和来历见
 [docs/ENGINE-INVARIANTS.md](../../docs/ENGINE-INVARIANTS.md)。
 
 ## 来源和许可证

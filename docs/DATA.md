@@ -244,8 +244,8 @@ WowType 发布的每个数据文件都带一个机器可读的版本标记，插
 
 **标记**是一串 `wowtype-data: <名字> <版本> [来源]`，只在文件的前 4096 字节里找，以换行或 `\0` 结束：
 
-- 名字：在系统数据目录里的文件名（`lexicon.tsv`、`english.txt`、`words.lm`、`nnlm.bin`、`wubi86.tsv`、`s2t.tsv`）。
-  不进系统目录的数据用自己的名字（万象词库包是 `wanxiang/lexicon.tsv`），免得被当成同名文件的另一版。
+- 名字：在系统数据目录里的相对路径（`lexicon.tsv`、`english.txt`、`words.lm`、`nnlm.bin`、`wubi86.tsv`、`s2t.tsv`，
+  万象是 `wanxiang/lexicon.tsv`），免得万象被当成雾凇 `lexicon.tsv` 的另一版。
 - 版本：点分隔的数字，用数据日期加修订号（`2026.11.14.6`）。逐段按数字比（`2026.11.9` < `2026.11.10`），
   缺的段算 0（`2026.11.14` = `2026.11.14.0`）。同一份数据重新生成、内容变了，版本就要变大。
 - 来源：剩下的整行，给人看（`rime-ice 927e1cf1d3ee (2026-11-11)`、`OpenCC 1.4.1`），程序不比较。
@@ -257,7 +257,7 @@ WowType 发布的每个数据文件都带一个机器可读的版本标记，插
 | `lexicon.tsv`、`english.txt` | 第二行注释 `# wowtype-data: ...`（第一行原来的注释不动） | `scripts/make-data.sh`，版本 = `VERSION` |
 | `wubi86.tsv` | 第一行注释 | `scripts/make-wubi.sh`，版本 = rime-wubi 提交日期 + `WUBI_REV` |
 | `s2t.tsv` | 第二行注释 | 仓库里的 `core/data/s2t.tsv`，生成步骤见 `tools/opencc2tsv.py` |
-| 万象 `lexicon.tsv` | 第二行注释，名字 `wanxiang/lexicon.tsv` | `scripts/make-wanxiang.sh` |
+| 万象 `wanxiang/lexicon.tsv` | 第二行注释，名字 `wanxiang/lexicon.tsv` | `scripts/make-wanxiang.sh`，版本 = 万象提交日期 + 修订号，也写进 `wanxiang/VERSION` |
 | `words.lm` | 词表的 1 号词（0 号是 `<s>`），没有搭配、回退分 0 | 发布模型前加（见下） |
 | `nnlm.bin`（`WTNN`） | 文件前 4096 字节里一串以 `\0` 或换行结尾的标记 | 生成它的程序（`core/src/nnlm.rs` 的格式里留位置） |
 
@@ -297,8 +297,9 @@ WowType 发布的每个数据文件都带一个机器可读的版本标记，插
 
 **发布新数据时**：
 
-- 词库、英文词表（rime-ice 更新，或者改了热词表、黑名单、语料词频）：rime-ice 换了日期时 `scripts/make-data.sh` 的
-  `REV` 归 0，日期没变时 `REV` 加一。版本自动写进标记、`VERSION`、`DATA-MANIFEST`。
+- 词库、英文词表（rime-ice、万象更新，或者改了热词表、黑名单、语料词频）：数据版本 = rime-ice、万象两个提交日期里较新的那个
+  + `scripts/make-data.sh` 的 `REV`。那个日期变新了 `REV` 可以归 0，没变时 `REV` 加一（10 是默认词库换成万象那次）。
+  版本自动写进标记、`VERSION`、`DATA-MANIFEST`；发版后 `.github/scripts/nix-data-pr.sh` 照常开 PR 改 `nix/package.nix`。
 - `words.lm`：训练好以后先加标记再上传 Release（`lm-<日期>`），版本要比上一版大：
   `python3 tools/datamark.py stamp words.lm words.lm <日期>.0 --source "lm-<日期>"`
   （或者在 `wowtype-lmbuild` 里写完调 `wordlm::set_data_marker`）；然后改 `make-data.sh` 的 `LM_URL` 和
