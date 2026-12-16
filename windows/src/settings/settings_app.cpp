@@ -41,6 +41,7 @@
 #include "look.h"
 #include "stats_view.h"
 #include "translate_engine.h"
+#include "voice.h"
 #include "utf.h"
 #include "wowtype_core.h"
 #include "../win/updater.h"
@@ -646,6 +647,9 @@ private:
     void importNnlm();
     void importVoiceModel();
     void downloadVoiceModel();
+    // 「语音输入」：有语音模型才能勾（#421）
+    void showVoiceSwitch();
+    void turnOnVoice();
     void downloadLocalModel();
     // 「翻译引擎」：选中哪个、下面出现哪个的设置（和 Linux 的 refresh_local_translate 一样）
     void syncTranslateControls();
@@ -1220,6 +1224,7 @@ void SettingsWindow::load() {
     SetWindowTextW(syncToken_, widen(syncTokenLoaded_).c_str());
     translate_.load(base_);
     syncTranslateControls();
+    showVoiceSwitch();
     if (!lookApplied_.empty()) {
         applyLook(fromControls());  // 文件在别处改了主题、强调色
     }
@@ -1238,6 +1243,9 @@ Config SettingsWindow::fromControls() const {
         }
         switch (row.def->type) {
         case SettingType::Bool:
+            if (std::string(row.def->key) == "Voice" && !IsWindowEnabled(row.control)) {
+                break; // 没有语音模型时「语音输入」灰着、显示没勾：不改文件里的值（showVoiceSwitch）
+            }
             config.setValue(row.def->key,
                             SendMessageW(row.control, BM_GETCHECK, 0, 0) == BST_CHECKED ? "True" : "False");
             break;
@@ -2005,6 +2013,39 @@ void SettingsWindow::downloadVoiceModel() {
     }).detach();
 }
 
+/// 「语音输入」有语音模型才能打开（#421，和 Linux、macOS 的设置界面一样）：没有模型时灰着、显示没勾，
+/// 存盘时也不改文件里的值；输入法那边这时语音键交给应用。下载、导入好模型以后 turnOnVoice 把它打开。
+void SettingsWindow::showVoiceSwitch() {
+    const bool ready = voiceModelReady(narrow(dataDir() + L"\\wtlocal"));
+    for (const auto &row : rows_) {
+        if (std::string(row.def->key) != "Voice") {
+            continue;
+        }
+        EnableWindow(row.control, ready);
+        SetWindowTextW(row.control, ready ? L"语音输入" : L"语音输入（先下载语音模型）");
+        SendMessageW(row.control, BM_SETCHECK, ready && base_.flag("Voice") ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+}
+
+/// 下载、导入好了语音模型：直接打开语音输入（点了下载就是要用）。文件里只改这一项，
+/// 窗口里别的还没保存的改动照旧留着
+void SettingsWindow::turnOnVoice() {
+    if (!voiceModelReady(narrow(dataDir() + L"\\wtlocal"))) {
+        return;
+    }
+    const std::wstring path = dataDir() + L"\\wowtype.conf";
+    const auto current = readFile(path);
+    Config on = base_;
+    on.setValue("Voice", "True");
+    const std::string text = on.merged(base_, current ? &*current : nullptr);
+    if ((!current || text != *current) && !writeFile(path, text)) {
+        SetWindowTextW(status_, L"语音模型装好了，可打开语音输入时写不了设置文件");
+        return;
+    }
+    base_.setValue("Voice", "True");
+    showVoiceSwitch();
+}
+
 void SettingsWindow::showUpdateState() {
     // 输入法每天查过一次的结果也在 update-state 里：有新版就把「下载并安装」点亮
     const auto latest = update::version(win::readState(dataDir()).latest);
@@ -2310,6 +2351,7 @@ void SettingsWindow::importVoiceModel() {
         FindClose(find);
     }
     SetWindowTextW(status_, (L"导入了 " + std::to_wstring(copied) + L" 个文件，按语音键就能说话").c_str());
+    turnOnVoice();
 }
 
 bool SettingsWindow::systemDark() {
@@ -2717,6 +2759,7 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         downloading_ = false;
         EnableWindow(voiceDownload_, TRUE);
         SetWindowTextW(status_, result->c_str());
+        turnOnVoice();
         return 0;
     }
     case WM_DESTROY:

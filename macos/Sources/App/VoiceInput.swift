@@ -5,7 +5,7 @@
 // 说话途中按 Esc 取消；按别的键也不要这次的语音，键照常处理。正在打拼音时不抢语音键。
 //
 // 识别在核心里（wowtype_voice_*，开麦克风、读模型、解码都在后台线程），这里每 50 毫秒取一次状态。
-// 模型在设置窗口的「语音」页下载到数据目录的 wtlocal/（VoiceModelInstaller）。
+// 模型在设置窗口的「语音」页下载到数据目录的 wtlocal/（VoiceModelInstaller）；没下载时语音输入是关着的，语音键交给应用。
 
 import AppKit
 import AVFoundation
@@ -27,9 +27,6 @@ final class VoiceInput {
     private(set) var key: VoiceKey?
     private var copyResult = false
     private var modelDir = ""
-    /// 没下载模型时按下了语音键（修饰键）：松开前没按别的键才提示去下载，
-    /// 免得 Option+方向键 这些常用组合每次都闪一下提示
-    private var pendingHint = false
     /// 语音键按着
     private var keyDown = false
     /// 这次语音在哪个输入框里
@@ -40,8 +37,7 @@ final class VoiceInput {
     private var frame = 0
     /// 出错或提示时留到这个时候再收起
     private var holdUntil: TimeInterval = 0
-    /// 没下载模型、麦克风被拒时打开过设置窗口的「语音」页（每个进程各最多一次，免得每按一次就弹一次窗口）
-    private var openedSettingsForModel = false
+    /// 麦克风被拒时打开过设置窗口的「语音」页（每个进程最多一次，免得每按一次就弹一次窗口）
     private var openedSettingsForMic = false
 
     /// 照设置配语音键；第一次要用时才建核心的语音对象（不碰麦克风、不读模型，按键时才读）。
@@ -67,10 +63,7 @@ final class VoiceInput {
 
     /// flagsChanged：语音键是修饰键（右 Option 等）时看它按下 / 松开。修饰键照样交给应用，所以不返回吃没吃。
     func flagsChanged(keyCode: UInt16, rawFlags: UInt, composing: Bool, host: VoiceHost) {
-        guard let key, key.isModifier, keyCode == key.keyCode else {
-            pendingHint = false // 按着语音键时又按了别的修饰键（Option+Command…）：不是要说话
-            return
-        }
+        guard let key, key.isModifier, keyCode == key.keyCode else { return }
         _ = press(down: key.isDown(rawFlags: rawFlags), composing: composing, host: host)
     }
 
@@ -79,7 +72,6 @@ final class VoiceInput {
         if let key, !key.isModifier, keyCode == key.keyCode {
             return press(down: !up, composing: composing, host: host)
         }
-        if !up { pendingHint = false }
         guard showing, !up, self.host === host else { return false }
         if keyCode == VirtualKey.escape {
             cancel()
@@ -101,33 +93,7 @@ final class VoiceInput {
     }
 
     private func press(down: Bool, composing: Bool, host: VoiceHost) -> Bool {
-        guard let handle, let key else { return false }
-        if !VoiceModelInstaller.isReady(URL(fileURLWithPath: modelDir)) {
-            // 还没下载模型：不碰麦克风（不弹权限框），只提示去设置里下载（提示文字是核心给的）
-            if down {
-                if composing && !showing { return false }
-                pendingHint = true
-                // 修饰键松开时再提示；F 键这类按下就提示
-                if key.isModifier { return false }
-            } else if !pendingHint {
-                return false
-            }
-            pendingHint = false
-            if showing && self.host !== host { cancel() }
-            self.host = host
-            showing = true
-            holdUntil = 0
-            wowtype_voice_key_down(handle)
-            wowtype_voice_key_up(handle)
-            poll()
-            startTimer()
-            // 第一次直接打开设置窗口的「语音」页，那里点一下就下载
-            if !openedSettingsForModel {
-                openedSettingsForModel = true
-                SettingsApp.open(page: .voice)
-            }
-            return true
-        }
+        guard let handle, key != nil else { return false }
         if !down {
             guard keyDown else { return false }
             keyDown = false
@@ -139,6 +105,11 @@ final class VoiceInput {
         }
         if keyDown { return true } // 按住时的自动重复
         if composing && !showing { return false } // 正在打拼音时不抢这个键
+        if !VoiceModelInstaller.isReady(URL(fileURLWithPath: modelDir)) {
+            // 没有能用的语音模型时语音输入就是关着的：语音键照常交给应用，什么也不提示、不碰麦克风（#421）。
+            // 设置里的开关这时也是关着、灰着的，下载好模型才能打开
+            return false
+        }
         if showing && self.host !== host { cancel() }
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:

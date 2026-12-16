@@ -39,6 +39,10 @@ struct VoiceKey {
 /// 正在听时音量画成一排竖条（和 Linux 插件、macOS 的 voiceWave 一样，不足 6 个时左边补最低的）。
 std::string voiceWave(const std::vector<int> &levels);
 
+/// 语音模型和词表在不在（和 voice/src/wtlocal/download.rs 的 is_ready 一样：有 .xnet 和 dict.decoder.utf8.txt）。
+/// 没有时语音输入是关着的：语音键交给应用，设置窗口里「语音输入」勾不上（#421）。dir 是 UTF-8。
+bool voiceModelReady(const std::string &dir);
+
 /// 语音要在哪个输入框里显示、上屏（文本服务实现）。
 class VoiceHost {
 public:
@@ -61,7 +65,7 @@ public:
     std::function<void()> onStartPolling;
     /// 识别结果要不要也放进剪贴板（VoiceCopy）由外壳做：密码框里不复制。
     std::function<void(const std::string &)> copyToClipboard;
-    /// 模型在不在（没下载时不碰麦克风，只提示）。默认看 wtlocal 里有没有模型和词表。
+    /// 模型在不在（没下载时语音键交给应用，不碰麦克风）。默认看 wtlocal 里有没有模型和词表。
     std::function<bool(const std::string &dir)> modelReady;
     /// 单调时钟（毫秒），测试里换成假的。
     std::function<uint64_t()> clock;
@@ -92,7 +96,6 @@ private:
     std::optional<VoiceKey> key_;
     bool copyResult_ = false;
     std::string modelDir_;
-    bool pendingHint_ = false;
     bool keyDown_ = false;
     VoiceHost *host_ = nullptr;
     bool showing_ = false;

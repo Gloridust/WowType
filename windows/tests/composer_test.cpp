@@ -268,6 +268,23 @@ int main(int argc, char **argv) {
         VoiceInput voice;
         voice.configure(false, "Alt_R", false, "");
         check(!voice.key() && !voice.press(true, false, false, nullptr), "关掉语音时语音键交给应用");
+        // 没有语音模型时语音输入是关着的：开关开着也一样，语音键按下、松开都交给应用，什么也不提示（#421）
+        struct CountingHost : VoiceHost {
+            int shows = 0;
+            void voiceShow(const std::optional<std::string> &, const std::string &) override { ++shows; }
+            void voiceCommit(const std::string &) override {}
+        } host;
+        VoiceInput noModel;
+        noModel.modelReady = [](const std::string &) { return false; };
+        noModel.configure(true, "Alt_R", false, "");
+        const bool down = noModel.press(true, false, false, &host);
+        const bool up = noModel.press(false, false, false, &host);
+        check(!down && !up && host.shows == 0 && !noModel.active(), "没有语音模型时语音键交给应用、不提示");
+        VoiceInput noModelF8;
+        noModelF8.modelReady = [](const std::string &) { return false; };
+        noModelF8.configure(true, "F8", false, "");
+        check(!noModelF8.press(true, false, false, &host) && host.shows == 0, "没有语音模型时 F8 也交给应用");
+        check(!voiceModelReady("") && !voiceModelReady("C:\\没有这个目录"), "没有模型目录就是没有模型");
     }
 
     // ---------------------------------------------------------------- 快捷键、设置

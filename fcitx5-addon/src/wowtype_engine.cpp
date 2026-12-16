@@ -1637,13 +1637,12 @@ void WowtypeEngine::applyConfig() {
             cancelVoice();
         }
         voiceKeyDown_ = false;
-        voicePendingHint_ = false;
     }
     voiceKey_ = key;
     voiceCopy_ = envOr("WOWTYPE_VOICE_COPY", *config_.voiceCopy);
     if (voiceKey_.sym() != FcitxKey_None && !voice_) {
-        // 只建句柄：不开麦克风、不读模型，第一次按热键时才读。模型从来不在这里下载，
-        // 没下载时按热键只提示去「WowType 设置 → 语音」里下载
+        // 只建句柄：不开麦克风、不读模型，第一次按热键时才读。模型从来不在这里下载；
+        // 没下载时语音键照常交给应用（handleVoiceKey）
         const char *dir = std::getenv("WOWTYPE_VOICE_MODEL_DIR");
         voice_ = wowtype_voice_new(dir);
     }
@@ -3332,7 +3331,6 @@ void WowtypeEngine::deactivate(const fcitx::InputMethodEntry &entry,
     // 按住语音键时焦点切走（或者换了输入法）：松开的那一下到不了这里。不清掉的话，回来后第一次按语音键
     // 会被当成还按着时的自动重复吃掉，没有反应
     voiceKeyDown_ = false;
-    voicePendingHint_ = false;
     shiftHeld_ = false;
     shiftCode_ = 0;
     reset(entry, event);
@@ -3566,16 +3564,6 @@ bool WowtypeEngine::handleVoiceKey(fcitx::InputContext *ic, WowtypeState *state,
     const fcitx::Key key = event.key();
     if (isVoiceKey(key)) {
         if (event.isRelease()) {
-            if (voicePendingHint_) {
-                // 没下载模型、单按了一下语音键（中间没按别的键）：这时才提示去设置里下载。
-                // 按下那一下交给了应用，松开这一下吃掉，免得应用把单按 Alt 当成打开菜单（和 Windows 一样）
-                voicePendingHint_ = false;
-                event.filterAndAccept();
-                startVoice(ic);
-                wowtype_voice_key_up(voice_);
-                pollVoice();
-                return true;
-            }
             if (!voiceKeyDown_) {
                 return false;
             }
@@ -3596,11 +3584,10 @@ bool WowtypeEngine::handleVoiceKey(fcitx::InputContext *ic, WowtypeState *state,
         if (state->composing() && !voiceActive()) {
             return false;
         }
-        if (voiceKey_.isModifier() && !voiceModelReady()) {
-            // 没下载模型时按下右 Alt 这类修饰键：先交给应用、不提示，松开前没按别的键才提示去下载。
-            // 右 Alt 常和别的键一起按（IDE 的 Alt+/ 代码提示），以前每按一次组合键就弹一次下载提示（#421）。
-            // F8 这类不是修饰键的照旧按下就提示
-            voicePendingHint_ = true;
+        if (!voiceModelReady()) {
+            // 没有能用的语音模型时语音输入就是关着的：语音键照常交给应用，什么也不提示（#421）。
+            // 设置里的开关这时也是关着、灰着的，下载好模型才能打开。
+            // 以前单按一下会提示去下载，可右 Alt 这些键别的程序也在用（IDE 的 Alt+/），不用语音的人总被打扰
             return false;
         }
         voiceKeyDown_ = true;
@@ -3609,10 +3596,6 @@ bool WowtypeEngine::handleVoiceKey(fcitx::InputContext *ic, WowtypeState *state,
         return true;
     }
 
-    if (!event.isRelease()) {
-        // 按着语音键又按了别的键（包括别的修饰键）：是组合键，不是要说话
-        voicePendingHint_ = false;
-    }
     if (!voiceActive() || event.isRelease()) {
         return false;
     }
@@ -3723,19 +3706,6 @@ bool WowtypeEngine::pollVoice() {
         } else {
             showVoice(ic, "🎙 " + text, {});
         }
-#ifdef WOWTYPE_CONFIG_TOOL
-        // 没下载模型：提示只有几秒、点不了，直接把设置界面的「语音」页打开（那里有下载按钮）。
-        // 一次运行里只开一次，不想用语音的人误按语音键不会被反复打扰；测试里不开
-        if (static bool opened = false;
-            !opened && wowtype_voice_model_state(voice_) == WOWTYPE_VOICE_MODEL_MISSING &&
-            !std::getenv("WOWTYPE_NO_UPDATE_CHECK")) {
-            opened = true;
-            std::error_code ec;
-            if (std::filesystem::exists(WOWTYPE_CONFIG_TOOL, ec)) {
-                fcitx::startProcess({WOWTYPE_CONFIG_TOOL, "--page", "voice"});
-            }
-        }
-#endif
         // 没下载模型的提示要去设置里操作，多留一会儿让人看清
         voiceErrorUntil_ = fcitx::now(CLOCK_MONOTONIC) +
                            (wowtype_voice_model_state(voice_) == WOWTYPE_VOICE_MODEL_MISSING
