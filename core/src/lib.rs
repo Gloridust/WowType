@@ -107,7 +107,12 @@ pub struct EngineConfig {
     pub fuzzy: bool,
     /// 打开的模糊音分组（`syllable::fuzzy::*` 位掩码），默认平翘舌 + 前后鼻音。
     pub fuzzy_groups: u32,
-    /// 每用一处模糊音（一个声母或韵母）多出的代价（自然对数），越大越靠后。
+    /// 模糊音开着时，每用一处模糊音（一个声母或韵母）多出的代价（自然对数），越大越靠后。
+    ///
+    /// 默认 1.0：模糊读音的字词常用到精确读音的 e 倍（约 2.7 倍）以上才排到前面，差不多常用时精确读音在前。
+    /// 以前是 2.5（要常用 12 倍），开了 in=ing 打 bin，「兵」排在「殡」「濒」后面、到了第 25 个（#429）。
+    /// 会去开模糊音的多半就是分不清这几组音的人，打出来的是哪个音说明不了太多。
+    /// 模糊音关着时的兜底（[`Engine::fuzzy_fallback`]）不用这个，用 [`FUZZY_FALLBACK_PENALTY`]。
     pub fuzzy_penalty: f64,
     /// 模糊音关着时的兜底：精确读音只能凑出硬拼的结果（yingai -> 因该），而按模糊音
     /// 是个常用词（应该）时，把这个词也给出来。见 [`Engine::fuzzy_fallback`]。
@@ -182,7 +187,7 @@ impl Default for EngineConfig {
             jianpin_fallback: true,
             fuzzy: false,
             fuzzy_groups: crate::syllable::fuzzy::DEFAULT,
-            fuzzy_penalty: 2.5,
+            fuzzy_penalty: 1.0,
             fuzzy_fallback: true,
             shuangpin: false,
             shuangpin_scheme: crate::shuangpin::Scheme::Ziranma,
@@ -2507,7 +2512,7 @@ impl Engine {
         let view = FuzzyLexicon::new(
             self.lexicon.as_ref(),
             self.config.fuzzy_groups,
-            self.config.fuzzy_penalty,
+            FUZZY_FALLBACK_PENALTY,
         );
         let mut segmentations = Vec::new();
         exact_segmentations(graph, 0, 4, &mut Vec::new(), &mut segmentations);
@@ -4680,6 +4685,11 @@ fn drop_forced_chinese(result: &mut Vec<Candidate>) -> bool {
 /// 没有上文、照着打的读法里有常用整词时不用高出，比那个词分高就行（兜底的词排在它后面，只是加一个候选）。
 const FUZZY_FALLBACK_LEAD: f64 = 2.0;
 
+/// [`Engine::fuzzy_fallback`]：模糊音关着时兜底，每用一处模糊音多出的代价。
+/// 比开着时（[`EngineConfig::fuzzy_penalty`]）重：没开模糊音的人分得清这几组音，打出来的读音多半就是想要的，
+/// 只在按模糊音读是个常用得多的词时才补（yingai -> 应该）。兜底的门槛是按这个值和加满的句首分一起定的。
+const FUZZY_FALLBACK_PENALTY: f64 = 2.5;
+
 /// 只走精确全拼边（不纠错、不补全、不带儿化）、最多 depth 个音节的切法，最多 8 种。
 fn exact_segmentations(
     graph: &SyllableGraph,
@@ -6036,6 +6046,7 @@ mod tests {
             "zong\t总\t3000\n",
             "zong\t宗\t800\n",
             "zhong\t中\t20000\n",
+            "zhong\t钟\t5000\n",
             "si\t四\t3000\n",
             "si\t似\t2000\n",
             "shi\t是\t50000\n",
@@ -6145,7 +6156,10 @@ mod tests {
             position(&e, "sou", "手").is_some_and(|p| p < 3),
             "sou 要有 手"
         );
-        assert_eq!(e.input("zong")[0].text, "总", "差不多常用时精确读音在前");
+        // 模糊读音的字常用到 e 倍（约 2.7 倍）以上才排到前面：中 20000 是总 3000 的 6.7 倍，在前；
+        // 钟 5000 只有 1.7 倍，差不多常用，精确读音的「总」在前（以前扣 2.5，要常用 12 倍，「中」也在「总」后面）
+        let zong: Vec<String> = e.input("zong").into_iter().take(3).map(|c| c.text).collect();
+        assert_eq!(zong, ["中", "总", "钟"]);
         // 两个音节：常用词压过精确读音凑出来的冷门词
         assert_eq!(e.input("dansi")[0].text, "但是");
         assert_eq!(e.input("culai")[0].text, "出来");
@@ -6171,6 +6185,20 @@ mod tests {
         assert_eq!(e.input("djsi")[0].text, "但是");
         assert_eq!(e.input("culd")[0].text, "出来");
         assert_eq!(e.input("szji")[0].text, "手机");
+    }
+
+    #[test]
+    fn fuzzy_reading_of_a_much_more_common_word_goes_first() {
+        // #429：开了 in=ing 打 bin，「兵」比「殡」常用得多，以前要常用 12 倍才排到前面（扣 2.5），到了第 25 个。
+        // 现在常用 e 倍（约 2.7 倍）以上就在前面；差不多常用时照旧精确读音在前（宾 400 > 兵 500 / e）
+        let mut e = engine("bin\t殡\t100\nbing\t兵\t500\nbin\t宾\t400\n");
+        e.set_typo_correction(false);
+        e.set_fuzzy(true);
+        let c = e.input("bin");
+        let texts: Vec<&str> = c.iter().map(|x| x.text.as_str()).collect();
+        let at = |w: &str| texts.iter().position(|x| *x == w).unwrap();
+        assert!(at("兵") < at("殡"), "{texts:?}");
+        assert!(at("宾") < at("兵"), "{texts:?}");
     }
 
     #[test]
