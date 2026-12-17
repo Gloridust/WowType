@@ -27,6 +27,12 @@
 「词」的频次提到「压过的词」的 2 倍，已经比它高的不动。2 倍是因为没有上文时整词还有最多 0.5 的句首加分，
 只高一点（1.1 倍）的「那些人」「芦苇」照样排在「哪些人」「卤味」后面。写成「压过谁」而不是一个数，
 词库换新版本、两边的词频变了也照样管用；上游自己改对了就什么都不做。
+
+--add-readings 给一张漏收读音表（data/wanxiang-readings.tsv），每行「拼音<TAB>词」：词库里有这个词、没有这个读音时
+加上，频次 0.9，和大字表的字一样只列出来、不拿来组句。万象把「成功地」「顺利地」只记成 di，打 chenggongde
+第一页上就没有「成功地」（引擎只出一条整句，「的」占了）；同类的副词万象自己大多记的是 de。
+不给正经频次：那样整句里「X地」会抢「X的」，而语料里这些词干后面八成多是「的」（带模型时整句第一个候选
+「的」「地」用对的，按语料频次算 79.1% → 76.4%）；给 0.9，单打 shunlide 时「顺利地」排在「顺利的」后面，整句一点不变。
 """
 
 import argparse
@@ -312,8 +318,42 @@ def raise_over(entries, rules):
     return raised, already, missing
 
 
+def load_readings(path):
+    """漏收读音表：每行「拼音<TAB>词」，返回 [(拼音, 词)]。"""
+    readings = []
+    for line in open(path, encoding="utf-8"):
+        line = line.rstrip("\n")
+        if not line or line.startswith("#"):
+            continue
+        code, word = line.split("\t")[:2]
+        readings.append((" ".join(code.split()), word))
+    return readings
+
+
+ADDED_READING_FREQ = 0.9
+
+
+def add_readings(entries, readings):
+    """词库里有这个词、没有这个读音时加上，频次 ADDED_READING_FREQ（小于 1：只列出来、不拿来组句）。
+    见文件开头 --add-readings。
+
+    返回（加了几条，本来就有的，词库里没有这个词的）；没有的打出来，换词库版本时好查。"""
+    words = {text for _, text in entries}
+    added = already = missing = 0
+    for code, word in readings:
+        if (code, word) in entries:
+            already += 1
+        elif word not in words:
+            print("漏收读音：词库里没有「%s」，跳过" % word, file=sys.stderr)
+            missing += 1
+        else:
+            entries[(code, word)] = ADDED_READING_FREQ
+            added += 1
+    return added, already, missing
+
+
 def convert(path, min_weight, out, use_imports=True, skip=(), scale_total=0.0, extra_chars=(), s2t=None,
-            raise_rules=None):
+            raise_rules=None, readings=None):
     entries = load_entries(path, set(), use_imports, skip)
     if scale_total > 0:
         # 核心里有几个按绝对词频定的值（自定义词 500 万、热词 3 万、精确匹配保护 1000），
@@ -335,6 +375,10 @@ def convert(path, min_weight, out, use_imports=True, skip=(), scale_total=0.0, e
         raised, already, missing = raise_over(entries, load_raise_rules(raise_rules))
         print("词频修正（%s）：提了 %d 条，本来就在前面 %d 条，找不到 %d 条"
               % (os.path.basename(raise_rules), raised, already, missing), file=sys.stderr)
+    if readings:
+        added, already, missing = add_readings(entries, load_readings(readings))
+        print("漏收读音（%s）：加了 %d 条，本来就有 %d 条，没有这个词 %d 条"
+              % (os.path.basename(readings), added, already, missing), file=sys.stderr)
     items = [
         (key, weight)
         for key, weight in entries.items()
@@ -487,7 +531,22 @@ def selftest():
         assert "lao shi\t老是\t26000" in lines5, "只提不降"
         assert "ba xi\t巴西\t9000" in lines5, "本来就在前面的不动"
         assert "da lian\t大连\t500" in lines5, "压过的词不在词库里，不动"
-        print("selftest ok: %d 条（含 import、带声调、跳过、缩放、大字表、繁体字降到最后、词频修正）" % len(lines))
+
+        # 漏收读音：成功地加 de，频次 0.9（只列出来、不组句）；已经有的不动；词库里没有的词不加
+        dedi = os.path.join(tmp, "dedi.dict.yaml")
+        with open(dedi, "w", encoding="utf-8") as f:
+            f.write("---\nname: dedi\n...\n成功地\tchéng gōng dì\t900\n慢慢地\tmàn màn de\t800\n")
+        table = os.path.join(tmp, "readings.tsv")
+        with open(table, "w", encoding="utf-8") as f:
+            f.write("# 拼音<TAB>词\ncheng gong de\t成功地\nman man de\t慢慢地\nshun li de\t顺利地\n")
+        buf = io.StringIO()
+        convert(dedi, 0, buf, readings=table)
+        lines6 = [l for l in buf.getvalue().splitlines() if not l.startswith("#")]
+        assert "cheng gong de\t成功地\t0.9" in lines6, lines6
+        assert "cheng gong di\t成功地\t900" in lines6, lines6
+        assert "man man de\t慢慢地\t800" in lines6 and len(lines6) == 3, lines6
+        print("selftest ok: %d 条（含 import、带声调、跳过、缩放、大字表、繁体字降到最后、词频修正、漏收读音）"
+              % len(lines))
 
 
 def main():
@@ -509,6 +568,8 @@ def main():
                     help="简繁表（core/data/s2t.tsv）：简体单字的繁体写法频次降到小于 1，只排在最后")
     ap.add_argument("--raise-over", metavar="TSV",
                     help="词频修正表（「拼音<TAB>词<TAB>压过的词」）：词提到同一读音上压过的词的 2 倍，只提不降")
+    ap.add_argument("--add-readings", metavar="TSV",
+                    help="漏收读音表（「拼音<TAB>词」）：词库里有这个词、没有这个读音时加上，频次 0.9（只列出来、不组句）")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
@@ -519,7 +580,7 @@ def main():
         ap.error("需要 rime .dict.yaml 路径")
     convert(args.path, args.min_weight, sys.stdout, not args.no_import,
             tuple(args.skip_import), args.scale_total, args.extra_chars, args.demote_traditional,
-            args.raise_over)
+            args.raise_over, args.add_readings)
 
 
 if __name__ == "__main__":
