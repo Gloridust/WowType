@@ -1,5 +1,5 @@
-//! 日期、时间候选：打 riqi / shijian / xingqi（或英文 date / time）时，在首选词后面
-//! 给出当前日期、时间的几种写法。
+//! 日期、时间候选：打 riqi / shijian / xingqi / nongli（或英文 date / time）时，在首选词后面
+//! 给出当前日期、时间、农历的几种写法。
 //!
 //! 只认完整拼音，不认 rq、sj 这类简拼——它们太常见，平时打别的词会被打扰。
 //! 当前时间由调用方（输入法插件）按本地时区传进来，这里不读系统时钟，方便测试。
@@ -24,6 +24,7 @@ pub fn trigger_word(key: &str) -> Option<&'static str> {
         "riqi" | "rq" => Some("日期"),
         "shijian" | "sj" => Some("时间"),
         "xingqi" => Some("星期"),
+        "nongli" => Some("农历"),
         _ => None,
     }
 }
@@ -64,8 +65,21 @@ pub fn candidates(key: &str, now: &LocalTime) -> Vec<String> {
             format!("{y}年{mo}月{d}日 {h:02}:{mi:02}"),
         ],
         "xingqi" => vec![format!("星期{week}"), format!("周{week}")],
+        "nongli" => lunar(y, mo, d),
         _ => Vec::new(),
     }
+}
+
+/// 农历写法：丙午年十月初二、农历十月初二、十月初二。查不到（超出 1850–2150）时不出。
+fn lunar(year: i32, month: u32, day: u32) -> Vec<String> {
+    let (Ok(month), Ok(day)) = (u8::try_from(month), u8::try_from(day)) else {
+        return Vec::new();
+    };
+    let Ok(l) = lunar_lite::solar_to_lunar(lunar_lite::SolarDate { year, month, day }) else {
+        return Vec::new();
+    };
+    let md = format!("{}{}", l.chinese_month_name(), l.chinese_day_name());
+    vec![l.to_chinese_string(), format!("农历{md}"), md]
 }
 
 #[cfg(test)]
@@ -115,6 +129,42 @@ mod tests {
             ..now()
         };
         assert_eq!(candidates("xingqi", &sunday)[0], "星期日");
+    }
+
+    #[test]
+    fn lunar_formats() {
+        // 2026-11-10 是农历丙午年十月初二
+        assert_eq!(
+            candidates("nongli", &now()),
+            vec!["丙午年十月初二", "农历十月初二", "十月初二"]
+        );
+        assert_eq!(candidates("nong'li", &now()), candidates("nongli", &now()));
+        assert_eq!(trigger_word("nongli"), Some("农历"));
+        // 闰月：2025-07-25 是闰六月初一；春节前的公历 1 月还属上一个农历年
+        let leap = LocalTime {
+            year: 2025,
+            month: 7,
+            day: 25,
+            ..now()
+        };
+        assert_eq!(candidates("nongli", &leap)[0], "乙巳年闰六月初一");
+        let jan = LocalTime {
+            year: 2026,
+            month: 1,
+            day: 1,
+            ..now()
+        };
+        assert_eq!(candidates("nongli", &jan)[0], "乙巳年十一月十三");
+        // 超出查表范围、非法日期都不出候选，不 panic
+        for (year, month, day) in [(1800, 1, 1), (2200, 1, 1), (2026, 2, 30), (2026, 300, 1)] {
+            let t = LocalTime {
+                year,
+                month,
+                day,
+                ..now()
+            };
+            assert!(candidates("nongli", &t).is_empty(), "{year}-{month}-{day}");
+        }
     }
 
     #[test]

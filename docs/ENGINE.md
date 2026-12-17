@@ -45,7 +45,7 @@ n=l、r=l 都开着 n 也不等于 r，an=ai、an=ang 都开着 ai 也不等于 
 差不多常用时精确读音在前。
 
 支持**日期时间**、**计算器**（`core/src/datetime.rs`、`core/src/calc.rs`）：
-- `wowtype_datetime_candidates(key, 年, 月, 日, 时, 分, 秒, 星期)`：key 是 `riqi`、`rq`、`shijian`、`sj`、`xingqi`、`date`、`time`
+- `wowtype_datetime_candidates(key, 年, 月, 日, 时, 分, 秒, 星期)`：key 是 `riqi`、`rq`、`shijian`、`sj`、`xingqi`、`nongli`、`date`、`time`
   （不认 `rq`、`sj` 这类简拼）时给出几种写法；当前时间由插件按本地时区传进来。插件把它们插在首选后面，
   选中时原样上屏、不学习。双拼下用首选的拼音判断。
 - `wowtype_calc_candidates(算式)`：`+ - * / % ^`、括号、小数；算得出来给「结果」「算式=结果」，没写完只给算式。

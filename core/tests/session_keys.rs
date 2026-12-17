@@ -400,6 +400,10 @@ fn date_time_after_first() {
     type_keys(&mut session, "xingqi");
     assert_eq!(texts(&mut session)[1], "星期三");
 
+    let mut session = with(engine());
+    type_keys(&mut session, "nongli");
+    assert_eq!(texts(&mut session)[1..4], ["丙午年十月初三", "农历十月初三", "十月初三"]);
+
     // 选过词以后不出
     let mut session = with(engine());
     type_keys(&mut session, "nihaoriqi");
