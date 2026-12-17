@@ -2894,7 +2894,13 @@ impl Engine {
         let mid_sentence = !self.context().trim().is_empty();
         let score = if single_word && !mid_sentence {
             let start = self.lm.score(None, &path.words[0].text);
-            path.score - self.config.beam.lm_weight * start + rank_score
+            // 拆开重算，句首分先在 LM 分里减掉，不在总分上「加了再减」：加了再减会留下最后一位的误差，
+            // 词频一样的两个字（万象 can 的「傪」「掺」都是 998）分数就差这么一点，按分数排的地方用不上
+            // 「分数一样按字面」，先后看误差；别处学了点东西（总词频变了）误差一变，两个字就对调了。
+            // 束搜索里的分是 -词典代价 + 权重 × LM 分 - 纠错补全的罚分，照着打的单字罚分正好是 0。
+            let lm_weight = self.config.beam.lm_weight;
+            let penalty = lm_weight * path.lm_score - path.lexical_cost - path.score;
+            lm_weight * (path.lm_score - start) - path.lexical_cost - penalty + rank_score
         } else {
             path.score + rank_score
         };
@@ -5432,6 +5438,62 @@ mod tests {
         assert_eq!(all[0], "十大", "{all:?}");
         let all = shida("shi da\t十大\t120000\nshi da\t是哒\t100000\n");
         assert_eq!(all[0], "是哒", "{all:?}");
+    }
+
+    /// 句首分各不一样：有的字常放在句首，有的从没见过。
+    struct VariedStartScores;
+
+    impl LanguageModel for VariedStartScores {
+        fn score(&self, prev: Option<&str>, cur: &str) -> f64 {
+            match (prev, cur.chars().next()) {
+                (None, Some(c)) => -0.123 - 0.0371 * f64::from(u32::from(c) % 97),
+                _ => 0.0,
+            }
+        }
+    }
+
+    #[test]
+    fn equal_frequency_chars_tie_exactly_and_keep_their_order() {
+        // 万象 can 的「傪」「掺」词频都是 998。没有上文时单字不算句首分，词频一样的字分数应该一模一样，
+        // 排序时按字面排（后面再按这个先后一个比一个低 0.001）。以前在总分上把句首分加了又减，剩下最后一位的
+        // 误差，先后看误差：在 chan 下选几次「掺」，总词频变了、误差跟着变，打 can 时「掺」就跑到「傪」前面去了
+        // （不变量 learned-other-reading）。
+        let same = ["傪", "掺", "儏", "湌", "澯", "飡", "叅", "憯", "喰", "䅟", "黪", "骖"];
+        let mut tsv = String::from("can\t参\t51355\nchan\t掺\t3044\nxian\t掺\t3323\nwo\t我\t900000\n");
+        for c in same {
+            tsv.push_str(&format!("can\t{c}\t998\n"));
+        }
+        let lexicon: Arc<dyn Lexicon> = Arc::new(MemoryLexicon::from_tsv_str(&tsv).unwrap());
+        let config = EngineConfig {
+            max_candidates: 100,
+            ..EngineConfig::default()
+        };
+        let e = Engine::new(lexicon, Arc::new(VariedStartScores)).with_config(config);
+        let group = |e: &Engine| {
+            e.set_context("");
+            let cands = e.input("can");
+            let group: Vec<(String, f64)> = cands
+                .into_iter()
+                .filter(|c| same.contains(&c.text.as_str()) && c.pinyin == "can")
+                .map(|c| (c.text, c.score))
+                .collect();
+            assert_eq!(group.len(), same.len(), "{group:?}");
+            group
+        };
+        let before = group(&e);
+        let mut sorted: Vec<&str> = same.to_vec();
+        sorted.sort();
+        let texts = |g: &[(String, f64)]| g.iter().map(|c| c.0.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&before), sorted, "一样的分数按字面排：{before:?}");
+
+        for _ in 0..5 {
+            e.set_context("");
+            e.record_selection("我");
+            e.set_context("我");
+            e.record_selection_with_pinyin("掺", Some("chan"));
+        }
+        let after = group(&e);
+        assert_eq!(texts(&after), texts(&before), "{after:?}");
     }
 
     #[test]
