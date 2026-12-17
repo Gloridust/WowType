@@ -1268,19 +1268,54 @@ fn read_tflite_tensors(d: &[u8]) -> Result<HashMap<String, (Vec<usize>, Vec<f32>
 }
 
 #[cfg(test)]
+fn f32_to_f16(v: f32) -> u16 {
+    // 测试里只用到规格化的数（和 0），截断就够
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    if v == 0.0 {
+        return sign;
+    }
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    sign | ((exp as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
+}
+
+/// 测试用的 WTNN 文件：每一步「下一个是什么」都一样，和前面是什么无关。字表是 `known`（logit 0），
+/// `<unk>` 的 logit 是 `unk`，别的编号 0（词表 1100）。
+///
+/// 做法：最后的 LayerNorm 增益全 0、偏置是第一维 1，输出恒等于这个偏置；输出层和字向量共用，
+/// 第 t 个字向量的第一维就是 t 的 logit。其余权重全 0。
+#[cfg(test)]
+pub(crate) fn fixed_wtnn(known: &[char], unk: f32) -> Vec<u8> {
+    let Dims { d, ff, layers, max_pos, .. } = Dims::V1;
+    let vocab_size = 1100usize;
+    let mut blob = Vec::new();
+    blob.extend_from_slice(b"WTNN");
+    blob.extend_from_slice(&1u32.to_le_bytes());
+    let meta = "wowtype-data: nnlm.bin 2026.1.1.0 test\n{\"name\":\"wowtype-nnlm\"}".as_bytes();
+    blob.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    blob.extend_from_slice(meta);
+    for v in [vocab_size as u32, known.len() as u32] {
+        blob.extend_from_slice(&v.to_le_bytes());
+    }
+    for (i, &c) in known.iter().enumerate() {
+        blob.extend_from_slice(&(c as u32).to_le_bytes());
+        blob.extend_from_slice(&(BOS + 1 + i as u32).to_le_bytes());
+    }
+    let mut push = |v: f32| blob.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+    for t in 0..vocab_size {
+        push(if t == UNK as usize { unk } else { 0.0 });
+        (1..d).for_each(|_| push(0.0));
+    }
+    let per_layer = 4 * d + 3 * d * d + 3 * d + d * d + d + 2 * ff * d + ff + d;
+    (0..max_pos * d + layers * per_layer + d).for_each(|_| push(0.0));
+    push(1.0);
+    (1..d).for_each(|_| push(0.0));
+    blob
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn f32_to_f16(v: f32) -> u16 {
-        // 测试里只用到 [-1, 1] 的规格化小数，截断就够
-        let bits = v.to_bits();
-        let sign = ((bits >> 16) & 0x8000) as u16;
-        if v == 0.0 {
-            return sign;
-        }
-        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-        sign | ((exp as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
-    }
 
     #[test]
     fn half_precision() {
@@ -1329,6 +1364,18 @@ mod tests {
             blob.extend_from_slice(&f32_to_f16(v * 0.05).to_le_bytes());
         }
         blob
+    }
+
+    /// 测试用的固定模型：不管前面是什么，`<unk>` 都比字表里的字高出给的 logit。
+    #[test]
+    fn fixed_wtnn_scores_as_given() {
+        let model = Nnlm::from_bytes(&fixed_wtnn(&['你', '好'], 3.0)).expect("读得出来");
+        let prefix = model.context_tokens("随便");
+        let known = model.next_char_logprob(&prefix, '你');
+        let unk = model.next_char_logprob(&prefix, '丨');
+        assert!(((unk - known) - 3.0).abs() < 1e-3, "{unk} {known}");
+        assert_eq!(model.next_char_logprob(&prefix, '好'), known);
+        assert!((model.score(&prefix, "你好") - 2.0 * f64::from(known)).abs() < 1e-3);
     }
 
     /// 造一个随机权重的 WTNN 文件：能读、打分是有限数、字表和说明都读出来；截断了要报错。
