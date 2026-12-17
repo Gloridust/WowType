@@ -9,7 +9,8 @@
 //! - 字表的值里直接带了字的码位和编号，所以不用重算哈希就能还原出「字 -> 编号」。
 //!
 //! WowType 自己的模型 WTNN 版本 1 和微信的一样大；版本 2 的文件头里写着层数、宽度这些尺寸（[`Dims`]），
-//! 可以训得更大。
+//! 可以训得更大；版本 3 和版本 2 一样，只是大矩阵每行存成 8 位整数加一个缩放（`tools/nnlm/quantize.py` 转），
+//! 文件小一半，载入时还原成半精度，后面和版本 2 一模一样。
 //!
 //! 推理是纯 Rust 的逐字前向（带 KV 缓存），3 层、宽 256 时一步约 4M 次乘加。同一个前缀算过就缓存起来，
 //! 用户接着打字时，前面的字不用再算。x86 上有 AVX 和 F16C 时，WTNN 的大矩阵按半精度原样存、
@@ -275,12 +276,16 @@ impl Nnlm {
 
     /// WowType 自己的格式（`tools/nnlm/train.py` 导出）：
     /// `WTNN`、u32 版本、u32 说明长度 + 说明（第一行是 `wowtype-data:` 版本标记，后面是 JSON）、
-    /// （版本 2 才有）u32 宽、头数、前馈层的宽、层数、最多几个位置（[`Dims`]，版本 1 是 [`Dims::V1`]）、
+    /// （版本 2、3 才有）u32 宽、头数、前馈层的宽、层数、最多几个位置（[`Dims`]，版本 1 是 [`Dims::V1`]）、
     /// u32 词表大小 V、u32 字数 N、N 组 (u32 码位, u32 编号)、
     /// float16 权重（wte、wpe、每层 12 个、ln_f 两个，顺序和形状同推理代码）。
+    ///
+    /// 版本 3（`tools/nnlm/quantize.py` 转）的大矩阵（wte 和每层的 attn_w、proj_w、fc_w、out_w）换成
+    /// 每行一个 float32 缩放（先存一整列）+ 每个数一个 int8，第 r 行第 c 个 = 半精度(int8 × 缩放[r])
+    /// （[`f32_to_f16`]，就近舍入）。别的照旧是 float16。
     fn from_wtnn(data: &[u8]) -> Result<Self> {
         let version = u32_at(data, 4)?;
-        if version != 1 && version != 2 {
+        if !(1..=3).contains(&version) {
             bail!("WTNN 版本 {version} 不认识");
         }
         let meta_len = u32_at(data, 8)? as usize;
@@ -289,7 +294,7 @@ impl Nnlm {
             .context("WTNN 说明越界")?;
         let meta = std::str::from_utf8(meta).ok().map(str::to_owned);
         let mut at = 12 + meta_len;
-        let dims = if version == 2 {
+        let dims = if version >= 2 {
             let field = |i: usize| u32_at(data, at + 4 * i).map(|v| v as usize);
             let dims = Dims {
                 d: field(0)?,
@@ -331,7 +336,24 @@ impl Nnlm {
         }
         // 大矩阵转得快的机器上按半精度原样存（Mat::F16），别的、还有偏置和 LayerNorm 这些小的转成单精度
         let half = fast_widen();
-        let mut raw = |len: usize| -> Result<Vec<u16>> {
+        let q8 = version == 3;
+        // rows 行、每行 cols 个数，按半精度给出来。big：大矩阵，版本 3 里存成 8 位
+        let mut read = |rows: usize, cols: usize, big: bool| -> Result<Vec<u16>> {
+            let len = rows * cols;
+            if big && q8 {
+                let scales = data.get(at..at + 4 * rows).context("WTNN 权重不完整")?;
+                let values = data.get(at + 4 * rows..at + 4 * rows + len).context("WTNN 权重不完整")?;
+                at += 4 * rows + len;
+                let mut bits = Vec::with_capacity(len);
+                for (scale, row) in scales.chunks_exact(4).zip(values.chunks_exact(cols)) {
+                    let scale = f32::from_le_bytes([scale[0], scale[1], scale[2], scale[3]]);
+                    if !(scale.is_finite() && scale > 0.0) {
+                        bail!("WTNN 8 位权重的缩放不对（{scale}）");
+                    }
+                    bits.extend(row.iter().map(|&q| f32_to_f16(f32::from(q as i8) * scale)));
+                }
+                return Ok(bits);
+            }
             let bytes = data.get(at..at + 2 * len).context("WTNN 权重不完整")?;
             at += 2 * len;
             Ok(bytes
@@ -347,27 +369,27 @@ impl Nnlm {
                 Mat::F32(widened(bits))
             }
         };
-        let wte = mat(raw(vocab_size * d)?);
-        let wpe = widened(raw(max_pos * d)?);
+        let wte = mat(read(vocab_size, d, true)?);
+        let wpe = widened(read(max_pos, d, false)?);
         let mut layers = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
             layers.push(Layer {
-                ln1_g: widened(raw(d)?),
-                ln1_b: widened(raw(d)?),
-                attn_w: mat(raw(3 * d * d)?),
-                attn_b: widened(raw(3 * d)?),
-                proj_w: mat(raw(d * d)?),
-                proj_b: widened(raw(d)?),
-                ln2_g: widened(raw(d)?),
-                ln2_b: widened(raw(d)?),
-                fc_w: mat(raw(ff * d)?),
-                fc_b: widened(raw(ff)?),
-                out_w: mat(raw(d * ff)?),
-                out_b: widened(raw(d)?),
+                ln1_g: widened(read(1, d, false)?),
+                ln1_b: widened(read(1, d, false)?),
+                attn_w: mat(read(3 * d, d, true)?),
+                attn_b: widened(read(1, 3 * d, false)?),
+                proj_w: mat(read(d, d, true)?),
+                proj_b: widened(read(1, d, false)?),
+                ln2_g: widened(read(1, d, false)?),
+                ln2_b: widened(read(1, d, false)?),
+                fc_w: mat(read(ff, d, true)?),
+                fc_b: widened(read(1, ff, false)?),
+                out_w: mat(read(d, ff, true)?),
+                out_b: widened(read(1, d, false)?),
             });
         }
-        let lnf_g = widened(raw(d)?);
-        let lnf_b = widened(raw(d)?);
+        let lnf_g = widened(read(1, d, false)?);
+        let lnf_b = widened(read(1, d, false)?);
         if !wte.all_finite() || [&wpe, &lnf_g].iter().any(|w| w.iter().any(|v| !v.is_finite())) {
             bail!("WTNN 权重里有非有限数");
         }
@@ -1267,16 +1289,44 @@ fn read_tflite_tensors(d: &[u8]) -> Result<HashMap<String, (Vec<usize>, Vec<f32>
     Ok(out)
 }
 
-#[cfg(test)]
+/// 单精度 -> 半精度：就近舍入，一样近时取末位是偶数的那个（IEEE 754 默认的舍入，和 NumPy 的
+/// `astype(np.float16)` 一样）。WTNN 版本 3 载入时用它把 8 位权重还原成半精度，`tools/nnlm/quantize.py`
+/// 量准确率用的是同样的值。太大的是无穷，NaN 还是 NaN。
 fn f32_to_f16(v: f32) -> u16 {
-    // 测试里只用到规格化的数（和 0），截断就够
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
-    if v == 0.0 {
-        return sign;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let man = bits & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
     }
-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    sign | ((exp as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
+    // 半精度的指数（偏移 15）
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        // 半精度里是非规格化数：单位是 2^-24。比最小的非规格化数的一半还小的是 0
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let rest = m & ((1u32 << shift) - 1);
+        let mut h = m >> shift;
+        if rest > half || (rest == half && h & 1 == 1) {
+            h += 1;
+        }
+        return sign | h as u16;
+    }
+    let mut h = ((e as u32) << 10) | (man >> 13);
+    let rest = man & 0x1fff;
+    // 进位会进到指数上：尾数全是 1 时进成下一个指数，最大的有限数再进就是无穷，都对
+    if rest > 0x1000 || (rest == 0x1000 && h & 1 == 1) {
+        h += 1;
+    }
+    sign | h as u16
 }
 
 /// 测试用的 WTNN 文件：每一步「下一个是什么」都一样，和前面是什么无关。字表是 `known`（logit 0），
@@ -1324,6 +1374,42 @@ mod tests {
         }
         assert_eq!(f16_to_f32(0x0001), 5.960_464_5e-8); // 最小的非规格化数
         assert!(f16_to_f32(0x7c00).is_infinite());
+    }
+
+    /// 单精度转半精度：每个半精度数转回来不变；正好在两个半精度数中间的取末位是偶数的那个，
+    /// 偏一点点就往近的那边舍；太大的是无穷，太小的是 0，NaN 还是 NaN。
+    #[test]
+    fn f32_to_f16_rounds_to_nearest_even() {
+        for h in 0..=u16::MAX {
+            let v = f16_to_f32(h);
+            if v.is_nan() {
+                assert!(f16_to_f32(f32_to_f16(v)).is_nan(), "{h:#06x}");
+                continue;
+            }
+            assert_eq!(f32_to_f16(v), h, "{h:#06x}");
+            // 和下一个（同号、离 0 远一点）半精度数的正中间，单精度能精确表示。无穷和最大的有限数跳过
+            if h & 0x7fff >= 0x7bff {
+                continue;
+            }
+            let next = h + 1;
+            let (a, b) = (f64::from(v), f64::from(f16_to_f32(next)));
+            let mid = ((a + b) / 2.0) as f32;
+            assert_eq!(f64::from(mid), (a + b) / 2.0);
+            let even = if h & 1 == 0 { h } else { next };
+            assert_eq!(f32_to_f16(mid), even, "{h:#06x} 的中点");
+            // 位模式加一、减一：离 0 远一点、近一点（正负都是）
+            assert_eq!(f32_to_f16(f32::from_bits(mid.to_bits() + 1)), next, "{h:#06x} 的中点往外一点");
+            assert_eq!(f32_to_f16(f32::from_bits(mid.to_bits() - 1)), h, "{h:#06x} 的中点往里一点");
+        }
+        assert_eq!(f32_to_f16(65520.0), 0x7c00); // 最大的有限数 65504 和无穷正中间：进成无穷
+        assert_eq!(f32_to_f16(65519.0), 0x7bff);
+        assert_eq!(f32_to_f16(1e10), 0x7c00);
+        assert_eq!(f32_to_f16(-1e10), 0xfc00);
+        assert_eq!(f32_to_f16(2.0f32.powi(-25)), 0); // 最小的非规格化数的一半：取偶数 0
+        assert_eq!(f32_to_f16(f32::from_bits(2.0f32.powi(-25).to_bits() + 1)), 1);
+        assert_eq!(f32_to_f16(1e-10), 0);
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
     }
 
     /// 随机权重的 WTNN 文件：字表只有「你」「好」「我」「说」。
@@ -1429,6 +1515,94 @@ mod tests {
         }
         // 版本 1 的模型尺寸还是 V1
         assert_eq!(Nnlm::from_bytes(&random_wtnn()).unwrap().dims(), Dims::V1);
+    }
+
+    /// 照 `tools/nnlm/quantize.py` 把版本 2 的文件转成版本 3；另给一份把还原出来的值存成半精度的版本 2 文件。
+    fn quantize_wtnn(v2: &[u8], dims: Dims) -> (Vec<u8>, Vec<u8>) {
+        let u32_at = |at: usize| u32::from_le_bytes([v2[at], v2[at + 1], v2[at + 2], v2[at + 3]]) as usize;
+        assert_eq!(u32_at(4), 2);
+        let mut at = 12 + u32_at(8) + 20;
+        let vocab_size = u32_at(at);
+        at += 8 + 8 * u32_at(at + 4);
+        let mut v3 = v2[..at].to_vec();
+        v3[4..8].copy_from_slice(&3u32.to_le_bytes());
+        let mut same = v2[..at].to_vec();
+        let weights: Vec<u16> = v2[at..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        let Dims { d, ff, layers, max_pos, .. } = dims;
+        let mut parts = vec![(vocab_size, d, true), (max_pos, d, false)];
+        for _ in 0..layers {
+            parts.extend([(1, d, false), (1, d, false), (3 * d, d, true), (1, 3 * d, false), (d, d, true)]);
+            parts.extend([(1, d, false), (1, d, false), (1, d, false), (ff, d, true), (1, ff, false)]);
+            parts.extend([(d, ff, true), (1, d, false)]);
+        }
+        parts.extend([(1, d, false), (1, d, false)]);
+        let mut i = 0;
+        for (rows, cols, big) in parts {
+            let seg = &weights[i..i + rows * cols];
+            i += rows * cols;
+            if !big {
+                for h in seg {
+                    v3.extend_from_slice(&h.to_le_bytes());
+                    same.extend_from_slice(&h.to_le_bytes());
+                }
+                continue;
+            }
+            let mut q = Vec::new();
+            for row in seg.chunks_exact(cols) {
+                let max = row.iter().fold(0.0f32, |m, &h| m.max(f16_to_f32(h).abs()));
+                let scale = if max == 0.0 { 1.0 } else { max / 127.0 };
+                v3.extend_from_slice(&scale.to_le_bytes());
+                for &h in row {
+                    let v = (f16_to_f32(h) / scale).round_ties_even().clamp(-127.0, 127.0) as i8;
+                    q.push(v as u8);
+                    same.extend_from_slice(&f32_to_f16(f32::from(v) * scale).to_le_bytes());
+                }
+            }
+            v3.extend_from_slice(&q);
+        }
+        assert_eq!(i, weights.len());
+        (v3, same)
+    }
+
+    /// 版本 3：大矩阵存成 8 位，读出来和把同样的值存成半精度的版本 2 文件打分一位不差，文件小将近一半；
+    /// 截断了、缩放是 0、负数、NaN 的不读。
+    #[test]
+    fn reads_wtnn_v3() {
+        let dims = Dims {
+            d: 96,
+            heads: 3,
+            ff: 192,
+            layers: 2,
+            max_pos: 128,
+        };
+        let (v3, same) = quantize_wtnn(&random_wtnn_with(dims), dims);
+        assert!(v3.len() * 10 < same.len() * 6, "{} {}", v3.len(), same.len());
+        let model = Nnlm::from_bytes(&v3).expect("读得出来");
+        let reference = Nnlm::from_bytes(&same).unwrap();
+        assert_eq!(model.dims(), dims);
+        assert_eq!(model.token('好'), 4);
+        assert!(model.meta().unwrap().starts_with("wowtype-data: nnlm.bin 2026.1.1.0"));
+        for ctx in ["", "我说"] {
+            let texts = ["你好", "你好我说", "说", "我"];
+            let (a, b) = (model.context_tokens(ctx), reference.context_tokens(ctx));
+            for (x, y) in model.score_many_end(&a, &texts).iter().zip(reference.score_many_end(&b, &texts)) {
+                assert_eq!((x.0.to_bits(), x.1.to_bits()), (y.0.to_bits(), y.1.to_bits()), "{ctx}");
+            }
+        }
+        assert!(Nnlm::from_bytes(&v3[..v3.len() - 1]).is_err());
+        // 第一个缩放（wte 第一行的）紧跟在字表后面
+        let meta_len = u32::from_le_bytes([v3[8], v3[9], v3[10], v3[11]]) as usize;
+        let at = 12 + meta_len + 20;
+        let n = u32::from_le_bytes([v3[at + 4], v3[at + 5], v3[at + 6], v3[at + 7]]) as usize;
+        let first = at + 8 + 8 * n;
+        for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            let mut blob = v3.clone();
+            blob[first..first + 4].copy_from_slice(&bad.to_le_bytes());
+            assert!(Nnlm::from_bytes(&blob).is_err(), "缩放 {bad}");
+        }
+        let mut blob = v3.clone();
+        blob[4] = 4;
+        assert!(Nnlm::from_bytes(&blob).is_err());
     }
 
     /// 「在这儿停下」：整句的分和 score_many 一位不差；停下的概率是下一个为 <s>、「，」「。」的概率之和
