@@ -3174,9 +3174,29 @@ fn nnlm_targets(paths: &[BeamPath], order: &[usize], limit: usize) -> (Vec<usize
         (plain, corrected)
     };
     let mut picked = nnlm_picks(paths, &plain, limit);
+    picked.extend(other_segmentation(paths, &plain, &picked));
     let plain_picked = picked.len();
     picked.extend(nnlm_picks(paths, &corrected, limit));
     (picked, plain_picked)
+}
+
+/// [`nnlm_targets`]：挑出来让模型打分的路径之外，再加一条音节切法和它们都不一样的、分数最高的
+/// （`qiebuhuifei` 挑出来的 8 条全是「且、切、窃……不会飞」，qi e bu hui fei 的「企鹅不会飞」排第十一）。
+/// 没让模型打分的路径记的是「比算过的最差还低 2」，模型没看过它，就当它是最差的那一档，
+/// 第一页多留的另一种切法（[`ALT_SEGMENTATION_MARGIN`]）也就够不着了。只挑照着打全了的（不纠错、不补全、不是简拼、每个词都认识）。
+/// 这一条不算在 [`NNLM_MAX_CHARS`] 里，最多多算一条路径的字（逐键延迟见 docs/ENGINE.md「另一种切法」）。
+fn other_segmentation(paths: &[BeamPath], order: &[usize], picked: &[usize]) -> Option<usize> {
+    let typed = |p: &BeamPath| {
+        p.typos == 0
+            && p.completion == 0
+            && !p.jianpin
+            && p.words.iter().all(|w| w.known && w.abbrev == 0 && !w.jianpin && w.completion == 0)
+    };
+    let seen: Vec<&str> = picked.iter().map(|&i| paths[i].pinyin.as_str()).collect();
+    order
+        .iter()
+        .copied()
+        .find(|&i| !picked.contains(&i) && typed(&paths[i]) && !seen.contains(&paths[i].pinyin.as_str()))
 }
 
 /// 这条路径是不是「照着打的字母读」：每个词词库里都有，只打了声母、补全出来的音节只在最后一个词里
@@ -4445,6 +4465,14 @@ fn differs_only_at_tail(a: &str, b: &str) -> bool {
 ///
 /// 带模型时整句之间分差大得多，开头不一样的几乎不会多留，第一页不会变挤。
 const CLOSE_SENTENCE_MARGIN: f64 = 3.0;
+
+/// [`compose_candidates`]：四个音节以上的输入，留下的整句音节切法都一样时，切法不一样的整句里分数最高的那条，
+/// 和第一条整句差这么多以内也留，不占整句名额。`qiebuhuifei` 的整句名额全给了「切不会飞、且不会费、且不会飞」，
+/// 只差头一个字；「企鹅不会飞」（qi e）排第六，以前第一页没有，要它只能打 qi'e。两种切法差的是几个字是不是一个词，
+/// 词级模型分不太清（「且」比「企鹅」常用得多），可用户换一种切法只能重打，比换一个同音字难得多。
+/// 三个音节以内不留：两三个字的「整句」多半是几个单字硬凑的，换一种切法更是（`yuewen` 的「与俄文」、
+/// `bakuan` 的「把酷安」，留了反倒把要的「阅文」「八款」挤到第四）。见 docs/ENGINE.md「另一种切法」。
+const ALT_SEGMENTATION_MARGIN: f64 = 8.0;
 const CLOSE_SENTENCE_CAP: usize = 6;
 /// 几个音节以上才算分数接近：和 [`sentence_cap`] 放到 3 条的门槛一样，两三个音节的「整句」多半是几个单字硬凑的，
 /// 换最后一个字的也是。
@@ -4542,6 +4570,8 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
     let mut tails = 0usize;
     let mut sentences = 0usize;
     let mut typed_sentences = 0usize;
+    // 留下了另一种音节切法的整句没有（见下面的 alt_segmentation）
+    let mut alt_segmentation_kept = false;
     // 第一名是打全了的、词库里的整词（你好；纠错出来的也算：zhognguo -> 中国）时，比它差
     // JUNK_SENTENCE_MARGIN 以上的整句（泥 | 好、点 | 脑、钟 | 国）是硬凑的，不占位置；用户选过的照留。
     // 模糊音兜底加进来的词（模糊音关着时，ninke 接着上文出「宁可」）不算：照着打的读音（您 | 可）
@@ -4623,6 +4653,24 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
                 || (long_input
                     && (ends_with_final_particle(&c.text) || c.features.prefix_completion > 0.0));
             let tail_blocked = tail_of_kept && (!uncertain_tail || tails > 0);
+            // 四个音节以上、留下的整句音节切法都一样时，打全了的整句里切法不一样、分数差得不多的那条也留，不占名额
+            // （ALT_SEGMENTATION_MARGIN：qiebuhuifei 的「企鹅不会飞」，名额全给了「切不会飞、且不会费……」）
+            let best_sentence = kept.iter().find(|k| is_sentence(k));
+            let alt_segmentation = long_input
+                && !first
+                && !alt_segmentation_kept
+                && exact(&c)
+                && kept.iter().any(|k| is_sentence(k) && exact(k))
+                && best_sentence.is_some_and(|best| {
+                    best.pinyin != c.pinyin
+                        && kept.iter().filter(|k| is_sentence(k)).all(|k| k.pinyin == best.pinyin)
+                        && best.score - c.score <= ALT_SEGMENTATION_MARGIN
+                });
+            if alt_segmentation && (over_cap || tail_blocked) {
+                alt_segmentation_kept = true;
+                kept.push(c);
+                continue;
+            }
             if !first && !tail_blocked && over_cap && spare_exact {
                 spare = Some(c);
                 continue;
@@ -8658,6 +8706,45 @@ mod tests {
     }
 
     #[test]
+    fn a_sentence_split_into_other_syllables_keeps_one_slot() {
+        let texts = |list: &[Candidate]| list.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+        let qie = |head: &'static str, score: f64| stitched(&[(head, "qie"), ("不", "bu"), ("会飞", "hui fei")], None, score);
+        // qiebuhuifei：整句名额全给了「且、切、窃……不会飞」，只差头一个字；切成 qi e 的「企鹅不会飞」排第六，
+        // 以前第一页没有，要它只能打 qi'e。切法不一样、分数差 8 以内的留一条，不占名额
+        let penguin = stitched(&[("企鹅", "qi e"), ("不", "bu"), ("会飞", "hui fei")], None, -16.0);
+        let mut list = vec![qie("且", -10.0), qie("切", -10.5), qie("窃", -14.0), qie("怯", -15.0), qie("妾", -15.5), penguin.clone()];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["且不会飞", "切不会飞", "窃不会飞", "企鹅不会飞"]);
+        // 只留一条：再来一条 qi e 的「起饿不会飞」不留
+        let other = stitched(&[("起", "qi"), ("饿", "e"), ("不", "bu"), ("会飞", "hui fei")], None, -16.5);
+        let mut list = vec![qie("且", -10.0), qie("切", -10.5), qie("窃", -14.0), qie("怯", -15.0), penguin.clone(), other];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["且不会飞", "切不会飞", "窃不会飞", "企鹅不会飞"]);
+        // 差得多的不留：多半是硬切出来的
+        let mut far = penguin.clone();
+        far.score = -18.5;
+        let mut list = vec![qie("且", -10.0), qie("切", -10.5), qie("窃", -14.0), qie("怯", -15.0), far];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["且不会飞", "切不会飞", "窃不会飞"]);
+        // 留下的整句里已经有另一种切法了，不再多留
+        let mut list = vec![qie("且", -10.0), penguin.clone(), qie("切", -10.5), qie("窃", -14.0), qie("怯", -15.0)];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["且不会飞", "企鹅不会飞", "切不会飞"]);
+        // 末音节补全出来的不算：切法不一样是因为补了字母，不是另一种读法
+        let mut completed = penguin.clone();
+        completed.features.prefix_completion = 1.0;
+        let mut list = vec![qie("且", -10.0), qie("切", -10.5), qie("窃", -14.0), qie("怯", -15.0), completed];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["且不会飞", "切不会飞", "窃不会飞"]);
+        // 三个音节以内不留：yuewen 换一种切法是硬凑的「与俄文」
+        let yue = |head: &'static str, score: f64| stitched(&[(head, "yue"), ("文", "wen")], None, score);
+        let split = stitched(&[("与", "yu"), ("俄", "e"), ("文", "wen")], None, -12.0);
+        let mut list = vec![yue("越", -10.0), yue("月", -10.5), split];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["越文"]);
+    }
+
+    #[test]
     fn an_exact_word_found_as_a_composition_anchors_when_no_other_word_does() {
         let composed = |text: &str, pinyin: &str, word_freq: Option<f64>| {
             let mut c = ranked(text, pinyin, 0.0, pinyin.len());
@@ -8944,6 +9031,31 @@ mod tests {
         let order = vec![4, 5, 6];
         assert_eq!(nnlm_picks(&paths, &order, 8), vec![4, 5]);
         assert_eq!(nnlm_picks(&paths, &order, 1), vec![4]);
+    }
+
+    #[test]
+    fn the_model_also_scores_another_syllable_split() {
+        // qiebuhuifei：挑给模型的 8 条全是 qie bu hui fei，切成 qi e 的「企鹅不会飞」排第十一，也要让模型看一眼
+        let mut paths: Vec<BeamPath> = ["且", "切", "窃", "怯", "妾", "茄", "惬", "箧", "锲", "郄"]
+            .iter()
+            .map(|head| beam_path(&[(head, "qie", 0, 0, true), ("不", "bu", 0, 0, true), ("会飞", "hui fei", 0, 0, true)]))
+            .collect();
+        // 简拼读出来的另一种切法不算（q ie 不是正经读法）
+        let mut abbreviated = beam_path(&[("去", "q", 1, 0, true), ("耶不会飞", "ie bu hui fei", 0, 0, false)]);
+        abbreviated.jianpin = true;
+        paths.push(abbreviated);
+        paths.push(beam_path(&[("企鹅", "qi e", 0, 0, true), ("不", "bu", 0, 0, true), ("会飞", "hui fei", 0, 0, true)]));
+        for (k, p) in paths.iter_mut().enumerate() {
+            p.score = -20.0 - k as f64 * 0.1;
+        }
+        let order: Vec<usize> = (0..paths.len()).collect();
+        let (picked, plain) = nnlm_targets(&paths, &order, 8);
+        assert_eq!(picked, [0, 1, 2, 3, 4, 5, 6, 7, 11]);
+        assert_eq!(plain, picked.len());
+        // 挑出来的里面已经有 qi e 了，就不再加
+        let order: Vec<usize> = [11, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].into();
+        let (picked, _) = nnlm_targets(&paths, &order, 8);
+        assert_eq!(picked, [11, 0, 1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
