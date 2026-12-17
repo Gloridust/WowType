@@ -858,7 +858,8 @@ void runCases(Instance &instance) {
         check(!dan.empty() && !split, "dan 第一页没有 大：" + join(dan));
     }
 
-    // 长句第一页不能全是只差最后一个字的整句，要有词和单字（截图里的问题）
+    // 长句第一页不能全是只差最后一个字的整句，要有词和单字（截图里的问题）。
+    // 四个音节以上只差最后一个字的再留一条（爬山把 / 爬山吧，见 docs/ENGINE.md「长句最后一个字再留一条」），所以最多两条
     fresh(ic.get());
     type(ic.get(), "hengxianghouxuanci");
     {
@@ -871,7 +872,7 @@ void runCases(Instance &instance) {
             }
             single = single || t == "横";
         }
-        check(!heng.empty() && heng[0] == "横向候选词" && tailVariants == 1 && single,
+        check(!heng.empty() && heng[0] == "横向候选词" && tailVariants <= 2 && single,
               "hengxianghouxuanci 第一页：整句 + 词 + 单字：" + join(heng));
     }
 

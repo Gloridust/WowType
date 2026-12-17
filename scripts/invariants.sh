@@ -21,7 +21,7 @@ DATA=${1:?用法：scripts/invariants.sh <数据目录> [--lexicon rime-ice|wanx
 shift
 EVAL_DIR=tools/eval
 ALLOW=$EVAL_DIR/invariants-allow.tsv
-SETS=(regress common mid rare jianpin mixed trunc trunc_exact homophone2 homophone3 daily context)
+SETS=(regress common mid rare jianpin mixed trunc trunc_exact homophone2 homophone3 daily split context)
 # 每个前缀都带着查一次的上文：72bf8e2 修的 cehaohou 就是接着「我本地」打时整个没了「测好」
 CONTEXTS=(我本地)
 

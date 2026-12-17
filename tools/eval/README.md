@@ -56,9 +56,10 @@ scripts/eval.sh /usr/share/wowtype
 | `homophone2.tsv` | 300 | 两个音节的输入，词库里每个同音词都排在第一个单字前（看「通过」） | `make_eval.py --homophones 2 --top 20000 --count 300` |
 | `homophone3.tsv` | 200 | 同上，三个音节 | `make_eval.py --homophones 3 --top 20000 --count 200` |
 | `daily.tsv` | 138 | 手写的日常整句（`daily_sentences.txt`），一次打完整句 | `make_sentence_eval.py --lexicon`：按词库切词取读音 |
+| `split.tsv` | 88 | 音节边界：中间有 a、o、e 开头的音节、换一种切法也读得通的整句（西安 / 先、企鹅 / 且、皮袄 / 票），一次打完 | 手写，读音和 `make_sentence_eval.py --lexicon` 对过 |
 | `context.tsv` | 533 | 同一批句子逐词打，带前面已经上屏的文字 | `make_sentence_eval.py --context`（jieba 分词 + pypinyin） |
 
-- 除了 `regress.tsv`、`context.tsv`，都由 `scripts/make-eval-sets.sh <lexicon.tsv>` 一次重新生成：只用 Python 标准库，
+- 除了 `regress.tsv`、`split.tsv`、`context.tsv`，都由 `scripts/make-eval-sets.sh <lexicon.tsv>` 一次重新生成：只用 Python 标准库，
   输出只取决于词库（同频的按词库里的顺序），同一份词库生成的文件逐字节一样；每个文件开头记着参数和词库的 sha256。
   抽样是在按词频排好的列表里等间隔取（不用随机数）。
 - 少打一个字母为什么分两组：项目的既定规则是「打全了的拼音正好是一个够常用的词时，它排第一」（docs/ENGINE.md「半成品输入」），
@@ -114,7 +115,7 @@ scripts/eval.sh /usr/share/wowtype
   小组一条就不止 0.5 个点（`daily` 138 句一句是 0.72 个点，`homophone3` 一条正好 0.5），等于这些组一条都不许掉；
 - 比基线高超过 0.5 个点会提示「可以更新基线」，不算失败；用例数、数据版本和基线对不上会提示（照样比）。
 
-当前基线（2026-12-15，rime-ice 927e1cf、数据修订 9 + `words.lm` lm-2026.11.09 + english.txt，外壳配置）：
+当前基线（2026-12-15，rime-ice 927e1cf、数据修订 9 + `words.lm` lm-2026.11.09 + english.txt，外壳配置；`split` 是 2026-12-17 加的）：
 
 | 组 | 用例 | top1 | top3 | top9 | 通过 |
 |---|---:|---:|---:|---:|---:|
@@ -129,6 +130,7 @@ scripts/eval.sh /usr/share/wowtype
 | homophone2 | 300 | 100.0% | 100.0% | 100.0% | 100.0% |
 | homophone3 | 200 | 100.0% | 100.0% | 100.0% | 100.0% |
 | daily | 138 | 92.0% | 94.9% | 96.4% | 92.0% |
+| split | 88 | 61.4% | 75.0% | 89.8% | 61.4% |
 | context | 533 | 88.4% | 98.5% | 99.8% | 88.4% |
 
 ### 改了排序怎么更新基线
@@ -199,7 +201,7 @@ WowType 自己写的两组里，带上文的 `context` 万象比雾凇好（90.6
   （https://github.com/iDvel/rime-ice ，GPL-3.0）生成的词库里摘的「拼音、词」对，只用来评测，和 `data/rime-ice-freq.tsv` 一样随仓库分发，
   遵循 rime-ice 的 GPL-3.0。生成用的词库是 `scripts/make-data.sh` 在 rime-ice 927e1cf 上的输出（还融了 `data/` 下的热词表、词频修正和
   Tatoeba 语料词频，Tatoeba 句子是 CC BY 2.0 FR，这里只有词，没有句子）。
-- `daily_sentences.txt`、`daily.tsv`、`context.tsv`、`regress.tsv` 是 WowType 自己写的（MIT OR Apache-2.0）；`daily.tsv` 的读音取自上面的词库，
+- `daily_sentences.txt`、`daily.tsv`、`split.tsv`、`context.tsv`、`regress.tsv` 是 WowType 自己写的（MIT OR Apache-2.0）；`daily.tsv` 的读音取自上面的词库，
   `context.tsv` 的读音是 pypinyin 标的（三处手改）。
 - 下面「以前的手动评测」里的 Tatoeba、维基百科用例只在本地生成，不提交。
 

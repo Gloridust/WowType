@@ -20,7 +20,7 @@ DATA=${1:?用法：scripts/eval.sh <数据目录> [--lexicon rime-ice|wanxiang] 
 shift
 EVAL_DIR=tools/eval
 # 回归集放第一个；组名就是文件名
-SETS=(regress common mid rare jianpin mixed trunc trunc_exact homophone2 homophone3 daily context)
+SETS=(regress common mid rare jianpin mixed trunc trunc_exact homophone2 homophone3 daily split context)
 
 update=0
 which=rime-ice
