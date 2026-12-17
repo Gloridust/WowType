@@ -382,6 +382,53 @@ pub(crate) fn missing_letter_syllables(bytes: &[u8]) -> &'static [Syllable] {
         .map_or(&[], Vec::as_slice)
 }
 
+/// 漏按音节最后一键时的补字结果（nai 打成 na、zhong 打成 zhon），按补的字母顺序返回。打的至少两个字母：
+/// 只剩一个声母的（le 打成 l）简拼本来就管。
+///
+/// 读得通的 an、en、in（还有 ian、uan）后面不补 g：前后鼻音归模糊音管，开着模糊音照常读，关着时常用词由兜底给出
+/// （`Engine::fuzzy_fallback`）。这里也补的话，词先当纠错找出来、分很低，兜底见词已经有了就不给：
+/// 万象 `shanjia` 的「商家」从第一掉到第 22，压力测试里 28 个前后鼻音的词（浪费、能吃、电影里）不再排第一。
+/// 读不通的 on、ion 照补（zhon -> zhong）。
+pub(crate) fn missing_last_letter_syllables(bytes: &[u8]) -> &'static [Syllable] {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<HashMap<u32, Vec<Syllable>>> = OnceLock::new();
+
+    let Some(key) = pack(bytes) else {
+        return &[];
+    };
+    TABLE
+        .get_or_init(|| {
+            let mut found: HashMap<u32, Vec<(u8, Syllable)>> = HashMap::new();
+            for text in SYLLABLES.iter().chain(ALIASES.iter().map(|(alias, _)| alias)) {
+                let Some(syllable) = Syllable::from_text(text) else {
+                    continue;
+                };
+                let bytes = text.as_bytes();
+                if !(3..=MAX_SYLLABLE_LEN).contains(&bytes.len()) {
+                    continue;
+                }
+                let (typed, last) = (&text[..text.len() - 1], bytes[bytes.len() - 1]);
+                if last == b'g' && typed.ends_with('n') && is_valid(typed) {
+                    continue;
+                }
+                if let Some(key) = pack(typed.as_bytes()) {
+                    found.entry(key).or_default().push((last, syllable));
+                }
+            }
+            found
+                .into_iter()
+                .map(|(key, mut matches)| {
+                    matches.sort_unstable_by_key(|&(letter, _)| letter);
+                    matches.dedup_by_key(|&mut (_, syllable)| syllable);
+                    (key, matches.into_iter().map(|(_, syllable)| syllable).collect())
+                })
+                .collect()
+        })
+        .get(&key)
+        .map_or(&[], Vec::as_slice)
+}
+
 pub fn is_valid(text: &str) -> bool {
     bsearch(SYLLABLES, canonical(text)).is_some()
 }
