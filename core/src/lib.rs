@@ -4418,16 +4418,42 @@ fn is_abbreviated_word(c: &Candidate) -> bool {
 /// 两个候选只差最后一个字（横向候选词 / 横向候选此）。
 ///
 /// 这种候选一般没必要单独占位置：用户选整句的开头（横向候选），再选最后一个字就行。
-/// 四个音节以上的整句留一条（[`TAIL_VARIANT_MIN_SYLLABLES`]）。
+/// 四个音节以上、分数和第一条整句接近的（[`CLOSE_SENTENCE_MARGIN`]）、换成了句末语气词的
+/// （[`SENTENCE_FINAL_PARTICLES`]）或者最后一个音节是补全出来的留一条。
 fn differs_only_at_tail(a: &str, b: &str) -> bool {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     a.len() == b.len() && a.len() >= 2 && a[..a.len() - 1] == b[..b.len() - 1]
 }
 
-/// [`compose_candidates`]：几个音节以上的整句，「只差最后一个字」的整句留一条（爬山把 / 爬山吧），不占整句名额。
-/// 短的照旧一条不留：两三个音节的「整句」多半是几个单字硬凑的，换最后一个字的也是。
-const TAIL_VARIANT_MIN_SYLLABLES: usize = 4;
+/// [`compose_candidates`]：分数和第一条整句只差这么多以内的整句算「分数接近」（四个音节以上，
+/// [`CLOSE_SENTENCE_MIN_SYLLABLES`]）。分数接近的多留：
+///
+/// - 开头不一样的不受 [`sentence_cap`] 限制，最多留 [`CLOSE_SENTENCE_CAP`] 条；差得多的多半是硬凑的，照旧只算 3 条，
+///   第一页不会满是长句。开发集（A、B、daily 里四个音节以上的输入）不带模型时，排第 4～6 的整句里正好是要的那句
+///   只有 12 条，不是的 1071 条；分差 3 以内的留下要的 9 条、不是的 118 条（差 4 以内：10 条、239 条）。
+/// - 只差最后一个字的留一条，不占整句名额（爬山把 / 爬山吧，差 0.4 分）。差得多说明最后一个字没什么好犹豫的
+///   （带伞 / 带三差 6.8 分、今天好开心 / 开新差 8.9 分），留着是凑数；换成句末语气词的（[`SENTENCE_FINAL_PARTICLES`]）
+///   和最后一个音节是补全出来的（jingjiteq 的「经济特区 / 经济特权」）例外，最后一个字本来就拿不准。
+///   开发集上留下来的这种整句，四种配置里正好是要的一共 18 条，不是的 385 条；差 3 分以内或者换成语气词的，
+///   要的 18 条都在，不是的剩 110 条（带模型时 199 条剩 19 条）。
+///
+/// 带模型时整句之间分差大得多，开头不一样的几乎不会多留，第一页不会变挤。
+const CLOSE_SENTENCE_MARGIN: f64 = 3.0;
+const CLOSE_SENTENCE_CAP: usize = 6;
+/// 几个音节以上才算分数接近：和 [`sentence_cap`] 放到 3 条的门槛一样，两三个音节的「整句」多半是几个单字硬凑的，
+/// 换最后一个字的也是。
+const CLOSE_SENTENCE_MIN_SYLLABLES: usize = 4;
+
+/// 句末语气词。长句最后一个字是它们时最没把握：ma、ba、ne、a 读音一样的字多，词级模型又没有「句末」，
+/// 分数差得多也不说明什么（万象 nichifanlema 的「吃饭了吗」比「吃饭了嘛」低 5.2 分，jinwanzaodianshuiba 的「睡吧」低 3.1 分）。
+/// 只差最后一个字、换成了这些字的整句，分数差得多也留（[`compose_candidates`]）。
+const SENTENCE_FINAL_PARTICLES: &str = "吗嘛吧呢啊呀哦喔哈啦了么呗咯嘞噢哇";
+
+/// 最后一个字是不是句末语气词（[`SENTENCE_FINAL_PARTICLES`]）。
+fn ends_with_final_particle(text: &str) -> bool {
+    text.chars().last().is_some_and(|c| SENTENCE_FINAL_PARTICLES.contains(c))
+}
 
 /// 整句候选最多留几个：越长的输入越可能要换个整句，短输入的「整句」多半是两个单字的拼凑。
 fn sentence_cap(syllables: usize) -> usize {
@@ -4555,6 +4581,16 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
             let spare_exact = exact(&c)
                 && spare.is_none()
                 && !kept.iter().any(|k| is_sentence(k) && exact(k));
+            // 长输入里分数和第一条整句差不多的，也是正经候选，多给名额（CLOSE_SENTENCE_CAP）：
+            // chepiaoshangxiedeshidibachexiang 的「第八车厢」只比「底把车厢」低 0.12，以前排第四、被名额挡掉，第一页没有。
+            // 只差最后一个字的也只留分数接近的（见下面的 tail_blocked）
+            let long_input = syllables >= CLOSE_SENTENCE_MIN_SYLLABLES;
+            let close = long_input
+                && kept
+                    .iter()
+                    .find(|k| is_sentence(k))
+                    .is_some_and(|best| best.score - c.score <= CLOSE_SENTENCE_MARGIN);
+            let cap = if close { cap.max(CLOSE_SENTENCE_CAP) } else { cap };
             let over_cap = if typed(&c) {
                 typed_sentences >= cap
             } else {
@@ -4569,12 +4605,19 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
             let tail_of_kept = kept
                 .iter()
                 .any(|k| trust(k) >= trust(&c) && differs_only_at_tail(&k.text, &c.text));
-            // 四个音节以上的整句留一条：整句最后一个字最没把握（多半是句末的语气词），换掉它的那条常常就是要的
+            // 四个音节以上、分数接近的留一条：整句最后一个字最没把握（多半是句末的语气词），换掉它的那条常常就是要的
             // （zhoumoyiqiqupashanba 的「爬山把 / 爬山吧」、nichifanlema 的「吃饭了嘛 / 吃饭了吗」、
             // zhoumoyaobuyaoyiqiqukanzhan 的「看战 / 看展」）。以前它被去掉，名额给了开头就不一样的「咒魔要不要……」。
             // 留下的这条不占整句名额（见下面）：它只换了最后一个字，占了名额的话，开头就不一样的整句又少一条
             // （womenyongkaiyuanmoxingzuoweitiao 留了「作为条 / 作为调」，第三条「做微调」整个没了）
-            let tail_blocked = tail_of_kept && (syllables < TAIL_VARIANT_MIN_SYLLABLES || tails > 0);
+            // 分数差得多的不留：最后一个字没什么好犹豫的（xiayulejidedaisan 的「带三」比「带伞」低 6.8 分），留着只是凑数。
+            // 两种例外，最后一个字本来就拿不准：换成句末语气词的（吗、吧、呢这些读音一样的字多，词级模型又没有「句末」，
+            // 分数差得多也不说明什么）；最后一个音节是补全出来的（jingjiteq 的 q 是 qu 还是 quan 本来就没定，
+            // 「经济特区」比「经济特权」低得多也得在）
+            let uncertain_tail = close
+                || (long_input
+                    && (ends_with_final_particle(&c.text) || c.features.prefix_completion > 0.0));
+            let tail_blocked = tail_of_kept && (!uncertain_tail || tails > 0);
             if !first && !tail_blocked && over_cap && spare_exact {
                 spare = Some(c);
                 continue;
@@ -5168,7 +5211,7 @@ mod tests {
             .filter(|c| c.words.len() >= 2 && c.consumed == 18)
             .count();
         assert!(sentences <= 4, "整句最多 3 个，再加一条只差最后一个字的：{texts:?}");
-        // 只差最后一个字的整句最多再留一条（四个音节以上，TAIL_VARIANT_MIN_SYLLABLES），不成片出现；它不占整句名额
+        // 只差最后一个字的整句最多再留一条（四个音节以上、分数接近的，CLOSE_SENTENCE_MARGIN），不成片出现；它不占整句名额
         let tail_variants = texts
             .iter()
             .filter(|t| t.starts_with("横向候选") && t.chars().count() == 5)
@@ -8499,18 +8542,45 @@ mod tests {
         let words = |head: (&'static str, &'static str), last: &'static str| {
             [head, ("爬山", "pa shan"), (last, "ba")]
         };
+        // 开头不一样的几条和第一条差 3 分以上，不算分数接近的（CLOSE_SENTENCE_MARGIN），只有三个名额
         let mut list = vec![
             stitched(&words(("周末", "zhou mo"), "把"), None, -10.0),
             stitched(&words(("周末", "zhou mo"), "吧"), None, -10.5),
-            stitched(&words(("咒魔", "zhou mo"), "把"), None, -11.0),
-            stitched(&words(("周末", "zhou mo"), "爸"), None, -11.5),
-            stitched(&words(("州墨", "zhou mo"), "把"), None, -12.0),
-            stitched(&words(("皱眉", "zhou mo"), "把"), None, -12.5),
+            stitched(&words(("咒魔", "zhou mo"), "把"), None, -14.0),
+            stitched(&words(("周末", "zhou mo"), "爸"), None, -14.5),
+            stitched(&words(("州墨", "zhou mo"), "把"), None, -15.0),
+            stitched(&words(("皱眉", "zhou mo"), "把"), None, -15.5),
         ];
         compose_candidates(&mut list, Vec::new(), 10);
         let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
         // 只留一条；它不占整句名额，开头不一样的照样留三条
         assert_eq!(texts, ["周末爬山把", "周末爬山吧", "咒魔爬山把", "州墨爬山把"]);
+        // 差 3 分以上的不留：最后一个字没什么好犹豫的（带伞 / 带三）
+        let mut list = vec![
+            stitched(&words(("周末", "zhou mo"), "吧"), None, -10.0),
+            stitched(&words(("周末", "zhou mo"), "爸"), None, -14.0),
+        ];
+        compose_candidates(&mut list, Vec::new(), 10);
+        let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["周末爬山吧"]);
+        // 换成句末语气词的差得多也留：词级模型分不清句末的「吧 / 把」
+        let mut list = vec![
+            stitched(&words(("周末", "zhou mo"), "把"), None, -10.0),
+            stitched(&words(("周末", "zhou mo"), "吧"), None, -14.0),
+        ];
+        compose_candidates(&mut list, Vec::new(), 10);
+        let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["周末爬山把", "周末爬山吧"]);
+        // 最后一个音节是补全出来的差得多也留：jingjiteq 的 q 是 qu 还是 quan 本来就没定
+        let completed = |last: &'static str, reading: &'static str, score: f64| {
+            let mut c = stitched(&[("经济", "jing ji"), (last, reading)], None, score);
+            c.features.prefix_completion = 1.0;
+            c
+        };
+        let mut list = vec![completed("特权", "te quan", -10.0), completed("特区", "te qu", -15.0)];
+        compose_candidates(&mut list, Vec::new(), 10);
+        let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["经济特权", "经济特区"]);
         // 三个音节以内照旧一条不留：两三个字的「整句」多半是单字硬凑的
         let mut list = vec![
             stitched(&[("爬山", "pa shan"), ("把", "ba")], None, -10.0),
@@ -8519,6 +8589,44 @@ mod tests {
         compose_candidates(&mut list, Vec::new(), 10);
         let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, ["爬山把"]);
+    }
+
+    #[test]
+    fn close_sentences_of_a_long_input_get_more_slots() {
+        let texts = |list: &[Candidate]| list.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+        let sentence = |head: &'static str, score: f64| {
+            stitched(&[(head, "zhou mo"), ("爬山", "pa shan"), ("吧", "ba")], None, score)
+        };
+        // 五个音节：和第一条差 3 分以内的整句最多留 6 条（chepiaoshang…dibachexiang 的「第八车厢」只比「底把车厢」低 0.12）
+        let mut list = vec![
+            sentence("周末", -10.0),
+            sentence("咒魔", -10.3),
+            sentence("州墨", -10.6),
+            sentence("皱眉", -10.9),
+            sentence("骤没", -11.2),
+            sentence("粥末", -11.5),
+            sentence("轴模", -11.8),
+            sentence("宙摩", -30.0),
+        ];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(
+            texts(&list),
+            ["周末爬山吧", "咒魔爬山吧", "州墨爬山吧", "皱眉爬山吧", "骤没爬山吧", "粥末爬山吧"]
+        );
+        // 差得多的照旧只留 3 条
+        let mut list = vec![
+            sentence("周末", -10.0),
+            sentence("咒魔", -14.0),
+            sentence("州墨", -15.0),
+            sentence("皱眉", -16.0),
+        ];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["周末爬山吧", "咒魔爬山吧", "州墨爬山吧"]);
+        // 三个音节照旧最多 2 条：短输入的「整句」多半是单字硬凑的
+        let short = |head: &'static str, score: f64| stitched(&[(head, "pa"), ("山", "shan"), ("吧", "ba")], None, score);
+        let mut list = vec![short("爬", -10.0), short("怕", -10.2), short("帕", -10.4)];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["爬山吧", "怕山吧"]);
     }
 
     #[test]
