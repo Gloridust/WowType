@@ -1321,8 +1321,8 @@ private struct WordsPage: View {
 
     var body: some View {
         PrefGroup("添加自定义词", info: "人名、公司名、常用的长句、邮箱地址都可以加。加进来的词总排在候选第一个，"
-                  + "简拼也能打出来。\n\n编码按词自动填好拼音，多音字请检查；也可以是 mail、addr 这类字母，"
-                  + "正好打这几个字母时出现。\n\n词里写 \\n 表示换行，比如「四川省\\n宜宾市」。") {
+                  + "简拼也能打出来。\n\n编码按词自动填好拼音，多音字请检查；也可以是 mail、addr、123 这类字母或数字，"
+                  + "正好打这几个字母、数字时出现。\n\n词里写 \\n 表示换行，比如「四川省\\n宜宾市」。") {
             EntryRow(label: "词") {
                 TextField("要加的词", text: $model.newWord)
                     .focused($wordFocused)
@@ -1330,7 +1330,7 @@ private struct WordsPage: View {
             }
             RowDivider()
             EntryRow(label: "编码") {
-                TextField("拼音或字母", text: $model.newCode)
+                TextField("拼音或字母、数字", text: $model.newCode)
                     .foregroundColor(model.codeIsInvalid ? .red : .primary)
                     .onSubmit(add)
                 Button(action: add) {

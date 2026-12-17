@@ -1758,7 +1758,7 @@ pub struct UserLexicon {
     user: RwLock<UserWords>,
     /// 自定义词（设置里添加的，存在 custom.tsv）：只读，整份替换，不写回用户词库。
     custom: RwLock<Vec<(String, String, f64)>>,
-    /// 自定义词里编码不是拼音的（mail -> 邮箱地址）：只在整个输入正好等于编码时给出。
+    /// 自定义词里编码不是拼音的（mail、123456 -> 对应词）：只在整个输入正好等于编码时给出。
     codes: RwLock<Vec<(String, String)>>,
     /// 全部自定义词按文件里的顺序（编码、词，词保留转义），给工具栏的「常用语」列表用。
     phrases: RwLock<Vec<(String, String)>>,
@@ -1945,9 +1945,9 @@ impl UserLexicon {
 
     /// 用一份自定义词整体替换现有的。格式 `编码<TAB>词[<TAB>频次]`。
     ///
-    /// 编码一般是拼音（可以不分音节）；不是拼音、但全是字母的（mail、wdyx）当成自定义编码，
-    /// 只在整个输入正好等于它时给出。词里可以写 `\n`（换行）、`\t`（制表符），上屏时才换成真的。
-    /// 其他行跳过。返回收下的条数。
+    /// 编码一般是拼音（可以不分音节）；不是拼音、但全是字母或数字的（mail、wdyx、123456、mail2）
+    /// 当成自定义编码，只在整个输入正好等于它时给出。词里可以写 `\n`（换行）、`\t`（制表符），
+    /// 上屏时才换成真的。其他行跳过。返回收下的条数。
     pub fn set_custom_tsv(&self, data: &str) -> usize {
         let mut custom = Vec::new();
         let mut codes = Vec::new();
@@ -1973,7 +1973,11 @@ impl UserLexicon {
                 split_syllables(&pinyin)
             }) else {
                 let code: String = code.chars().filter(|c| *c != '\'').collect();
-                if !code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase()) {
+                if !code.is_empty()
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                {
                     phrases.push((code.clone(), word.to_string()));
                     codes.push((code, word.to_string()));
                 }
@@ -2057,6 +2061,23 @@ impl UserLexicon {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// 有没有自定义编码以 prefix 开头（不分大小写、忽略隔音符）。
+    /// 打字时据此决定数字是进编辑区接着打码，还是按序号选词。
+    pub fn has_custom_code_prefix(&self, prefix: &str) -> bool {
+        let prefix: String = prefix
+            .chars()
+            .filter(|c| *c != '\'')
+            .flat_map(char::to_lowercase)
+            .collect();
+        if prefix.is_empty() {
+            return false;
+        }
+        self.codes
+            .read()
+            .map(|codes| codes.iter().any(|(code, _)| code.starts_with(&prefix)))
+            .unwrap_or(false)
     }
 
     pub fn custom_words(&self) -> Vec<(String, String, f64)> {
@@ -2242,7 +2263,7 @@ pub fn split_syllables(text: &str) -> Option<String> {
 }
 
 /// 自定义词的编码（设置界面加词、导入用）：拼音整理成空格分开的音节（见 [`normalize_pinyin`]）；
-/// 不是拼音但全是字母的（mail）去掉隔音符、小写。都不是返回 None。
+/// 不是拼音但全是字母或数字的（mail、123456、mail2）去掉隔音符、小写。都不是返回 None。
 pub fn normalize_code(text: &str) -> Option<String> {
     if let Some(pinyin) = normalize_pinyin(text) {
         return Some(pinyin);
@@ -2253,7 +2274,11 @@ pub fn normalize_code(text: &str) -> Option<String> {
         .chars()
         .filter(|&c| c != '\'')
         .collect();
-    (!code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase())).then_some(code)
+    (!code.is_empty()
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+    .then_some(code)
 }
 
 /// 把打的拼音整理成空格分开的音节：Ni Hǎo、nihao、ni'hao、ni3hao3 -> ni hao。
@@ -2730,9 +2755,26 @@ mod tests {
         assert_eq!(normalize_pinyin(""), None);
         assert_eq!(normalize_code("mail").as_deref(), Some("mail"));
         assert_eq!(normalize_code("Addr").as_deref(), Some("addr"));
+        assert_eq!(normalize_code("123456").as_deref(), Some("123456"));
+        assert_eq!(normalize_code("qq123").as_deref(), Some("qq123"));
+        assert_eq!(normalize_code("Addr2").as_deref(), Some("addr2"));
         assert_eq!(normalize_code("o'k").as_deref(), Some("ok"));
         assert_eq!(normalize_code("a b?"), None);
         assert_eq!(normalize_code("  "), None);
+    }
+
+    #[test]
+    fn custom_codes_can_contain_digits() {
+        let user = user_lexicon();
+        user.set_custom_tsv(
+            "123\t邮箱\nqq123\t常用邮箱\nmail\t地址\nbad-1\t不收\n",
+        );
+        assert_eq!(user.custom_code_words("123"), ["邮箱"]);
+        assert_eq!(user.custom_code_words("QQ123"), ["常用邮箱"]);
+        assert!(user.has_custom_code_prefix("12"));
+        assert!(user.has_custom_code_prefix("qq1"));
+        assert!(!user.has_custom_code_prefix("124"));
+        assert_eq!(user.custom_phrases().len(), 3);
     }
 
     #[test]

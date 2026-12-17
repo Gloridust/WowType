@@ -1068,11 +1068,12 @@ do {
 
     let incoming = CustomWords.parseImport("# 注释\nNi Hǎo Ya\t你好呀\nzhang'san\t张三\nMAIL\thello@example.com\n123\t数字\nxyz?\t问号\n")
     check(incoming == [.init(code: "ni hao ya", word: "你好呀"), .init(code: "zhang san", word: "张三"),
-                       .init(code: "mail", word: "hello@example.com")], "导入时整理编码，不对的不要", "\(incoming)")
+                       .init(code: "mail", word: "hello@example.com"), .init(code: "123", word: "数字")],
+          "导入时整理编码，不对的不要", "\(incoming)")
     var imported = CustomWords(text: "mail\thello@example.com\nni hao\t你好呀\n")
     let counts = imported.merge(incoming)
-    check(counts.added == 1 && counts.updated == 1, "导入：新增 1 个，更新 1 个，一样的不算", "\(counts)")
-    check(imported.entries.map(\.word) == ["hello@example.com", "你好呀", "张三"], "导入后的顺序", "\(imported.entries)")
+    check(counts.added == 2 && counts.updated == 1, "导入：新增 2 个，更新 1 个，一样的不算", "\(counts)")
+    check(imported.entries.map(\.word) == ["hello@example.com", "你好呀", "张三", "数字"], "导入后的顺序", "\(imported.entries)")
 
     let empty = CustomWords(text: nil)
     check(empty.entries.isEmpty && empty.text == CustomWords.header + "\n", "新文件只有说明")
@@ -1090,7 +1091,8 @@ do {
     }
     check(CustomWords.normalizePinyin("mail") == nil && CustomWords.normalizeCode("mail") == "mail"
           && CustomWords.normalizeCode("Addr") == "addr" && CustomWords.normalizeCode("a b?") == nil
-          && CustomWords.normalizeCode("  ") == nil, "非拼音的字母编码")
+          && CustomWords.normalizeCode("  ") == nil && CustomWords.normalizeCode("123") == "123"
+          && CustomWords.normalizeCode("qq123") == "qq123", "非拼音的字母、数字编码")
 
     // 从词库猜拼音：整词取频次最高的，没有就逐字
     let lexiconText = "# 注释\nni hao\t你好\t500\nnihao\t你好\t10\nzhong\t重\t100\nchong\t重\t300\nni\t你\t1\nhao\t好\t1\nshi\t是\t9"

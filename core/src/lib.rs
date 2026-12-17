@@ -1429,10 +1429,19 @@ impl Engine {
     }
 
     pub fn try_input_at(&self, raw: &str, at_ms: u64) -> Result<Vec<Candidate>> {
-        let mut result = if self.config.shuangpin {
-            self.shuangpin_candidates(raw, at_ms)?
+        let mut result = match if self.config.shuangpin {
+            self.shuangpin_candidates(raw, at_ms)
         } else {
-            self.pinyin_candidates(raw, None, None, None, at_ms)?
+            self.pinyin_candidates(raw, None, None, None, at_ms)
+        } {
+            Ok(result) => result,
+            Err(e) => {
+                // 纯数字、带数字的自定义编码拼不出拼音，但整个输入正好对上编码时照样给候选
+                if self.lexicon.custom_code_words(raw.trim()).is_empty() {
+                    return Err(e);
+                }
+                Vec::new()
+            }
         };
         self.prepend_custom_codes(raw, &mut result);
         if let Ok(mut last) = self.last_words.write() {
@@ -1463,7 +1472,7 @@ impl Engine {
         Ok(result)
     }
 
-    /// 输入正好是某个自定义编码（mail、wdyx）时，把对应的词放在最前面。
+    /// 输入正好是某个自定义编码（mail、wdyx、123456）时，把对应的词放在最前面。
     fn prepend_custom_codes(&self, raw: &str, result: &mut Vec<Candidate>) {
         let words = self.lexicon.custom_code_words(raw.trim());
         if words.is_empty() {
@@ -6218,12 +6227,15 @@ mod tests {
     fn custom_codes_and_newlines() {
         let e = default_engine();
         e.lexicon().set_custom_tsv(
-            "mail\tme@example.com\nwdyx\t我的邮箱\ndi zhi\t四川省\\n宜宾市\nbad1\t不收\n",
+            "mail\tme@example.com\nwdyx\t我的邮箱\ndi zhi\t四川省\\n宜宾市\n\
+             123456\t手机号\nqq123\t常用邮箱\nbad-1\t不收\n",
         );
         let c = e.input("mail");
         assert_eq!(c[0].text, "me@example.com");
         assert_eq!(c[0].consumed, 4);
         assert_eq!(e.input("wdyx")[0].text, "我的邮箱");
+        assert_eq!(e.input("123456")[0].text, "手机号");
+        assert_eq!(e.input("qq123")[0].text, "常用邮箱");
         assert_eq!(
             e.input("dizhi")[0].text,
             "四川省\n宜宾市",
@@ -6232,6 +6244,10 @@ mod tests {
         assert!(
             !e.input("mai").iter().any(|c| c.text == "me@example.com"),
             "要整个编码对上"
+        );
+        assert!(
+            !e.input("12345").iter().any(|c| c.text == "手机号"),
+            "数字编码也要整个对上"
         );
         assert_eq!(unescape_custom("a\\tb\\\\c\\x"), "a\tb\\c\\x");
     }

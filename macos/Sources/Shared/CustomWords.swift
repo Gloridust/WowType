@@ -11,7 +11,7 @@ import CWowtype
 
 public struct CustomWords: Equatable {
     public struct Entry: Equatable {
-        /// 编码：拼音（空格分开音节）或 mail 这类字母
+        /// 编码：拼音（空格分开音节）或 mail、123 这类字母或数字
         public var code: String
         /// 词，转义原样（文件里的 \n 表示换行）
         public var word: String
@@ -31,7 +31,7 @@ public struct CustomWords: Equatable {
 
     /// 新文件开头的说明（和 Linux 设置界面写的一样）
     public static let header = """
-    # WowType 自定义词：编码<TAB>词。编码是拼音（空格分开音节），也可以是 mail 这类字母；
+    # WowType 自定义词：编码<TAB>词。编码是拼音（空格分开音节），也可以是 mail、123 这类字母或数字；
     # 词里写 \\n 表示换行。由 WowType 设置维护，也可以手动编辑。
     """
 
@@ -171,7 +171,7 @@ public struct CustomWords: Equatable {
 // MARK: 编码
 
 extension CustomWords {
-    /// 自定义词的编码：拼音整理成空格分开的音节；不是拼音但全是字母的（mail）原样小写。都不是返回 nil。
+    /// 自定义词的编码：拼音整理成空格分开的音节；不是拼音但全是字母或数字的（mail、123）原样小写。都不是返回 nil。
     /// 规则和音节表在核心里（wowtype_custom_code），Linux 的加载也照那份。
     public static func normalizeCode(_ text: String) -> String? {
         wowtype_custom_code(text, 0).map { String(cString: $0) }

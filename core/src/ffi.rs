@@ -1183,7 +1183,7 @@ thread_local! {
 }
 
 /// 自定义词的编码整理（设置界面加词、导入用）。pinyin_only 非 0 时只认拼音（Ni Hǎo、nihao、
-/// ni3hao3 -> ni hao），否则不是拼音但全是字母的（mail）也行（小写）。不合法返回 NULL；
+/// ni3hao3 -> ni hao），否则不是拼音但全是字母或数字的（mail、123）也行（小写）。不合法返回 NULL；
 /// 返回的串在同一线程下一次调用本函数或 wowtype_guess_pinyin 前有效。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_custom_code(
@@ -1344,7 +1344,7 @@ mod toolbar_tests {
         let engine = unsafe { wowtype_engine_new(lexicon.as_ptr(), ptr::null()) };
         assert!(!engine.is_null());
         unsafe { &*engine }.engine.lexicon().set_custom_tsv(
-            "# 注释\ndz\t北京市海淀区\\n100080\nni hao\t妮好\n\t空码\nbad1\t不收\n",
+            "# 注释\ndz\t北京市海淀区\\n100080\nni hao\t妮好\n\t空码\nbad-1\t不收\n",
         );
         let got = unsafe { texts(wowtype_engine_custom_phrases(engine)) };
         assert_eq!(

@@ -1491,6 +1491,14 @@ impl<'e> Session<'e> {
         {
             return self.english_key(key);
         }
+        // 数字开头（或正接着打字母）的自定义编码：数字进编辑区，不交给应用、不当标点
+        if let Some(digit) = key.digit() {
+            let c = char::from(b'0' + digit as u8);
+            if self.custom_code_accepts(c) {
+                self.push_input(c);
+                return true;
+            }
+        }
         // 打拼音途中的隔音符（xi'an）下面单独处理；打五笔码时它是标点
         if let Some(c) = visible_symbol(sym).filter(|&c| !(c == '\'' && self.composing() && !self.wubi_code())) {
             return self.symbol_key(c, key);
@@ -2681,6 +2689,11 @@ impl<'e> Session<'e> {
             return None;
         }
         if let Some(digit) = key.digit() {
+            let c = char::from(b'0' + digit as u8);
+            if self.custom_code_accepts(c) {
+                self.push_input(c);
+                return Some(true);
+            }
             // 数字按当前页选词
             let (start, len) = self.page_range(n);
             if (1..=len).contains(&digit) {
@@ -3086,6 +3099,22 @@ impl<'e> Session<'e> {
     /// 正在打五笔码（不是临时拼音、计算器）。
     fn wubi_code(&self) -> bool {
         self.composing() && self.wubi() && !self.temp_pinyin() && !self.calc_active()
+    }
+
+    /// 正在打的自定义编码后面接上 c 还是某个编码的开头：这个数字该进编辑区，不当选词键。
+    /// 已经在打别的字（没有自定义编码以它开头）时返回 false，数字照常交给选词或应用。
+    fn custom_code_accepts(&self, c: char) -> bool {
+        if self.translating() {
+            return false;
+        }
+        let Some(engine) = self.engine else {
+            return false;
+        };
+        let input = self.remaining();
+        let skip = self.pinyin_skip();
+        let mut prefix = input.get(skip..).unwrap_or("").to_string();
+        prefix.push(c);
+        engine.lexicon().has_custom_code_prefix(&prefix)
     }
 
     /// 还没选词的输入里，拼音前面要跳过几个字节：临时拼音还没选过词时是开头的 z。
