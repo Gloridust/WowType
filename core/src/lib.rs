@@ -1487,6 +1487,8 @@ impl Engine {
         Ok(result)
     }
 
+    /// 改了会影响候选排序的设置、模型、学到的东西都要调：会话退格时取回的是记下的候选（`PinyinHistory`），
+    /// 候选版本（`candidate_revision`）没变就不重算。用户词库的增删由它自己的版本号记（`UserLexicon::revision`）。
     fn ranking_changed(&self) {
         self.ranking_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
