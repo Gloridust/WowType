@@ -545,7 +545,8 @@ fn syllable_of(bytes: &[u8]) -> Option<Syllable> {
 /// - 替换：某个字母换成键盘上的相邻键（wrnti -> wenti）
 /// - 对调：音节内相邻两键按反（zhnog -> zhong）
 /// - 多按：多出来的那个键和前后某个键相同或相邻（haoo / haio -> hao）
-/// - 漏按：补一个字母（zhon -> zhong 由补全负责，这里管中间漏的：zhng -> zhong）
+/// - 漏按：补一个字母。音节中间漏的（zhng -> zhong）；后面还有字母的音节末尾漏的（zhomo -> zhoumo，
+///   最后一个音节末尾漏的由补全负责）；第一个以后的音节开头漏的、剩下的读不通时（tiani -> tiandi）
 /// - 跨音节对调：nhiao -> ni hao（Pair 边）
 fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
     let n = input.len();
@@ -617,7 +618,7 @@ fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
                 }
             }
 
-            // 漏按一个键：只补在音节中间（末尾漏的交给补全，开头漏的歧义太大）
+            // 漏按一个键：音节中间漏的（末尾、开头漏的见下面两段）
             if (2..MAX_SYLLABLE_LEN).contains(&len) {
                 for &s in crate::syllable::missing_letter_syllables(text) {
                     add(edges, start, end, s);
@@ -627,6 +628,33 @@ fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
             if end < n && (2..MAX_SYLLABLE_LEN).contains(&len) {
                 for &s in crate::syllable::missing_last_letter_syllables(text) {
                     add(edges, start, end, s);
+                }
+            }
+            // 漏按后一个音节的第一个键（tiandi 打成 tiani、nichifan 打成 nihifan）：第一个音节开头漏的不补，
+            // 剩下的读得通的不补（见 missing_first_letter_syllables）
+            if start > 0 && len < MAX_SYLLABLE_LEN {
+                let found = crate::syllable::missing_first_letter_syllables(text);
+                // 前一个音节连上这串字母本身就是个音节（xi | u 是 xiu、hu | i 是 hui）：照着打读得通，不在音节中间补
+                let inside = || {
+                    (1..=MAX_SYLLABLE_LEN.min(start)).any(|k| {
+                        let prev = &letters[start - k..start];
+                        end - (start - k) <= MAX_SYLLABLE_LEN
+                            && prev.iter().any(|b| b"aeiouv".contains(b))
+                            && syllable_of(prev).is_some()
+                            && syllable_of(&letters[start - k..end]).is_some()
+                    })
+                };
+                if !found.is_empty() && !inside() {
+                    // 前面是读得通的 an、en、in（还有 ian、uan）再加 g 时不补 g：pinguo 照着打是 pin | guo，
+                    // 补成 ping | [g]uo 就是前后鼻音的读法，归模糊音管（和上面末尾不补 g 一样）
+                    let nasal_g = letters[..start].ends_with(b"ng")
+                        && (3..=MAX_SYLLABLE_LEN.min(start))
+                            .any(|k| syllable_of(&letters[start - k..start - 1]).is_some());
+                    for &s in found {
+                        if !(nasal_g && s.initial_letter() == b'g') {
+                            add(edges, start, end, s);
+                        }
+                    }
                 }
             }
         }

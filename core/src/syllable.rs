@@ -429,6 +429,52 @@ pub(crate) fn missing_last_letter_syllables(bytes: &[u8]) -> &'static [Syllable]
         .map_or(&[], Vec::as_slice)
 }
 
+/// 漏按音节第一个键时的补字结果（di 打成 i、chi 打成 hi），按补的字母顺序返回。只补声母：
+/// a、e、o 开头的音节没有声母可漏；嗯、噷、哼（ng、hm、hng）不补。
+///
+/// 只补剩下的读不通的（i、ian、uo、hi）。剩下的读得通时（mei 打成 ei、zhun 打成 hun）照着打本来就有读法，
+/// 纠一处错扣的分压不过它；a、ai、an、hao 这些又到处都是，都补的话逐键延迟再多 0.33～0.42 ms，
+/// 只多换来压力测试前三 46～56 条（见 ENGINE.md「后一个音节漏按第一个键也纠」）。
+pub(crate) fn missing_first_letter_syllables(bytes: &[u8]) -> &'static [Syllable] {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<HashMap<u32, Vec<Syllable>>> = OnceLock::new();
+
+    let Some(key) = pack(bytes) else {
+        return &[];
+    };
+    TABLE
+        .get_or_init(|| {
+            let mut found: HashMap<u32, Vec<(u8, Syllable)>> = HashMap::new();
+            for text in SYLLABLES {
+                let bytes = text.as_bytes();
+                if bytes.len() < 2 || matches!(bytes[0], b'a' | b'e' | b'o') || WHOLE_SYLLABLES.contains(text) {
+                    continue;
+                }
+                let Some(syllable) = Syllable::from_text(text) else {
+                    continue;
+                };
+                let typed = &text[1..];
+                if is_valid(typed) {
+                    continue;
+                }
+                if let Some(key) = pack(typed.as_bytes()) {
+                    found.entry(key).or_default().push((bytes[0], syllable));
+                }
+            }
+            found
+                .into_iter()
+                .map(|(key, mut matches)| {
+                    matches.sort_unstable_by_key(|&(letter, _)| letter);
+                    matches.dedup_by_key(|&mut (_, syllable)| syllable);
+                    (key, matches.into_iter().map(|(_, syllable)| syllable).collect())
+                })
+                .collect()
+        })
+        .get(&key)
+        .map_or(&[], Vec::as_slice)
+}
+
 pub fn is_valid(text: &str) -> bool {
     bsearch(SYLLABLES, canonical(text)).is_some()
 }
