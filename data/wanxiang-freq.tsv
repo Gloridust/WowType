@@ -1,0 +1,28 @@
+# 万象词库（rime_wanxiang）的常用词词频修正：每行「拼音<TAB>词<TAB>压过的词」，
+# tools/rime2tsv.py --raise-over 把「词」的词频提到同一读音上「压过的词」的 2 倍（已经比它高的不动）。
+# 只给 scripts/make-wanxiang.sh 用；雾凇的在 data/rime-ice-freq.tsv。
+#
+# 万象有些词频明显偏：「老是」是「老师」的 38 倍，laoshi、简拼 ls 先出「老是」。这里只收三边都认另一个词更常用的：
+# 同一个读音上万象排第一的词 A、另一个词 B，
+#   - 拿万象词库给 words.lm 的训练语料（LCCC 对话、中文维基）切词计数，两份语料各自都是 B 至少是 A 的 3 倍、
+#     B 至少 200 次、A 至少 50 次（A 次数太少的多半是切词切不出来，或者对话语料里那句被删了）；
+#   - 雾凇里 B 的词频也至少是 A 的 2 倍；
+#   - A、B 在万象里都只有这一种读音（多音的语料分不出读音）。
+# 改完这些读音单打时的第一个都和雾凇一样。
+ba xi	巴西	把戏
+quan li	权利	全力
+yi ke	一颗	一刻
+na xie ren	那些人	哪些人
+lu wei	芦苇	卤味
+xian cheng	县城	现成
+da yang	大洋	打烊
+da lian	大连	打脸
+chu zai	处在	出在
+lao shi	老师	老是
+yi liang	一辆	一两
+shen jia	身价	身家
+ji rou	肌肉	鸡肉
+zhi lu	之路	指路
+li hui	理会	例会
+da hei	大黑	打黑
+yi du	一度	已读
