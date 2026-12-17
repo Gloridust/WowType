@@ -4699,17 +4699,18 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
             let tail_blocked = tail_of_kept && (!uncertain_tail || tails > 0);
             // 四个音节以上、留下的整句音节切法都一样时，打全了的整句里切法不一样、分数差得不多的那条也留，不占名额
             // （ALT_SEGMENTATION_MARGIN：qiebuhuifei 的「企鹅不会飞」，名额全给了「切不会飞、且不会费……」）
+            // 切法只和留下的打全了的整句比：纠错、补全出来的整句拼音本来就不一样，可它们不是这串字母的另一种切法。
+            // 以前和所有留下的整句比，kalideyuebuduole 留了把 yue 当成 ye 的「卡里的也不多了」，就当已经有别的切法了，
+            // 「卡里的余额不多了」（yu e）一条都不留；wokuaichila 留了把 la 补成 lai 的「我快吃来」，「我酷爱吃辣」也是
             let best_sentence = kept.iter().find(|k| is_sentence(k));
+            let mut typed_cuts = kept.iter().filter(|k| is_sentence(k) && exact(k)).map(|k| &k.pinyin);
+            let typed_cut = typed_cuts.next();
             let alt_segmentation = long_input
                 && !first
                 && !alt_segmentation_kept
                 && exact(&c)
-                && kept.iter().any(|k| is_sentence(k) && exact(k))
-                && best_sentence.is_some_and(|best| {
-                    best.pinyin != c.pinyin
-                        && kept.iter().filter(|k| is_sentence(k)).all(|k| k.pinyin == best.pinyin)
-                        && best.score - c.score <= ALT_SEGMENTATION_MARGIN
-                });
+                && typed_cut.is_some_and(|cut| *cut != c.pinyin && typed_cuts.all(|p| p == cut))
+                && best_sentence.is_some_and(|best| best.score - c.score <= ALT_SEGMENTATION_MARGIN);
             if alt_segmentation && (over_cap || tail_blocked) {
                 alt_segmentation_kept = true;
                 kept.push(c);
@@ -8959,6 +8960,24 @@ mod tests {
         let mut list = vec![qie("且", -10.0), qie("切", -10.5), qie("窃", -14.0), qie("怯", -15.0), completed];
         compose_candidates(&mut list, Vec::new(), 10);
         assert_eq!(texts(&list), ["且不会飞", "切不会飞", "窃不会飞"]);
+        // 留下的纠错、补全出来的整句拼音不一样，也不算已经有别的切法了：万象带模型打 kalideyuebuduole，
+        // 留了把 yue 当成 ye 的「卡里的也不多了」，以前「卡里的余额不多了」（yu e）就一条都不留
+        let yue = |head: &'static str, score: f64| stitched(&[("卡里的", "ka li de"), (head, "yue"), ("不多了", "bu duo le")], None, score);
+        let mut typo = stitched(&[("卡里的", "ka li de"), ("也", "ye"), ("不多了", "bu duo le")], None, -11.0);
+        typo.features.typo_count = 1.0;
+        typo.features.typo = 1.0;
+        let balance = stitched(&[("卡里的", "ka li de"), ("余额", "yu e"), ("不多了", "bu duo le")], None, -16.0);
+        let mut list = vec![yue("月", -10.0), typo, yue("约", -13.5), yue("越", -14.0), yue("乐", -14.5), balance];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["卡里的月不多了", "卡里的约不多了", "卡里的越不多了", "卡里的余额不多了", "卡里的也不多了"]);
+        // 雾凇打 wokuaichila，留了把 la 补成 lai、和第一条只差最后一个字的「我快吃来」，以前「我酷爱吃辣」（ku ai）也一条都不留
+        let kuai = |head: &'static str, chi: &'static str, score: f64| stitched(&[("我", "wo"), (head, "kuai"), (chi, "chi"), ("啦", "la")], None, score);
+        let mut lai = stitched(&[("我", "wo"), ("快", "kuai"), ("吃", "chi"), ("来", "lai")], None, -11.0);
+        lai.features.prefix_completion = 1.0;
+        let kuai_ai = stitched(&[("我", "wo"), ("酷爱", "ku ai"), ("吃辣", "chi la")], None, -16.0);
+        let mut list = vec![kuai("快", "吃", -10.0), lai, kuai("快", "持", -13.5), kuai("块", "吃", -14.0), kuai("筷", "吃", -14.5), kuai_ai];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["我快吃啦", "我快吃来", "我快持啦", "我块吃啦", "我酷爱吃辣"]);
         // 三个音节以内不留：yuewen 换一种切法是硬凑的「与俄文」
         let yue = |head: &'static str, score: f64| stitched(&[(head, "yue"), ("文", "wen")], None, score);
         let split = stitched(&[("与", "yu"), ("俄", "e"), ("文", "wen")], None, -12.0);
