@@ -159,6 +159,9 @@ struct Node {
     jianpin: bool,
     /// 到这里为止整串文字的哈希（FNV-1a，逐词接着算）：[`prune`] 用它认出「同一串字、切法不同」的状态。
     text_hash: u64,
+    /// 到这里为止按键切成的音节（只看音节边界，不管怎么分词：「企鹅 | 不」和「起 | 饿 | 不」一样，和「且 | 不」不一样）的哈希，
+    /// [`prune`] 用它认出音节切法不一样的状态（qie 和 qi e）。
+    seg_hash: u64,
 }
 
 /// [`Node::text_hash`] 的起点和递推（FNV-1a）。
@@ -320,6 +323,7 @@ pub fn beam_search(
         completion: 0,
         jianpin: false,
         text_hash: TEXT_HASH_SEED,
+        seg_hash: TEXT_HASH_SEED,
     });
 
     let per_word = config.histories_per_word.max(1);
@@ -396,6 +400,8 @@ pub fn beam_search(
                     completion: state.completion + word.completion,
                     jianpin: state.jianpin || word.jianpin,
                     text_hash: extend_text_hash(state.text_hash, &word.text),
+                    // 词的拼音是按键切出来的音节（空格隔开），词与词之间也补一个空格，分词不同、音节一样的哈希相同
+                    seg_hash: extend_text_hash(extend_text_hash(state.seg_hash, &word.pinyin), " "),
                 };
                 buckets[word.end].push(next);
             }
@@ -405,16 +411,24 @@ pub fn beam_search(
     // 终点不按末词去重：保留多样性，最后按整句文本去重
     let mut finals = std::mem::take(&mut buckets[n]);
     finals.sort_by(|a, b| b.score.total_cmp(&a.score));
-    // 截断时纠错最少的整句也至少留几条（同 prune）
+    // 截断时纠错最少的整句也至少留几条（同 prune）。
+    // 末音节补全出来的整句也没纠错，可能有几百条（renliziyua 的 yua 补成 yuan：人力资源、人力 | 原……），
+    // 照着打全了的（不纠错、不补全、不是简拼）另外也至少留几条：「人力滋育啊」以前全被截掉，关掉补全才有。
+    // 补全只能「加」候选，排在哪儿由后面的排序定
     let fewest = finals.iter().map(|s| s.typos).min().unwrap_or(0);
     let mut typed = 0usize;
+    let mut exact = 0usize;
     let mut kept = 0usize;
     finals.retain(|node| {
         let is_typed = node.typos == fewest;
-        let keep = kept < final_cap || (is_typed && typed < TYPED_RESERVE);
+        let is_exact = node.typos == 0 && node.completion == 0 && !node.jianpin;
+        let keep = kept < final_cap
+            || (is_typed && typed < TYPED_RESERVE)
+            || (is_exact && exact < TYPED_RESERVE);
         if keep {
             kept += 1;
             typed += usize::from(is_typed);
+            exact += usize::from(is_exact);
         }
         keep
     });
@@ -560,7 +574,7 @@ pub fn all_first_words(
     if graph.len() == 0 || per_span == 0 {
         return Vec::new();
     }
-    // 生僻字只在这里（翻页的长尾）出现，见 [`crate::lexicon::LexEntry::is_rare`]
+    // 只列出来的词条（频次不到 1：生僻字、补的读音）只在这里出现，见 [`crate::lexicon::LexEntry::is_rare`]
     const RARE: bool = true;
     let mut words: Vec<(BeamWord, f64)> = collect_spans(
         graph,
@@ -897,6 +911,10 @@ fn pinyin_of(keys: &[SyllableQuery]) -> String {
 /// 纠错最少的状态在每个位置至少留这么多个，不管分数排第几（见 [`prune`]）。
 const TYPED_RESERVE: usize = 4;
 
+/// 每个位置上，照常剪剩的状态里没有的音节切法（`xian` 切成 xi an、`qie` 切成 qi e），
+/// 最多再补这么多种，每种补分数最高的一条（见 [`prune`]）。
+const SEGMENTATION_RESERVE: usize = 1;
+
 /// 同一位置内剪枝：末词相同、纠错处数也相同的状态最多留 `per_word` 条（[`BeamConfig::histories_per_word`]），
 /// 而且文字得不一样；再取前 beam_size。
 ///
@@ -910,6 +928,14 @@ const TYPED_RESERVE: usize = 4;
 ///
 /// 另外，这个位置上纠错最少的那些状态至少留 [`TYPED_RESERVE`] 个，哪怕分数排在 beam_size 以外：
 /// 「照着打的字母读」的路径必须能走到底，排不排第一由后面的排序决定。
+///
+/// 最后，照着打全了的状态（不纠错、不补全、不是简拼）里，音节切法在留下的里面一条都没有的，每种补分数最高的一条，
+/// 最多 [`SEGMENTATION_RESERVE`] 种。只「加」：上面照常剪出来的一条不少。
+/// `jiedehaizimenxuyaobangzhu` 走到 de 后面时，末词「的」的几个名额（`histories_per_word`）全给了只差头一个字的
+/// 「姐的、借的、接的」（单字「姐、借、接」的词典代价都比「饥饿」低），ji e 这种切法就被剪光了，
+/// 「饥饿的孩子们需要帮助」怎么排都排不出来，只能打 ji'e（`wobapiaoguaqilaile` 的「皮袄」也是）。
+/// 两种切法差的是几个字是不是一个词，词级模型分不太出来，留着让后面的字级模型和第一页去分
+/// （见 docs/ENGINE.md「另一种切法」）。
 fn prune<'a, F>(states: Vec<Node>, beam_size: usize, per_word: usize, last_word: F) -> Vec<Node>
 where
     F: Fn(&Node) -> Option<&'a str>,
@@ -925,7 +951,7 @@ where
     let fewest = states.iter().map(|s| s.typos).min().unwrap_or(0);
     let mut seen: HashMap<(&'a str, usize), usize> = HashMap::new();
     let mut texts: HashSet<(u64, &'a str, usize)> = HashSet::new();
-    let mut out = Vec::with_capacity(beam_size + TYPED_RESERVE);
+    let mut out = Vec::with_capacity(beam_size + TYPED_RESERVE + SEGMENTATION_RESERVE);
     let mut typed = 0usize;
     for state in order.iter().map(|&(_, i)| states[i as usize]) {
         let full = out.len() >= beam_size;
@@ -948,6 +974,21 @@ where
         *kept += 1;
         typed += usize::from(state.typos == fewest);
         out.push(state);
+    }
+    let exact = |s: &Node| s.typos == 0 && s.completion == 0 && !s.jianpin;
+    let mut segs: Vec<u64> = out.iter().filter(|s| exact(s)).map(|s| s.seg_hash).collect();
+    let mut added = 0usize;
+    for &(_, i) in &order {
+        if added >= SEGMENTATION_RESERVE {
+            break;
+        }
+        let state = states[i as usize];
+        if !exact(&state) || segs.contains(&state.seg_hash) {
+            continue;
+        }
+        segs.push(state.seg_hash);
+        out.push(state);
+        added += 1;
     }
     out
 }
@@ -976,6 +1017,28 @@ mod tests {
     fn lex() -> MemoryLexicon {
         MemoryLexicon::from_tsv_str("xian\t先\t1000\nxi an\t西安\t500\nzhong guo\t中国\t800\n")
             .unwrap()
+    }
+
+    #[test]
+    fn another_syllable_split_survives_pruning() {
+        // jiedehaizi 走到 de 后面时，末词「的」的 3 个名额全给了「姐的、借的、接的」（单字的词典代价都比「饥饿」低），
+        // ji e 这种切法每个位置都补一条最好的，「饥饿的孩子」才走得到底
+        let lex = MemoryLexicon::from_tsv_str(concat!(
+            "jie\t姐\t90000\n",
+            "jie\t借\t80000\n",
+            "jie\t接\t70000\n",
+            "jie\t街\t60000\n",
+            "ji e\t饥饿\t5000\n",
+            "de\t的\t900000\n",
+            "hai zi\t孩子\t50000\n",
+        ))
+        .unwrap();
+        let g = graph("jiedehaizi", GraphMode::Full);
+        let lm = BigramLm::default();
+        let paths = beam_search(&g, &lex, &lm, &BeamConfig::default());
+        let texts: Vec<&str> = paths.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts.first(), Some(&"姐的孩子"), "{texts:?}");
+        assert!(texts.contains(&"饥饿的孩子"), "{texts:?}");
     }
 
     #[test]

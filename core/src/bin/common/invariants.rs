@@ -26,6 +26,10 @@
 //! - **typo / fuzzy / jianpin-only-adds**、**-outranks-typed**：按错键纠错、模糊音兜底、简拼只能**加**候选，不能替换：
 //!   把它关掉再查一次，关掉时第一页的候选开着时都还在，关掉时排第一的不排在它加进来的候选后面
 //!   （纠错以后音节更少的例外，同 typed-first）。见 [`only_adds`]。
+//! - **completion-only-adds**：末音节补全也只能加候选，只查打全了的输入，只查整个输入的读法（句首词、单字按第一名的
+//!   音节边界切，tia 读成一个音节以后不出 ti 的「题」，和 dan 不出「大」一样）；补全出来的不算照着打（`xiangqingjia`
+//!   补成 jiao 的「想请教」顶替不了「想 | 请假」、`ceha` 的「测好」顶替不了「测 | 哈」）。补全排到照着打的前面不在这里查
+//!   （是常用词时归 completion-outranks-word）。
 //!
 //! - **learned-typo-first**：没学过时第一个是照着字母读的（全拼，末音节可以没打完，不是几个单字硬凑的），学过以后
 //!   不能变成纠错出来的：常选「我」说明不了 `wol` 的 l 是按错的。别的规则里「纠错以后音节更少」的例外会把这种
@@ -203,9 +207,15 @@ fn typo(c: &Candidate) -> bool {
 fn lexicon_reading(lexicon: &dyn Lexicon, c: &Candidate) -> bool {
     !c.words.is_empty()
         && c.words.iter().all(|w| {
+            // 儿化打的（qilingersa 的「哥儿仨」ger sa）：词库里记的是 ge er sa
+            let erhua = w.text.contains('儿');
             let query: Option<Vec<SyllableQuery>> = w
                 .pinyin
                 .split_whitespace()
+                .flat_map(|s| match s.strip_suffix('r') {
+                    Some(base) if erhua && !base.is_empty() && s != "er" => vec![base, "er"],
+                    _ => vec![s],
+                })
                 .map(|s| Syllable::from_text(s).map(|s| s.query(false)))
                 .collect();
             query.is_some_and(|q| {
@@ -506,7 +516,7 @@ impl Mechanism {
     }
 }
 
-const MECHANISMS: [Mechanism; 3] = [
+const MECHANISMS: [Mechanism; 4] = [
     Mechanism {
         name: "typo",
         label: "按错键纠错",
@@ -525,9 +535,15 @@ const MECHANISMS: [Mechanism; 3] = [
         added: |c| c.features.full_jianpin > 0.0,
         set: |e, on| e.set_jianpin_fallback(on),
     },
+    Mechanism {
+        name: "completion",
+        label: "末音节补全",
+        added: |c| c.features.prefix_completion > 0.0,
+        set: |e, on| e.set_completion(on),
+    },
 ];
 
-/// 用户的原话：按键纠错应该是「添加可疑的候选词，而不是替代原候选词」。纠错、模糊音兜底、简拼都一样：
+/// 用户的原话：按键纠错应该是「添加可疑的候选词，而不是替代原候选词」。纠错、模糊音兜底、简拼、末音节补全都一样：
 ///
 /// - `<机制>-only-adds`：关掉它时第一页有的词（词库里的整词、句首词、单字）和排第一的照着打的读法，开着时还在候选里；
 /// - `<机制>-outranks-typed`：关掉它时排第一的，开着时不排在它加进来的候选后面。例外和 typed-first 一样：
@@ -548,17 +564,25 @@ fn only_adds(
             ("fuzzy", "adds") => "fuzzy-only-adds",
             // 模糊音的「排到前面」不在这里查：照着打是现成的词时归 fuzzy-outranks-word，硬凑时允许
             ("fuzzy", _) => "fuzzy-outranks-word",
+            ("completion", _) => "completion-only-adds",
             (_, "adds") => "jianpin-only-adds",
             _ => "jianpin-outranks-typed",
         }
     };
     let on_top = on.iter().find(|c| !is_raw(c));
+    // 查补全时，补全出来的不算照着打：xiangqingjia 补成 jiao 的「想请教」不能顶替照着打的「想请假」
+    let plain_typed = |lexicon: &dyn Lexicon, c: &Candidate| {
+        plain_typed(lexicon, c) && !(mechanism.name == "completion" && c.features.prefix_completion > 0.0)
+    };
     // 词库里的词（整词、句首词、单字）一个都不能少；几个词拼的整句有上限、会换拼法，只要还有一个照着打的整句
     let mut missing: Vec<&str> = off
         .iter()
         .filter(|c| !is_raw(c))
         .take(PAGE)
         .filter(|c| is_word(c) && plain_typed(lexicon, c))
+        // 补全只查整个输入的读法：句首词、单字按第一名的音节边界切，补全把 tia 读成一个音节（天、条）以后，
+        // ti 的「题」「提」本来就不出（和 dan 不出「大」一样）；照着打的「提啊」「题 | 啊」还在就行
+        .filter(|c| mechanism.name != "completion" || c.consumed >= len)
         // 「还在」要么用掉的键一样多，要么不是这个机制加进来的：lingjias 的句首词「凌驾」（ling jia，s 留着接着打）
         // 换成把 s 当多按的键纠出来的整词「凌驾」，字一样，选它却会把 s 吞掉，不算还在。
         // 开着时排第一的那条除外：它按规矩可以是这个机制加的（chaoxik 的「抄袭」纠了以后音节更少、kaoyang 的「考研」
@@ -598,7 +622,8 @@ fn only_adds(
     let Some(top) = top else {
         return;
     };
-    if mechanism.name == "fuzzy" {
+    // 补全排到照着打的前面不在这里查：照着打是个常用词时归 completion-outranks-word；硬凑时打到一半的词排前面是对的
+    if mechanism.name == "fuzzy" || mechanism.name == "completion" {
         return;
     }
     // 开着时它前面的、加进来的候选：比到它和开着时第一个照着打的读法里靠前的那个
@@ -1049,6 +1074,10 @@ pub fn run(
                 if mechanism.name == "jianpin" && (shape.exact.is_none() || !reads_as_pinyin(input)) {
                     continue;
                 }
+                // 补全也只查打全了的输入：最后一个音节没打完（zhongg）时关掉补全就读不通了，没得比
+                if mechanism.name == "completion" && shape.exact.is_none() {
+                    continue;
+                }
                 mechanism.set(engine, false);
                 let off = engine.input(input);
                 mechanism.set(engine, true);
@@ -1290,6 +1319,7 @@ pub fn run(
         "fuzzy-outranks-word",
         "jianpin-only-adds",
         "jianpin-outranks-typed",
+        "completion-only-adds",
         "learned-typo-first",
         "rare-reading-first",
         "learned-other-reading",

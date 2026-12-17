@@ -1,0 +1,49 @@
+# 万象词库（rime_wanxiang）漏收的读音：每行「拼音<TAB>词」。tools/rime2tsv.py --add-readings 在词库里有这个词、
+# 没有这个读音时加上，词频 0.9：和大字表的字一样只列出来、不拿来组句。只给 scripts/make-wanxiang.sh 用。
+#
+# 「…地」结尾的副词：万象自己大多记成 …de（雾凇里读 de、词频 1000 以上的三字以上的「…地」有 252 个，
+# 万象有 202 个也读 de），这 41 个只记了 …di：打 chenggongde、shunlide，第一页上没有「成功地」「顺利地」
+# （引擎只出一条整句，被「的」占了）。补上以后单打这些词时「X地」排在「X的」后面；整句里不用它们，
+# 因为这些词干后面八成多是「的」，给正经词频的话整句里「X地」会抢「X的」。
+# 举办地、履行地是地点名词，读 di，不收。
+cheng gong de	成功地
+shun li de	顺利地
+chuang zao xing de	创造性地
+xing fen de	兴奋地
+xiong jiu jiu de	雄赳赳地
+wen ding de	稳定地
+geng kuai de	更快地
+ba ba er de	巴巴儿地
+qi ji ban de	奇迹般地
+ju lie de	剧烈地
+you gui lv de	有规律地
+bu qing yuan de	不情愿地
+wu bi de	无比地
+ji qi de	极其地
+man tun tun de	慢吞吞地
+si ming de	死命地
+you zhi xu de	有秩序地
+wu mu di de	无目的地
+chan dou de	颤抖地
+gai kuo de	概括地
+huo po de	活泼地
+xiang zheng xing de	象征性地
+lu mang de	鲁莽地
+chou xiang de	抽象地
+shi shi de	适时地
+xi ju xing de	戏剧性地
+bu qia dang de	不恰当地
+wan qiang de	顽强地
+wu xian qi de	无限期地
+geng pin fan de	更频繁地
+ji jing de	机警地
+wei yan de	威严地
+ya dao xing de	压倒性地
+dan dan de	单单地
+xi guan xing de	习惯性地
+geng shen ru de	更深入地
+chao feng de	嘲讽地
+tian tian de	甜甜地
+mei mei de	美美地
+man wu mu di de	漫无目的地
+wu cha bie de	无差别地
