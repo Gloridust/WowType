@@ -249,7 +249,11 @@ impl UserPairs {
 
     /// 这个搭配的加分（没学过是 0）。
     pub fn bonus(&self, prev: &str, cur: &str, at_ms: u64) -> f64 {
-        match self.get(prev, cur) {
+        Self::entry_bonus(self.get(prev, cur), at_ms)
+    }
+
+    fn entry_bonus(entry: Option<HistoryEntry>, at_ms: u64) -> f64 {
+        match entry {
             Some(entry) => (PAIR_WEIGHT * (1.0 + decayed(entry, at_ms)).ln()).min(PAIR_BONUS_CAP),
             None => 0.0,
         }
@@ -324,6 +328,27 @@ impl LanguageModel for LearnedLm<'_> {
         match prev.or(self.start) {
             Some(prev) => base + self.pairs.bonus(prev, cur, self.at_ms),
             None => base,
+        }
+    }
+
+    fn score_matrix(&self, previous: &[Option<&str>], words: &[Option<&str>], scores: &mut [f64]) {
+        if words.is_empty() {
+            return;
+        }
+        self.base.score_matrix(previous, words, scores);
+        for (&prev, row) in previous.iter().zip(scores.chunks_exact_mut(words.len())) {
+            if prev.is_none() && self.mid_sentence {
+                row.fill(0.0);
+            }
+            if let Some(prev) = prev.or(self.start) {
+                let pairs = self.pairs.map.get(prev);
+                for (&word, score) in words.iter().zip(row) {
+                    if let Some(word) = word {
+                        let entry = pairs.and_then(|row| row.get(word)).copied();
+                        *score += UserPairs::entry_bonus(entry, self.at_ms);
+                    }
+                }
+            }
         }
     }
 

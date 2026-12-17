@@ -1283,6 +1283,7 @@ void WowtypeEngine::pageGrid(uint32_t serial, int32_t delta) {
     auto *state = ic->propertyFor(&factory_);
     // 展开面板里会话只认翻页键本身（PageUp / PageDown 挪一屏）：只带翻页动作、不带键的话，
     // 会话当成别的键，先把面板收起来，再去翻横排的那几个
+    prepareKeySession(ic, state);
     const WowtypeFrame *frame =
         sessionKey(ic, state, fcitx::Key(delta < 0 ? FcitxKey_Page_Up : FcitxKey_Page_Down));
     if (frame && frame->handled) {
@@ -1904,11 +1905,14 @@ void WowtypeEngine::syncSession(WowtypeState *state) {
     wowtype_session_configure(state->session_, &config);
 }
 
-const WowtypeFrame *WowtypeEngine::sessionKey(fcitx::InputContext *ic, WowtypeState *state,
-                                              const fcitx::Key &key, uint32_t action) {
+void WowtypeEngine::prepareKeySession(fcitx::InputContext *ic, WowtypeState *state) {
     coreReady();
     syncSession(state);
     syncMode(ic, state);
+}
+
+const WowtypeFrame *WowtypeEngine::sessionKey(fcitx::InputContext *ic, WowtypeState *state,
+                                              const fcitx::Key &key, uint32_t action) {
     uint32_t hints = 0;
     // 密码框、网址框、邮箱框不自动补空格；密码框里不翻译（「译」里也照常上屏、不往外发）
     if (!ic || ic->capabilityFlags().testAny(fcitx::CapabilityFlags{
@@ -2377,6 +2381,7 @@ void WowtypeEngine::panelListKey(fcitx::InputContext *ic, WowtypeState *state, f
     const bool expanded = state->composing() &&
                           wowtype_session_view(state->session_, &view) == 0 && view.expanded != 0;
     if (state->panel() != WOWTYPE_TOOL_NONE || expanded) {
+        prepareKeySession(ic, state);
         if (const WowtypeFrame *frame = sessionKey(ic, state, fcitx::Key(sym));
             frame && frame->handled) {
             applySessionFrame(ic, state, frame);
@@ -2717,6 +2722,7 @@ void WowtypeEngine::commitCandidate(fcitx::InputContext *ic,
 
 void WowtypeEngine::commitCurrent(fcitx::InputContext *ic, WowtypeState *state) {
     // 和按空格一样：上屏光标处的候选，没有候选时上屏原始输入
+    prepareKeySession(ic, state);
     const WowtypeFrame *frame = sessionKey(ic, state, fcitx::Key(FcitxKey_space));
     if (frame && frame->handled) {
         applySessionFrame(ic, state, frame);
@@ -2772,6 +2778,7 @@ void WowtypeEngine::keyEvent(const fcitx::InputMethodEntry & /*entry*/,
 
     // 单按 Shift 切中英文（WowType 自己的英文模式），由会话判断。fcitx 的「临时切换输入法」热键
     // （默认左 Shift）生效时 fcitx 会先把 Shift 吃掉，这里就收不到，两者不会重复切换。
+    prepareKeySession(ic, state);
     if (handleShiftKey(ic, state, event)) {
         return;
     }
@@ -2795,8 +2802,6 @@ void WowtypeEngine::keyEvent(const fcitx::InputMethodEntry & /*entry*/,
 
     if (isEmojiKey(key)) {
         // 表情面板快捷键：开着就关上；打了一半的拼音当搜索词（会话做）
-        coreReady();
-        syncSession(state);
         applySessionFrame(ic, state, wowtype_session_toggle_emoji_panel(state->session_));
         event.filterAndAccept();
         return;
@@ -3055,9 +3060,6 @@ std::string WowtypeEngine::subModeLabelImpl(const fcitx::InputMethodEntry & /*en
 /// 按下 Shift 记下来，松开时中间没按别的键（也没按太久）就切中英文。
 bool WowtypeEngine::handleShiftKey(fcitx::InputContext *ic, WowtypeState *state,
                                    fcitx::KeyEvent &event) {
-    coreReady();
-    syncSession(state);
-    syncMode(ic, state);
     const fcitx::Key key = event.key();
     const auto sym = key.sym();
     const bool isShift = sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R;
@@ -3187,7 +3189,7 @@ void WowtypeEngine::switchMode(fcitx::InputContext *ic, WowtypeState *state, boo
     if (state) {
         syncMode(ic, state);
     }
-    WLOG_I() << "WowType: 切到" << modeTitle();
+    FCITX_DEBUG() << "WowType: 切到" << modeTitle();
     if (!ic) {
         return;
     }

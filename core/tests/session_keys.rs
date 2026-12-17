@@ -129,6 +129,88 @@ fn backspace_pops_selections_in_order() {
 }
 
 #[test]
+fn repeated_backspace_restores_prefix_candidates_and_uses_updated_words() {
+    let engine = engine();
+    let mut session = with(engine);
+    let input = "nihaozhongguo";
+    let mut expected = Vec::new();
+    for ch in input.chars() {
+        session.key(&Key::char(ch));
+        expected.push(session.candidates().to_vec());
+    }
+    let repeat = Key { repeat: true, ..Key::press(keysym::BACKSPACE) };
+    for length in (1..input.len()).rev() {
+        assert!(session.key(&repeat).handled);
+        assert_eq!(session.input(), &input[..length]);
+        assert_eq!(session.candidates(), &expected[length - 1]);
+    }
+    assert!(session.key(&repeat).handled);
+    assert!(session.input().is_empty());
+
+    type_keys(&mut session, "nihaoz");
+    engine.lexicon().set_custom_tsv("ni hao\t即时更新\n");
+    assert!(session.key(&repeat).handled);
+    assert_eq!(session.input(), "nihao");
+    assert_eq!(session.candidates()[0].text, "即时更新");
+}
+
+#[test]
+fn space_uses_updated_words_without_editing_input() {
+    let engine = engine();
+    let mut session = with(engine);
+    type_keys(&mut session, "nihao");
+    assert_eq!(session.candidates()[0].text, "你好");
+
+    engine.lexicon().set_custom_tsv("ni hao\t即时更新\n");
+    let frame = session.key(&Key::press(keysym::SPACE));
+    assert_eq!(frame.commit.as_deref(), Some("即时更新"));
+}
+
+#[test]
+fn clicking_a_candidate_keeps_its_identity_after_word_update() {
+    let engine = engine();
+    let mut session = with(engine);
+    type_keys(&mut session, "nihao");
+    assert_eq!(session.shown()[0].text, "你好");
+
+    engine.lexicon().set_custom_tsv("ni hao\t即时更新\n");
+    let frame = session.select(0);
+    assert_eq!(frame.commit.as_deref(), Some("你好"));
+}
+
+#[test]
+fn backspace_calls_the_updated_custom_ranker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wowtype_core::rank::{Feature, Ranker};
+
+    #[derive(Default)]
+    struct RankerState {
+        score: AtomicUsize,
+        last_score: AtomicUsize,
+    }
+
+    impl Ranker for RankerState {
+        fn base_score(&self, _: &Feature) -> f32 {
+            let score = self.score.load(Ordering::Relaxed);
+            self.last_score.store(score, Ordering::Relaxed);
+            score as f32
+        }
+    }
+
+    let ranker = Arc::new(RankerState::default());
+    let lexicon = Arc::new(MemoryLexicon::from_tsv_str(LEXICON).unwrap());
+    let engine = Engine::new(lexicon, Arc::new(BigramLm::default())).with_ranker(ranker.clone());
+    let mut session = Session::new();
+    session.set_engine(Some(&engine));
+    type_keys(&mut session, "nihaoz");
+
+    ranker.score.store(10, Ordering::Relaxed);
+    assert!(session.key(&Key::press(keysym::BACKSPACE)).handled);
+    assert_eq!(session.input(), "nihao");
+    assert_eq!(ranker.last_score.load(Ordering::Relaxed), 10);
+}
+
+#[test]
 fn backspace_to_empty_closes_composition() {
     // key_harness：「退格删光后编辑区关闭」
     let mut session = fresh();

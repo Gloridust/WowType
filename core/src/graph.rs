@@ -418,24 +418,23 @@ fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
             let len = text.len();
 
             if len <= MAX_SYLLABLE_LEN {
-                // 替换
+                // 替换和对调共用缓冲区，每次试完恢复原来的键。
+                buf.clear();
+                buf.extend_from_slice(text);
                 for i in 0..len {
                     for &c in keyboard_neighbors(text[i]) {
-                        buf.clear();
-                        buf.extend_from_slice(text);
                         buf[i] = c;
                         if let Some(s) = syllable_of(&buf) {
                             add(edges, start, end, s);
                         }
                     }
+                    buf[i] = text[i];
                 }
                 // 音节内对调
                 for i in 0..len.saturating_sub(1) {
                     if text[i] == text[i + 1] {
                         continue;
                     }
-                    buf.clear();
-                    buf.extend_from_slice(text);
                     buf.swap(i, i + 1);
                     if let Some(s) = syllable_of(&buf) {
                         let mut edge = full_edge(start, end, s, false);
@@ -443,6 +442,7 @@ fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
                         edge.swap = true;
                         add_edge(edges, edge);
                     }
+                    buf.swap(i, i + 1);
                 }
             }
 
@@ -470,27 +470,19 @@ fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
 
             // 漏按一个键：只补在音节中间（末尾漏的交给补全，开头漏的歧义太大）
             if (2..MAX_SYLLABLE_LEN).contains(&len) {
-                for i in 1..len {
-                    for c in b'a'..=b'z' {
-                        buf.clear();
-                        buf.extend_from_slice(&text[..i]);
-                        buf.push(c);
-                        buf.extend_from_slice(&text[i..]);
-                        if let Some(s) = syllable_of(&buf) {
-                            add(edges, start, end, s);
-                        }
-                    }
+                for &s in crate::syllable::missing_letter_syllables(text) {
+                    add(edges, start, end, s);
                 }
             }
         }
     }
 
     // 跨音节对调：交换 k 与 k+1 后，在两者之间切开得到两个音节
+    let mut swapped = letters.clone();
     for k in 0..n.saturating_sub(1) {
         if letters[k] == letters[k + 1] || input.forced_between(k, k + 2) {
             continue;
         }
-        let mut swapped = letters.clone();
         swapped.swap(k, k + 1);
         let a_min = (k + 1).saturating_sub(MAX_SYLLABLE_LEN);
         for a in a_min..=k {
@@ -520,6 +512,7 @@ fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
                 }
             }
         }
+        swapped.swap(k, k + 1);
     }
 }
 

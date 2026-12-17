@@ -313,6 +313,8 @@ pub fn beam_search(
     });
 
     let per_word = config.histories_per_word.max(1);
+    let mut state_rows = Vec::new();
+    let mut scores = Vec::new();
     for pos in 0..n {
         if buckets[pos].is_empty() {
             continue;
@@ -331,10 +333,27 @@ pub fn beam_search(
             false,
         );
 
-        for state in states {
+        let mut previous = Vec::new();
+        state_rows.clear();
+        for state in &states {
+            let prev = state.word.map(|(f, i)| spans[f][i].word.text.as_str());
+            let row = previous.iter().position(|word| *word == prev).unwrap_or_else(|| {
+                previous.push(prev);
+                previous.len() - 1
+            });
+            state_rows.push(row);
+        }
+        let words: Vec<_> = spans[pos]
+            .iter()
+            .map(|span| span.word.known.then_some(span.word.text.as_str()))
+            .collect();
+        scores.resize(previous.len() * words.len(), 0.0);
+        lm.score_matrix(&previous, &words, &mut scores);
+
+        for (state, &row) in states.into_iter().zip(&state_rows) {
             let parent = arena.len();
             arena.push(state);
-            let prev_text = state.word.map(|(f, i)| spans[f][i].word.text.clone());
+            let row_start = row * words.len();
             for (idx, span) in spans[pos].iter().enumerate() {
                 let word = &span.word;
                 if state.typos + word.typos > config.max_typos {
@@ -342,7 +361,7 @@ pub fn beam_search(
                 }
                 let (lm_raw, covered) = if word.known {
                     (
-                        lm.score(prev_text.as_deref(), &word.text),
+                        scores[row_start + idx],
                         word.syllable_count,
                     )
                 } else {
@@ -847,33 +866,44 @@ where
         .enumerate()
         .map(|(i, s)| (s.score, i as u32))
         .collect();
-    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let compare = |a: &(f64, u32), b: &(f64, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+    // 通常只读到前几十个状态。先把最靠前的一批分出来，名额还没满才排余下的状态。
+    let head = beam_size.saturating_mul(4).min(order.len());
+    if head < order.len() {
+        order.select_nth_unstable_by(head, compare);
+    }
+    let (head, tail) = order.split_at_mut(head);
     let fewest = states.iter().map(|s| s.typos).min().unwrap_or(0);
     let mut seen: HashMap<(&'a str, usize), usize> = HashMap::new();
     let mut texts: HashSet<(u64, &'a str, usize)> = HashSet::new();
     let mut out = Vec::with_capacity(beam_size + TYPED_RESERVE);
     let mut typed = 0usize;
-    for state in order.iter().map(|&(_, i)| states[i as usize]) {
-        let full = out.len() >= beam_size;
-        if full && (state.typos != fewest || typed >= TYPED_RESERVE) {
-            if typed >= TYPED_RESERVE {
-                break;
+    'ordered: for batch in [head, tail] {
+        if out.len() >= beam_size && typed >= TYPED_RESERVE {
+            break;
+        }
+        batch.sort_unstable_by(compare);
+        for state in batch.iter().map(|&(_, i)| states[i as usize]) {
+            let full = out.len() >= beam_size;
+            if full && (state.typos != fewest || typed >= TYPED_RESERVE) {
+                if typed >= TYPED_RESERVE {
+                    break 'ordered;
+                }
+                continue;
             }
-            continue;
+            let last = last_word(&state).unwrap_or("");
+            let kept = seen.entry((last, state.typos)).or_insert(0);
+            if *kept >= per_word {
+                continue;
+            }
+            // 末词相同、前面的字也一样（只是切法不同）的只留分数最高的那条。
+            if per_word > 1 && !texts.insert((state.text_hash, last, state.typos)) {
+                continue;
+            }
+            *kept += 1;
+            typed += usize::from(state.typos == fewest);
+            out.push(state);
         }
-        let last = last_word(&state).unwrap_or("");
-        let kept = seen.entry((last, state.typos)).or_insert(0);
-        if *kept >= per_word {
-            continue;
-        }
-        // 末词相同、前面的字也一样（只是切法不同）的只留分数最高的那条，不占这个末词的名额。
-        // 末词不同的不管字一不一样都留：二元模型下它们后面接的词分数不同
-        if per_word > 1 && !texts.insert((state.text_hash, last, state.typos)) {
-            continue;
-        }
-        *kept += 1;
-        typed += usize::from(state.typos == fewest);
-        out.push(state);
     }
     out
 }

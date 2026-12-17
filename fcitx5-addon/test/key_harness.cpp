@@ -208,6 +208,82 @@ void tapKey(HarnessInputContext *ic, KeySym sym) {
     ic->keyEvent(release);
 }
 
+void runTypingBenchmark(Instance &instance, const char *path) {
+    using Clock = std::chrono::steady_clock;
+    std::ifstream corpus(path);
+    if (!corpus) {
+        check(false, "无法打开逐键压测语料");
+        return;
+    }
+
+    auto ic = std::make_unique<HarnessInputContext>(instance.inputContextManager());
+    ic->setCapabilityFlags(CapabilityFlag::Preedit);
+    ic->focusIn();
+    instance.setCurrentInputMethod(ic.get(), "wowtype", true);
+    for (int i = 0; i < 200 && page(ic.get()).empty(); ++i) {
+        fresh(ic.get());
+        type(ic.get(), "nihao");
+        if (page(ic.get()).empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+    if (page(ic.get()).empty()) {
+        check(false, "逐键压测未载入词库");
+        return;
+    }
+
+    std::optional<Clock::time_point> sent, updated;
+    auto watcher = instance.watchEvent(
+        EventType::InputContextUpdateUI, EventWatcherPhase::Default, [&](Event &event) {
+            const auto &update = static_cast<InputContextUpdateUIEvent &>(event);
+            if (sent && !updated && update.inputContext() == ic.get() &&
+                update.component() == UserInterfaceComponent::InputPanel) {
+                updated = Clock::now();
+            }
+        });
+    std::vector<double> keyMs, panelMs;
+    const auto elapsed = [](auto start, auto end) {
+        return std::chrono::duration<double, std::milli>(end - start).count();
+    };
+    for (std::string line; std::getline(corpus, line);) {
+        const auto input = std::string_view(line).substr(0, line.find('\t'));
+        if (input.empty() || !std::all_of(input.begin(), input.end(), [](char c) {
+                return (c >= 'a' && c <= 'z') || c == '\'';
+            })) {
+            continue;
+        }
+        fresh(ic.get());
+        instance.flushUI();
+        for (unsigned char c : input) {
+            const Key key(static_cast<KeySym>(c));
+            KeyEvent press(ic.get(), key, false);
+            sent = Clock::now();
+            updated.reset();
+            ic->keyEvent(press);
+            keyMs.push_back(elapsed(*sent, Clock::now()));
+            instance.flushUI();
+            if (updated) {
+                panelMs.push_back(elapsed(*sent, *updated));
+            }
+            sent.reset();
+            KeyEvent release(ic.get(), key, true);
+            ic->keyEvent(release);
+        }
+    }
+    const auto report = [](const char *name, std::vector<double> &samples) {
+        if (samples.empty()) {
+            check(false, name);
+            return;
+        }
+        std::sort(samples.begin(), samples.end());
+        const auto percentile = [&](std::size_t q) { return samples[(samples.size() - 1) * q / 100]; };
+        std::printf("%s: n=%zu p50=%.3f p95=%.3f p99=%.3f ms\n",
+                    name, samples.size(), percentile(50), percentile(95), percentile(99));
+    };
+    report("Fcitx key handler", keyMs);
+    report("Fcitx input panel event", panelMs);
+}
+
 void runCases(Instance &instance) {
     auto ic = std::make_unique<HarnessInputContext>(instance.inputContextManager());
     ic->focusIn();
@@ -4524,6 +4600,11 @@ int main(int argc, char **argv) {
     mainDispatcher.attach(&instance.eventLoop());
     dispatcher = &mainDispatcher;
     mainDispatcher.schedule([&instance]() {
+        if (const char *bench = std::getenv("WOWTYPE_HARNESS_BENCH"); bench && *bench) {
+            runTypingBenchmark(instance, bench);
+            instance.exit();
+            return;
+        }
         runCases(instance);
         runDataFileCase();
         runClipboardCase();

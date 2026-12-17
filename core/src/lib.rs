@@ -86,6 +86,20 @@ pub struct Candidate {
     pub consumed: usize,
 }
 
+/// 同一段组字里已经显示过的前缀。只保留最近 64 个，退格时取回原来的排序结果。
+#[derive(Clone, Default)]
+pub(crate) struct PinyinHistory {
+    context: String,
+    revision: (usize, usize),
+    entries: std::collections::VecDeque<(String, std::time::Instant, Vec<Candidate>)>,
+}
+
+impl PinyinHistory {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// 候选内的一个分词。
 #[derive(Clone, Debug)]
 pub struct CandidateWord {
@@ -208,6 +222,8 @@ pub fn now_ms() -> u64 {
 
 /// 拼音引擎。
 pub struct Engine {
+    /// 排序所用模型、设置或学习数据的变更次数。用户词库另记版本。
+    ranking_revision: std::sync::atomic::AtomicUsize,
     /// 原始词库（只读）。
     base_lexicon: Arc<dyn Lexicon>,
     /// 基础词库 + 用户词的合并视图，束搜索实际用它。
@@ -217,6 +233,8 @@ pub struct Engine {
     /// 通用模型本身：换掉、去掉领域模型时从它重新混。
     general_lm: Arc<dyn LanguageModel>,
     ranker: Arc<dyn Ranker>,
+    /// 自定义排序器可以在共享引用下更新，无法用引擎版本判断前缀候选是否还有效。
+    custom_ranker: bool,
     config: EngineConfig,
     /// 用户选词历史：候选文本 -> (次数, 上次时间)。
     history: RwLock<HashMap<String, HistoryEntry>>,
@@ -253,11 +271,13 @@ impl Engine {
     pub fn new(lexicon: Arc<dyn Lexicon>, lm: Arc<dyn LanguageModel>) -> Self {
         let merged = Arc::new(UserLexicon::new(lexicon.clone()));
         Self {
+            ranking_revision: std::sync::atomic::AtomicUsize::new(0),
             base_lexicon: lexicon,
             lexicon: merged,
             general_lm: lm.clone(),
             lm,
             ranker: Arc::new(LinearRanker::default()),
+            custom_ranker: false,
             config: EngineConfig::default(),
             history: RwLock::new(HashMap::new()),
             context: RwLock::new(String::new()),
@@ -288,6 +308,7 @@ impl Engine {
     pub fn set_nnlm(&self, model: Option<Arc<nnlm::Nnlm>>) {
         if let Ok(mut slot) = self.nnlm.write() {
             *slot = model;
+            self.ranking_changed();
         }
     }
 
@@ -302,6 +323,7 @@ impl Engine {
             )),
             None => self.general_lm.clone(),
         };
+        self.ranking_changed();
     }
 
     pub fn has_nnlm(&self) -> bool {
@@ -605,6 +627,9 @@ impl Engine {
     }
 
     fn journal(&self, changes: Vec<learn::Change>) {
+        if !changes.is_empty() {
+            self.ranking_changed();
+        }
         if let Ok(mut journal) = self.journal.lock() {
             for change in changes {
                 journal.push(change);
@@ -628,6 +653,9 @@ impl Engine {
         let mut undone = false;
         for change in changes {
             undone |= self.revert(change);
+        }
+        if undone {
+            self.ranking_changed();
         }
         undone
     }
@@ -865,6 +893,7 @@ impl Engine {
             &mut english,
         )?;
         drop((history, pairs, new_words, forgotten, english));
+        self.ranking_changed();
         // 别的进程忘掉的词：用户词库里的也去掉（用户词库没有时间，按忘掉的记录来）
         self.drop_forgotten_user_words();
         Ok(n)
@@ -895,16 +924,19 @@ impl Engine {
 
     pub fn with_ranker(mut self, ranker: Arc<dyn Ranker>) -> Self {
         self.ranker = ranker;
+        self.custom_ranker = true;
         self
     }
 
     pub fn set_beam_size(&mut self, beam_size: usize) {
         self.config.beam.beam_size = beam_size.max(1);
+        self.ranking_changed();
     }
 
     /// 开关模糊音。
     pub fn set_fuzzy(&mut self, on: bool) {
         self.config.fuzzy = on;
+        self.ranking_changed();
     }
 
     /// 把模糊音索引先建好。模糊音打开或者兜底（默认开）都要用；不先建的话，第一次碰到
@@ -916,40 +948,48 @@ impl Engine {
     /// 模糊音关着时的兜底（见 [`EngineConfig::fuzzy_fallback`]），默认开。
     pub fn set_fuzzy_fallback(&mut self, on: bool) {
         self.config.fuzzy_fallback = on;
+        self.ranking_changed();
     }
 
     /// 设置打开的模糊音分组（`syllable::fuzzy::*` 位掩码）。不用重建索引。
     pub fn set_fuzzy_groups(&mut self, groups: u32) {
         self.config.fuzzy_groups = groups & crate::syllable::fuzzy::ALL;
+        self.ranking_changed();
     }
 
     pub fn set_typo_correction(&mut self, on: bool) {
         self.config.typo_correction = on;
+        self.ranking_changed();
     }
 
     /// 全拼走不通时是否试简拼（见 [`EngineConfig::jianpin_fallback`]），默认开。
     pub fn set_jianpin_fallback(&mut self, on: bool) {
         self.config.jianpin_fallback = on;
+        self.ranking_changed();
     }
 
     /// 是否也出 CJK 扩展 B 区及以后的单字（默认不出，常见字体显示不了；通用规范汉字表里的照常）。
     pub fn set_rare_ext_chars(&mut self, on: bool) {
         self.config.beam.rare_ext_chars = on;
+        self.ranking_changed();
     }
 
     /// 开关双拼。
     pub fn set_shuangpin(&mut self, on: bool) {
         self.config.shuangpin = on;
+        self.ranking_changed();
     }
 
     /// 选双拼方案（不改开关）。
     pub fn set_shuangpin_scheme(&mut self, scheme: crate::shuangpin::Scheme) {
         self.config.shuangpin_scheme = scheme;
+        self.ranking_changed();
     }
 
     /// 双拼的简拼开关（见 [`EngineConfig::shuangpin_abbrev`]）。
     pub fn set_shuangpin_abbrev(&mut self, on: bool) {
         self.config.shuangpin_abbrev = on;
+        self.ranking_changed();
     }
 
     /// 双拼的简拼读法（每个键当一个声母）；开关关着、不全是声母时 None。
@@ -990,6 +1030,7 @@ impl Engine {
     /// 开关繁体输出。
     pub fn set_traditional(&mut self, on: bool) {
         self.config.traditional = on;
+        self.ranking_changed();
     }
 
     /// 载入简繁映射表，返回条目数。
@@ -1040,6 +1081,7 @@ impl Engine {
         let len = map.len();
         if let Ok(mut slot) = self.english.write() {
             *slot = Arc::new(map);
+            self.ranking_changed();
         }
         len
     }
@@ -1051,9 +1093,7 @@ impl Engine {
     pub fn load_conversion<P: AsRef<std::path::Path>>(&self, path: P) -> Result<usize> {
         let conv = Converter::from_tsv_path(path)?;
         let len = conv.len();
-        if let Ok(mut slot) = self.converter.write() {
-            *slot = Arc::new(conv);
-        }
+        self.install_converter(conv);
         Ok(len)
     }
 
@@ -1061,6 +1101,7 @@ impl Engine {
     pub fn install_converter(&self, conv: Converter) {
         if let Ok(mut slot) = self.converter.write() {
             *slot = Arc::new(conv);
+            self.ranking_changed();
         }
     }
 
@@ -1110,6 +1151,7 @@ impl Engine {
     pub fn set_wubi(&self, table: Option<Arc<wubi::WubiTable>>) {
         if let Ok(mut slot) = self.wubi.write() {
             *slot = table;
+            self.ranking_changed();
         }
     }
 
@@ -1120,6 +1162,7 @@ impl Engine {
 
     pub fn set_max_candidates(&mut self, max_candidates: usize) {
         self.config.max_candidates = max_candidates.max(1);
+        self.ranking_changed();
     }
 
     pub fn lexicon(&self) -> &Arc<UserLexicon> {
@@ -1212,6 +1255,7 @@ impl Engine {
                 last.clear();
             }
         }
+        self.ranking_changed();
         forgot
     }
 
@@ -1383,15 +1427,102 @@ impl Engine {
     }
 
     pub fn try_input_at(&self, raw: &str, at_ms: u64) -> Result<Vec<Candidate>> {
+        let mut result = self.decode_input(raw, at_ms)?;
+        self.remember_candidate_words(&result);
+        // 自定义词里的 \n、\t 到这里才换成真的换行、制表符（词库是一行一条的 TSV）
+        for c in &mut result {
+            if c.text.contains('\\') {
+                c.text = unescape_custom(&c.text);
+            }
+        }
+        Ok(result)
+    }
+
+    fn ranking_changed(&self) {
+        self.ranking_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn candidate_revision(&self) -> (usize, usize) {
+        (
+            self.ranking_revision.load(std::sync::atomic::Ordering::Acquire),
+            self.lexicon.revision(),
+        )
+    }
+
+    pub(crate) fn try_session_input<'a>(
+        &self,
+        raw: &str,
+        context: &str,
+        history: Option<&'a mut PinyinHistory>,
+    ) -> Result<std::borrow::Cow<'a, [Candidate]>> {
+        use std::borrow::Cow;
+
+        self.set_context(context);
+        let result = if let Some(history) = history {
+            if !self.custom_ranker
+                && self.base_lexicon.is_static()
+                && !self.config.shuangpin
+                && raw.len() <= 128
+            {
+                self.decode_with_history(raw, history, context)?
+            } else {
+                history.clear();
+                Cow::Owned(self.decode_input(raw, now_ms())?)
+            }
+        } else {
+            Cow::Owned(self.decode_input(raw, now_ms())?)
+        };
+        self.remember_candidate_words(&result);
+        Ok(result)
+    }
+
+    fn decode_with_history<'a>(
+        &self,
+        raw: &str,
+        history: &'a mut PinyinHistory,
+        context: &str,
+    ) -> Result<std::borrow::Cow<'a, [Candidate]>> {
+        use std::borrow::Cow;
+
+        let revision = self.candidate_revision();
+        if history.revision != revision || history.context != context {
+            history.clear();
+            history.revision = revision;
+            history.context.clear();
+            history.context.push_str(context);
+        }
+        history
+            .entries
+            .retain(|(prefix, at, _)| raw.starts_with(prefix) && at.elapsed().as_secs() < 60);
+        if !history.entries.back().is_some_and(|(prefix, _, _)| prefix == raw) {
+            let result = self.decode_input(raw, now_ms())?;
+            if result.len() > 1000 || self.candidate_revision() != revision {
+                return Ok(Cow::Owned(result));
+            }
+            if history.entries.len() == 64 {
+                history.entries.pop_front();
+            }
+            history
+                .entries
+                .push_back((raw.to_owned(), std::time::Instant::now(), result));
+        }
+        Ok(Cow::Borrowed(&history.entries.back().unwrap().2))
+    }
+
+    fn decode_input(&self, raw: &str, at_ms: u64) -> Result<Vec<Candidate>> {
         let mut result = if self.config.shuangpin {
             self.shuangpin_candidates(raw, at_ms)?
         } else {
             self.pinyin_candidates(raw, None, None, None, at_ms)?
         };
         self.prepend_custom_codes(raw, &mut result);
+        Ok(result)
+    }
+
+    fn remember_candidate_words(&self, result: &[Candidate]) {
         if let Ok(mut last) = self.last_words.write() {
             last.clear();
-            for c in &result {
+            for c in result {
                 if !is_raw_candidate(c) {
                     let words: Vec<String> = c.words.iter().map(|w| w.text.clone()).collect();
                     if self.config.traditional {
@@ -1401,13 +1532,6 @@ impl Engine {
                 }
             }
         }
-        // 自定义词里的 \n、\t 到这里才换成真的换行、制表符（词库是一行一条的 TSV）
-        for c in &mut result {
-            if c.text.contains('\\') {
-                c.text = unescape_custom(&c.text);
-            }
-        }
-        Ok(result)
     }
 
     /// 输入正好是某个自定义编码（mail、wdyx）时，把对应的词放在最前面。

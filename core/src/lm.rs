@@ -16,6 +16,19 @@ pub trait LanguageModel: Send + Sync {
     /// 返回 ln P(cur | prev)。prev 为 None 表示句首。
     fn score(&self, prev: Option<&str>, cur: &str) -> f64;
 
+    /// 批量打分，`scores` 按 `previous` 的行、`words` 的列排列。
+    /// `previous` 中的 None 是句首，`words` 中的 None 是不打分的兜底词，分数为零。
+    fn score_matrix(&self, previous: &[Option<&str>], words: &[Option<&str>], scores: &mut [f64]) {
+        if words.is_empty() {
+            return;
+        }
+        for (&prev, row) in previous.iter().zip(scores.chunks_exact_mut(words.len())) {
+            for (&word, score) in words.iter().zip(row) {
+                *score = word.map_or(0.0, |word| self.score(prev, word));
+            }
+        }
+    }
+
     /// 是否存在「显式」的二元组。上下文打分只认这个，
     /// 避免回退到一元概率时用错分布（例如从二元计数反推的一元）。
     fn has_bigram(&self, _prev: &str, _cur: &str) -> bool {
@@ -504,6 +517,15 @@ impl MixedLm {
 impl LanguageModel for MixedLm {
     fn score(&self, prev: Option<&str>, cur: &str) -> f64 {
         (1.0 - self.weight) * self.general.score(prev, cur) + self.weight * self.domain.score(prev, cur)
+    }
+
+    fn score_matrix(&self, previous: &[Option<&str>], words: &[Option<&str>], scores: &mut [f64]) {
+        self.general.score_matrix(previous, words, scores);
+        let mut domain = vec![0.0; scores.len()];
+        self.domain.score_matrix(previous, words, &mut domain);
+        for (general, domain) in scores.iter_mut().zip(domain) {
+            *general = (1.0 - self.weight) * *general + self.weight * domain;
+        }
     }
 
     fn has_bigram(&self, prev: &str, cur: &str) -> bool {
