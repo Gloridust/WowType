@@ -17,7 +17,7 @@ namespace wowtype {
 class CustomWords {
 public:
     struct Entry {
-        std::string code; // 拼音（空格分开音节）或 mail 这类字母
+        std::string code; // 拼音（空格分开音节）或 mail、123 这类字母或数字
         std::string word; // 转义原样（文件里的 \n 表示换行）
         bool operator==(const Entry &o) const { return code == o.code && word == o.word; }
     };
@@ -45,7 +45,7 @@ public:
     static std::string shown(const std::string &word);
     /// 加词时检查词：不能空，不能有 TAB 和换行（换行写成 \n）。
     static bool isValidWord(const std::string &word);
-    /// 编码：拼音整理成空格分开的音节；不是拼音但全是字母的（mail）原样小写。都不是返回 nullopt。
+    /// 编码：拼音整理成空格分开的音节；不是拼音但全是字母或数字的（mail、123）原样小写。都不是返回 nullopt。
     static std::optional<std::string> normalizeCode(const std::string &text);
     /// 在词库原文里猜词的拼音（设置窗口加词时自动填）；猜不出返回 nullopt。
     static std::optional<std::string> guessPinyin(const std::string &word, const std::string &lexicon);

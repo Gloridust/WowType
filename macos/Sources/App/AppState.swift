@@ -632,7 +632,7 @@ final class AppState: NSObject {
             try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
             let header = """
             # 自定义词（常用语）：一行一个，编码<TAB>词[<TAB>频次]。加进去的词总排在候选第一个，简拼也能打。
-            # 编码一般是拼音（可以用空格分音节），也可以是别的字母（mail）；词里 \\n 是换行。
+            # 编码一般是拼音（可以用空格分音节），也可以是别的字母或数字（mail、123）；词里 \\n 是换行。
             # 例：
             # zi jie tiao dong	字节跳动
             # mail	hello@example.com

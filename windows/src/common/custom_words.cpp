@@ -23,7 +23,7 @@ std::string strip(std::string s) {
 } // namespace
 
 const char *CustomWords::header() {
-    return "# WowType 自定义词：编码<TAB>词。编码是拼音（空格分开音节），也可以是 mail 这类字母；\n"
+    return "# WowType 自定义词：编码<TAB>词。编码是拼音（空格分开音节），也可以是 mail、123 这类字母或数字；\n"
            "# 词里写 \\n 表示换行。由 WowType 设置维护，也可以手动编辑。";
 }
 

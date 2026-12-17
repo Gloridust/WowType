@@ -2950,6 +2950,51 @@ fn wubi_custom_codes_come_first() {
 }
 
 #[test]
+fn custom_codes_with_digits() {
+    let engine = engine();
+    engine
+        .lexicon()
+        .set_custom_tsv("13800138000\t手机号\nqq123\t常用邮箱\n");
+    // 纯数字编码：数字进编辑区，不交给应用，也不当标点
+    let mut session = with(engine);
+    let frame = type_keys(&mut session, "13800138000");
+    assert_eq!(frame.preedit, "13800138000");
+    assert_eq!(texts(&mut session)[0], "手机号");
+    assert_eq!(
+        type_keys(&mut session, "<sp>").commit.as_deref(),
+        Some("手机号")
+    );
+    // 字母数字混着的：中间的数字不被当成选词键，打完整的码再按 1 选它
+    let mut session = with(engine);
+    type_keys(&mut session, "qq123");
+    assert_eq!(texts(&mut session)[0], "常用邮箱");
+    assert_eq!(
+        type_keys(&mut session, "1").commit.as_deref(),
+        Some("常用邮箱")
+    );
+    // 没有自定义编码以这个数字开头：数字照旧不启动输入法
+    let mut session = with(engine);
+    assert!(!type_keys(&mut session, "5").handled);
+    // 在打普通拼音、后面接不上任何编码时，数字照常按序号选词
+    let mut session = with(engine);
+    type_keys(&mut session, "nihao");
+    assert_eq!(type_keys(&mut session, "1").commit.as_deref(), Some("你好"));
+}
+
+#[test]
+fn wubi_custom_codes_with_digits() {
+    let engine = wubi_engine();
+    engine.lexicon().set_custom_tsv("1234\t电话\n");
+    let mut session = wubi_with(engine, wubi_config());
+    type_keys(&mut session, "1234");
+    assert_eq!(texts(&mut session)[0], "电话");
+    assert_eq!(
+        type_keys(&mut session, "<sp>").commit.as_deref(),
+        Some("电话")
+    );
+}
+
+#[test]
 fn wubi_traditional_output() {
     let lexicon: Arc<dyn Lexicon> = Arc::new(MemoryLexicon::from_tsv_str(LEXICON).unwrap());
     let mut engine = Engine::new(lexicon, Arc::new(BigramLm::default()));

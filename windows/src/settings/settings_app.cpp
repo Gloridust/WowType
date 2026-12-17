@@ -874,7 +874,7 @@ void SettingsWindow::build() {
     }
     wordLabel_ = child(L"STATIC", L"词（换行写成 \\n）", SS_LEFT, 0);
     word_ = child(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, kIdWord);
-    codeLabel_ = child(L"STATIC", L"编码（拼音，自动猜；也可以是 mail 这类字母）", SS_LEFT, 0);
+    codeLabel_ = child(L"STATIC", L"编码（拼音，自动猜；也可以是 mail、123 这类字母或数字）", SS_LEFT, 0);
     code_ = child(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, kIdCode);
     addWord_ = child(L"BUTTON", L"添加", BS_PUSHBUTTON | WS_TABSTOP, kIdWordAdd);
     removeWord_ = child(L"BUTTON", L"删除选中的", BS_PUSHBUTTON | WS_TABSTOP, kIdWordRemove);
@@ -1477,7 +1477,7 @@ void SettingsWindow::addWord() {
     }
     const auto code = CustomWords::normalizeCode(rawCode);
     if (!code) {
-        SetWindowTextW(status_, L"编码要是拼音（ni hao）或者字母（mail）");
+        SetWindowTextW(status_, L"编码要是拼音（ni hao）或者字母、数字（mail、123）");
         return;
     }
     const bool replaced = words_.add(*code, word);

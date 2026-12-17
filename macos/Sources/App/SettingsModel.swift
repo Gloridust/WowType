@@ -878,7 +878,7 @@ final class SettingsModel: ObservableObject {
             return false
         }
         guard let code = CustomWords.normalizeCode(newCode) else {
-            showToast("编码不对：拼音用空格隔开音节（zhang san），或者只用字母（mail）")
+            showToast("编码不对：拼音用空格隔开音节（zhang san），或者只用字母或数字（mail、123）")
             return false
         }
         var doc = readCustomWords()

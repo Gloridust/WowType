@@ -545,11 +545,11 @@ int main(int argc, char **argv) {
         check(words.remove("北京大学") == std::vector<E>{{"bjdx", "北京大学"}} && words.remove("没有").empty(), "删词");
         const auto incoming = CustomWords::parseImport(
             "# 注释\nNi Hǎo Ya\t你好呀\nzhang'san\t张三\nMAIL\thello@example.com\n123\t数字\nxyz?\t问号\n");
-        check(incoming == std::vector<E>{{"ni hao ya", "你好呀"}, {"zhang san", "张三"}, {"mail", "hello@example.com"}},
+        check(incoming == std::vector<E>{{"ni hao ya", "你好呀"}, {"zhang san", "张三"}, {"mail", "hello@example.com"}, {"123", "数字"}},
               "导入时整理编码，不对的不要");
         CustomWords imported{std::optional<std::string>("mail\thello@example.com\nni hao\t你好呀\n")};
         const auto counts = imported.merge(incoming);
-        check(counts.first == 1 && counts.second == 1, "导入：新增 1 个，更新 1 个，一样的不算");
+        check(counts.first == 2 && counts.second == 1, "导入：新增 2 个，更新 1 个，一样的不算");
         const CustomWords empty{std::nullopt};
         check(empty.entries().empty() && empty.text() == std::string(CustomWords::header()) + "\n", "新文件只有说明");
         CustomWords fresh = empty;

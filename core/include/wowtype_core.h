@@ -234,7 +234,7 @@ const char *wowtype_segment_input(const char *input, const char *pinyin);
 
 /* 自定义词的编码整理（设置界面加词、导入用，规则在核心里一份）：pinyin_only 非 0 时只认拼音，
  * Ni Hǎo、nihao、ni'hao、ni3hao3 -> "ni hao"，ü、u:、u 加分音符写成 v，单独的 r 是儿化；
- * 否则不是拼音但全是字母的（mail）也行，去掉隔音符、小写。不合法返回 NULL；
+ * 否则不是拼音但全是字母或数字的（mail、123）也行，去掉隔音符、小写。不合法返回 NULL；
  * 返回的串在同一线程下一次调用本函数或 wowtype_guess_pinyin 前有效。（1.10） */
 const char *wowtype_custom_code(const char *text, int pinyin_only);
 

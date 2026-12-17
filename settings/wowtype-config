@@ -1391,7 +1391,7 @@ def read_custom_words():
 
 
 def parse_custom_words(text):
-    """自定义词文件的内容 -> [(编码, 词)]。编码是拼音（空格分音节）或 mail 这类字母编码。"""
+    """自定义词文件的内容 -> [(编码, 词)]。编码是拼音（空格分音节）或 mail、123 这类字母、数字编码。"""
     words = []
     for line in text.splitlines():
         line = line.rstrip("\r")
@@ -1423,7 +1423,7 @@ def merge_custom_words(words, incoming):
 
 
 def write_custom_words(words, path=None):
-    out = ["# WowType 自定义词：编码<TAB>词。编码是拼音（空格分开音节），也可以是 mail 这类字母；",
+    out = ["# WowType 自定义词：编码<TAB>词。编码是拼音（空格分开音节），也可以是 mail、123 这类字母或数字；",
            "# 词里写 \\n 表示换行。由 WowType 设置维护，也可以手动编辑。"]
     out += [f"{pinyin}\t{word}" for pinyin, word in words]
     write_atomic(path or CUSTOM_FILE, "\n".join(out) + "\n")
@@ -1454,13 +1454,13 @@ def split_syllables(text):
 
 
 def normalize_code(text):
-    """自定义词的编码：拼音整理成空格分隔的音节；不是拼音但全是字母的（mail）原样小写。
+    """自定义词的编码：拼音整理成空格分隔的音节；不是拼音但全是字母或数字的（mail、123）原样小写。
     都不是返回 None。"""
     pinyin = normalize_pinyin(text)
     if pinyin is not None:
         return pinyin
     code = text.strip().lower().replace("'", "")
-    return code if code and code.isascii() and code.isalpha() else None
+    return code if code and code.isascii() and code.isalnum() else None
 
 
 def normalize_pinyin(text):
@@ -8266,12 +8266,12 @@ class SettingsWindow(Adw.ApplicationWindow):
         add = Adw.PreferencesGroup(title="添加自定义词")
         add.set_header_suffix(self.info_button(
             "人名、公司名、常用的长句、邮箱地址都可以加。加进来的词总排在候选第一个，简拼也能打出来。\n\n"
-            "编码按词自动填好拼音，多音字请检查；也可以是 mail、addr 这类字母，正好打这几个字母时出现。\n\n"
+            "编码按词自动填好拼音，多音字请检查；也可以是 mail、addr、123 这类字母或数字，正好打这几个字母、数字时出现。\n\n"
             "词里写 \\n 表示换行，比如「四川省\\n宜宾市」。"))
         self.word_entry = EntryRow(title="词")
         self.word_entry.connect("changed", self.on_word_changed)
         self.word_entry.connect("entry-activated", self.on_add_word)
-        self.pinyin_entry = EntryRow(title="编码：拼音或字母")
+        self.pinyin_entry = EntryRow(title="编码：拼音或字母、数字")
         self.pinyin_entry.connect("changed", self.on_pinyin_changed)
         self.pinyin_entry.connect("entry-activated", self.on_add_word)
         self.add_button = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="添加",
@@ -8344,7 +8344,7 @@ class SettingsWindow(Adw.ApplicationWindow):
         pinyin = normalize_code(self.pinyin_entry.get_text())
         if not word or pinyin is None:
             if word:
-                self.toast("编码不对：拼音用空格隔开音节（zhang san），或者只用字母（mail）")
+                self.toast("编码不对：拼音用空格隔开音节（zhang san），或者只用字母或数字（mail、123）")
             return
         replaced = any(w == word for _, w in self.words)
         self.words = [(p, w) for p, w in self.words if w != word] + [(pinyin, word)]
@@ -8952,9 +8952,10 @@ if __name__ == "__main__":
         assert normalize_pinyin("hua r") == "hua r"
         assert normalize_pinyin("github") is None
         assert normalize_code("github") == "github" and normalize_code("Ni Hao") == "ni hao"
+        assert normalize_code("123456") == "123456" and normalize_code("qq123") == "qq123"
         assert normalize_code("a-b") is None and normalize_code("") is None
-        parsed = parse_custom_words("# x\nmail\tme@x.com\nnihao\t妮好\nbad 1\t不收\n\t空\n")
-        assert parsed == [("mail", "me@x.com"), ("ni hao", "妮好")], parsed
+        parsed = parse_custom_words("# x\nmail\tme@x.com\nnihao\t妮好\n123\t手机号\nbad 1\t不收\n\t空\n")
+        assert parsed == [("mail", "me@x.com"), ("ni hao", "妮好"), ("123", "手机号")], parsed
         merged, added, updated = merge_custom_words([("ni hao", "妮好")],
                                                     [("ni hao", "妮好"), ("mail", "me@x.com")])
         assert (added, updated) == (1, 0) and merged[-1] == ("mail", "me@x.com")
