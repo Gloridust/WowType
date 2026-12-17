@@ -623,6 +623,12 @@ fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
                     add(edges, start, end, s);
                 }
             }
+            // 漏按音节最后一键（nai 打成 na、zhong 打成 zhon）：只补后面还有字母的音节，最后一个音节漏的交给补全
+            if end < n && (2..MAX_SYLLABLE_LEN).contains(&len) {
+                for &s in crate::syllable::missing_last_letter_syllables(text) {
+                    add(edges, start, end, s);
+                }
+            }
         }
     }
 

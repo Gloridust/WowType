@@ -7342,6 +7342,29 @@ mod tests {
     }
 
     #[test]
+    fn missing_last_letter_of_a_middle_syllable() {
+        // zhomoyiqi：zhou 的 u 漏按了。以前只补音节中间漏的键，zho 读不成音节，「周末一起」拼不出来，
+        // 第一个是硬读的「这 o 末一起」
+        let e = engine(concat!(
+            "zhou mo\t周末\t500000\n",
+            "yi qi\t一起\t800000\n",
+            "zhou\t周\t100000\n",
+            "zhe\t这\t900000\n",
+            "mo\t末\t50000\n",
+            "yi\t一\t500000\n",
+            "qi\t起\t100000\n",
+        ));
+        let texts: Vec<String> = e.input("zhomoyiqi").into_iter().map(|c| c.text).collect();
+        assert_eq!(texts.first().map(String::as_str), Some("周末一起"), "{texts:?}");
+        // 最后一个音节漏的照旧交给补全，不当纠错：zhoumoyiq 第一个是照着打的
+        let first = &e.input("zhoumoyiq")[0];
+        assert_eq!((first.text.as_str(), first.features.typo_count), ("周末一起", 0.0));
+        // 照着打读得通的不受影响
+        let e = engine("ni hao\t你好\t500000\nnin hao\t您好\t300000\nni\t你\t100000\nhao\t好\t100000\n");
+        assert_eq!(e.input("nihao")[0].text, "你好");
+    }
+
+    #[test]
     fn one_typo_word_follows_a_sentence_of_single_characters() {
         // tianqu：第一名「天 | 去」是两个单字硬凑的，纠一处错（u 当 i）就是「天气」，排第二
         let e = engine("tian\t天\t100000\nqu\t去\t100000\ntian qi\t天气\t1000000\n");
