@@ -4,6 +4,7 @@
 #   scripts/addon-test.sh [lexicon.tsv] [english.txt]
 #   WOWTYPE_VOICE_WAV=说的话.wav WOWTYPE_VOICE_EXPECT=期望的字 scripts/addon-test.sh ...  # 加跑语音
 #   WOWTYPE_HARNESS_DBUS=$DBUS_SESSION_BUS_ADDRESS ...   # 让插件连上会话总线（测语音浮条的信号）
+#   WOWTYPE_HARNESS_BENCH=/path/to/cases.tsv ...        # 测按键处理和 Fcitx 候选窗更新事件耗时
 #
 # 起的是一个私有、无界面、无 D-Bus 的 fcitx5 实例（配置目录都在临时目录里），
 # 不会影响正在用的输入法。不给词库时用仓库里的 demo 词典，部分用例会因为缺词失败。
@@ -137,6 +138,7 @@ env -i PATH="$PATH" HOME="$ROOT" \
   XDG_DATA_DIRS="/usr/share" \
   FCITX_ADDON_DIRS="$BUILD:$SYSTEM_ADDONS" \
   WOWTYPE_LEXICON="$LEXICON" WOWTYPE_ENGLISH="$ENGLISH" WOWTYPE_LM="${WOWTYPE_LM:-}" WOWTYPE_LOG="${WOWTYPE_LOG:-0}" \
+  WOWTYPE_NNLM="${WOWTYPE_NNLM:-}" WOWTYPE_HARNESS_BENCH="${WOWTYPE_HARNESS_BENCH:-}" \
   WOWTYPE_USER_DICT="$ROOT/user.tsv" \
   WOWTYPE_HARNESS_TRANSLATE_URL="$TRANSLATE_URL" WOWTYPE_TRANSLATE_KEY_FILE="$ROOT/translate.key" \
   WOWTYPE_VOICE_WAV="$VOICE_WAV" WOWTYPE_VOICE_MODEL_DIR="$VOICE_MODEL_DIR" \

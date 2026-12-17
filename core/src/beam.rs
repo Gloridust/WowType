@@ -327,6 +327,8 @@ pub fn beam_search(
     });
 
     let per_word = config.histories_per_word.max(1);
+    let mut state_rows = Vec::new();
+    let mut scores = Vec::new();
     for pos in 0..n {
         if buckets[pos].is_empty() {
             continue;
@@ -345,10 +347,28 @@ pub fn beam_search(
             false,
         );
 
-        for state in states {
+        let mut previous = Vec::new();
+        state_rows.clear();
+        for state in &states {
+            let prev = state.word.map(|(f, i)| spans[f][i].word.text.as_str());
+            let row = previous.iter().position(|word| *word == prev).unwrap_or_else(|| {
+                previous.push(prev);
+                previous.len() - 1
+            });
+            state_rows.push(row);
+        }
+        // 每个词带着打出来的拼音：学到的搭配按读音分开算（和 score_reading 一样）
+        let words: Vec<_> = spans[pos]
+            .iter()
+            .map(|span| span.word.known.then_some((span.word.text.as_str(), span.word.pinyin.as_str())))
+            .collect();
+        scores.resize(previous.len() * words.len(), 0.0);
+        lm.score_reading_matrix(&previous, &words, &mut scores);
+
+        for (state, &row) in states.into_iter().zip(&state_rows) {
             let parent = arena.len();
             arena.push(state);
-            let prev_text = state.word.map(|(f, i)| spans[f][i].word.text.clone());
+            let row_start = row * words.len();
             for (idx, span) in spans[pos].iter().enumerate() {
                 let word = &span.word;
                 if state.typos + word.typos > config.max_typos {
@@ -356,7 +376,7 @@ pub fn beam_search(
                 }
                 let (lm_raw, covered) = if word.known {
                     (
-                        lm.score_reading(prev_text.as_deref(), &word.text, &word.pinyin),
+                        scores[row_start + idx],
                         word.syllable_count,
                     )
                 } else {
@@ -947,42 +967,62 @@ where
         .enumerate()
         .map(|(i, s)| (s.score, i as u32))
         .collect();
-    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let compare = |a: &(f64, u32), b: &(f64, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+    // 通常只读到前几十个状态。先把最靠前的一批分出来，名额还没满才排余下的状态。
+    // 两段各自排好，接起来就是整个排一遍的顺序（分数、再按下标，没有并列）。
+    let head = beam_size.saturating_mul(4).min(order.len());
+    if head < order.len() {
+        order.select_nth_unstable_by(head, compare);
+    }
+    // order[..sorted] 已经排好；下面多留切法的那一遍读到没排的地方时再排
+    let mut sorted = 0;
     let fewest = states.iter().map(|s| s.typos).min().unwrap_or(0);
     let mut seen: HashMap<(&'a str, usize), usize> = HashMap::new();
     let mut texts: HashSet<(u64, &'a str, usize)> = HashSet::new();
     let mut out = Vec::with_capacity(beam_size + TYPED_RESERVE + SEGMENTATION_RESERVE);
     let mut typed = 0usize;
-    for state in order.iter().map(|&(_, i)| states[i as usize]) {
-        let full = out.len() >= beam_size;
-        if full && (state.typos != fewest || typed >= TYPED_RESERVE) {
-            if typed >= TYPED_RESERVE {
-                break;
+    'ordered: for range in [0..head, head..order.len()] {
+        if out.len() >= beam_size && typed >= TYPED_RESERVE {
+            break;
+        }
+        order[range.clone()].sort_unstable_by(compare);
+        sorted = range.end;
+        for state in order[range].iter().map(|&(_, i)| states[i as usize]) {
+            let full = out.len() >= beam_size;
+            if full && (state.typos != fewest || typed >= TYPED_RESERVE) {
+                if typed >= TYPED_RESERVE {
+                    break 'ordered;
+                }
+                continue;
             }
-            continue;
+            let last = last_word(&state).unwrap_or("");
+            let kept = seen.entry((last, state.typos)).or_insert(0);
+            if *kept >= per_word {
+                continue;
+            }
+            // 末词相同、前面的字也一样（只是切法不同）的只留分数最高的那条，不占这个末词的名额。
+            // 末词不同的不管字一不一样都留：二元模型下它们后面接的词分数不同
+            if per_word > 1 && !texts.insert((state.text_hash, last, state.typos)) {
+                continue;
+            }
+            *kept += 1;
+            typed += usize::from(state.typos == fewest);
+            out.push(state);
         }
-        let last = last_word(&state).unwrap_or("");
-        let kept = seen.entry((last, state.typos)).or_insert(0);
-        if *kept >= per_word {
-            continue;
-        }
-        // 末词相同、前面的字也一样（只是切法不同）的只留分数最高的那条，不占这个末词的名额。
-        // 末词不同的不管字一不一样都留：二元模型下它们后面接的词分数不同
-        if per_word > 1 && !texts.insert((state.text_hash, last, state.typos)) {
-            continue;
-        }
-        *kept += 1;
-        typed += usize::from(state.typos == fewest);
-        out.push(state);
     }
     let exact = |s: &Node| s.typos == 0 && s.completion == 0 && !s.jianpin;
     let mut segs: Vec<u64> = out.iter().filter(|s| exact(s)).map(|s| s.seg_hash).collect();
     let mut added = 0usize;
-    for &(_, i) in &order {
+    for k in 0..order.len() {
         if added >= SEGMENTATION_RESERVE {
             break;
         }
-        let state = states[i as usize];
+        // 和上面一样按分数从高到低挑：读到还没排的那段就先排好
+        if k == sorted {
+            order[sorted..].sort_unstable_by(compare);
+            sorted = order.len();
+        }
+        let state = states[order[k].1 as usize];
         if !exact(&state) || segs.contains(&state.seg_hash) {
             continue;
         }
@@ -1017,6 +1057,102 @@ mod tests {
     fn lex() -> MemoryLexicon {
         MemoryLexicon::from_tsv_str("xian\t先\t1000\nxi an\t西安\t500\nzhong guo\t中国\t800\n")
             .unwrap()
+    }
+
+    /// 改性能以前的 prune：整个排一遍再挑（留着给下面的测试比）。
+    fn prune_full_sort<'a>(
+        states: Vec<Node>,
+        beam_size: usize,
+        per_word: usize,
+        last_word: impl Fn(&Node) -> Option<&'a str>,
+    ) -> Vec<Node> {
+        let mut order: Vec<(f64, u32)> = states.iter().enumerate().map(|(i, s)| (s.score, i as u32)).collect();
+        order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let fewest = states.iter().map(|s| s.typos).min().unwrap_or(0);
+        let mut seen: HashMap<(&'a str, usize), usize> = HashMap::new();
+        let mut texts: HashSet<(u64, &'a str, usize)> = HashSet::new();
+        let mut out = Vec::new();
+        let mut typed = 0usize;
+        for state in order.iter().map(|&(_, i)| states[i as usize]) {
+            let full = out.len() >= beam_size;
+            if full && (state.typos != fewest || typed >= TYPED_RESERVE) {
+                if typed >= TYPED_RESERVE {
+                    break;
+                }
+                continue;
+            }
+            let last = last_word(&state).unwrap_or("");
+            let kept = seen.entry((last, state.typos)).or_insert(0);
+            if *kept >= per_word {
+                continue;
+            }
+            if per_word > 1 && !texts.insert((state.text_hash, last, state.typos)) {
+                continue;
+            }
+            *kept += 1;
+            typed += usize::from(state.typos == fewest);
+            out.push(state);
+        }
+        let exact = |s: &Node| s.typos == 0 && s.completion == 0 && !s.jianpin;
+        let mut segs: Vec<u64> = out.iter().filter(|s| exact(s)).map(|s| s.seg_hash).collect();
+        let mut added = 0usize;
+        for &(_, i) in &order {
+            if added >= SEGMENTATION_RESERVE {
+                break;
+            }
+            let state = states[i as usize];
+            if !exact(&state) || segs.contains(&state.seg_hash) {
+                continue;
+            }
+            segs.push(state.seg_hash);
+            out.push(state);
+            added += 1;
+        }
+        out
+    }
+
+    /// prune 只把排在前面的一批排好、后面的用到才排，挑出来的状态和先后要和整个排一遍一模一样，
+    /// 多留一种音节切法（SEGMENTATION_RESERVE）那一遍读到没排的地方时也一样（#455 移植时漏过这一遍）。
+    #[test]
+    fn partial_sort_prune_matches_full_sort() {
+        const WORDS: [&str; 6] = ["先", "西安", "中国", "是", "的", "了"];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..200 {
+            let count = 1 + next(400) as usize;
+            let states: Vec<Node> = (0..count)
+                .map(|i| Node {
+                    parent: Some(i),
+                    word: Some((0, next(WORDS.len() as u64) as usize)),
+                    // 分数常有并列：并列的按下标排
+                    score: -(next(60) as f64) / 4.0,
+                    lm_score: 0.0,
+                    lexical_cost: 0.0,
+                    covered_syllables: 0,
+                    total_syllables: 0,
+                    typos: usize::from(next(4) == 0),
+                    completion: usize::from(next(5) == 0),
+                    jianpin: next(7) == 0,
+                    text_hash: next(40),
+                    seg_hash: next(1 + round % 5),
+                })
+                .collect();
+            let last = |s: &Node| s.word.map(|(_, i)| WORDS[i]);
+            for beam_size in [1, 2, 3, 8, 20, 64] {
+                for per_word in [1, 3] {
+                    let key = |s: &Node| (s.parent, s.score.to_bits(), s.typos, s.seg_hash);
+                    let got: Vec<_> = prune(states.clone(), beam_size, per_word, last).iter().map(key).collect();
+                    let want: Vec<_> =
+                        prune_full_sort(states.clone(), beam_size, per_word, last).iter().map(key).collect();
+                    assert_eq!(got, want, "第 {round} 轮，{count} 个状态，束宽 {beam_size}，每词 {per_word}");
+                }
+            }
+        }
     }
 
     #[test]

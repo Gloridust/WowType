@@ -198,6 +198,11 @@ impl SyllableKey {
 /// query 是一段连续音节；返回所有“音节序列恰好等于 query”的词。
 /// 简拼查询用 SyllableQuery::Jianpin，匹配每个音节的首字母。
 pub trait Lexicon: Send + Sync {
+    /// 共享引用下词条不变，允许会话复用刚显示过的拼音候选。
+    fn is_static(&self) -> bool {
+        false
+    }
+
     /// 返回所有权值而非引用：这样「基础词库 + 用户词库」可以合并返回，
     /// 也能在运行时安全地增删用户词。命中数很小，克隆成本可接受。
     fn lookup(&self, query: &[SyllableQuery]) -> Vec<LexEntry>;
@@ -1460,6 +1465,10 @@ impl MemoryLexicon {
 }
 
 impl Lexicon for MemoryLexicon {
+    fn is_static(&self) -> bool {
+        true
+    }
+
     fn lookup(&self, query: &[SyllableQuery]) -> Vec<LexEntry> {
         self.lookup_impl(query, false)
     }
@@ -1766,6 +1775,7 @@ pub struct UserLexicon {
     custom_lexicon: RwLock<MemoryLexicon>,
     /// 用户词的词典从头建过几次（测试看它，保证载入、改频次不会一个词重建一次）。
     rebuilds: AtomicUsize,
+    revision: AtomicUsize,
 }
 
 /// 用户词库存盘的内容（[`UserLexicon::save_tsv`]）：注释行 + 一行一个 `拼音<TAB>词<TAB>频次`。
@@ -1790,7 +1800,12 @@ impl UserLexicon {
             phrases: RwLock::new(Vec::new()),
             custom_lexicon: RwLock::new(MemoryLexicon::new()),
             rebuilds: AtomicUsize::new(0),
+            revision: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn revision(&self) -> usize {
+        self.revision.load(Ordering::Acquire)
     }
 
     /// 拼音、词能不能当用户词：都不能空，拼音要解析得出来。返回去掉首尾空白的拼音。
@@ -1827,6 +1842,7 @@ impl UserLexicon {
             .get(word)
             .is_some_and(|&i| user.list[i].0 == pinyin);
         let (i, new) = user.put(pinyin, word, freq);
+        self.revision.fetch_add(1, Ordering::Release);
         if new {
             // 新词接在最后，和重建出来的顺序一样
             if storable(pinyin, word) {
@@ -1866,6 +1882,7 @@ impl UserLexicon {
         }
         // 词典里的词条下标都跟着变，删词又少见（候选框里 Ctrl+Delete）：从头建
         self.rebuild_user(user);
+        self.revision.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -1890,6 +1907,7 @@ impl UserLexicon {
     pub fn clear(&self) {
         if let Ok(mut user) = self.user.write() {
             *user = UserWords::default();
+            self.revision.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -1939,6 +1957,7 @@ impl UserLexicon {
                 user.put(pinyin, word, freq);
             }
             self.rebuild_user(&mut user);
+            self.revision.fetch_add(1, Ordering::Release);
         }
         Ok(words.len())
     }
@@ -2005,6 +2024,7 @@ impl UserLexicon {
         if let Ok(mut slot) = self.custom_lexicon.write() {
             *slot = lexicon;
         }
+        self.revision.fetch_add(1, Ordering::Release);
         count
     }
 

@@ -22,6 +22,27 @@ pub trait LanguageModel: Send + Sync {
         self.score(prev, cur)
     }
 
+    /// 批量打分，`scores` 按 `previous` 的行、`words` 的列排列。
+    /// `previous` 中的 None 是句首，`words` 中的 None 是不打分的兜底词，分数为零。
+    fn score_matrix(&self, previous: &[Option<&str>], words: &[Option<&str>], scores: &mut [f64]) {
+        if words.is_empty() {
+            return;
+        }
+        for (&prev, row) in previous.iter().zip(scores.chunks_exact_mut(words.len())) {
+            for (&word, score) in words.iter().zip(row) {
+                *score = word.map_or(0.0, |word| self.score(prev, word));
+            }
+        }
+    }
+
+    /// 同 [`LanguageModel::score_matrix`]，每个词带着打出来的拼音（`(词, 拼音)`），每格和
+    /// [`LanguageModel::score_reading`] 一位不差。默认只看字：改了 `score_reading` 的模型要连这个一起改
+    /// （[`crate::learn::LearnedLm`]）。
+    fn score_reading_matrix(&self, previous: &[Option<&str>], words: &[Option<(&str, &str)>], scores: &mut [f64]) {
+        let texts: Vec<Option<&str>> = words.iter().map(|w| w.map(|(text, _)| text)).collect();
+        self.score_matrix(previous, &texts, scores);
+    }
+
     /// 是否存在「显式」的二元组。上下文打分只认这个，
     /// 避免回退到一元概率时用错分布（例如从二元计数反推的一元）。
     fn has_bigram(&self, _prev: &str, _cur: &str) -> bool {
@@ -515,6 +536,15 @@ impl MixedLm {
 impl LanguageModel for MixedLm {
     fn score(&self, prev: Option<&str>, cur: &str) -> f64 {
         (1.0 - self.weight) * self.general.score(prev, cur) + self.weight * self.domain.score(prev, cur)
+    }
+
+    fn score_matrix(&self, previous: &[Option<&str>], words: &[Option<&str>], scores: &mut [f64]) {
+        self.general.score_matrix(previous, words, scores);
+        let mut domain = vec![0.0; scores.len()];
+        self.domain.score_matrix(previous, words, &mut domain);
+        for (general, domain) in scores.iter_mut().zip(domain) {
+            *general = (1.0 - self.weight) * *general + self.weight * domain;
+        }
     }
 
     fn has_bigram(&self, prev: &str, cur: &str) -> bool {

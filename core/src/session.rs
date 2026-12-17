@@ -705,7 +705,9 @@ pub struct Session<'e> {
     clock: Clock,
     /// 候选缓存：输入、已选词、引擎、上文、设置变了就作废，用的时候再算。
     candidates: Vec<Candidate>,
+    pinyin_history: crate::PinyinHistory,
     fresh: bool,
+    candidate_revision: Option<(usize, usize)>,
     /// 每重算一次候选加一（C 接口按它判断要不要重建字符串）。
     generation: u64,
     /// 候选框：页、光标（全局序号）、展开面板和它的光标。候选重算时回到开头。
@@ -806,7 +808,9 @@ impl Default for Session<'_> {
             context: String::new(),
             clock: system_time,
             candidates: Vec::new(),
+            pinyin_history: crate::PinyinHistory::default(),
             fresh: false,
+            candidate_revision: None,
             generation: 0,
             page: 0,
             cursor: 0,
@@ -880,6 +884,7 @@ impl<'e> Session<'e> {
         };
         if !same {
             self.engine = engine;
+            self.pinyin_history.clear();
             self.fresh = false;
         }
     }
@@ -2840,6 +2845,15 @@ impl<'e> Session<'e> {
         (start, n.saturating_sub(start).min(self.page_size()))
     }
 
+    fn displayed_range(&self, n: usize) -> (usize, usize) {
+        if self.expanded && n > 0 {
+            let start = self.grid_cursor.min(n - 1) / GRID_SCREEN * GRID_SCREEN;
+            (start, (n - start).min(GRID_SCREEN))
+        } else {
+            self.page_range(n)
+        }
+    }
+
     /// 光标在当前页的第几个；不在这一页上是 None。
     fn cursor_on_page(&self) -> Option<usize> {
         let size = self.page_size();
@@ -2981,13 +2995,12 @@ impl<'e> Session<'e> {
         let Some(chosen) = self.candidates().get(index) else {
             return;
         };
-        if chosen.kind != CandidateKind::Word || !engine.forget_word(&chosen.text) {
+        if chosen.kind != CandidateKind::Word {
             return;
         }
-        self.forgot = true;
+        self.forgot |= engine.forget_word(&chosen.text);
         let (page, cursor, expanded, grid_cursor) =
             (self.page, self.cursor, self.expanded, self.grid_cursor);
-        self.fresh = false;
         let n = self.candidates().len();
         if n == 0 {
             return;
@@ -3243,19 +3256,16 @@ impl<'e> Session<'e> {
         if n == 0 {
             return frame;
         }
+        let (start, count) = self.displayed_range(n);
+        frame.cand_start = start;
+        frame.cand_count = count;
         if self.expanded {
             let cursor = self.grid_cursor.min(n - 1);
-            let start = cursor / GRID_SCREEN * GRID_SCREEN;
             frame.panel = Panel::Expanded;
-            frame.cand_start = start;
-            frame.cand_count = (n - start).min(GRID_SCREEN);
             frame.cand_cursor = Some(cursor - start);
             frame.has_prev = start > 0;
             frame.has_next = start + GRID_SCREEN < n;
         } else {
-            let (start, len) = self.page_range(n);
-            frame.cand_start = start;
-            frame.cand_count = len;
             frame.cand_cursor = self.cursor_on_page();
             frame.has_prev = self.has_prev_page();
             frame.has_next = self.has_next_page(n);
@@ -3339,6 +3349,7 @@ impl<'e> Session<'e> {
         while self.pop_selection() {}
         self.input.clear();
         self.caret = None;
+        self.pinyin_history.clear();
         self.fresh = false;
     }
 
@@ -3427,8 +3438,11 @@ impl<'e> Session<'e> {
     /// 还没选词那部分输入的候选（全部，不分页）。没有引擎、没在打字时为空。
     /// 重算时候选框回到第一页、光标在第一个、收起展开面板。
     pub fn candidates(&mut self) -> &[Candidate] {
-        if !self.fresh {
+        let revision = self.engine.map(Engine::candidate_revision);
+        if !self.fresh || self.candidate_revision != revision {
             self.candidates = self.compute_candidates();
+            // 记计算前的版本。如果计算期间发生更新，下次读取会重算。
+            self.candidate_revision = revision;
             self.fresh = true;
             self.generation += 1;
             self.page = 0;
@@ -3444,8 +3458,8 @@ impl<'e> Session<'e> {
         self.generation
     }
 
-    fn compute_candidates(&self) -> Vec<Candidate> {
-        let input = self.remaining();
+    fn compute_candidates(&mut self) -> Vec<Candidate> {
+        let input = self.input.get(self.rest_start()..).unwrap_or("");
         let Some(engine) = self.engine else {
             return Vec::new();
         };
@@ -3475,12 +3489,22 @@ impl<'e> Session<'e> {
         }
         // 已经选了开头的词时，把它当上文，剩下的部分排序更准
         let context = self.context.clone() + &self.selected_text();
-        engine.set_context(utf8_tail(&context, CONTEXT_BYTES));
-        let Ok(found) = engine.try_input(pinyin) else {
+        let context = utf8_tail(&context, CONTEXT_BYTES);
+        let reuse_prefixes = self.mode == Mode::Chinese
+            && !self.wubi()
+            && self.selections.is_empty()
+            && self.caret() == self.input.len();
+        let history = if reuse_prefixes {
+            Some(&mut self.pinyin_history)
+        } else {
+            self.pinyin_history.clear();
+            None
+        };
+        let Ok(found) = engine.try_session_input(pinyin, context, history) else {
             return Vec::new();
         };
         let mut all: Vec<Candidate> = found
-            .into_iter()
+            .iter()
             .map(|c| {
                 let consumed = if c.consumed == 0 || c.consumed > pinyin.len() {
                     pinyin.len()
@@ -3488,15 +3512,20 @@ impl<'e> Session<'e> {
                     c.consumed
                 };
                 // 自定义词里带换行的，不往用户词库里记（词库是一行一条）
-                let kind = if c.text.contains(['\n', '\t']) {
+                let text = if c.text.contains('\\') {
+                    crate::unescape_custom(&c.text)
+                } else {
+                    c.text.clone()
+                };
+                let kind = if text.contains(['\n', '\t']) {
                     CandidateKind::Plain
                 } else {
                     CandidateKind::Word
                 };
                 Candidate {
-                    commit: c.text.clone(),
-                    text: c.text,
-                    pinyin: c.pinyin,
+                    commit: text.clone(),
+                    text,
+                    pinyin: c.pinyin.clone(),
                     consumed: skip + consumed,
                     kind,
                     ..Candidate::default()
@@ -3737,6 +3766,14 @@ impl<'e> Session<'e> {
             let shown = self.frame(false);
             return self.choose(shown.cand_start + index);
         }
+        let was_fresh = self.fresh && self.association.is_none();
+        let generation = self.generation;
+        let clicked = if was_fresh {
+            let (start, count) = self.displayed_range(self.candidates.len());
+            (index < count).then(|| self.candidates[start + index].clone())
+        } else {
+            None
+        };
         let shown = self.frame(false);
         self.pending = shown.commit;
         self.forgot = shown.forgot;
@@ -3747,7 +3784,15 @@ impl<'e> Session<'e> {
             self.settle_association();
             return self.frame(handled);
         }
-        let handled = index < shown.cand_count && self.choose_now(shown.cand_start + index);
+        // 外壳传的是上次显示的位置。词库更新使候选重排时，照着点中的词选。
+        let index = if was_fresh && self.generation != generation {
+            clicked.and_then(|clicked| self.candidates.iter().position(|c| *c == clicked))
+        } else {
+            (index < shown.cand_count).then(|| shown.cand_start + index)
+        };
+        let handled = index
+            .and_then(|index| self.candidates.get(index).cloned().map(|chosen| (index, chosen)))
+            .is_some_and(|(index, chosen)| self.choose_candidate(index, chosen));
         self.settle_association();
         self.frame(handled)
     }
@@ -3756,6 +3801,10 @@ impl<'e> Session<'e> {
         let Some(chosen) = self.candidates().get(index).cloned() else {
             return false;
         };
+        self.choose_candidate(index, chosen)
+    }
+
+    fn choose_candidate(&mut self, index: usize, chosen: Candidate) -> bool {
         self.trace_step(Some(index), Some(&chosen), "");
         let remaining = self.remaining().len();
         match chosen.kind {
