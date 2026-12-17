@@ -35,7 +35,10 @@ SKIP=(dicts/cuoyin)
 
 skip_args=()
 for name in "${SKIP[@]}"; do skip_args+=(--skip-import "$name"); done
+# 万象把繁体字带着正经词频收在词库里（gei 第二个是「給」，guo 第一页有「過」「國」），WowType 的词库只放简体、
+# 繁体输出由引擎转换，所以简体字的繁体写法降到最后（tools/rime2tsv.py --demote-traditional）
 python3 tools/rime2tsv.py "${skip_args[@]}" --scale-total "$SCALE_TOTAL" \
+  --demote-traditional core/data/s2t.tsv \
   "$SRC/wanxiang.dict.yaml" > "$OUT/lexicon.wanxiang.tsv"
 python3 tools/add_hotwords.py "$OUT/lexicon.wanxiang.tsv" data/hotwords.tsv > "$OUT/lexicon.tsv"
 rm "$OUT/lexicon.wanxiang.tsv"
@@ -57,12 +60,15 @@ WowType 做的改动（tools/rime2tsv.py、tools/add_hotwords.py，脚本 script
 - 同一个词同一个读音出现多次时取最大词频。
 - 词频整体乘同一个系数，让总和为 ${SCALE_TOTAL}（和默认的雾凇词库同一个量级），
   排序不变。
+- 简体单字的繁体写法（同一个读音，比如「给 gei」的「給」、「发 fa」的「發」「髮」）词频降到 1 以下，
+  只排在同音字最后、不拿来组句：WowType 的词库只放简体，要繁体时由输入法转换。
 - 合进 WowType 的热词表 data/hotwords.tsv（AI、工作、网络用语）。
 没有用万象的 .gram 语法模型。
 EOF
 # 词库包版本 = 万象提交日期 + WowType 的修订号（只改了转换方式、热词表时加 REV，万象换新日期时归 0）
 # 1：「嗯」加读音 en（#390）。
-REV=1
+# 2：简体单字的繁体写法降到最后（給、過、國不再占第一页）。
+REV=2
 VERSION="${DATE//-/.}.$REV"
 echo "$VERSION" > "$OUT/VERSION"
 # 版本标记（docs/DATA.md「数据版本标记」）。名字不叫 lexicon.tsv：它不是安装包里那份词库的另一版，
