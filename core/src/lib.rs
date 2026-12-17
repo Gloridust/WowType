@@ -1376,11 +1376,19 @@ impl Engine {
                 // 字级模型给的是真正的条件概率：按「光标前的字接这个词的第一个字」重排，学到的搭配照旧在前
                 // 先按第一个字的概率粗筛（一次前向，之后每个词只是一次点积），再给留下的算整词的概率
                 let context = model.context_tokens(before);
+                // 单独一个模型不认识的字：见 NNLM_UNKNOWN_CHAR
+                let unknown = |w: &str| {
+                    let mut chars = w.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) if !model.knows(c) => NNLM_UNKNOWN_CHAR,
+                        _ => 0.0,
+                    }
+                };
                 let mut scored: Vec<(String, f64, bool)> = out
                     .into_iter()
                     .map(|(w, _)| {
                         let first = w.chars().next().unwrap_or(' ');
-                        let r = f64::from(model.next_char_logprob(&context, first));
+                        let r = f64::from(model.next_char_logprob(&context, first)) + unknown(&w);
                         let mine = learned.contains(&w);
                         (w, r, mine)
                     })
@@ -1393,7 +1401,7 @@ impl Engine {
                 let whole = model.score_many(&context, &texts);
                 for ((w, r, _), s) in scored.iter_mut().zip(whole) {
                     let n = w.chars().count().max(1) as f64;
-                    *r = s / n.sqrt();
+                    *r = (s + unknown(w)) / n.sqrt();
                 }
                 scored.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.total_cmp(&a.1)));
                 out = scored.into_iter().map(|(w, r, _)| (w, r)).collect();
@@ -2796,7 +2804,10 @@ impl Engine {
             .iter()
             .copied()
             .zip(model_scores)
-            .map(|(i, s)| (i, s + self.reading_cost(&before, &paths[i])))
+            .map(|(i, s)| {
+                let unknown = unknown_single_chars(&model, &paths[i]) as f64;
+                (i, s + self.reading_cost(&before, &paths[i]) + NNLM_UNKNOWN_CHAR * unknown)
+            })
             .collect();
         let max_of = |it: &mut dyn Iterator<Item = f64>| it.fold(f64::NEG_INFINITY, f64::max);
         let fewest = typed.iter().flatten().copied().min();
@@ -3131,6 +3142,17 @@ const EXACT_LONG_MIN_FREQ: f64 = 10.0;
 const NNLM_MIN_SYLLABLES: usize = 5;
 /// 神经语言模型特征最低到多少（自然对数），免得一条特别离谱的把分数拉得太开。
 const NNLM_FLOOR: f64 = 20.0;
+/// 字级模型不认识的字（字表外的字共用一个 `<unk>`）单独成词时，另加的 log 概率：ln P(这个字 | 不认识的字)。
+///
+/// 字表是训练语料里最常见的 7000 个字，剩下的一万多个字训练时都换成了 `<unk>`，模型给的是「下一个是某个
+/// 不认识的字」的概率，几千个字共用。拿它直接当「下一个是这个字」，冷僻字就比常用但搭配少见的字顺：
+/// 接着「信用卡还款」打 ri，`<unk>` 是 −6.0、「日」是 −9.5，万象词库里「鈤驲囸釰」全排在「日」前面；
+/// 「赶紧回」后面的「丨」（−8.5）比「滚」（−14.9，回滚在语料里少）顺，整句成了「赶紧回丨」。
+/// −8.6 是训练语料里这些字的熵（困惑度约 5600）：平均一个不认识的字占 `<unk>` 的这么多。
+///
+/// 只管单独成词的字：多字词里的（偌大、纰漏、杀手锏、徜徉）是哪个字由词库定了，模型说「这儿是个冷僻字」
+/// 正好对上，再扣就把用得对的词挤下去了（试过不分单字多字都扣，自己写的 18 句里第一个对的 8 句只剩 2 句）。
+const NNLM_UNKNOWN_CHAR: f64 = -8.6;
 
 /// 读音不到这个字最常用读音的这么多倍，算「平时不这么读」（[`Engine::rare_reading_not_first`]）：
 /// 和 huo、会 kuai、了 liao、还 huan、着 zhao 都在下面；重 chong、行 hang、长 chang、乐 yue 在上面，不受限制。
@@ -3312,6 +3334,17 @@ fn typed_reading_first(candidates: &mut [Candidate], typed: &[Option<usize>]) {
             c.score = best - 1e-3;
         }
     }
+}
+
+/// 一条路径里单独成词、字级模型又不认识的字有几个（见 [`NNLM_UNKNOWN_CHAR`]）。
+fn unknown_single_chars(model: &nnlm::Nnlm, path: &BeamPath) -> usize {
+    path.words
+        .iter()
+        .filter(|w| {
+            let mut chars = w.text.chars();
+            matches!((chars.next(), chars.next()), (Some(c), None) if !c.is_whitespace() && !model.knows(c))
+        })
+        .count()
 }
 
 /// 一条路径里「不实在」的音节数：只打了声母的音节，加上纠错出来的、词库不认识的词的全部音节。
@@ -5212,6 +5245,30 @@ mod tests {
         assert_eq!(texts.first(), Some(&"不情愿的接受"), "{texts:?}");
         assert!(!texts.contains(&"不情愿地接受"), "整句不拿它凑：{texts:?}");
         assert!(texts.contains(&"不情愿地"), "句首词照样列：{texts:?}");
+    }
+
+    #[test]
+    fn model_unknown_char_alone_is_not_preferred() {
+        // 字级模型不认识的字共用一个 <unk>。这个测试模型每一步都更看好 <unk>（比认识的字高 6），
+        // 拿它直接当「下一个是丨」，接着上文打 gun 时「丨」就排到「滚」前面了（万象「赶紧回丨」）
+        let e = engine("gun\t滚\t3000\ngun\t丨\t1000\n");
+        let model = nnlm::Nnlm::from_bytes(&nnlm::fixed_wtnn(&['滚', '回'], 6.0)).unwrap();
+        e.set_nnlm(Some(Arc::new(model)));
+        e.set_context("赶紧回");
+        let texts: Vec<String> = e.input("gun").into_iter().map(|c| c.text).collect();
+        assert_eq!(texts.first().map(String::as_str), Some("滚"), "{texts:?}");
+    }
+
+    #[test]
+    fn model_unknown_char_inside_word_is_not_penalized() {
+        // 多字词里的不认识的字是哪个字由词库定了，模型说「这儿是个冷僻字」不另扣：
+        // 测试模型更看好 <unk>，词频一样的「绗缝」（绗 不认识）照旧排在「行风」前面
+        let e = engine("hang feng\t行风\t1000\nhang feng\t绗缝\t1000\n");
+        let model = nnlm::Nnlm::from_bytes(&nnlm::fixed_wtnn(&['行', '风', '缝'], 6.0)).unwrap();
+        e.set_nnlm(Some(Arc::new(model)));
+        e.set_context("他们在做");
+        let texts: Vec<String> = e.input("hangfeng").into_iter().map(|c| c.text).collect();
+        assert_eq!(texts.first().map(String::as_str), Some("绗缝"), "{texts:?}");
     }
 
     #[test]
