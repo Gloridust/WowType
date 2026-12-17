@@ -3598,8 +3598,13 @@ fn protect_exact_input(candidates: &mut Vec<Candidate>) {
             .map(|w| w.text.as_str())
             .collect()
     };
-    let same_head =
-        |c: &Candidate| whole_word || (c.words.len() >= 2 && c.text.starts_with(&head_text));
+    // 字正好就是开头那几个字的（新模型 vs 新 | 模型 | 你给）不算：它没有词顶替锚点的最后一个词，是把那几个字母并进了
+    // 前一个词（xinmoxnig 的 xnig 当成打反了的 xing），不是同一个开头换了最后一个词。以前它挪到锚点后面，
+    // 把 x、g 当简拼的「新模型你给」压着纠一处错的「新模型」，第一个成了「辛模型」
+    let same_head = |c: &Candidate| {
+        whole_word
+            || (c.words.len() >= 2 && c.text.starts_with(&head_text) && c.text.len() > head_text.len())
+    };
     let yields = |c: &Candidate| {
         let corrected = c.features.typo_count > 0.0 || c.features.prefix_completion > 0.0;
         // 长的整词前面，几个词拼出来的都让位（启动 | 其、前后 | 断）；短的整词只压过全是单字拼的
@@ -6271,6 +6276,34 @@ mod tests {
         assert_eq!((cands[0].text.as_str(), cands[0].features.typo_count), ("特别累", 1.0), "eli 当成 lei");
         let of = |text: &str| cands.iter().find(|c| c.text == text).map(|c| (c.features.typo_count, c.consumed));
         assert_eq!(of("特别"), Some((0.0, 5)), "后面的 eli 留着接着打");
+    }
+
+    /// 两个字母打反（xing 打成 xnig）纠出来的「新 | 模型」，字正好是简拼读出来的「新 | 模型 | 你给」（x 当 xing、
+    /// g 当 gei）的开头：它没有换锚点的最后一个词，是把 nig 并进了前一个词，不让位，按分数比。
+    /// 以前它挪到「新模型你给」后面，第一个成了分数更低的「辛模型」。
+    #[test]
+    fn a_correction_that_is_the_head_of_an_abbreviated_reading_keeps_its_place() {
+        let e = engine(concat!(
+            "xin\t新\t5000000\nxin\t辛\t200000\nmo xing\t模型\t500000\nmo xing\t魔性\t20000\n",
+            "ni gei\t你给\t100000\nmo\t模\t100000\n",
+        ));
+        let cands = e.input("xinmoxnig");
+        let first = (cands[0].text.as_str(), cands[0].features.typo_count);
+        assert_eq!(first, ("新模型", 1.0), "{:?}", cands.iter().map(|c| &c.text).collect::<Vec<_>>());
+    }
+
+    /// 前面打全、后面只打首字母的整词（weiyj 的「违约金」）照样压着纠错出来的（j 当成按错的 i：「唯一」）。
+    #[test]
+    fn an_abbreviated_word_stays_ahead_of_a_correction() {
+        let e = engine(concat!(
+            "wei yue jin\t违约金\t50000\nwei yi\t唯一\t5000000\nwei\t为\t9000000\n",
+            "yi\t一\t9000000\nyue\t约\t500000\njin\t金\t500000\n",
+        ));
+        let cands = e.input("weiyj");
+        let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
+        let at = |text: &str| texts.iter().position(|t| *t == text);
+        assert_eq!(texts[0], "违约金", "{texts:?}");
+        assert!(at("唯一").is_none_or(|i| i > 0), "{texts:?}");
     }
 
     /// 第一名是纠错出来的时，打全了的词也不排到补全出来的词后面。
