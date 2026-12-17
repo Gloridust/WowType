@@ -4572,6 +4572,8 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
     let mut typed_sentences = 0usize;
     // 留下了另一种音节切法的整句没有（见下面的 alt_segmentation）
     let mut alt_segmentation_kept = false;
+    // 四个音节以上的输入里，因为「只差最后一个字」被挡掉的、打全了的整句，分数最高的那条（见循环后面）
+    let mut blocked_tail: Option<Candidate> = None;
     // 第一名是打全了的、词库里的整词（你好；纠错出来的也算：zhognguo -> 中国）时，比它差
     // JUNK_SENTENCE_MARGIN 以上的整句（泥 | 好、点 | 脑、钟 | 国）是硬凑的，不占位置；用户选过的照留。
     // 模糊音兜底加进来的词（模糊音关着时，ninke 接着上文出「宁可」）不算：照着打的读音（您 | 可）
@@ -4676,6 +4678,9 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
                 continue;
             }
             if !first && (over_cap || tail_blocked) {
+                if tail_blocked && long_input && exact(&c) && blocked_tail.is_none() {
+                    blocked_tail = Some(c);
+                }
                 continue;
             }
             tails += usize::from(tail_of_kept);
@@ -4685,6 +4690,33 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
             }
         }
         kept.push(c);
+    }
+    // 只差最后一个字被挡掉的整句里分数最高的那条，比留下的某条开头就不一样的整句高出 CLOSE_SENTENCE_MARGIN 以上时，
+    // 换掉其中分数最低的那条，放在它原来的位置上，别的候选不动、条数不变。开头就不一样的整句前 3 条不看分差，只差最后一个字的
+    // 却要分数接近才留：xintongshijintiandiyitianruzhibaodao（带模型）的「入职报到」只比「入职报道」低 7.4 分，被挡掉了，
+    // 留下的「乳汁报道」「如指报道」却低 18、20 分。
+    // 已经多留了一条只差最后一个字的就不换：还是最多多留一条，不成片出现（横向候选词 / 横向候选此 / 横向候选次；
+    // womenyongkaiyuanmoxingzuoweitiao 留了「作为调」以后，被挡掉的「作为跳」只比要的「做微调」高 0.1）。
+    // 差得不多的不换：开头不一样的那条更值钱（最后一个字错了，选句首词再补一个字就改过来了，开头错了得一段一段重选）。
+    // 切法和第一条不一样的不换（wokuaichila 的「我酷爱吃辣」，wo ku ai），用户选过的不换。
+    // 也不按分数插到前面去，免得把后面要的挤到下一位
+    if let Some(tail) = blocked_tail.filter(|_| tails == 0) {
+        let best = kept.iter().position(|k| is_sentence(k));
+        let best_pinyin = best.map(|i| kept[i].pinyin.clone());
+        let replaceable = |i: usize| {
+            let k = &kept[i];
+            i > 0
+                && Some(i) != best
+                && is_sentence(k)
+                && exact(k)
+                && k.features.history_use_count == 0.0
+                && tail.score - k.score > CLOSE_SENTENCE_MARGIN
+                && best_pinyin.as_deref() == Some(k.pinyin.as_str())
+                && !kept[..i].iter().any(|j| differs_only_at_tail(&j.text, &k.text))
+        };
+        if let Some(i) = (0..kept.len()).rev().find(|&i| replaceable(i)) {
+            kept[i] = tail;
+        }
     }
 
     // 同字时留照着打的那条：lingjias 的句首词「凌驾」（ling jia，s 留着接着打）和把 s 当成多按的键纠出来的整词
@@ -8703,6 +8735,44 @@ mod tests {
         let mut list = vec![short("爬", -10.0), short("怕", -10.2), short("帕", -10.4)];
         compose_candidates(&mut list, Vec::new(), 10);
         assert_eq!(texts(&list), ["爬山吧", "怕山吧"]);
+    }
+
+    #[test]
+    fn a_closer_tail_variant_replaces_a_far_sentence_in_place() {
+        let texts = |list: &[Candidate]| list.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+        let s = |a: &'static str, b: &'static str, score: f64| {
+            stitched(&[("新同事", "xin tong shi"), (a, "ru zhi"), (b, "bao dao")], None, score)
+        };
+        // 「入职报到」只差最后一个字、低 7.4 分，被挡掉；留下的「乳汁报道」「如指报道」低 18、20 分。
+        // 换掉分最低的「如指报道」，放在它的位置上，第一页条数不变
+        let mut list = vec![s("入职", "报道", -51.7), s("入职", "报到", -59.1), s("乳汁", "报道", -69.7), s("如指", "报道", -71.5)];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["新同事入职报道", "新同事乳汁报道", "新同事入职报到"]);
+        // 留下的都比它分高，不换
+        let mut list = vec![s("入职", "报道", -51.7), s("入职", "报到", -59.1), s("乳汁", "报道", -55.0), s("如指", "报道", -56.0)];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["新同事入职报道", "新同事乳汁报道", "新同事如指报道"]);
+        let zuowei = |last: &'static str, score: f64| stitched(&[("我们用", "wo men yong"), ("作为", "zuo wei"), (last, "tiao")], None, score);
+        let weitiao = |score: f64| stitched(&[("我们用", "wo men yong"), ("做", "zuo"), ("微调", "wei tiao")], None, score);
+        // 只高一点的不换：「作为跳」低 3.6 分被挡掉，只比「做微调」高 0.5（开头错了比最后一个字错了难改）
+        let mut list = vec![zuowei("条", -41.9), zuowei("跳", -45.5), weitiao(-46.0)];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["我们用作为条", "我们用做微调"]);
+        // 已经多留了一条只差最后一个字的（「作为调」分数接近），不再换进第二条，哪怕「做微调」低得多
+        let mut list = vec![zuowei("条", -41.9), zuowei("调", -43.5), zuowei("跳", -44.0), weitiao(-50.0)];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["我们用作为条", "我们用作为调", "我们用做微调"]);
+        // 切法不一样的不换：wokuaichila 的「我酷爱吃辣」（wo ku ai）分低，却是要的那条
+        let kuai = |last: &'static str, score: f64| stitched(&[("我", "wo"), ("快吃", "kuai chi"), (last, "la")], None, score);
+        let kuai_ai = stitched(&[("我", "wo"), ("酷爱", "ku ai"), ("吃辣", "chi la")], None, -20.0);
+        let mut list = vec![kuai("啦", -10.0), kuai("辣", -14.0), kuai_ai];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["我快吃啦", "我酷爱吃辣"]);
+        // 三个音节以内不换（只差最后一个字的本来就一条不留）
+        let short = |a: &'static str, b: &'static str, score: f64| stitched(&[(a, "ru zhi"), (b, "le")], None, score);
+        let mut list = vec![short("入职", "了", -10.0), short("入职", "乐", -17.0), short("乳汁", "了", -25.0)];
+        compose_candidates(&mut list, Vec::new(), 10);
+        assert_eq!(texts(&list), ["入职了", "乳汁了"]);
     }
 
     #[test]
