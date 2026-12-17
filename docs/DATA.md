@@ -374,16 +374,34 @@ macOS `AppState.nnlmPath`）。
 - 效果（`scripts/eval.sh` 加 `--nnlm`，和外壳一样的用法：没有上文时只给 5 个音节以上的输入重排，权重 0.5）：
   日常整句首选 90.6% → 94.2%，上文 89.1% → 94.0%，其余各组不变，回归集全过。
 
+**训练语料的几处改动、更大的模型**（2026-12-17 量过，还没发布。同一个引擎上比，两个词库，`wowtype-eval` 的 CI 13 组加两组开发集，
+外部盲测 1010 条）：
+
+- 维基改用 OpenCC 的 t2s 按词转简体（本机有 libopencc 时；以前按 s2t.tsv 逐字反查，维基里「為」比「为」还多）。
+  对话语料（LCCC）发布前按屏蔽词表整句删过，「中国」「支付」「视频」在 3 亿字里一次都没有，模型学成了「聊天里不说这些」：
+  这些接法在对话语料那几行不当反例（`--no-lccc-mask` 关掉）。对话语料里「的地得」「在再」常混着写，这几行的答案是其中一个时
+  按「这一组里任何一个」算损失，用哪个字只从维基学（`--lccc-merge`）。细节在 `tools/nnlm/prep_corpus.py`、`train.py` 的文件头。
+- 只改这些、大小和步数不变（3 层、宽 256、2 万步）：各组 top1 合计两个词库都和现在的一样（雾凇 8159、万象 6814），
+  盲测 top1 雾凇 64.0% → 63.4%、万象 64.1% → 64.4%，在训练随机性的范围里。数据改对了，小模型没因此变好。
+- 4 层、宽 384（`--layers 4 --dim 384 --heads 6 --ff 1536 --steps 40000 --lr 1.5e-3 --warmup 1000 --accum 2`，998 万参数，
+  20 MB，WTNN 版本 2；12 GB 的 3060 上 224 分钟，要设 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`）：
+  盲测 top1 雾凇 64.0% → 66.4%、万象 64.1% → 67.7%（top3 70.1% → 72.7%、72.2% → 74.4%）；各组 top1 合计 +20、+21
+  （切分 +6/+4、日常 +3/+4、上文 +2/+5、开发集 +9/+7、回归集 +0/+1），单打词的组不变（不用模型）。
+  权重照旧 1.5 最好（2、2.5、3 都不如，见 ENGINE.md「长句错在哪一步」）。逐键打日常整句（重排 8 条）平均
+  雾凇 4.2 → 6.1 ms、万象 5.2 → 7.3 ms，p99 11 → 19 ms、13 → 22 ms；只重排 6 条时平均 5.6、6.7 ms，p99 17、19 ms。
+- 对话语料按语法把「的」改回「得」「地」再训小模型没用（§3.2）。
+
 当前版本：`2026.11.17.0`，Release [`nnlm-2026.11.17`](https://github.com/Gloridust/WowType/releases/tag/nnlm-2026.11.17)，
 解压后的 sha256 `d50289dfd10c8a4a0da49fc412bdc61a37c6f63ef1a1cbec4bdb74bf5bb7b52b`。
 
 **重新训练、发布**：
 
-1. 整理语料（一行一句的简体纯文本）：
+1. 整理语料（一行一句的简体纯文本；本机有 libopencc 时维基按它的 t2s 转）：
    `python3 tools/nnlm/prep_corpus.py --s2t core/data/s2t.tsv --out <目录> --wiki <wiki-*.parquet> --lccc <lccc_base_train.jsonl.gz>`
 2. 训练、导出（要 PyTorch，最好有 CUDA）：
    `python3 tools/nnlm/train.py --text <目录> --out nnlm.bin --version <日期>.0`，
    版本要比上一版大；导出时标记就写好了，`python3 tools/datamark.py show nnlm.bin` 看一眼。
+   更大的模型加 `--layers`、`--dim`、`--heads`、`--ff`（导出成 WTNN 版本 2，上面的参数见「更大的模型」）。
 3. 评测：`scripts/eval.sh <数据目录> --nnlm nnlm.bin`，和不带它的比，贴进提交说明。
 4. 压缩：`xz -9e -k nnlm.bin`（得到 `nnlm.bin.xz`）。
 5. 上传 GitHub Release `nnlm-<日期>`，附件 `nnlm.bin.xz`，说明里写上语料、许可证（CC BY-SA 4.0）和 sha256。
