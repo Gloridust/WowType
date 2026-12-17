@@ -69,6 +69,9 @@ pub enum EdgeKind {
     Pair {
         first: Syllable,
         second: Syllable,
+        /// 两个音节的交界：按反的是 mid - 1 和 mid 两个字母，前一个音节用掉 [start, mid) 里除了 mid - 1 的字母再加上 mid
+        /// 那个字母。束搜索拆开这条边时，前一个词停在这里（[`crate::beam`] 的 `Link`）。
+        mid: usize,
     },
 }
 
@@ -649,7 +652,7 @@ fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
                         Edge {
                             start: a,
                             end: b,
-                            kind: EdgeKind::Pair { first, second },
+                            kind: EdgeKind::Pair { first, second, mid: k + 1 },
                             typo: true,
                             swap: true,
                             completion: 0,

@@ -7316,6 +7316,32 @@ mod tests {
     }
 
     #[test]
+    fn swapped_keys_across_a_word_boundary() {
+        // tianqyiinggai：qi 和 ying 交界上的 i、y 按反了。跨音节按反以前只能整个装进一个词里（弃婴），
+        // 「天气 | 应该」要在两个音节中间断词，拼不出来，第一个是「天弃婴该」
+        let e = engine(concat!(
+            "tian qi\t天气\t500000\n",
+            "ying gai\t应该\t800000\n",
+            "qi ying\t弃婴\t3000\n",
+            "tian\t天\t300000\n",
+            "qi\t气\t100000\n",
+            "ying\t应\t100000\n",
+            "gai\t该\t100000\n",
+        ));
+        let input = "tianqyiinggai";
+        let all = e.input(input);
+        let texts: Vec<&str> = all.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts.first().copied(), Some("天气应该"), "{texts:?}");
+        // 交界不在字母上：「天气」不能当句首词（选了会吞掉 tianqy，剩下的 iinggai 读不通）
+        assert!(all.iter().all(|c| c.text != "天气" || c.consumed == input.len()), "{texts:?}");
+        // 打对了的照旧
+        assert_eq!(e.input("tianqiyinggai")[0].text, "天气应该");
+        // 两个音节在一个词里的照旧整个用一条边（nhiao -> 你好）
+        let e = engine("ni hao\t你好\t500000\nni\t你\t100000\nhao\t好\t100000\nniao\t鸟\t50000\n");
+        assert_eq!(e.input("nhiao")[0].text, "你好");
+    }
+
+    #[test]
     fn one_typo_word_follows_a_sentence_of_single_characters() {
         // tianqu：第一名「天 | 去」是两个单字硬凑的，纠一处错（u 当 i）就是「天气」，排第二
         let e = engine("tian\t天\t100000\nqu\t去\t100000\ntian qi\t天气\t1000000\n");

@@ -11,7 +11,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use crate::graph::{Edge, GraphMode, SyllableGraph};
+use crate::graph::{Edge, EdgeKind, GraphMode, SyllableGraph};
 use crate::lexicon::{freq_cost, is_ext_char, Lexicon};
 use crate::lm::LanguageModel;
 use crate::syllable::SyllableQuery;
@@ -162,6 +162,8 @@ struct Node {
     /// 到这里为止按键切成的音节（只看音节边界，不管怎么分词：「企鹅 | 不」和「起 | 饿 | 不」一样，和「且 | 不」不一样）的哈希，
     /// [`prune`] 用它认出音节切法不一样的状态（qie 和 qi e）。
     seg_hash: u64,
+    /// 末词停在一条跨音节按反的边（从这个位置起的 Pair 边）中间：下一个词只能从这条边的后一个音节开始（见 [`Link`]）。
+    pending: Option<u32>,
 }
 
 /// [`Node::text_hash`] 的起点和递推（FNV-1a）。
@@ -179,6 +181,22 @@ fn extend_text_hash(mut hash: u64, text: &str) -> u64 {
 struct Span {
     word: BeamWord,
     lexical: f64,
+    link: Link,
+}
+
+/// 跨音节按反（[`EdgeKind::Pair`]）拆成两个词：`tianqyiinggai` 的 qi、ying 是一条边（y、i 按反了），以前词只能整个盖住它，
+/// 「天气 | 应该」在 qi 和 ying 中间断词，怎么都拼不出来，第一个是「天弃婴该」。
+///
+/// 按反两个键等于交界两边各按错一个键：`qy` 读成 qi、`iing` 读成 ying。前一个词停在交界（[`EdgeKind::Pair`] 的 `mid`）上，
+/// 下一个词必须从同一条边的后一个音节开始，两个词合起来只算一处纠错（记在前一个词上）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Link {
+    /// 照常的词。
+    None,
+    /// 最后一个音节是从这个位置起的 Pair 边的前一个音节，停在交界上。
+    Half(u32),
+    /// 第一个音节是从这个位置起的 Pair 边的后一个音节，只能接在对应的 `Half` 后面。
+    After(u32),
 }
 
 /// [`collect_spans`] 去重时，留下的词不超过这么多就逐个比字，多了改用哈希表。
@@ -283,6 +301,7 @@ struct Lookup {
     completion: usize,
     start: usize,
     end: usize,
+    link: Link,
 }
 
 /// 在音节图上做「按位置同步」的束搜索（词格 Viterbi）。
@@ -324,6 +343,7 @@ pub fn beam_search(
         jianpin: false,
         text_hash: TEXT_HASH_SEED,
         seg_hash: TEXT_HASH_SEED,
+        pending: None,
     });
 
     let per_word = config.histories_per_word.max(1);
@@ -345,7 +365,16 @@ pub fn beam_search(
             config,
             false,
             false,
+            true,
         );
+        // 停在跨音节按反交界上的状态，后面接的词另查（见 Link）
+        let mut pending: Vec<u32> = states.iter().filter_map(|s| s.pending).collect();
+        pending.sort_unstable();
+        pending.dedup();
+        for start in pending {
+            let after = collect_after(graph, lexicon, start as usize, pos, max_word_syllables, per_span, config);
+            spans[pos].extend(after);
+        }
 
         let mut previous = Vec::new();
         state_rows.clear();
@@ -372,6 +401,15 @@ pub fn beam_search(
             for (idx, span) in spans[pos].iter().enumerate() {
                 let word = &span.word;
                 if state.typos + word.typos > config.max_typos {
+                    continue;
+                }
+                // 停在交界上的只能接同一条边的后一个音节；别的状态不能用接在交界后面的词
+                let linked = match (state.pending, span.link) {
+                    (None, Link::None | Link::Half(_)) => true,
+                    (Some(at), Link::After(from)) => at == from,
+                    _ => false,
+                };
+                if !linked {
                     continue;
                 }
                 let (lm_raw, covered) = if word.known {
@@ -422,6 +460,10 @@ pub fn beam_search(
                     text_hash: extend_text_hash(state.text_hash, &word.text),
                     // 词的拼音是按键切出来的音节（空格隔开），词与词之间也补一个空格，分词不同、音节一样的哈希相同
                     seg_hash: extend_text_hash(extend_text_hash(state.seg_hash, &word.pinyin), " "),
+                    pending: match span.link {
+                        Link::Half(at) => Some(at),
+                        _ => None,
+                    },
                 };
                 buckets[word.end].push(next);
             }
@@ -539,6 +581,7 @@ pub fn first_words(
         config,
         RARE,
         true,
+        false,
     )
     .into_iter()
     .filter(|s| s.word.known && s.word.end < n)
@@ -605,6 +648,7 @@ pub fn all_first_words(
         config,
         RARE,
         true,
+        false,
     )
     .into_iter()
     .filter(|s| s.word.known)
@@ -647,6 +691,7 @@ fn drop_corrected_twins(words: &mut Vec<(BeamWord, f64)>) {
 /// 加上每条精确边的未登录兜底。
 /// `typo_quota`：纠错出来的词另算名额（句首词、翻页长尾用）。纠错只能「加」候选：和照着打的词抢同一份
 /// 名额的话，纠错出来的常用词（词频高、只扣一个固定罚分）会把照着打的冷门字挤掉（`cunzai` 的「蹲」cun）。
+/// `halves`：另外给出停在跨音节按反交界上的词（[`Link::Half`]，只有束搜索要）。
 #[allow(clippy::too_many_arguments)]
 fn collect_spans(
     graph: &SyllableGraph,
@@ -657,6 +702,7 @@ fn collect_spans(
     config: &BeamConfig,
     rare: bool,
     typo_quota: bool,
+    halves: bool,
 ) -> Vec<Span> {
     let mut found = Found {
         total_freq: lexicon.total_freq(),
@@ -675,8 +721,76 @@ fn collect_spans(
         &mut found,
         config,
         rare,
+        Walk { halves, link: Link::None },
     );
+    let mut out = spans_of(found, per_span, typo_quota);
 
+    // 未知音节兜底：每条精确边都允许直接当作一个未登录词，保证任何合法输入都能走到底。
+    for edge in graph.edges_from(pos) {
+        if edge.typo || edge.completion > 0 {
+            continue;
+        }
+        out.push(Span {
+            word: unknown_word(edge),
+            lexical: config.unknown_cost,
+            link: Link::None,
+        });
+    }
+    out
+}
+
+/// 接在拆开的跨音节按反后面的词（[`Link::After`]）：前一个词停在 `mid`（从 `start` 起的 Pair 边的交界）上，
+/// 这里的词从那条边的后一个音节开始。按反那一处纠错记在前一个词上，这里不再扣；这个词里也不再纠别的错
+/// （和整个盖住 Pair 边的词一样，一个词最多纠一处）。
+fn collect_after(
+    graph: &SyllableGraph,
+    lexicon: &dyn Lexicon,
+    start: usize,
+    mid: usize,
+    max_syllables: usize,
+    per_span: usize,
+    config: &BeamConfig,
+) -> Vec<Span> {
+    let mut found = Found {
+        total_freq: lexicon.total_freq(),
+        ..Found::default()
+    };
+    let config = BeamConfig {
+        max_typos_per_word: config.max_typos_per_word.saturating_sub(1),
+        ..config.clone()
+    };
+    let walk = Walk { halves: false, link: Link::After(start as u32) };
+    for edge in graph.edges_from(start) {
+        let EdgeKind::Pair { second, mid: at, .. } = edge.kind else {
+            continue;
+        };
+        if at != mid {
+            continue;
+        }
+        let mut keys = vec![SyllableQuery::Full { id: second.id, erhua: false }];
+        record(lexicon, mid, edge.end, &keys, 0, 0, 0, &mut found, &config, false, walk);
+        if keys.len() < max_syllables && lexicon.has_longer(&keys) {
+            collect_dfs(
+                graph,
+                lexicon,
+                mid,
+                edge.end,
+                max_syllables,
+                0,
+                0,
+                &mut keys,
+                &mut found,
+                &config,
+                false,
+                walk,
+            );
+        }
+    }
+    spans_of(found, per_span, false)
+}
+
+/// 查到的词按（结束位置、[`Link`]）分组，组内按代价留前 `per_span` 个（`typo_quota`：纠错的另算名额）。
+fn spans_of(found: Found, per_span: usize, typo_quota: bool) -> Vec<Span> {
     // 同一个结束位置内按「词典代价 + 纠错代价」排序截断。
     // 不能跨结束位置按词频截断：单字的频次天然比多字词高，会把长词全挤掉。
     //
@@ -690,15 +804,20 @@ fn collect_spans(
     } = found;
     let word_of = |h: &Hit| &text[h.text.0 as usize..h.text.1 as usize];
     let mut order: Vec<u32> = (0..hits.len() as u32).collect();
-    // 按结束位置先粗分组，组内再排：组和组之间只比一个整数
-    order.sort_unstable_by_key(|&i| lookups[hits[i as usize].lookup as usize].end);
+    // 按结束位置先粗分组，组内再排：组和组之间只比结束位置和 Link。停在跨音节按反交界上的词另成一组，
+    // 不和同一个位置上照常结束的词抢名额（后面能接的词不一样）
+    let group_of = |i: u32| {
+        let lookup = &lookups[hits[i as usize].lookup as usize];
+        (lookup.end, lookup.link)
+    };
+    order.sort_unstable_by_key(|&i| group_of(i));
     let mut out = Vec::new();
     let mut group_start = 0;
     while group_start < order.len() {
-        let end = lookups[hits[order[group_start] as usize].lookup as usize].end;
+        let group_key = group_of(order[group_start]);
         let group_len = order[group_start..]
             .iter()
-            .position(|&i| lookups[hits[i as usize].lookup as usize].end != end)
+            .position(|&i| group_of(i) != group_key)
             .unwrap_or(order.len() - group_start);
         let group = &mut order[group_start..group_start + group_len];
         group_start += group_len;
@@ -770,21 +889,19 @@ fn collect_spans(
                     start: lookup.start,
                     end: lookup.end,
                 },
+                link: lookup.link,
             }
         }));
     }
-
-    // 未知音节兜底：每条精确边都允许直接当作一个未登录词，保证任何合法输入都能走到底。
-    for edge in graph.edges_from(pos) {
-        if edge.typo || edge.completion > 0 {
-            continue;
-        }
-        out.push(Span {
-            word: unknown_word(edge),
-            lexical: config.unknown_cost,
-        });
-    }
     out
+}
+
+/// [`collect_dfs`] 的走法：`halves` 时遇到 Pair 边另外查一遍只用它前一个音节、停在交界上的词（[`Link::Half`]），
+/// `link` 是这一趟查到的词都带的标记（接在拆开的 Pair 边后面的是 [`Link::After`]）。
+#[derive(Clone, Copy)]
+struct Walk {
+    halves: bool,
+    link: Link,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -800,6 +917,7 @@ fn collect_dfs(
     out: &mut Found,
     config: &BeamConfig,
     rare: bool,
+    walk: Walk,
 ) {
     for edge in graph.edges_from(pos) {
         let edge_typos = typos + usize::from(edge.typo);
@@ -808,60 +926,21 @@ fn collect_dfs(
             continue;
         }
         let before = keys.len();
+        // 拆开的跨音节按反：词停在交界上，只用前一个音节（见 Link）。不往下接：交界后面只能是同一条边的后一个音节
+        if let (true, EdgeKind::Pair { first, mid, .. }) = (walk.halves, edge.kind) {
+            keys.push(SyllableQuery::Full { id: first.id, erhua: false });
+            if keys.len() <= max_syllables {
+                let half = Walk { halves: false, link: Link::Half(edge.start as u32) };
+                record(lexicon, start, mid, keys, edge_typos, edge_swaps, 0, out, config, rare, half);
+            }
+            keys.truncate(before);
+        }
         edge.push_queries(keys);
         if keys.len() > max_syllables {
             keys.truncate(before);
             continue;
         }
-        let abbrev = keys.iter().filter(|q| q.is_jianpin()).count();
-        let jianpin = abbrev > 0;
-        // 生僻字只给打全了、没纠错的全拼（shi 列全 shi 的字）；sh、s 这种简拼和补全不带它们，
-        // 不然每打一个声母都要排几千个字
-        let common = !(rare && !jianpin && edge.completion == 0 && edge_typos == 0);
-        let skip_ext = !config.rare_ext_chars && keys.len() == 1;
-        // 单独一个 a、o、e 首字母不当一个字（e 当「而」、a 当「按」）：它本身就是个音节（呃、啊），当首字母只在
-        // 两个字以上的词里才说得通（安全 aq、二手车 esc）。不然 gudinged 第一个是硬凑的「固定 | 而 | 得」，
-        // 把照着打的「股定额的」挤出第一页
-        let lone_vowel = matches!(keys.as_slice(), [q] if is_vowel_initial(*q));
-        let lookup = out.lookups.len() as u32;
-        // 排序用的代价：和以前组内排序时现算的一样（词典代价 + 纠错、补全的代价）
-        let extra = (config.typo_cost * edge_typos as f64 - config.swap_discount * edge_swaps as f64)
-            + config.completion_cost * usize::from(edge.completion) as f64;
-        let total_freq = out.total_freq;
-        let before_hits = out.hits.len();
-        let (hits, text) = (&mut out.hits, &mut out.text);
-        let mut visit = |word: &str, freq: f64| {
-            if skip_ext && is_ext_char(word) {
-                return;
-            }
-            let lexical = freq_cost(freq, total_freq);
-            let at = text.len() as u32;
-            text.push_str(word);
-            hits.push(Hit {
-                lookup,
-                text: (at, text.len() as u32),
-                freq,
-                lexical,
-                key: lexical + extra,
-            });
-        };
-        if !lone_vowel {
-            lexicon.visit(keys, common, &mut visit);
-        }
-        if out.hits.len() > before_hits {
-            out.lookups.push(Lookup {
-                pinyin: pinyin_of(keys),
-                syllable_count: keys.len(),
-                jianpin,
-                abbrev,
-                ends_abbrev: keys.last().is_some_and(|q| q.is_jianpin()),
-                typos: edge_typos,
-                swaps: edge_swaps,
-                completion: usize::from(edge.completion),
-                start,
-                end: edge.end,
-            });
-        }
+        record(lexicon, start, edge.end, keys, edge_typos, edge_swaps, usize::from(edge.completion), out, config, rare, walk);
         if keys.len() < max_syllables && lexicon.has_longer(keys) {
             collect_dfs(
                 graph,
@@ -875,9 +954,78 @@ fn collect_dfs(
                 out,
                 config,
                 rare,
+                walk,
             );
         }
         keys.truncate(before);
+    }
+}
+
+/// 查 `keys` 这串音节的词，记进 `out`（[`collect_dfs`] 每走一条边查一次）。
+#[allow(clippy::too_many_arguments)]
+fn record(
+    lexicon: &dyn Lexicon,
+    start: usize,
+    end: usize,
+    keys: &[SyllableQuery],
+    typos: usize,
+    swaps: usize,
+    completion: usize,
+    out: &mut Found,
+    config: &BeamConfig,
+    rare: bool,
+    walk: Walk,
+) {
+    let abbrev = keys.iter().filter(|q| q.is_jianpin()).count();
+    let jianpin = abbrev > 0;
+    // 生僻字只给打全了、没纠错的全拼（shi 列全 shi 的字）；sh、s 这种简拼和补全不带它们，
+    // 不然每打一个声母都要排几千个字
+    let common = !(rare && !jianpin && completion == 0 && typos == 0);
+    let skip_ext = !config.rare_ext_chars && keys.len() == 1;
+    // 单独一个 a、o、e 首字母不当一个字（e 当「而」、a 当「按」）：它本身就是个音节（呃、啊），当首字母只在
+    // 两个字以上的词里才说得通（安全 aq、二手车 esc）。不然 gudinged 第一个是硬凑的「固定 | 而 | 得」，
+    // 把照着打的「股定额的」挤出第一页
+    let lone_vowel = matches!(keys, [q] if is_vowel_initial(*q));
+    if lone_vowel {
+        return;
+    }
+    let lookup = out.lookups.len() as u32;
+    // 排序用的代价：和以前组内排序时现算的一样（词典代价 + 纠错、补全的代价）
+    let extra = (config.typo_cost * typos as f64 - config.swap_discount * swaps as f64)
+        + config.completion_cost * completion as f64;
+    let total_freq = out.total_freq;
+    let before_hits = out.hits.len();
+    let (hits, text) = (&mut out.hits, &mut out.text);
+    let mut visit = |word: &str, freq: f64| {
+        if skip_ext && is_ext_char(word) {
+            return;
+        }
+        let lexical = freq_cost(freq, total_freq);
+        let at = text.len() as u32;
+        text.push_str(word);
+        hits.push(Hit {
+            lookup,
+            text: (at, text.len() as u32),
+            freq,
+            lexical,
+            key: lexical + extra,
+        });
+    };
+    lexicon.visit(keys, common, &mut visit);
+    if out.hits.len() > before_hits {
+        out.lookups.push(Lookup {
+            pinyin: pinyin_of(keys),
+            syllable_count: keys.len(),
+            jianpin,
+            abbrev,
+            ends_abbrev: keys.last().is_some_and(|q| q.is_jianpin()),
+            typos,
+            swaps,
+            completion,
+            start,
+            end,
+            link: walk.link,
+        });
     }
 }
 
@@ -977,8 +1125,8 @@ where
     // order[..sorted] 已经排好；下面多留切法的那一遍读到没排的地方时再排
     let mut sorted = 0;
     let fewest = states.iter().map(|s| s.typos).min().unwrap_or(0);
-    let mut seen: HashMap<(&'a str, usize), usize> = HashMap::new();
-    let mut texts: HashSet<(u64, &'a str, usize)> = HashSet::new();
+    let mut seen: HashMap<(&'a str, usize, Option<u32>), usize> = HashMap::new();
+    let mut texts: HashSet<(u64, &'a str, usize, Option<u32>)> = HashSet::new();
     let mut out = Vec::with_capacity(beam_size + TYPED_RESERVE + SEGMENTATION_RESERVE);
     let mut typed = 0usize;
     'ordered: for range in [0..head, head..order.len()] {
@@ -996,13 +1144,14 @@ where
                 continue;
             }
             let last = last_word(&state).unwrap_or("");
-            let kept = seen.entry((last, state.typos)).or_insert(0);
+            // 停在跨音节按反交界上的和照常结束的后面能接的词不一样，分开算名额
+            let kept = seen.entry((last, state.typos, state.pending)).or_insert(0);
             if *kept >= per_word {
                 continue;
             }
             // 末词相同、前面的字也一样（只是切法不同）的只留分数最高的那条，不占这个末词的名额。
             // 末词不同的不管字一不一样都留：二元模型下它们后面接的词分数不同
-            if per_word > 1 && !texts.insert((state.text_hash, last, state.typos)) {
+            if per_word > 1 && !texts.insert((state.text_hash, last, state.typos, state.pending)) {
                 continue;
             }
             *kept += 1;
@@ -1069,8 +1218,8 @@ mod tests {
         let mut order: Vec<(f64, u32)> = states.iter().enumerate().map(|(i, s)| (s.score, i as u32)).collect();
         order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let fewest = states.iter().map(|s| s.typos).min().unwrap_or(0);
-        let mut seen: HashMap<(&'a str, usize), usize> = HashMap::new();
-        let mut texts: HashSet<(u64, &'a str, usize)> = HashSet::new();
+        let mut seen: HashMap<(&'a str, usize, Option<u32>), usize> = HashMap::new();
+        let mut texts: HashSet<(u64, &'a str, usize, Option<u32>)> = HashSet::new();
         let mut out = Vec::new();
         let mut typed = 0usize;
         for state in order.iter().map(|&(_, i)| states[i as usize]) {
@@ -1082,11 +1231,11 @@ mod tests {
                 continue;
             }
             let last = last_word(&state).unwrap_or("");
-            let kept = seen.entry((last, state.typos)).or_insert(0);
+            let kept = seen.entry((last, state.typos, state.pending)).or_insert(0);
             if *kept >= per_word {
                 continue;
             }
-            if per_word > 1 && !texts.insert((state.text_hash, last, state.typos)) {
+            if per_word > 1 && !texts.insert((state.text_hash, last, state.typos, state.pending)) {
                 continue;
             }
             *kept += 1;
@@ -1140,6 +1289,7 @@ mod tests {
                     jianpin: next(7) == 0,
                     text_hash: next(40),
                     seg_hash: next(1 + round % 5),
+                    pending: None,
                 })
                 .collect();
             let last = |s: &Node| s.word.map(|(_, i)| WORDS[i]);
