@@ -804,10 +804,12 @@ fn replay(engine: &Engine, data: &str, learn_from: &str) {
         }
         let expected = expected.split('|').next().unwrap_or("").trim();
         // 照插件里真实的选法：整句对就选整句；不对就选最长的、对得上的句首候选，
-        // 剩下的拼音接着打；最后把拼出来的整句也记一次
+        // 剩下的拼音接着打。每选一个都带着候选的拼音记（和插件一样，选够次数能收进用户词库）；
+        // 分几次选出来的，最后把拼出来的整句也记一次（插件里的 Session::commit_with）
         engine.set_context("");
         let mut rest = input.to_string();
         let mut done = String::new();
+        let mut picked: Vec<String> = Vec::new();
         for _ in 0..16 {
             let candidates = engine.input(&rest);
             let want = &expected[done.len().min(expected.len())..];
@@ -815,8 +817,9 @@ fn replay(engine: &Engine, data: &str, learn_from: &str) {
                 .iter()
                 .find(|c| c.text == want && c.consumed >= rest.len())
             {
-                engine.record_selection(&c.text);
+                engine.record_selection_with_pinyin(&c.text, Some(&c.pinyin));
                 done.push_str(&c.text);
+                picked.push(c.pinyin.clone());
                 break;
             }
             let head = candidates
@@ -826,14 +829,15 @@ fn replay(engine: &Engine, data: &str, learn_from: &str) {
             let Some(head) = head else {
                 break;
             };
-            engine.record_selection(&head.text);
+            engine.record_selection_with_pinyin(&head.text, Some(&head.pinyin));
             done.push_str(&head.text);
+            picked.push(head.pinyin.clone());
             rest = rest[head.consumed..].to_string();
             engine.set_context(&done);
         }
-        if done == expected && done != input {
+        if done == expected && picked.len() > 1 {
             engine.set_context("");
-            engine.record_selection(expected);
+            engine.record_composed_word(expected, &picked.join(" "));
         }
     }
     engine.set_context("");
