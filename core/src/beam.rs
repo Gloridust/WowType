@@ -574,7 +574,7 @@ pub fn all_first_words(
     if graph.len() == 0 || per_span == 0 {
         return Vec::new();
     }
-    // 生僻字只在这里（翻页的长尾）出现，见 [`crate::lexicon::LexEntry::is_rare`]
+    // 只列出来的词条（频次不到 1：生僻字、补的读音）只在这里出现，见 [`crate::lexicon::LexEntry::is_rare`]
     const RARE: bool = true;
     let mut words: Vec<(BeamWord, f64)> = collect_spans(
         graph,

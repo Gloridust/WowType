@@ -23,10 +23,11 @@ use crate::syllable::{Syllable, SyllableId, SyllableQuery};
 
 /// 词库快照的魔数与格式版本。格式一变就改版本号，旧快照自动失效。
 ///
+/// 5：频次不到 1 的词也和生僻字一样排在每组最后（[`LexEntry::is_rare`]）；
 /// 4：多了单字的读音表（[`CharReadings`]）；3：各列数组原样写下来、载入时映射进来直接用（#233）；
 /// 2 以前是一条一条的词条。
 const CACHE_MAGIC: &[u8; 4] = b"WLC1";
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 5;
 /// 快照头的定长部分（后面接 [`CACHE_SECTIONS`] 个「偏移、字节数」）。
 const CACHE_HEADER: usize = 48;
 /// 快照里有几节数组，见 `MemoryLexicon::sections`。
@@ -122,18 +123,25 @@ pub struct LexEntry {
     pub initials: Vec<u8>,
 }
 
-/// [`LexEntry::is_rare`] 的判定，给手里只有词和频次的地方用。
-pub fn is_rare_char(word: &str, freq: f64) -> bool {
-    freq < 1.0 && word.chars().count() == 1
+/// [`LexEntry::is_rare`] 的判定，给手里只有频次的地方用。
+pub fn is_rare_freq(freq: f64) -> bool {
+    freq < 1.0
 }
 
 impl LexEntry {
-    /// 生僻字：频次不到 1 的单字（大字表补进来的读音，见 tools/rime2tsv.py --extra-chars）。
+    /// 只列出来的词条：频次不到 1。大多是生僻字（大字表补进来的读音，见 tools/rime2tsv.py --extra-chars），
+    /// 也有万象里降下去的繁体字（--demote-traditional）；给词补漏收的读音时也这样记（万象只记了 di 的「成功地」补 de）。
     ///
-    /// 它们不参与组句、不占前几页，只在翻页的长尾里列出来，保证一个音节的字都找得到。
-    /// 一个音节动辄几百个这样的字（yi 有六百多），让束搜索每一步都去排它们会慢很多。
+    /// 它们不参与组句，单打这个字、这个词时照样列出来：字只在翻页的长尾里，保证一个音节的字都找得到；
+    /// 整个输入正好是这个词时，排在同音的词后面。一个音节动辄几百个这样的字（yi 有六百多），
+    /// 让束搜索每一步都去排它们会慢很多。
+    ///
+    /// 词以前不算：频次低得几乎排不上，可束搜索里同一串字只留一条路径，词级语言模型又不认识这个词、
+    /// 不扣它和前后词的搭配分，整句里「不情愿 | 地」常被换成「不情愿地」这一条，带模型时一算分就挤出去了
+    /// （试着给万象补 0.9 的「不情愿地」，带模型打 lileibuqingyuandetongyile，第四个「李磊不情愿地同意了」
+    /// 成了「李磊不情愿得同意了」）。
     pub fn is_rare(&self) -> bool {
-        is_rare_char(&self.word, self.freq)
+        is_rare_freq(self.freq)
     }
 
     /// CJK 扩展 B 区及以后（U+20000 起）的单字，通用规范汉字表里的除外（[`COMMON_EXT_CHARS`]）。
@@ -194,7 +202,7 @@ pub trait Lexicon: Send + Sync {
     /// 也能在运行时安全地增删用户词。命中数很小，克隆成本可接受。
     fn lookup(&self, query: &[SyllableQuery]) -> Vec<LexEntry>;
 
-    /// 同 [`Lexicon::lookup`]，但不要生僻字（[`LexEntry::is_rare`]）。组句用这个。
+    /// 同 [`Lexicon::lookup`]，但不要只列出来的词条（频次不到 1，[`LexEntry::is_rare`]）。组句用这个。
     fn lookup_common(&self, query: &[SyllableQuery]) -> Vec<LexEntry> {
         let mut found = self.lookup(query);
         found.retain(|e| !e.is_rare());
@@ -598,7 +606,7 @@ impl MemoryLexicon {
     /// [`LexEntry::is_rare`]。
     #[inline]
     fn is_rare_at(&self, i: u32) -> bool {
-        self.freq(i) < 1.0 && is_single_char(self.word(i))
+        is_rare_freq(self.freq(i))
     }
 
     /// 第 i 个词条的音节键（索引里的写法）。
@@ -693,17 +701,7 @@ impl MemoryLexicon {
             let start = if e == 0 { 0 } else { p.key_end[e - 1] as usize };
             &p.keys[start..p.key_end[e] as usize]
         };
-        let is_rare = |e: u32| {
-            let e = e as usize;
-            let start = if e == 0 {
-                0
-            } else {
-                p.word_end[e - 1] as usize
-            };
-            p.freqs[e] < 1.0
-                && std::str::from_utf8(&p.words[start..p.word_end[e] as usize])
-                    .is_ok_and(is_single_char)
-        };
+        let is_rare = |e: u32| is_rare_freq(p.freqs[e as usize]);
         let mut scratch = Vec::new();
 
         // 全拼：按音节串排（稳定排序，同组里还是加词的先后），一段一组
@@ -1334,13 +1332,6 @@ fn counting_sort(
         }
     }
     (end, ids)
-}
-
-/// 只有一个字。
-#[inline]
-fn is_single_char(word: &str) -> bool {
-    let mut chars = word.chars();
-    chars.next().is_some() && chars.next().is_none()
 }
 
 impl MemoryLexicon {
@@ -3127,7 +3118,7 @@ mod tests {
             }
         };
 
-        // 单字（频次不到 1 就是生僻字，排在最后）和词都有；频次里有不合法的
+        // 单字和词都有（频次不到 1 的只列出来，排在最后）；频次里有不合法的
         let words = [
             "妮", "是", "子", "你好", "只是", "自私", "暗示", "昂", "死", "指",
         ];

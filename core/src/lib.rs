@@ -4290,9 +4290,12 @@ enum TailTier {
     OtherSplitChar,
 }
 
-/// 长尾里的生僻字（[`crate::lexicon::LexEntry::is_rare`]：频次不到 1 的单字）。
+/// 长尾里的生僻字：频次不到 1（[`crate::lexicon::LexEntry::is_rare`]）的单字。
 fn is_rare_char(c: &Candidate) -> bool {
-    c.words.len() == 1 && crate::lexicon::is_rare_char(&c.words[0].text, c.words[0].freq)
+    matches!(
+        c.words.as_slice(),
+        [w] if w.text.chars().count() == 1 && crate::lexicon::is_rare_freq(w.freq)
+    )
 }
 
 /// 全拼和只打声母的音节混着的候选（k yi -> 可以，yong z wen -> 用中文）。
@@ -5189,6 +5192,29 @@ mod tests {
     }
 
     #[test]
+    fn listed_only_words_never_in_sentences() {
+        // 频次不到 1 的词（万象补的漏收读音：「不情愿地」读 de）和生僻字一样只列出来：整个输入正好是它、
+        // 或者打的是它开头的长句时照样列，整句里不拿它凑。以前「不情愿地接受」就是拿它凑的：束搜索里
+        // 同一串字只留一条路径，词级语言模型不认识它、不扣搭配分，整句里的「不情愿 | 地」常被它换掉，
+        // 带模型时再一算分就挤出去了（万象 lileibuqingyuandetongyile 第四个「李磊不情愿地同意了」没了）
+        let mut e = engine(concat!(
+            "bu qing yuan\t不情愿\t5000\nde\t的\t90000\n",
+            "jie shou\t接受\t8000\nbu qing yuan de\t不情愿地\t0.9\n",
+        ));
+        e.set_max_candidates(100);
+        let texts: Vec<String> = e.input("buqingyuande").into_iter().map(|c| c.text).collect();
+        assert!(
+            texts.iter().take(3).any(|t| t == "不情愿地"),
+            "单打要列出来：{texts:?}"
+        );
+        let list = e.input("buqingyuandejieshou");
+        let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts.first(), Some(&"不情愿的接受"), "{texts:?}");
+        assert!(!texts.contains(&"不情愿地接受"), "整句不拿它凑：{texts:?}");
+        assert!(texts.contains(&"不情愿地"), "句首词照样列：{texts:?}");
+    }
+
+    #[test]
     fn ext_chars_hidden_by_char_not_by_freq() {
         // 通用规范汉字表里的扩展区字（𬭩）照常出；别的扩展区单字不管频次多少都藏（万象词库
         // 把它们记成普通单字）；含这些字的词不受影响
@@ -5208,9 +5234,11 @@ mod tests {
     }
 
     #[test]
-    fn lookup_common_drops_rare_chars() {
-        let lex = MemoryLexicon::from_tsv_str("shi\t是\t9000\nshi\t𬤊\t0.7\nshi shi\t事实\t0.5\n")
-            .unwrap();
+    fn lookup_common_drops_listed_only_entries() {
+        let lex = MemoryLexicon::from_tsv_str(
+            "shi\t是\t9000\nshi\t𬤊\t0.7\nshi shi\t实施\t300\nshi shi\t事实\t0.5\n",
+        )
+        .unwrap();
         let shi = crate::syllable::id_of("shi").unwrap();
         let q = [SyllableQuery::Full {
             id: shi,
@@ -5220,13 +5248,19 @@ mod tests {
         let common: Vec<String> = lex.lookup_common(&q).into_iter().map(|e| e.word).collect();
         assert_eq!(all, ["是", "𬤊"]);
         assert_eq!(common, ["是"]);
-        // 只看单字：低频的词照样能组句
+        // 词也一样：频次不到 1 的只列出来，不拿来组句（见 listed_only_words_never_in_sentences）
+        let two_all: Vec<String> = lex
+            .lookup(&[q[0], q[0]])
+            .into_iter()
+            .map(|e| e.word)
+            .collect();
         let two: Vec<String> = lex
             .lookup_common(&[q[0], q[0]])
             .into_iter()
             .map(|e| e.word)
             .collect();
-        assert_eq!(two, ["事实"]);
+        assert_eq!(two_all, ["实施", "事实"]);
+        assert_eq!(two, ["实施"]);
     }
 
     #[test]
