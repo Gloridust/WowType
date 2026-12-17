@@ -591,7 +591,9 @@ private:
     std::string recentEmojiPath() const;
     /// 把引擎、上文、设置同步给会话（引擎是后台载入的，设置可能刚改过）。
     void syncSession(WowtypeState *state);
-    /// 同步后交给会话处理一个按下的键；action 是 WOWTYPE_KEY_ACTION_*（fcitx5 全局的翻页、
+    /// 处理按键前，接收载入完成的引擎并同步会话设置与模式。
+    void prepareKeySession(fcitx::InputContext *ic, WowtypeState *state);
+    /// 交给已同步的会话处理一个按下的键；action 是 WOWTYPE_KEY_ACTION_*（fcitx5 全局的翻页、
     /// 移动候选热键）。返回会话的 frame（会话没建好时为 NULL）。
     /// 带上应用里光标前的字（prevChar）和输入框情况（密码框、互译时不自动补空格）。
     const WowtypeFrame *sessionKey(fcitx::InputContext *ic, WowtypeState *state,

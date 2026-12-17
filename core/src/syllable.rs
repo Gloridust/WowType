@@ -341,6 +341,47 @@ pub fn syllable_from_bytes(bytes: &[u8]) -> Option<Syllable> {
         .map(|i| table[i].1)
 }
 
+/// 漏按音节中间一键时的补字结果，按插入位置、字母的顺序返回。
+pub(crate) fn missing_letter_syllables(bytes: &[u8]) -> &'static [Syllable] {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<HashMap<u32, Vec<Syllable>>> = OnceLock::new();
+
+    let Some(key) = pack(bytes) else {
+        return &[];
+    };
+    TABLE
+        .get_or_init(|| {
+            let mut found: HashMap<u32, Vec<(usize, u8, Syllable)>> = HashMap::new();
+            for text in SYLLABLES.iter().chain(ALIASES.iter().map(|(alias, _)| alias)) {
+                let Some(syllable) = Syllable::from_text(text) else {
+                    continue;
+                };
+                let bytes = text.as_bytes();
+                if !(3..=MAX_SYLLABLE_LEN).contains(&bytes.len()) {
+                    continue;
+                }
+                for i in 1..bytes.len() - 1 {
+                    let mut shortened = [0; MAX_SYLLABLE_LEN - 1];
+                    shortened[..i].copy_from_slice(&bytes[..i]);
+                    shortened[i..bytes.len() - 1].copy_from_slice(&bytes[i + 1..]);
+                    if let Some(key) = pack(&shortened[..bytes.len() - 1]) {
+                        found.entry(key).or_default().push((i, bytes[i], syllable));
+                    }
+                }
+            }
+            found
+                .into_iter()
+                .map(|(key, mut matches)| {
+                    matches.sort_unstable_by_key(|&(i, letter, _)| (i, letter));
+                    (key, matches.into_iter().map(|(_, _, syllable)| syllable).collect())
+                })
+                .collect()
+        })
+        .get(&key)
+        .map_or(&[], Vec::as_slice)
+}
+
 pub fn is_valid(text: &str) -> bool {
     bsearch(SYLLABLES, canonical(text)).is_some()
 }

@@ -230,6 +230,28 @@ impl LanguageModel for WordLm {
         }
     }
 
+    fn score_matrix(&self, previous: &[Option<&str>], words: &[Option<&str>], scores: &mut [f64]) {
+        if words.is_empty() {
+            return;
+        }
+        // 每个后续词只解析一次编号，所有前词行复用。
+        let ids: Vec<_> = words.iter().map(|word| word.map(|word| self.id(word))).collect();
+        for (&prev, row) in previous.iter().zip(scores.chunks_exact_mut(words.len())) {
+            let Some(p) = self.id(prev.unwrap_or(BOS)) else {
+                row.fill(0.0);
+                continue;
+            };
+            let backoff = self.backoff[p as usize] as f64;
+            for (&id, score) in ids.iter().zip(row) {
+                *score = match id {
+                    Some(Some(c)) => self.pair(p, c).map_or(backoff, f64::from),
+                    Some(None) => backoff.max(OOV_FLOOR),
+                    None => 0.0,
+                };
+            }
+        }
+    }
+
     fn knows_word(&self, word: &str) -> Option<bool> {
         Some(self.id(word).is_some())
     }
@@ -581,7 +603,19 @@ mod tests {
             lm.score(Some("明天"), "面")
         );
         assert_eq!(lm.top_next("明天", 1)[0].0, "见");
+
+        let previous = [None, Some("不认识"), Some("明天")];
+        let words = [Some("我们"), Some("见"), Some("面"), Some("不认识"), None];
+        let mut scores = [0.0; 15];
+        lm.score_matrix(&previous, &words, &mut scores);
+        for (&prev, row) in previous.iter().zip(scores.chunks_exact(words.len())) {
+            for (&word, &score) in words.iter().zip(row) {
+                let scalar = word.map_or(0.0, |word| lm.score(prev, word));
+                assert_eq!(score.to_bits(), scalar.to_bits(), "{prev:?} {word:?}");
+            }
+        }
     }
+
 
     /// 加了标记的模型分数一样；标记能读出来、能换；文件开头就能认出标记。
     #[test]

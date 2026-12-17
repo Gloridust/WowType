@@ -385,6 +385,39 @@ impl LanguageModel for LearnedLm<'_> {
         }
     }
 
+    /// 每格和 [`LearnedLm::score_reading`] 一位不差（同样先基础分、再加同样算出来的搭配分）。
+    /// 一个前词的搭配只查一次表：绝大多数前词一条都没学过，整行就不用再查。
+    fn score_reading_matrix(&self, previous: &[Option<&str>], words: &[Option<(&str, &str)>], scores: &mut [f64]) {
+        if words.is_empty() {
+            return;
+        }
+        let texts: Vec<Option<&str>> = words.iter().map(|w| w.map(|(text, _)| text)).collect();
+        self.base.score_matrix(previous, &texts, scores);
+        for (&prev, row) in previous.iter().zip(scores.chunks_exact_mut(words.len())) {
+            // 同 base_score
+            if prev.is_none() && self.mid_sentence {
+                row.fill(0.0);
+            }
+            let Some(prev) = prev.or(self.start) else {
+                continue;
+            };
+            // 同 UserPairs::bonus_for：先按字查有没有学过，有了才查读音
+            let next = self.pairs.map.get(prev);
+            for (&word, score) in words.iter().zip(row) {
+                let Some((cur, pinyin)) = word else {
+                    continue;
+                };
+                *score += match next {
+                    Some(next) if next.contains_key(cur) => {
+                        entry_for_reading(next, cur, &self.readings.of(cur, pinyin))
+                            .map_or(0.0, |entry| pair_bonus(entry, self.at_ms))
+                    }
+                    _ => 0.0,
+                };
+            }
+        }
+    }
+
     fn has_bigram(&self, prev: &str, cur: &str) -> bool {
         self.base.has_bigram(prev, cur) || self.pairs.get(prev, cur).is_some()
     }
@@ -977,6 +1010,70 @@ mod tests {
         assert!(lm.score(Some("发"), "给") > lm.score(Some("发"), "个"));
         // 句首没有前一个词时用 start
         assert!(lm.score(None, "给") > lm.score(None, "个"));
+    }
+
+    /// 束搜索用的批量打分（[`LearnedLm::score_reading_matrix`]）每格都和一个一个打的 score_reading 一位不差：
+    /// 按读音学到的搭配、句首用 start、接着前文打（mid_sentence）都算上。
+    #[test]
+    fn reading_matrix_matches_score_reading() {
+        let readings = Readings::new(std::sync::Arc::new(
+            crate::MemoryLexicon::from_tsv_str("he\t和\t6252031\nhuo\t和\t4126\nhuo\t或\t8967870\nni\t你\t100\n")
+                .unwrap(),
+        ));
+        let mut pairs = UserPairs::default();
+        // 「你」后面按 huo 学过两次「和」、按 he 学过一次；还有「你 或」「和 你」
+        pairs.learn_reading("你", "和", &readings.of("和", "huo"), 1000);
+        pairs.learn_reading("你", "和", &readings.of("和", "huo"), 2000);
+        pairs.learn_reading("你", "和", &readings.of("和", "he"), 3000);
+        pairs.learn_reading("你", "或", &readings.of("或", "huo"), 3000);
+        pairs.learn_reading("和", "你", &readings.of("你", "ni"), 3000);
+        let mut base = BigramLm::new();
+        for (word, count) in [("你", 50.0), ("和", 30.0), ("或", 20.0), ("他", 10.0)] {
+            base.add_unigram(word, count);
+        }
+        base.add_bigram("你", "和", 5.0);
+        base.add_bigram("他", "或", 2.0);
+        let previous = [None, Some("你"), Some("和"), Some("他"), Some("没学过的词")];
+        let words = [
+            Some(("和", "he")),
+            Some(("和", "huo")),
+            Some(("和", "h")),
+            Some(("或", "huo")),
+            Some(("你", "ni")),
+            None,
+            Some(("他", "ta")),
+        ];
+        for start in [None, Some("你")] {
+            for mid_sentence in [false, true] {
+                let lm = LearnedLm {
+                    base: &base,
+                    pairs: &pairs,
+                    readings: &readings,
+                    start,
+                    at_ms: 5000,
+                    mid_sentence,
+                };
+                let mut scores = vec![f64::NAN; previous.len() * words.len()];
+                lm.score_reading_matrix(&previous, &words, &mut scores);
+                for (&prev, row) in previous.iter().zip(scores.chunks_exact(words.len())) {
+                    for (&word, &score) in words.iter().zip(row) {
+                        let scalar = word.map_or(0.0, |(cur, pinyin)| lm.score_reading(prev, cur, pinyin));
+                        assert_eq!(score.to_bits(), scalar.to_bits(), "{start:?} {mid_sentence} {prev:?} {word:?}");
+                    }
+                }
+            }
+        }
+        // 上面比的不是一堆 0：按 huo 学得多，同一个「和」按 huo 打时加得多
+        let lm = LearnedLm {
+            base: &base,
+            pairs: &pairs,
+            readings: &readings,
+            start: None,
+            at_ms: 5000,
+            mid_sentence: false,
+        };
+        assert!(lm.score_reading(Some("你"), "和", "huo") > lm.score_reading(Some("你"), "和", "he"));
+        assert!(lm.score_reading(Some("你"), "和", "he") > lm.score_reading(Some("他"), "和", "he"));
     }
 
     #[test]
