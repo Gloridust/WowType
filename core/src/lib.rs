@@ -4923,12 +4923,14 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
     } else {
         (kept, Vec::new())
     };
-    // 但第一名只是几个单字硬凑的整句（tianqu -> 天 | 去），而纠一处错就是个词（天气）时，
-    // 这个词放第二位：打的多半是这个词，只是按错了一个键
+    // 但第一名只是硬凑的整句（tianqu -> 天 | 去，gongtongjingu -> 共同 | 筋骨），而纠一处错就是个词（天气、共同进步）时，
+    // 这个词放第二位（长输入在句首词后面）：打的多半是这个词，只是按错了一个键。
+    // 硬凑的：全是单字，或者字连起来不是常用词（[`is_word_composition`]）。以前只认全是单字的，「共同 | 筋骨」这种
+    // 带多字词的不算，纠错的整词排在所有单字后面，常用词打错一个键常常第一页没有
     let weak_top = kept.first().is_some_and(|c| {
         is_sentence(c)
             && c.features.history_use_count == 0.0
-            && c.words.iter().all(|w| w.pinyin.split_whitespace().count() == 1)
+            && (c.words.iter().all(|w| w.pinyin.split_whitespace().count() == 1) || !is_word_composition(c))
     });
     if weak_top {
         let top = kept[0].score;
@@ -4986,8 +4988,10 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
 /// 实测 你好 −6.6 vs 泥 | 好 −15.5，电脑 −7.6 vs 点 | 脑 −14.8；整句评测不受影响。
 const JUNK_SENTENCE_MARGIN: f64 = 3.0;
 
-/// [`compose_candidates`]：纠一处错得到的词最多比单字硬凑的第一名差多少，还能排第二。
-/// 实测 tianqu：天 | 去 −11.1，天气（纠一处）−15.9，差 4.8。
+/// [`compose_candidates`]：纠一处错得到的词最多比硬凑的第一名差多少，还能排第二。
+/// 实测 tianqu：天 | 去 −11.1，天气（纠一处）−15.9，差 4.8。带多字词的硬凑整句（共同 | 筋骨）也用这个：
+/// 常用词打错一个键的 3598 条里，6.5 时纠错的词进前三的多 330～361 条；放宽到 10 只再多 13～19 条，
+/// 自家评测集前三掉的冷门词（贸易证、造漆厂从第 3 挪到第 4）却从 0～1 条变成 2～5 条。
 const TYPO_WORD_GAP: f64 = 6.5;
 
 /// 第一个候选是英文词表里的词（iPhone、hello）时，去掉硬解出来的中文：两处纠错的（屁 | 好呢）、
@@ -7318,6 +7322,35 @@ mod tests {
         let texts: Vec<String> = e.input("tianqu").into_iter().map(|c| c.text).collect();
         assert_eq!(texts.first().map(String::as_str), Some("天去"), "{texts:?}");
         assert_eq!(texts.get(1).map(String::as_str), Some("天气"), "{texts:?}");
+    }
+
+    #[test]
+    fn one_typo_word_follows_a_stitched_sentence() {
+        // gongtongjingu（b 按成了旁边的 g）：照着打是「共同 | 筋骨」，不全是单字，可字连起来也不是词；
+        // 纠一处错就是「共同进步」，排在句首词「共同」后面，以前排在所有单字后面（第一页没有）
+        let e = engine(concat!(
+            "gong tong\t共同\t500000\n",
+            "jin gu\t筋骨\t20000\n",
+            "jin bu\t进步\t30000\n",
+            "gong tong jin bu\t共同进步\t400000\n",
+            "gong\t共\t100000\n",
+            "gong\t工\t90000\n",
+            "gong\t公\t80000\n",
+            "gong\t功\t70000\n",
+            "gong\t攻\t60000\n",
+            "gong\t供\t50000\n",
+            "gong\t宫\t40000\n",
+            "gong\t弓\t30000\n",
+            "gong\t躬\t20000\n",
+            "tong\t同\t100000\n",
+            "jin\t进\t100000\n",
+            "gu\t骨\t50000\n",
+            "bu\t步\t50000\n",
+        ));
+        let texts: Vec<String> = e.input("gongtongjingu").into_iter().map(|c| c.text).collect();
+        assert_eq!(texts.first().map(String::as_str), Some("共同筋骨"), "{texts:?}");
+        let at = texts.iter().position(|t| t == "共同进步");
+        assert!(at.is_some_and(|i| i <= 2), "{texts:?}");
     }
 
     #[test]
