@@ -7365,6 +7365,39 @@ mod tests {
     }
 
     #[test]
+    fn missing_first_letter_of_a_later_syllable() {
+        // nihifanlema：chi 的 c 漏按了。以前音节开头漏的不补，hi 只能补成 hai、hui（中间漏按），第一个是「你还反了吗」
+        let e = engine(concat!(
+            "ni\t你\t500000\n",
+            "chi fan\t吃饭\t300000\n",
+            "chi\t吃\t100000\n",
+            "fan\t饭\t100000\n",
+            "fan\t反\t50000\n",
+            "hai\t还\t300000\n",
+            "le\t了\t800000\n",
+            "ma\t吗\t500000\n",
+        ));
+        let texts: Vec<String> = e.input("nihifanlema").into_iter().map(|c| c.text).collect();
+        assert_eq!(texts.first().map(String::as_str), Some("你吃饭了吗"), "{texts:?}");
+        // 第一个音节开头漏的不补
+        let texts: Vec<String> = e.input("ifan").into_iter().map(|c| c.text).collect();
+        assert!(!texts.iter().any(|t| t.contains("吃饭")), "{texts:?}");
+        // 前面是读得通的 pin 再加 g 时不补 g：ping | [g]uo 就是前后鼻音的读法，「苹果」由模糊音兜底给，不算纠错
+        let e = engine("pin\t品\t50000\nguo\t过\t500000\nping guo\t苹果\t2000000\n");
+        let found = e.input("pinguo");
+        let apple = found.iter().find(|c| c.text == "苹果");
+        assert!(
+            apple.is_some_and(|c| c.features.typo_count == 0.0 && c.features.fuzzy),
+            "{:?}",
+            found.iter().map(|c| (&c.text, c.features.typo_count, c.features.fuzzy)).collect::<Vec<_>>()
+        );
+        // 前一个音节连上这串字母本身就是个音节时不补：jiu 不拆成 ji | [x]u（继续）
+        let e = engine("jiu\t就\t500000\nji\t几\t300000\nji xu\t继续\t2000000\n");
+        let texts: Vec<String> = e.input("jiu").into_iter().map(|c| c.text).collect();
+        assert!(!texts.iter().any(|t| t == "继续"), "{texts:?}");
+    }
+
+    #[test]
     fn one_typo_word_follows_a_sentence_of_single_characters() {
         // tianqu：第一名「天 | 去」是两个单字硬凑的，纠一处错（u 当 i）就是「天气」，排第二
         let e = engine("tian\t天\t100000\nqu\t去\t100000\ntian qi\t天气\t1000000\n");
