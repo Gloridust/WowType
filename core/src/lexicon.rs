@@ -209,6 +209,14 @@ pub trait Lexicon: Send + Sync {
     /// 把模糊音查询要用的索引先建好（载入词库的后台线程里调，免得第一次按键时现建）。默认什么都不做。
     fn prepare_fuzzy(&self) {}
 
+    /// 遍历词典里每个词条中与音节一一对应的字读音 `(字, 音节 ID)`。
+    ///
+    /// 返回 `true` 表示把全部词条都遍历了；返回 `false`（默认）表示无法保证完整，
+    /// 调用方不能据此做剪枝。
+    fn visit_char_readings(&self, _f: &mut dyn FnMut(char, SyllableId)) -> bool {
+        false
+    }
+
     /// 是否存在比 query 更长、且以 query 开头的词。
     ///
     /// 束搜索靠它剪掉不可能成词的音节串；不确定时返回 true（只影响速度，不影响结果）。
@@ -1314,6 +1322,20 @@ impl Lexicon for MemoryLexicon {
         self.visit_ids(query, common, &mut |i| f(self.word(i), self.freq(i)));
     }
 
+    fn visit_char_readings(&self, f: &mut dyn FnMut(char, SyllableId)) -> bool {
+        for i in 0..self.len() as u32 {
+            let word = self.word(i);
+            let keys = self.keys_at(i);
+            if word.chars().count() != keys.len() {
+                continue;
+            }
+            for (ch, &raw) in word.chars().zip(keys) {
+                f(ch, raw & 0x7fff);
+            }
+        }
+        true
+    }
+
     fn has_longer(&self, query: &[SyllableQuery]) -> bool {
         if query.iter().any(|q| q.is_jianpin()) {
             // 简拼、混合查询按声母剪（只看声母会少剪一些，不会错剪）
@@ -1484,6 +1506,10 @@ impl Lexicon for FuzzyLexicon<'_> {
 
     fn lookup_fuzzy(&self, query: &[SyllableQuery], groups: u32) -> Vec<LexEntry> {
         self.inner.lookup_fuzzy(query, groups)
+    }
+
+    fn visit_char_readings(&self, f: &mut dyn FnMut(char, SyllableId)) -> bool {
+        self.inner.visit_char_readings(f)
     }
 
     fn total_freq(&self) -> f64 {
@@ -1945,6 +1971,19 @@ impl Lexicon for UserLexicon {
             .for_each(|e| f(&e.word, e.freq));
     }
 
+    fn visit_char_readings(&self, f: &mut dyn FnMut(char, SyllableId)) -> bool {
+        let mut complete = self.base.visit_char_readings(&mut *f);
+        match self.user.read() {
+            Ok(user) => complete &= user.lexicon.visit_char_readings(&mut *f),
+            Err(_) => complete = false,
+        }
+        match self.custom_lexicon.read() {
+            Ok(custom) => complete &= custom.visit_char_readings(&mut *f),
+            Err(_) => complete = false,
+        }
+        complete
+    }
+
     fn has_longer(&self, query: &[SyllableQuery]) -> bool {
         self.base.has_longer(query)
             || self
@@ -2301,6 +2340,36 @@ mod tests {
         let found = lex.lookup(&[xi.query(false), an.query(false)]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].word, "西安");
+    }
+
+    #[test]
+    fn visit_char_readings_covers_single_and_multi_char_entries() {
+        let base: Arc<dyn Lexicon> = Arc::new(
+            MemoryLexicon::from_tsv_str(
+                "ni\t你\t9000\nhao\t号\t100\nni hao\t你好\t10000\nni\t甲乙\t1\n",
+            )
+            .unwrap(),
+        );
+        let ni = Syllable::from_text("ni").unwrap().id;
+        let hao = Syllable::from_text("hao").unwrap().id;
+        let mut readings = Vec::new();
+        assert!(base.visit_char_readings(&mut |ch, id| readings.push((ch, id))));
+        assert!(readings.contains(&('你', ni)));
+        assert!(readings.contains(&('号', hao)));
+        assert!(readings.contains(&('好', hao)), "{readings:?}");
+        // 字数和音节数对不上的词条跳过
+        assert!(!readings.iter().any(|&(ch, _)| ch == '甲' || ch == '乙'));
+
+        // 用户词和自定义词也一起遍历
+        let user = UserLexicon::new(Arc::new(MemoryLexicon::from_tsv_str("ni\t你\t9\n").unwrap()));
+        user.add("hao", "好", 100.0).unwrap();
+        user.set_custom_tsv("zhong\t忠\n");
+        let zhong = Syllable::from_text("zhong").unwrap().id;
+        let mut overlay = Vec::new();
+        assert!(user.visit_char_readings(&mut |ch, id| overlay.push((ch, id))));
+        assert!(overlay.contains(&('你', ni)));
+        assert!(overlay.contains(&('好', hao)));
+        assert!(overlay.contains(&('忠', zhong)));
     }
 
     #[test]

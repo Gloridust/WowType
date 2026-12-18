@@ -212,6 +212,16 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 辅码可行性前缀缓存。
+enum AuxFeasibility {
+    /// 还没建过。
+    Unbuilt,
+    /// 词典遍历不完整，不能据此裁剪（全部放行）。
+    Incomplete,
+    /// 全部词条的 `(字, 音节)` 读音建成的按音节前缀表。
+    Complete(HashMap<SyllableId, AuxPrefixes>),
+}
+
 /// 拼音引擎。
 pub struct Engine {
     /// 原始词库（只读）。
@@ -224,8 +234,8 @@ pub struct Engine {
     general_lm: Arc<dyn LanguageModel>,
     ranker: Arc<dyn Ranker>,
     config: EngineConfig,
-    /// 每个音节在该读音下的单字辅码前缀表，按音节缓存（[`Engine::aux_prefix_feasible`]）。
-    aux_prefixes: RwLock<HashMap<SyllableId, AuxPrefixes>>,
+    /// 全部词条按音节的单字辅码前缀表（懒建，[`Engine::aux_prefix_feasible`] 用）。
+    aux_prefixes: RwLock<AuxFeasibility>,
     /// 用户选词历史：候选文本 -> (次数, 上次时间)。
     history: RwLock<HashMap<String, HistoryEntry>>,
     /// 光标前已上屏的文本，用于上下文 bigram 特征。
@@ -267,7 +277,7 @@ impl Engine {
             lm,
             ranker: Arc::new(LinearRanker::default()),
             config: EngineConfig::default(),
-            aux_prefixes: RwLock::new(HashMap::new()),
+            aux_prefixes: RwLock::new(AuxFeasibility::Unbuilt),
             history: RwLock::new(HashMap::new()),
             context: RwLock::new(String::new()),
             pairs: RwLock::new(UserPairs::default()),
@@ -424,8 +434,12 @@ impl Engine {
         // 频次随选用次数增长但有上限，避免用户词压过通用高频词
         let freq = (1000.0 * heat.round().max(1.0)).min(50_000.0);
         let before = self.lexicon.entry(word);
+        // 同一个词只是频次变了（重复选同一个词）时字读音没变，不用清辅码前缀缓存
+        let readings_changed = before.as_ref().map_or(true, |(old, _)| old != pinyin);
         if self.lexicon.add(pinyin, word, freq).is_ok() {
-            self.invalidate_aux_prefixes();
+            if readings_changed {
+                self.invalidate_aux_prefixes();
+            }
             self.journal(vec![learn::Change::UserWord {
                 word: word.to_string(),
                 before,
@@ -968,42 +982,51 @@ impl Engine {
         self.config.shuangpin_aux = on;
     }
 
-    /// 这个读音下有没有单字以 `filter` 为辅码前缀。按音节缓存，用户词增删时清空。
+    /// 这个读音下有没有字以 `filter` 为辅码前缀。懒建全部词条的按音节缓存，
+    /// 用户词增删时失效；词典遍历不完整时不裁剪。
     fn aux_prefix_feasible(&self, id: SyllableId, filter: AuxFilter) -> bool {
         if filter.is_empty() {
             return true;
         }
         if let Ok(cache) = self.aux_prefixes.read() {
-            if let Some(prefixes) = cache.get(&id) {
-                return prefixes.is_empty() || prefixes.has(filter);
-            }
-        }
-        let query = [SyllableQuery::Full {
-            id,
-            erhua: false,
-            aux: AuxFilter::NONE,
-        }];
-        let table = AuxTable::builtin();
-        let mut prefixes = AuxPrefixes::default();
-        for entry in self.lexicon.lookup(&query) {
-            let mut chars = entry.word.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next()) {
-                if let Some(code) = table.code(ch) {
-                    prefixes.insert(code);
+            match &*cache {
+                AuxFeasibility::Complete(prefixes) => {
+                    return prefixes.get(&id).is_some_and(|p| p.has(filter));
                 }
+                AuxFeasibility::Incomplete => return true,
+                AuxFeasibility::Unbuilt => {}
             }
         }
-        // 这个音节没有单字条目（只有多字词里有这个读音）时不知道能配哪些辅码，保守放行
-        let feasible = prefixes.is_empty() || prefixes.has(filter);
-        if let Ok(mut cache) = self.aux_prefixes.write() {
-            cache.insert(id, prefixes);
+        let Ok(mut cache) = self.aux_prefixes.write() else {
+            return true;
+        };
+        match &*cache {
+            AuxFeasibility::Complete(prefixes) => {
+                return prefixes.get(&id).is_some_and(|p| p.has(filter));
+            }
+            AuxFeasibility::Incomplete => return true,
+            AuxFeasibility::Unbuilt => {}
         }
-        feasible
+        let table = AuxTable::builtin();
+        let mut prefixes: HashMap<SyllableId, AuxPrefixes> = HashMap::new();
+        let complete = self.lexicon.visit_char_readings(&mut |ch, id| {
+            if let Some(code) = table.code(ch) {
+                prefixes.entry(id).or_default().insert(code);
+            }
+        });
+        if complete {
+            let feasible = prefixes.get(&id).is_some_and(|p| p.has(filter));
+            *cache = AuxFeasibility::Complete(prefixes);
+            feasible
+        } else {
+            *cache = AuxFeasibility::Incomplete;
+            true
+        }
     }
 
     fn invalidate_aux_prefixes(&self) {
         if let Ok(mut cache) = self.aux_prefixes.write() {
-            cache.clear();
+            *cache = AuxFeasibility::Unbuilt;
         }
     }
 
@@ -5620,6 +5643,65 @@ mod tests {
         e.set_shuangpin(true);
         e.set_shuangpin_scheme(scheme);
         e
+    }
+
+    /// 没实现 `visit_char_readings` 的词库：默认返回 false，引擎不能据此剪枝。
+    struct OpaqueLexicon(MemoryLexicon);
+
+    impl Lexicon for OpaqueLexicon {
+        fn lookup(&self, query: &[SyllableQuery]) -> Vec<LexEntry> {
+            self.0.lookup(query)
+        }
+
+        fn lookup_common(&self, query: &[SyllableQuery]) -> Vec<LexEntry> {
+            self.0.lookup_common(query)
+        }
+
+        fn visit(&self, query: &[SyllableQuery], common: bool, f: &mut dyn FnMut(&str, f64)) {
+            self.0.visit(query, common, f);
+        }
+
+        fn lookup_fuzzy(&self, query: &[SyllableQuery], groups: u32) -> Vec<LexEntry> {
+            self.0.lookup_fuzzy(query, groups)
+        }
+
+        fn has_longer(&self, query: &[SyllableQuery]) -> bool {
+            self.0.has_longer(query)
+        }
+
+        fn total_freq(&self) -> f64 {
+            self.0.total_freq()
+        }
+
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    #[test]
+    fn shuangpin_aux_multi_char_word_reading_is_not_pruned() {
+        use crate::shuangpin::Scheme;
+        // hao 的单字只有「号」(kv)，「好」(nz) 只在多字词「你好」里
+        let tsv = "ni\t你\t9000\nhao\t号\t100\nni hao\t你好\t10000\n";
+        for opaque in [false, true] {
+            let base = MemoryLexicon::from_tsv_str(tsv).unwrap();
+            let lexicon: Arc<dyn Lexicon> = if opaque {
+                Arc::new(OpaqueLexicon(base))
+            } else {
+                Arc::new(base)
+            };
+            let mut e = Engine::new(lexicon, Arc::new(BigramLm::default()));
+            e.set_max_candidates(50);
+            e.set_shuangpin(true);
+            e.set_shuangpin_scheme(Scheme::Xiaohe);
+            let c = e.input("nihcnz");
+            assert!(c.iter().any(|x| x.text == "你好"), "opaque={opaque}: {c:?}");
+            let c = e.input("nihc");
+            assert!(
+                c.iter().any(|x| x.text == "你好"),
+                "opaque={opaque}: 普通输入照常: {c:?}"
+            );
+        }
     }
 
     #[test]

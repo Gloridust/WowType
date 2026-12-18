@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use crate::lexicon::{LexEntry, Lexicon};
-use crate::syllable::SyllableQuery;
+use crate::syllable::{SyllableId, SyllableQuery};
 
 /// 一位或两位辅码约束；空约束表示不加辅码。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
@@ -157,11 +157,6 @@ impl AuxPrefixes {
         self.full.insert(code);
     }
 
-    /// 一个码也没有；调用方据此保守放行（单字条目里没有这个音节时不能错剪）。
-    pub fn is_empty(&self) -> bool {
-        self.full.is_empty()
-    }
-
     /// 已插入的码中是否存在以 `filter` 为前缀的码。
     pub fn has(&self, filter: AuxFilter) -> bool {
         match filter.len() {
@@ -233,6 +228,10 @@ impl Lexicon for AuxLexicon<'_> {
 
     fn prepare_fuzzy(&self) {
         self.inner.prepare_fuzzy();
+    }
+
+    fn visit_char_readings(&self, f: &mut dyn FnMut(char, SyllableId)) -> bool {
+        self.inner.visit_char_readings(f)
     }
 
     fn has_longer(&self, query: &[SyllableQuery]) -> bool {
@@ -371,6 +370,10 @@ mod tests {
         assert_eq!(view.has_longer(&plain), lex.has_longer(&plain));
         assert_eq!(view.len(), lex.len());
         assert_eq!(view.total_freq(), lex.total_freq());
+        let mut readings = Vec::new();
+        assert!(view.visit_char_readings(&mut |ch, id| readings.push((ch, id))));
+        assert!(readings.contains(&('你', ni)));
+        assert!(readings.contains(&('好', hao)));
         view.prepare_fuzzy();
     }
 
