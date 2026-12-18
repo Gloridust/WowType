@@ -142,7 +142,8 @@
 纠错、模糊音兜底、简拼三条是对比着查的：开着时前两页里有它加进来的候选，就把它关掉（`set_typo_correction`、
 `set_fuzzy_fallback`、`set_jianpin_fallback`）再查一次。
 
-双拼辅助码（`ShuangpinAux`）的「只能加」不在逐键检查里（不查 `sp=`），由单元测试守着，详见「其它几种机制」的「双拼」条。
+双拼辅助码（`ShuangpinAux`）的回归不在逐键检查里（不查 `sp=`），由单元测试守着：关闭或没有已知词命中时与旧行为
+逐项一致；有命中时和普通读法候选同池按分数合并、去重、截断，详见「其它几种机制」的「双拼」条。
 
 怎么跑：
 
@@ -328,13 +329,15 @@ ni 剩下的单字和换切法的词被压到第五页以后；`nihao` 有 14 �
   双拼的简拼（`ShuangpinAbbrev`，#268）照同一条规矩：按双拼读得通、有词时，双拼读出来的候选一个不少、先后不变，
   简拼的词（最多 6 个够常用的整词）插在第 5 个后面（`add_shuangpin_abbrev_words`）；读不通时才整个按简拼出。
   单元测试 `shuangpin_abbrev_keeps_the_typed_syllable_first`，回归集里有 `sp=` 的 `zg` → 增 第一。
-  双拼辅助码（`ShuangpinAux`）也照「只能加」：`ShuangpinAux=False` 或辅码读法没有已知词命中时，候选的文本、顺序和
-  `consumed` 与改动前（没开辅助码）一致；有命中时，辅码读法只和普通双拼读法按同一套分数合并、去重、截断再加入候选，
-  走正常的排序流程，不另立一套顺序。单元测试 `shuangpin_aux_plain_input_and_disabled_match_baseline`、
-  `shuangpin_aux_multi_char_word_reading_is_not_pruned`、`shuangpin_aux_selects_character_by_shape_code`、
-  `shuangpin_aux_word_any_syllable_and_guide`、`shuangpin_aux_partial_reading_survives_unfinished_tail`、
-  `shuangpin_aux_matches_before_traditional_conversion`，会话层 `caret_shuangpin_aux_code_commits_word`、
-  `caret_shuangpin_aux_prefix_keeps_remaining_input`。
+  双拼辅助码（`ShuangpinAux`）分两条：
+  (a) `ShuangpinAux=False`，或者开着但辅码读法没有命中任何已知词时，候选的文本、顺序和 `consumed` 与改动前
+  （没开辅助码）完全一致；单元测试 `shuangpin_aux_plain_input_and_disabled_match_baseline`，另有
+  `shuangpin_aux_multi_char_word_reading_is_not_pruned`、`shuangpin_aux_partial_reading_survives_unfinished_tail`。
+  (b) 有已知词命中时，辅码读法和普通双拼读法（含重码展开的几种读法）的候选放进同一个候选池，按同一套分数排序、
+  去重，再按 `max_candidates` 截断后走正常的候选排序流程：辅码候选可以按分数插在普通读法候选之间，普通读法的
+  候选不保证留在一个单独保留的块里（`shuangpin_aux_selects_character_by_shape_code`、
+  `shuangpin_aux_word_any_syllable_and_guide`、`shuangpin_aux_matches_before_traditional_conversion`，会话层
+  `caret_shuangpin_aux_code_commits_word`、`caret_shuangpin_aux_prefix_keeps_remaining_input`）。
 - **神经语言模型重排**：只在束搜索的路径里重排，72bf8e2 以后以照着打的读法为基准；带 `nnlm.bin` 的检查里
   `typed-kept`（加了模型照着打的读法还在）和其余规则见上表。
 - **会话层**（`core/src/session.rs`）：读了候选怎么拼（`compute_candidates`）、翻页、选句首词（`choose_now`）、学习（`learn`、

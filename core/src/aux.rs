@@ -138,7 +138,7 @@ impl AuxTable {
 
     /// 字存在辅码且以 `filter` 为前缀时匹配；无辅码的字不匹配。
     pub fn matches(&self, ch: char, filter: AuxFilter) -> bool {
-        self.code(ch).map_or(false, |code| filter.matches(code))
+        self.code(ch).is_some_and(|code| filter.matches(code))
     }
 }
 
@@ -165,7 +165,7 @@ impl AuxPrefixes {
                 let b = filter.bytes()[0];
                 b.checked_sub(b'a')
                     .filter(|&i| i < 26)
-                    .map_or(false, |bit| self.first & (1 << bit) != 0)
+                    .is_some_and(|bit| self.first & (1 << bit) != 0)
             }
             2 => self.full.contains(&filter.bytes()),
             _ => false,
