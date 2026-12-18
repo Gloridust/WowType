@@ -15,10 +15,14 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::syllable::{split, SYLLABLES};
+use crate::aux::AuxFilter;
+use crate::syllable::{split, SyllableId, SYLLABLES};
 
 /// 变体上限，防止病态输入把候选数量炸开。
 pub const MAX_VARIANTS: usize = 8;
+
+/// 带辅码读法的上限。
+pub const MAX_AUX_READINGS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Scheme {
@@ -598,6 +602,10 @@ pub struct Decoded {
     pub pinyin: String,
     /// 每个音节：(在 pinyin 里的结束字节, 在原始输入里的结束字节)
     pub ends: Vec<(usize, usize)>,
+    /// 每个音节的辅码约束；纯双拼和无辅码音节是 [`AuxFilter::NONE`]
+    pub aux: Vec<AuxFilter>,
+    /// 完整两键音节数；末尾悬空声母不算
+    pub pairs: usize,
 }
 
 impl Decoded {
@@ -654,9 +662,11 @@ fn decode_with_fuzzy(scheme: Scheme, input: &str, fuzzy_groups: Option<u32>) -> 
     let mut variants = vec![Decoded {
         pinyin: String::new(),
         ends: Vec::new(),
+        aux: Vec::new(),
+        pairs: 0,
     }];
-    let pairs = keys.len() / 2;
-    for p in 0..pairs {
+    let pair_count = keys.len() / 2;
+    for p in 0..pair_count {
         let (a, _) = keys[2 * p];
         let (b, end) = keys[2 * p + 1];
         let mut options = decode_all(scheme, a, b).to_vec();
@@ -680,6 +690,7 @@ fn decode_with_fuzzy(scheme: Scheme, input: &str, fuzzy_groups: Option<u32>) -> 
                 }
                 d.pinyin.push_str(syllable);
                 d.ends.push((d.pinyin.len(), end));
+                d.aux.push(AuxFilter::NONE);
                 next.push(d);
             }
         }
@@ -694,12 +705,296 @@ fn decode_with_fuzzy(scheme: Scheme, input: &str, fuzzy_groups: Option<u32>) -> 
                 }
                 d.pinyin.push_str(initial);
                 d.ends.push((d.pinyin.len(), end));
+                d.aux.push(AuxFilter::NONE);
             }
         }
         // 当不了声母的键（i u v）先不管，等下一个键
     }
     variants.retain(|d| !d.ends.is_empty());
+    for d in &mut variants {
+        d.pairs = pair_count;
+    }
     variants
+}
+
+/// 带辅码读法里一个键的信息：小写键、原始输入里的结束字节（含紧随的隔音符）、
+/// 隔音符是否紧跟在这个键后面。
+#[derive(Clone, Copy)]
+struct AuxKey {
+    ch: u8,
+    raw_end: usize,
+    apostrophe_after: bool,
+}
+
+fn aux_filter_from_keys(keys: &[AuxKey], start: usize, len: usize) -> AuxFilter {
+    if len == 0 {
+        return AuxFilter::NONE;
+    }
+    let mut buf = [0u8; 2];
+    for (i, k) in keys[start..start + len].iter().enumerate() {
+        buf[i] = k.ch;
+    }
+    let text = std::str::from_utf8(&buf[..len]).expect("辅码键是 ASCII 小写字母");
+    AuxFilter::parse(text).expect("辅码键是 ASCII 小写字母")
+}
+
+/// 带辅码读法的搜索状态。
+struct AuxSearch<'a> {
+    scheme: Scheme,
+    keys: &'a [AuxKey],
+    pair_options: &'a [Vec<(&'static str, SyllableId)>],
+    feasible: &'a dyn Fn(SyllableId, AuxFilter) -> bool,
+    suffix_ok: &'a [bool],
+    guide_from: &'a [bool],
+    want_guided: bool,
+    limit: usize,
+    out: Vec<Decoded>,
+}
+
+impl AuxSearch<'_> {
+    fn run(mut self) -> Vec<Decoded> {
+        let mut d = Decoded {
+            pinyin: String::new(),
+            ends: Vec::new(),
+            aux: Vec::new(),
+            pairs: 0,
+        };
+        self.dfs(0, false, false, 0, &mut d);
+        self.out
+    }
+
+    /// `guided`：已有非空辅码紧跟在隔音符后；`has_aux`：至少一个非空辅码；
+    /// `complete`：完整两键音节数（末尾悬空声母不算）。
+    fn dfs(
+        &mut self,
+        pos: usize,
+        guided: bool,
+        has_aux: bool,
+        complete: usize,
+        d: &mut Decoded,
+    ) {
+        if self.out.len() >= self.limit {
+            return;
+        }
+        if pos == self.keys.len() {
+            if has_aux && guided == self.want_guided {
+                let mut done = d.clone();
+                done.pairs = complete;
+                if !self.out.contains(&done) {
+                    self.out.push(done);
+                }
+            }
+            return;
+        }
+        if self.want_guided && !guided && !self.guide_from[pos] {
+            return;
+        }
+        if !self.suffix_ok[pos] {
+            return;
+        }
+        let remaining = self.keys.len() - pos;
+        if remaining == 1 {
+            // 末尾悬空声母：只在最后、且不带辅码
+            if let Some(initial) = trailing_initial(self.scheme, self.keys[pos].ch) {
+                let old_len = d.pinyin.len();
+                if !d.pinyin.is_empty() {
+                    d.pinyin.push('\'');
+                }
+                d.pinyin.push_str(initial);
+                d.ends.push((d.pinyin.len(), self.keys[pos].raw_end));
+                d.aux.push(AuxFilter::NONE);
+                self.dfs(pos + 1, guided, has_aux, complete, d);
+                d.aux.pop();
+                d.ends.pop();
+                d.pinyin.truncate(old_len);
+            }
+            return;
+        }
+        let guide_here = pos + 2 < self.keys.len()
+            && self.keys[pos + 1].apostrophe_after
+            && self.keys[pos + 2].ch.is_ascii_lowercase();
+        // 引导分支长辅码优先；直接辅助先按普通双拼配对，再试 1/2 位辅码
+        let aux_lens: &[usize] = match (self.want_guided, guide_here) {
+            (true, true) => &[2, 1, 0],
+            (true, false) => &[0, 1, 2],
+            (false, true) => &[0],
+            (false, false) => &[0, 1, 2],
+        };
+        for &aux_len in aux_lens {
+            if self.out.len() >= self.limit {
+                return;
+            }
+            if 2 + aux_len > remaining {
+                continue;
+            }
+            if aux_len > 0
+                && !(pos + 2..pos + 2 + aux_len).all(|i| self.keys[i].ch.is_ascii_lowercase())
+            {
+                continue;
+            }
+            let token_end = pos + 2 + aux_len;
+            let raw_end = self.keys[token_end - 1].raw_end;
+            let filter = aux_filter_from_keys(self.keys, pos + 2, aux_len);
+            let next_guided = guided || (guide_here && aux_len > 0);
+            let next_has_aux = has_aux || aux_len > 0;
+            let complete_next = complete + 1;
+            for &(syllable, id) in &self.pair_options[pos] {
+                if aux_len > 0 && !(self.feasible)(id, filter) {
+                    continue;
+                }
+                let old_len = d.pinyin.len();
+                if !d.pinyin.is_empty() {
+                    d.pinyin.push('\'');
+                }
+                d.pinyin.push_str(syllable);
+                d.ends.push((d.pinyin.len(), raw_end));
+                d.aux.push(filter);
+                self.dfs(token_end, next_guided, next_has_aux, complete_next, d);
+                d.aux.pop();
+                d.ends.pop();
+                d.pinyin.truncate(old_len);
+                if self.out.len() >= self.limit {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// 枚举带辅码的双拼读法：只返回至少有一个非空辅码约束的读法。
+///
+/// 每个完整两键音节后可跟 0、1 或 2 个小写字母（不含方案分号），单独一位是前缀；
+/// 末尾允许一个不带辅码的悬空声母。`feasible` 按音节与辅码前缀裁剪不可能的分支。
+/// 隔音符 `'` 照常跳过后再配对，并推进前一个键的结束位置；紧随音节后的 `'`
+/// 把后面的辅码读法排在前面。
+pub fn decode_aux(
+    scheme: Scheme,
+    input: &str,
+    fuzzy_groups: Option<u32>,
+    feasible: &dyn Fn(SyllableId, AuxFilter) -> bool,
+) -> Vec<Decoded> {
+    let bytes = input.as_bytes();
+    let mut keys: Vec<AuxKey> = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        let lower = b.to_ascii_lowercase();
+        if scheme.is_key(lower) {
+            keys.push(AuxKey {
+                ch: lower,
+                raw_end: i + 1,
+                apostrophe_after: false,
+            });
+        } else if b == b'\'' {
+            if let Some(last) = keys.last_mut() {
+                last.raw_end = i + 1;
+                last.apostrophe_after = true;
+            }
+        } else {
+            return Vec::new();
+        }
+    }
+    // 至少一个两键音节带一位辅码；第一个键不能是分号
+    if keys.len() < 3 || keys[0].ch == b';' {
+        return Vec::new();
+    }
+    let mut pair_options: Vec<Vec<(&'static str, SyllableId)>> = vec![Vec::new(); keys.len()];
+    for pos in 0..keys.len() - 1 {
+        let (a, b) = (keys[pos].ch, keys[pos + 1].ch);
+        let mut options = decode_all(scheme, a, b).to_vec();
+        if options.is_empty() {
+            if let Some(groups) = fuzzy_groups {
+                options = fuzzy_pair_options(scheme, a, b, groups);
+            }
+        }
+        pair_options[pos] = options
+            .into_iter()
+            .filter_map(|text| Some((text, crate::syllable::id_of(text)?)))
+            .collect();
+    }
+    // keys[pos..] 还能不能切成合法的双拼读法（不含可行性/引导条件，做保守剪枝）
+    let mut suffix_ok = vec![false; keys.len() + 1];
+    suffix_ok[keys.len()] = true;
+    for pos in (0..keys.len()).rev() {
+        if pos + 1 == keys.len() {
+            suffix_ok[pos] = trailing_initial(scheme, keys[pos].ch).is_some();
+            continue;
+        }
+        if pair_options[pos].is_empty() {
+            continue;
+        }
+        for aux_len in 0..=2usize {
+            let end = pos + 2 + aux_len;
+            if end > keys.len() {
+                break;
+            }
+            if aux_len > 0
+                && !(pos + 2..end).all(|i| keys[i].ch.is_ascii_lowercase())
+            {
+                continue;
+            }
+            if suffix_ok[end] {
+                suffix_ok[pos] = true;
+                break;
+            }
+        }
+    }
+    // 从 pos 起还有没有可完成、且辅码可行的 `'` 引导分支
+    let mut guide_from = vec![false; keys.len() + 1];
+    for pos in (0..keys.len()).rev() {
+        let mut ok = false;
+        if pos + 2 < keys.len()
+            && keys[pos + 1].apostrophe_after
+            && !pair_options[pos].is_empty()
+        {
+            for aux_len in 1..=2usize {
+                let end = pos + 2 + aux_len;
+                if end > keys.len() {
+                    break;
+                }
+                if !(pos + 2..end).all(|i| keys[i].ch.is_ascii_lowercase()) || !suffix_ok[end] {
+                    continue;
+                }
+                let filter = aux_filter_from_keys(&keys, pos + 2, aux_len);
+                if pair_options[pos]
+                    .iter()
+                    .any(|&(_, id)| feasible(id, filter))
+                {
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        guide_from[pos] = ok || guide_from[pos + 1];
+    }
+    let mut out = Vec::new();
+    if guide_from[0] {
+        let search = AuxSearch {
+            scheme,
+            keys: &keys,
+            pair_options: &pair_options,
+            feasible,
+            suffix_ok: &suffix_ok,
+            guide_from: &guide_from,
+            want_guided: true,
+            limit: MAX_AUX_READINGS,
+            out,
+        };
+        out = search.run();
+    }
+    if out.len() < MAX_AUX_READINGS {
+        let search = AuxSearch {
+            scheme,
+            keys: &keys,
+            pair_options: &pair_options,
+            feasible,
+            suffix_ok: &suffix_ok,
+            guide_from: &guide_from,
+            want_guided: false,
+            limit: MAX_AUX_READINGS,
+            out,
+        };
+        out = search.run();
+    }
+    out
 }
 
 /// 简拼（只打声母）里一个键代表的声母：这个方案的 zh / ch / sh 键（自然码、小鹤的 `v` `i` `u`，
@@ -733,6 +1028,8 @@ pub fn abbrev(scheme: Scheme, input: &str) -> Option<Decoded> {
     let mut d = Decoded {
         pinyin: String::new(),
         ends: Vec::new(),
+        aux: Vec::new(),
+        pairs: 0,
     };
     for (i, &b) in input.as_bytes().iter().enumerate() {
         if b == b'\'' {
@@ -747,7 +1044,9 @@ pub fn abbrev(scheme: Scheme, input: &str) -> Option<Decoded> {
         }
         d.pinyin.push_str(initial);
         d.ends.push((d.pinyin.len(), i + 1));
+        d.aux.push(AuxFilter::NONE);
     }
+    d.pairs = d.ends.len();
     (d.ends.len() >= 2).then_some(d)
 }
 
@@ -951,5 +1250,122 @@ mod tests {
         let d = decode(Scheme::Xiaohe, "loji");
         assert_eq!(d.len(), 2);
         assert_eq!(d[1].pinyin, "lo'ji");
+    }
+
+    #[test]
+    fn aux_decode_readings_mark_filters_and_spans() {
+        let all = |_: SyllableId, _: AuxFilter| true;
+        // 小鹤：ni = ni，rx 是两位辅码
+        let r = decode_aux(Scheme::Xiaohe, "nir", None, &all);
+        assert!(
+            r.iter().any(|d| d.pinyin == "ni"
+                && d.aux == vec![AuxFilter::parse("r").unwrap()]
+                && d.ends == vec![(2, 3)]
+                && d.pairs == 1),
+            "{r:?}"
+        );
+        let r = decode_aux(Scheme::Xiaohe, "nirx", None, &all);
+        assert!(
+            r.iter().any(|d| d.pinyin == "ni"
+                && d.aux == vec![AuxFilter::parse("rx").unwrap()]
+                && d.ends == vec![(2, 4)]
+                && d.pairs == 1),
+            "{r:?}"
+        );
+        // ' 引导 + 后续音节：ni'rxhc，小鹤 hc = hao
+        let r = decode_aux(Scheme::Xiaohe, "ni'rxhc", None, &all);
+        assert!(
+            r.iter().any(|d| d.pinyin == "ni'hao"
+                && d.aux
+                    == vec![AuxFilter::parse("rx").unwrap(), AuxFilter::NONE]
+                && d.ends == vec![(2, 5), (6, 7)]
+                && d.pairs == 2),
+            "{r:?}"
+        );
+        // 悬空声母：ni'rxh，h 是下一个音节的首键
+        let r = decode_aux(Scheme::Xiaohe, "ni'rxh", None, &all);
+        assert!(
+            r.iter().any(|d| d.pinyin == "ni'h"
+                && d.aux
+                    == vec![AuxFilter::parse("rx").unwrap(), AuxFilter::NONE]
+                && d.pairs == 1),
+            "{r:?}"
+        );
+        // 可行性裁剪：只有 ni 的 r 前缀可行，不生成 rx 读法
+        let only_r = |id: SyllableId, f: AuxFilter| {
+            crate::syllable::Syllable::from_id(id).is_some_and(|s| s.text == "ni")
+                && f == AuxFilter::parse("r").unwrap()
+        };
+        let r = decode_aux(Scheme::Xiaohe, "nirx", None, &only_r);
+        assert!(
+            r.iter().all(|d| !d.aux.contains(&AuxFilter::parse("rx").unwrap())),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn plain_decode_sets_empty_aux() {
+        let d = decode(Scheme::Ziranma, "vsgo");
+        assert_eq!(d[0].pinyin, "zhong'guo");
+        assert_eq!(d[0].pairs, 2);
+        assert_eq!(d[0].aux, vec![AuxFilter::NONE, AuxFilter::NONE]);
+        assert_eq!(decode(Scheme::Ziranma, "vsg")[0].pairs, 1);
+        // 微软分号仍是音节键，不是辅码
+        let d = decode(Scheme::Microsoft, "m;");
+        assert_eq!(d[0].pinyin, "ming");
+        let r = decode_aux(Scheme::Microsoft, "m;r", Some(0), &|_, _| true);
+        assert!(
+            r.iter()
+                .any(|d| d.pinyin == "ming" && d.aux == vec![AuxFilter::parse("r").unwrap()])
+        );
+    }
+
+    #[test]
+    fn aux_decode_guided_first_and_limits() {
+        let all = |_: SyllableId, _: AuxFilter| true;
+        // ni'hcnz：' 引导 ni + hc 读 ni'nou，优先于直接切分 ni'hao + nz
+        let r = decode_aux(Scheme::Xiaohe, "ni'hcnz", None, &all);
+        let guided = r
+            .iter()
+            .position(|d| {
+                d.pinyin == "ni'nou"
+                    && d.aux == vec![AuxFilter::parse("hc").unwrap(), AuxFilter::NONE]
+            })
+            .unwrap_or_else(|| panic!("{r:?}"));
+        let direct = r
+            .iter()
+            .position(|d| {
+                d.pinyin == "ni'hao"
+                    && d.aux == vec![AuxFilter::NONE, AuxFilter::parse("nz").unwrap()]
+            })
+            .unwrap_or_else(|| panic!("{r:?}"));
+        assert!(guided < direct, "{r:?}");
+        // 长输入有上限
+        let long = "nihcnz".repeat(5);
+        let r = decode_aux(Scheme::Xiaohe, &long, None, &all);
+        assert_eq!(r.len(), MAX_AUX_READINGS, "{}", r.len());
+        // 只有纯双拼读法的不返回；可行性为假时辅码分支被裁掉
+        assert!(decode_aux(Scheme::Xiaohe, "ni", None, &all).is_empty());
+        assert!(decode_aux(Scheme::Xiaohe, "nihc", None, &|_, _| false).is_empty());
+        // 微软分号不能做辅码
+        assert!(decode_aux(Scheme::Microsoft, "m;;", None, &all).is_empty());
+    }
+
+    #[test]
+    fn aux_decode_fuzzy_and_abbrev_fields() {
+        use crate::syllable::fuzzy;
+        let all = |_: SyllableId, _: AuxFilter| true;
+        // 小鹤 d b 不开模糊音没有音节；开 in=ing 后 db = ding，再带辅码 r
+        assert!(decode_aux(Scheme::Xiaohe, "dbr", None, &all).is_empty());
+        let r = decode_aux(Scheme::Xiaohe, "dbr", Some(fuzzy::IN), &all);
+        assert!(
+            r.iter().any(|d| d.pinyin == "ding"
+                && d.aux == vec![AuxFilter::parse("r").unwrap()]
+                && d.pairs == 1),
+            "{r:?}"
+        );
+        let a = abbrev(Scheme::Ziranma, "v'g").unwrap();
+        assert_eq!(a.aux, vec![AuxFilter::NONE, AuxFilter::NONE]);
+        assert_eq!(a.pairs, 2);
     }
 }
