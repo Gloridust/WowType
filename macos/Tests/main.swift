@@ -616,6 +616,13 @@ do {
     check(!d.fuzzy && d.fuzzyGroups == 1 | 2 | 4 | 64 | 128 | 256 | 512 | 1024, "默认模糊音关，分组同核心默认", "\(d.fuzzyGroups)")
     check(d.typoCorrection && !d.rareExtChars && !d.shuangpin && d.shuangpinScheme == "Ziranma", "默认纠错开、双拼关（自然码）")
     check(d.shuangpinAbbrev && !WowtypeConfig.parse("ShuangpinAbbrev=False\n").shuangpinAbbrev, "双拼简拼默认开，写 False 关")
+    check(d.shuangpinAux && !WowtypeConfig.parse("ShuangpinAux=False\n").shuangpinAux, "双拼辅助码默认开，写 False 关")
+    var noAux = WowtypeConfig()
+    noAux.shuangpinAux = false
+    let noAuxText = noAux.serialized(into: nil)
+    check(WowtypeConfig.parse(noAuxText).shuangpinAux == false, "ShuangpinAux=False 写回再读一样", noAuxText)
+    check(WowtypeConfig.parse("ShuangpinAux=False\n").serialized(into: "ShuangpinAux=False\n") == "ShuangpinAux=False\n",
+          "ShuangpinAux=False 文件没改时一个字都不动")
     check(d.shiftToggle == .both && !d.traditional && !d.halfwidthPunct && d.selectKeys == .off, "默认 Shift 切换、简体、全角标点")
     check(d.pickChar && d.dateTime && d.calculator && d.emojiSuggest && d.autoSpaceFlags == 0 && d.lexicon.isEmpty,
           "默认以词定字、日期、计算器、emoji 推荐开，自动空格关，自带词库")

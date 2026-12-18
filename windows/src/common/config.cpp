@@ -135,6 +135,7 @@ const std::vector<SettingDef> &settingDefs() {
          {"Ziranma", "Xiaohe", "Microsoft", "Sogou", "ABC", "Ziguang", "PinyinJiajia"}},
         {"ShuangpinShowKeys", T::Bool, "False"},
         {"ShuangpinAbbrev", T::Bool, "True"},
+        {"ShuangpinAux", T::Bool, "True"},
         {"WubiAutoCommit", T::Bool, "True"},
         {"WubiHint", T::Bool, "True"},
         {"ShiftToggle", T::Enum, "Both", 0, 0, {"Both", "Left", "Right", "Off"}},

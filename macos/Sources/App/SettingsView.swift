@@ -473,6 +473,10 @@ private struct InputPage: View {
                 RowDivider()
                 SwitchRow(title: "简拼", subtitle: "只打声母也出词，sm 出「什么」；按双拼读得通的排在前面",
                           isOn: $model.config.shuangpinAbbrev)
+                RowDivider()
+                SwitchRow(title: "辅助码（形码）",
+                          subtitle: "音节后可直接接 1～2 位形码，如 nirx 选「你」；移光标后打 ' 再输形码也行",
+                          isOn: $model.config.shuangpinAux)
             }
             RowDivider()
             RadioRow(title: WowtypeConfig.InputScheme.wubi86.name,
