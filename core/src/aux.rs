@@ -278,7 +278,8 @@ mod tests {
     #[test]
     fn aux_lexicon_filters_by_char_code() {
         let lex =
-            MemoryLexicon::from_tsv_str("ni\t你\t100\nni\t泥\t50\nni hao\t你好\t80\n").unwrap();
+            MemoryLexicon::from_tsv_str("ni\t你\t100\nni\t泥\t50\nni hao\t你好\t80\nhao\t好\t50\n")
+                .unwrap();
         let table = AuxTable::from_tsv_str("你\trx\n泥\tnx\n好\tnz\n").unwrap();
         let view = AuxLexicon::new(&lex, &table);
         let ni = Syllable::from_text("ni").unwrap().id;
@@ -293,9 +294,12 @@ mod tests {
         ];
         let hits2: Vec<_> = view.lookup(&q2).into_iter().map(|e| e.word).collect();
         assert_eq!(hits2, vec!["你好"]);
-        // 一个音节查询不匹配两个字词
+        // 一个音节查询只匹配单个字的词，不匹配「你好」；字/音节数对不上的词条直接排除
         let q3 = [full(hao, AuxFilter::NONE)];
-        assert!(view.lookup(&q3).iter().all(|e| e.word.chars().count() == 1));
+        let hits3: Vec<_> = view.lookup(&q3).into_iter().map(|e| e.word).collect();
+        assert_eq!(hits3, vec!["好"]);
+        assert!(!view.matches("你好", &q3));
+        assert!(view.matches("好", &q3));
         // 无约束时顺序/条目和直接查一样
         let plain = [full(ni, AuxFilter::NONE)];
         assert_eq!(
@@ -357,6 +361,19 @@ mod tests {
             visited.push((word.to_string(), freq))
         });
         assert_eq!(visited, vec![("你".to_string(), 100.0)]);
+        // 带约束的 visit(common=true) 也走 lookup_common 再过滤
+        let mut common_visited = Vec::new();
+        view.visit(&constrained, true, &mut |word, freq| {
+            common_visited.push((word.to_string(), freq))
+        });
+        assert_eq!(common_visited, vec![("你".to_string(), 100.0)]);
+        assert_eq!(
+            common_visited,
+            view.lookup_common(&constrained)
+                .into_iter()
+                .map(|e| (e.word, e.freq))
+                .collect::<Vec<_>>()
+        );
         let plain = [full(ni, AuxFilter::NONE), full(hao, AuxFilter::NONE)];
         let mut from_view = Vec::new();
         let mut from_inner = Vec::new();
@@ -375,6 +392,34 @@ mod tests {
         assert!(readings.contains(&('你', ni)));
         assert!(readings.contains(&('好', hao)));
         view.prepare_fuzzy();
+    }
+
+    #[test]
+    fn aux_lexicon_lookup_fuzzy_filters_constraints() {
+        use crate::syllable::fuzzy;
+        let lex = MemoryLexicon::from_tsv_str(
+            "zhi\t知\t100\nzhi\t直\t80\nzi\t资\t90\nzhi zi\t知资\t70\n",
+        )
+        .unwrap();
+        let table = AuxTable::from_tsv_str("知\trx\n直\tnx\n资\tab\n").unwrap();
+        let view = AuxLexicon::new(&lex, &table);
+        let zi = Syllable::from_text("zi").unwrap().id;
+        let q = [full(zi, AuxFilter::parse("rx").unwrap())];
+        let hits: Vec<_> = view
+            .lookup_fuzzy(&q, fuzzy::ZH)
+            .into_iter()
+            .map(|e| e.word)
+            .collect();
+        assert_eq!(hits, vec!["知"]);
+        // 无约束时模糊音结果原样保留
+        let plain = [full(zi, AuxFilter::NONE)];
+        let mut plain_hits: Vec<_> = view
+            .lookup_fuzzy(&plain, fuzzy::ZH)
+            .into_iter()
+            .map(|e| e.word)
+            .collect();
+        plain_hits.sort();
+        assert_eq!(plain_hits, vec!["直", "知", "资"]);
     }
 
     #[test]

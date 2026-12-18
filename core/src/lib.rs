@@ -218,8 +218,17 @@ enum AuxFeasibility {
     Unbuilt,
     /// 词典遍历不完整，不能据此裁剪（全部放行）。
     Incomplete,
-    /// 全部词条的 `(字, 音节)` 读音建成的按音节前缀表。
-    Complete(HashMap<SyllableId, AuxPrefixes>),
+    /// 全部词条的 `(字, 音节)` 读音建成的按音节前缀表，和建立时的叠加词库版本。
+    Complete {
+        prefixes: HashMap<SyllableId, AuxPrefixes>,
+        revision: u64,
+    },
+}
+
+/// 混合双拼+辅码合并时，候选排序沿用普通读法的音节数和整词基准。
+struct ComposeBasis {
+    syllables: usize,
+    top_word: Option<f64>,
 }
 
 /// 拼音引擎。
@@ -434,12 +443,8 @@ impl Engine {
         // 频次随选用次数增长但有上限，避免用户词压过通用高频词
         let freq = (1000.0 * heat.round().max(1.0)).min(50_000.0);
         let before = self.lexicon.entry(word);
-        // 同一个词只是频次变了（重复选同一个词）时字读音没变，不用清辅码前缀缓存
-        let readings_changed = before.as_ref().map_or(true, |(old, _)| old != pinyin);
+        // 同一个词只是频次变了（重复选同一个词）时字读音没变，缓存版本也不变
         if self.lexicon.add(pinyin, word, freq).is_ok() {
-            if readings_changed {
-                self.invalidate_aux_prefixes();
-            }
             self.journal(vec![learn::Change::UserWord {
                 word: word.to_string(),
                 before,
@@ -706,9 +711,12 @@ impl Engine {
                         self.lexicon.remove(&word);
                     }
                 }
-                self.invalidate_aux_prefixes();
             }
-            learn::Change::NewWord { word, before, after } => {
+            learn::Change::NewWord {
+                word,
+                before,
+                after,
+            } => {
                 let Ok(mut new_words) = self.new_words.write() else {
                     return false;
                 };
@@ -982,31 +990,27 @@ impl Engine {
         self.config.shuangpin_aux = on;
     }
 
-    /// 这个读音下有没有字以 `filter` 为辅码前缀。懒建全部词条的按音节缓存，
-    /// 用户词增删时失效；词典遍历不完整时不裁剪。
-    fn aux_prefix_feasible(&self, id: SyllableId, filter: AuxFilter) -> bool {
-        if filter.is_empty() {
-            return true;
-        }
-        if let Ok(cache) = self.aux_prefixes.read() {
-            match &*cache {
-                AuxFeasibility::Complete(prefixes) => {
-                    return prefixes.get(&id).is_some_and(|p| p.has(filter));
-                }
-                AuxFeasibility::Incomplete => return true,
-                AuxFeasibility::Unbuilt => {}
-            }
-        }
+    /// 双拼的辅码前缀缓存先建好（载入词库的后台线程里调）。不先建的话第一次碰到带辅码的
+    /// 输入要在按键线程上遍历全词典（55 万条约 0.3 秒）。
+    pub fn prepare_aux_prefixes(&self) {
         let Ok(mut cache) = self.aux_prefixes.write() else {
-            return true;
+            return;
         };
-        match &*cache {
-            AuxFeasibility::Complete(prefixes) => {
-                return prefixes.get(&id).is_some_and(|p| p.has(filter));
+        match &mut *cache {
+            AuxFeasibility::Incomplete => return,
+            AuxFeasibility::Complete { prefixes, revision } => {
+                let current = self.lexicon.aux_revision();
+                if *revision == current {
+                    return;
+                }
+                self.sync_aux_prefixes(prefixes);
+                *revision = current;
+                return;
             }
-            AuxFeasibility::Incomplete => return true,
             AuxFeasibility::Unbuilt => {}
         }
+        // 先取版本再遍历：遍历期间叠加词库若又加了词，版本会变大，下次查询增量补上。
+        let revision = self.lexicon.aux_revision();
         let table = AuxTable::builtin();
         let mut prefixes: HashMap<SyllableId, AuxPrefixes> = HashMap::new();
         let complete = self.lexicon.visit_char_readings(&mut |ch, id| {
@@ -1014,19 +1018,85 @@ impl Engine {
                 prefixes.entry(id).or_default().insert(code);
             }
         });
-        if complete {
-            let feasible = prefixes.get(&id).is_some_and(|p| p.has(filter));
-            *cache = AuxFeasibility::Complete(prefixes);
-            feasible
+        *cache = if complete {
+            AuxFeasibility::Complete { prefixes, revision }
         } else {
-            *cache = AuxFeasibility::Incomplete;
-            true
+            AuxFeasibility::Incomplete
+        };
+    }
+
+    /// 把当前用户词、自定义词的字读音前缀并入已建好的 Complete 缓存（保留旧条目，
+    /// 删词留下的旧前缀只是超集、不会漏读法）。
+    fn sync_aux_prefixes(&self, prefixes: &mut HashMap<SyllableId, AuxPrefixes>) {
+        let table = AuxTable::builtin();
+        let words = self.lexicon.words();
+        let custom = self.lexicon.custom_words();
+        Self::add_aux_prefix_words(
+            prefixes,
+            table,
+            words
+                .iter()
+                .map(|(pinyin, word, _)| (pinyin.as_str(), word.as_str())),
+        );
+        Self::add_aux_prefix_words(
+            prefixes,
+            table,
+            custom
+                .iter()
+                .map(|(pinyin, word, _)| (pinyin.as_str(), word.as_str())),
+        );
+    }
+
+    fn add_aux_prefix_words<'a, I>(
+        prefixes: &mut HashMap<SyllableId, AuxPrefixes>,
+        table: &AuxTable,
+        words: I,
+    ) where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        for (pinyin, word) in words {
+            let Ok(keys) = crate::lexicon::parse_pinyin_keys(pinyin) else {
+                continue;
+            };
+            if word.chars().count() != keys.len() {
+                continue;
+            }
+            for (ch, key) in word.chars().zip(keys.iter()) {
+                if let Some(code) = table.code(ch) {
+                    prefixes.entry(key.id).or_default().insert(code);
+                }
+            }
         }
     }
 
-    fn invalidate_aux_prefixes(&self) {
-        if let Ok(mut cache) = self.aux_prefixes.write() {
-            *cache = AuxFeasibility::Unbuilt;
+    /// 这个读音下有没有字以 `filter` 为辅码前缀。懒建全部词条的按音节缓存；
+    /// 用户词、自定义词增删只增量补齐（删词留着旧前缀，是安全的超集）；词典遍历不完整时不裁剪。
+    fn aux_prefix_feasible(&self, id: SyllableId, filter: AuxFilter) -> bool {
+        if filter.is_empty() {
+            return true;
+        }
+        if let Ok(cache) = self.aux_prefixes.read() {
+            match &*cache {
+                AuxFeasibility::Complete { prefixes, revision }
+                    if *revision == self.lexicon.aux_revision() =>
+                {
+                    return prefixes.get(&id).is_some_and(|p| p.has(filter));
+                }
+                AuxFeasibility::Complete { .. } => {}
+                AuxFeasibility::Incomplete => return true,
+                AuxFeasibility::Unbuilt => {}
+            }
+        }
+        self.prepare_aux_prefixes();
+        if let Ok(cache) = self.aux_prefixes.read() {
+            match &*cache {
+                AuxFeasibility::Complete { prefixes, .. } => {
+                    prefixes.get(&id).is_some_and(|p| p.has(filter))
+                }
+                _ => true,
+            }
+        } else {
+            true
         }
     }
 
@@ -1211,9 +1281,7 @@ impl Engine {
     /// 添加用户词（拼音可以是 ni hao / nihao / xi'an）。
     pub fn add_user_word(&self, pinyin: &str, word: &str, freq: f64) -> Result<()> {
         self.unforget(word);
-        let result = self.lexicon.add(pinyin, word, freq);
-        self.invalidate_aux_prefixes();
-        result
+        self.lexicon.add(pinyin, word, freq)
     }
 
     /// 特意加进来的词（设置里加、导入）不再算忘掉的。忘掉以后又选了的不用这个：热度的时间比忘掉的晚，
@@ -1243,7 +1311,6 @@ impl Engine {
                 self.lexicon.remove(&word);
             }
         }
-        self.invalidate_aux_prefixes();
     }
 
     /// 是不是记着忘掉了（测试、诊断用）。
@@ -1254,11 +1321,7 @@ impl Engine {
 
     /// 删除用户词，返回是否删掉了。
     pub fn remove_user_word(&self, word: &str) -> bool {
-        let removed = self.lexicon.remove(word);
-        if removed {
-            self.invalidate_aux_prefixes();
-        }
-        removed
+        self.lexicon.remove(word)
     }
 
     /// 忘掉学过的一个词（候选框里 Ctrl+Delete）：用户词库里的这个词、它的选词热度、
@@ -1271,9 +1334,6 @@ impl Engine {
             return false;
         }
         let mut forgot = self.lexicon.remove(word);
-        if forgot {
-            self.invalidate_aux_prefixes();
-        }
         if let Ok(mut history) = self.history.write() {
             forgot |= history.remove(word).is_some();
             // 单字按读音记的（和|he、和|）也去掉
@@ -1334,7 +1394,6 @@ impl Engine {
     /// 读用户词库，和内存里的合并（同一个词留大的频次）。记着忘掉了的词不合并回来（见 [`Engine::forget_word`]）。
     pub fn load_user_dict<P: AsRef<std::path::Path>>(&self, path: P) -> Result<usize> {
         let n = self.lexicon.load_tsv(path)?;
-        self.invalidate_aux_prefixes();
         self.drop_forgotten_user_words();
         Ok(n)
     }
@@ -1342,7 +1401,6 @@ impl Engine {
     /// 读自定义词文件（custom.tsv），整体替换上一次读到的；文件不存在就清空。
     pub fn load_custom_words<P: AsRef<std::path::Path>>(&self, path: P) -> Result<usize> {
         let n = self.lexicon.load_custom(path)?;
-        self.invalidate_aux_prefixes();
         Ok(n)
     }
 
@@ -1477,7 +1535,7 @@ impl Engine {
         let mut result = if self.config.shuangpin {
             self.shuangpin_candidates(raw, at_ms)?
         } else {
-            self.pinyin_candidates(raw, None, None, None, at_ms)?
+            self.pinyin_candidates(raw, None, None, None, at_ms, None)?
         };
         self.prepend_custom_codes(raw, &mut result);
         if let Ok(mut last) = self.last_words.write() {
@@ -1537,19 +1595,35 @@ impl Engine {
         };
         let abbrev = self.shuangpin_abbrev_reading(display);
 
-        // 辅码读法：每个读法建图查词，只留下结果里有已知词的读法。
-        let aux_readings = if self.config.shuangpin_aux {
-            crate::shuangpin::decode_aux(
-                scheme,
-                display,
-                self.config.fuzzy.then_some(self.config.fuzzy_groups),
-                &|id, filter| self.aux_prefix_feasible(id, filter),
-            )
-        } else {
-            Vec::new()
-        };
-        let mut aux_queries = Vec::new();
+        // 普通双拼读法先查：有完整覆盖、词全认识的候选时普通读法主导（默认开辅码
+        // 不能顶掉词库里本来就有的普通双拼词）。
+        let mut plain = Vec::new();
+        for v in variants {
+            let graph = SyllableGraph::from_shuangpin(&v.pinyin, v.pairs);
+            let found = self.query_shuangpin(&graph, at_ms)?;
+            plain.push((v, graph, found));
+        }
+        let plain_dominant = plain.iter().any(|(_, _, found)| plain_is_dominant(found));
+        if !self.config.shuangpin_aux {
+            return self.finish_plain_shuangpin(raw, display, leading, plain, abbrev, at_ms);
+        }
+        // 没有隔音符就不可能有显式 `'` 引导的辅码读法：主导的普通读法直接走老流程，
+        // 不调 decode_aux / aux_prefix_feasible。
+        if plain_dominant && !display.as_bytes().contains(&b'\'') {
+            return self.finish_plain_shuangpin(raw, display, leading, plain, abbrev, at_ms);
+        }
+        let aux_readings = crate::shuangpin::decode_aux(
+            scheme,
+            display,
+            self.config.fuzzy.then_some(self.config.fuzzy_groups),
+            &|id, filter| self.aux_prefix_feasible(id, filter),
+        );
+        let mut guided_hits = Vec::new();
+        let mut unguided_hits = Vec::new();
         for reading in aux_readings {
+            if plain_dominant && !reading.guided {
+                continue;
+            }
             let graph =
                 SyllableGraph::from_shuangpin_reading(&reading.pinyin, reading.pairs, &reading.aux);
             let found = self.query_shuangpin(&graph, at_ms)?;
@@ -1557,103 +1631,60 @@ impl Engine {
                 .iter()
                 .any(|c| aux_constraints_hit(&reading.aux, &c.words))
             {
-                aux_queries.push((reading, graph, found));
-            }
-        }
-        if !aux_queries.is_empty() {
-            // 纯双拼变体在前、辅码读法在后；主读法取最高分候选所在读法（平手保持先出现者）。
-            let mut readings: Vec<(crate::shuangpin::Decoded, SyllableGraph, Vec<Candidate>)> =
-                Vec::new();
-            for v in variants {
-                let graph = SyllableGraph::from_shuangpin_reading(&v.pinyin, v.pairs, &v.aux);
-                let found = self.query_shuangpin(&graph, at_ms)?;
-                readings.push((v, graph, found));
-            }
-            readings.extend(aux_queries);
-            let max = self.config.max_candidates.max(1);
-            let mut best: Option<(usize, f64)> = None;
-            for (i, (_, _, found)) in readings.iter().enumerate() {
-                let top = found.first().map_or(f64::NEG_INFINITY, |c| c.score);
-                if best.map_or(true, |(_, s)| top > s) {
-                    best = Some((i, top));
+                if reading.guided {
+                    guided_hits.push((reading, graph, found));
+                } else {
+                    unguided_hits.push((reading, graph, found));
                 }
             }
-            let best = best.map_or(0, |b| b.0);
-            let primary_is_aux = readings[best].0.aux.iter().any(|a| !a.is_empty());
-            let (primary, primary_graph) = {
-                let (decoded, graph, _) = &readings[best];
-                (decoded.clone(), graph.clone())
-            };
-            let merged: Vec<Candidate> = readings
-                .into_iter()
-                .flat_map(|(_, _, found)| found)
-                .collect();
-            let mut merged = dedupe_by_text(merged);
-            merged.sort_by(|a, b| {
-                b.score
-                    .total_cmp(&a.score)
-                    .then_with(|| a.text.cmp(&b.text))
-            });
-            merged.truncate(max);
-            let mut result = self.pinyin_candidates(
-                &primary.pinyin,
-                Some(display),
-                Some(&primary_graph),
-                Some(merged),
-                at_ms,
-            )?;
-            map_shuangpin_consumed(&mut result, &primary, raw, display.len(), leading);
-            if !primary_is_aux {
-                if let Some(abbrev) = abbrev.filter(|a| a.ends.len() <= SHUANGPIN_ABBREV_MAX_KEYS) {
-                    self.add_shuangpin_abbrev_words(
-                        &abbrev,
-                        raw,
-                        display,
-                        leading,
-                        &mut result,
-                        at_ms,
-                    )?;
-                }
-            }
-            return Ok(result);
         }
+        if !guided_hits.is_empty() {
+            // 显式 `'` 引导的辅码读法优先，普通读法和非引导辅码读法都不参加。
+            return self.finish_aux_shuangpin(raw, display, leading, guided_hits, abbrev, at_ms);
+        }
+        if plain_dominant || unguided_hits.is_empty() {
+            return self.finish_plain_shuangpin(raw, display, leading, plain, abbrev, at_ms);
+        }
+        self.finish_merged_shuangpin(raw, plain, unguided_hits, abbrev, at_ms)
+    }
 
-        let Some(first) = variants.first() else {
+    /// 纯普通双拼流程（`ShuangpinAux=False` / 普通读法主导 / 辅码没有已知词命中）。
+    fn finish_plain_shuangpin(
+        &self,
+        raw: &str,
+        display: &str,
+        leading: usize,
+        plain: Vec<(crate::shuangpin::Decoded, SyllableGraph, Vec<Candidate>)>,
+        abbrev: Option<crate::shuangpin::Decoded>,
+        at_ms: u64,
+    ) -> Result<Vec<Candidate>> {
+        if plain.is_empty() {
             if let Some(abbrev) = &abbrev {
-                // 按双拼读不通、每个键都是声母（sm）：当全拼的简拼 s'm 打，和全拼打 sm 一样
                 let mut result =
-                    self.pinyin_candidates(&abbrev.pinyin, Some(display), None, None, at_ms)?;
+                    self.pinyin_candidates(&abbrev.pinyin, Some(display), None, None, at_ms, None)?;
                 map_shuangpin_consumed(&mut result, abbrev, raw, display.len(), leading);
                 return Ok(result);
             }
-            // 翻不了（不是双拼）：只给原始串
             let mut result = Vec::new();
             self.append_raw_candidate(display, &mut result);
-            for c in &mut result {
-                c.consumed = raw.len();
+            for candidate in &mut result {
+                candidate.consumed = raw.len();
             }
             return Ok(result);
-        };
-        // 双拼里每个音节固定两键：配成对的音节已经打全，不能再当前缀补成别的音节
-        // （lo'ji 的 ji 不是 jiu 的前缀）；只有奇数键末尾悬空的声母才需要补全（vsg -> zhong'g）。
-        // 有重码（lo / luo）时，各读法的束搜索结果在这里按分数合并，再一起走全拼后面那套按位置排的
-        // 步骤（选过的提前、原始串和英文的位置、整句和句首词的穿插、翻页长尾）。不能等排完再按分数
-        // 重排或尾追加：重排会把这些位置全打乱，尾追加会让前一组的长尾把候选数填满（#226：loji 里
-        // lo 读法硬凑的「咯 | 就」排在 luo 读法打全的「逻辑」前面）。
-        let (primary, found) = if variants.len() == 1 {
-            (first, None)
+        }
+        let max = self.config.max_candidates.max(1);
+        let (primary, graph, found) = if plain.len() == 1 {
+            let (v, graph, found) = plain.into_iter().next().expect("non-empty");
+            (v, graph, Some(found))
         } else {
-            let max = self.config.max_candidates.max(1);
             let mut best: Option<(usize, f64)> = None;
             let mut merged = Vec::new();
-            for (i, v) in variants.iter().enumerate() {
-                let graph = SyllableGraph::from_shuangpin(&v.pinyin, v.pairs);
-                let found = self.query_shuangpin(&graph, at_ms)?;
+            for (i, (_, _, found)) in plain.iter().enumerate() {
                 let top = found.first().map_or(f64::NEG_INFINITY, |c| c.score);
                 if best.map_or(true, |(_, s)| top > s) {
                     best = Some((i, top));
                 }
-                merged.extend(found);
+                merged.extend(found.iter().cloned());
             }
             let mut merged = dedupe_by_text(merged);
             merged.sort_by(|a, b| {
@@ -1662,20 +1693,193 @@ impl Engine {
                     .then_with(|| a.text.cmp(&b.text))
             });
             merged.truncate(max);
-            // 第一名所在的读法当主读法：句首词、翻页长尾和用掉的键数都按它算
-            (&variants[best.map_or(0, |b| b.0)], Some(merged))
+            let at = best.map_or(0, |b| b.0);
+            let (v, graph, _) = plain.into_iter().nth(at).expect("best index");
+            (v, graph, Some(merged))
         };
-        let graph = SyllableGraph::from_shuangpin(&primary.pinyin, primary.pairs);
         let mut result = self.pinyin_candidates(
             &primary.pinyin,
             Some(display),
             Some(&graph),
             found,
             at_ms,
+            None,
         )?;
-        map_shuangpin_consumed(&mut result, primary, raw, display.len(), leading);
+        map_shuangpin_consumed(&mut result, &primary, raw, display.len(), leading);
         if let Some(abbrev) = abbrev.filter(|a| a.ends.len() <= SHUANGPIN_ABBREV_MAX_KEYS) {
             self.add_shuangpin_abbrev_words(&abbrev, raw, display, leading, &mut result, at_ms)?;
+        }
+        Ok(result)
+    }
+
+    /// 只有辅码读法命中时（显式引导优先，或普通读法不主导且没有普通读法候选可保留）。
+    fn finish_aux_shuangpin(
+        &self,
+        raw: &str,
+        display: &str,
+        leading: usize,
+        readings: Vec<(crate::shuangpin::Decoded, SyllableGraph, Vec<Candidate>)>,
+        abbrev: Option<crate::shuangpin::Decoded>,
+        at_ms: u64,
+    ) -> Result<Vec<Candidate>> {
+        let max = self.config.max_candidates.max(1);
+        let mut best: Option<(usize, f64)> = None;
+        for (i, (_, _, found)) in readings.iter().enumerate() {
+            let top = found.first().map_or(f64::NEG_INFINITY, |c| c.score);
+            if best.map_or(true, |(_, s)| top > s) {
+                best = Some((i, top));
+            }
+        }
+        let best = best.map_or(0, |b| b.0);
+        let primary_is_aux = readings[best].0.aux.iter().any(|a| !a.is_empty());
+        let (primary, primary_graph) = {
+            let (decoded, graph, _) = &readings[best];
+            (decoded.clone(), graph.clone())
+        };
+        let merged: Vec<Candidate> = readings
+            .into_iter()
+            .flat_map(|(_, _, found)| found)
+            .collect();
+        let mut merged = dedupe_by_text(merged);
+        merged.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.text.cmp(&b.text))
+        });
+        merged.truncate(max);
+        let mut result = self.pinyin_candidates(
+            &primary.pinyin,
+            Some(display),
+            Some(&primary_graph),
+            Some(merged),
+            at_ms,
+            None,
+        )?;
+        map_shuangpin_consumed(&mut result, &primary, raw, display.len(), leading);
+        if !primary_is_aux {
+            if let Some(abbrev) = abbrev.filter(|a| a.ends.len() <= SHUANGPIN_ABBREV_MAX_KEYS) {
+                self.add_shuangpin_abbrev_words(
+                    &abbrev,
+                    raw,
+                    display,
+                    leading,
+                    &mut result,
+                    at_ms,
+                )?;
+            }
+        }
+        Ok(result)
+    }
+
+    /// 普通读法不主导、未引导辅码读法有已知词命中：按分数合并两边候选，
+    /// 但候选排序/长尾补全仍按普通读法做（避免辅码主读法音节更少把普通候选挤掉）。
+    fn finish_merged_shuangpin(
+        &self,
+        raw: &str,
+        plain: Vec<(crate::shuangpin::Decoded, SyllableGraph, Vec<Candidate>)>,
+        aux_readings: Vec<(crate::shuangpin::Decoded, SyllableGraph, Vec<Candidate>)>,
+        abbrev: Option<crate::shuangpin::Decoded>,
+        at_ms: u64,
+    ) -> Result<Vec<Candidate>> {
+        let display = raw.trim();
+        let leading = raw.len() - raw.trim_start().len();
+        let max = self.config.max_candidates.max(1);
+        let mut best: Option<(usize, f64)> = None;
+        for (i, (_, _, found)) in plain.iter().chain(aux_readings.iter()).enumerate() {
+            let top = found.first().map_or(f64::NEG_INFINITY, |c| c.score);
+            if best.map_or(true, |(_, s)| top > s) {
+                best = Some((i, top));
+            }
+        }
+        let best = best.map_or(0, |b| b.0);
+        let primary_is_aux = if best < plain.len() {
+            plain[best].0.aux.iter().any(|a| !a.is_empty())
+        } else {
+            aux_readings[best - plain.len()]
+                .0
+                .aux
+                .iter()
+                .any(|a| !a.is_empty())
+        };
+        let merged: Vec<Candidate> = plain
+            .iter()
+            .chain(aux_readings.iter())
+            .flat_map(|(_, _, found)| found.iter().cloned())
+            .collect();
+        let mut merged = dedupe_by_text(merged);
+        merged.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.text.cmp(&b.text))
+        });
+        merged.truncate(max);
+        let plain_has_candidates = plain.iter().any(|(_, _, found)| !found.is_empty());
+        let plain_decoding: Vec<crate::shuangpin::Decoded> =
+            plain.iter().map(|(v, _, _)| v.clone()).collect();
+        let aux_decoding: Vec<crate::shuangpin::Decoded> =
+            aux_readings.iter().map(|(v, _, _)| v.clone()).collect();
+        let (basis, basis_graph, compose_basis) = if plain_has_candidates {
+            let mut plain_best: Option<(usize, f64)> = None;
+            for (i, (_, _, found)) in plain.iter().enumerate() {
+                let top = found.first().map_or(f64::NEG_INFINITY, |c| c.score);
+                if plain_best.map_or(true, |(_, s)| top > s) {
+                    plain_best = Some((i, top));
+                }
+            }
+            let at = plain_best.map_or(0, |b| b.0);
+            let (decoded, graph, _) = &plain[at];
+            (
+                decoded.clone(),
+                graph.clone(),
+                Some(ComposeBasis {
+                    syllables: decoded.ends.len(),
+                    top_word: plain_compose_top_word(&plain),
+                }),
+            )
+        } else {
+            let mut aux_best: Option<(usize, f64)> = None;
+            for (i, (_, _, found)) in aux_readings.iter().enumerate() {
+                let top = found.first().map_or(f64::NEG_INFINITY, |c| c.score);
+                if aux_best.map_or(true, |(_, s)| top > s) {
+                    aux_best = Some((i, top));
+                }
+            }
+            let at = aux_best.map_or(0, |b| b.0);
+            let (decoded, graph, _) = &aux_readings[at];
+            (decoded.clone(), graph.clone(), None)
+        };
+        let mut result = self.pinyin_candidates(
+            &basis.pinyin,
+            Some(display),
+            Some(&basis_graph),
+            Some(merged),
+            at_ms,
+            compose_basis.as_ref(),
+        )?;
+        if plain_has_candidates {
+            map_shuangpin_consumed_mixed(
+                &mut result,
+                &basis,
+                &plain_decoding,
+                &aux_decoding,
+                raw,
+                display.len(),
+                leading,
+            );
+        } else {
+            map_shuangpin_consumed(&mut result, &basis, raw, display.len(), leading);
+        }
+        if !primary_is_aux {
+            if let Some(abbrev) = abbrev.filter(|a| a.ends.len() <= SHUANGPIN_ABBREV_MAX_KEYS) {
+                self.add_shuangpin_abbrev_words(
+                    &abbrev,
+                    raw,
+                    display,
+                    leading,
+                    &mut result,
+                    at_ms,
+                )?;
+            }
         }
         Ok(result)
     }
@@ -1700,7 +1904,7 @@ impl Engine {
         };
         if !result.iter().any(known) {
             let mut front =
-                self.pinyin_candidates(&abbrev.pinyin, Some(display), None, None, at_ms)?;
+                self.pinyin_candidates(&abbrev.pinyin, Some(display), None, None, at_ms, None)?;
             map_shuangpin_consumed(&mut front, abbrev, raw, display.len(), leading);
             front.retain(|c| !result.iter().any(|r| r.text == c.text));
             result.splice(0..0, front);
@@ -1747,6 +1951,7 @@ impl Engine {
         shuangpin_graph: Option<&SyllableGraph>,
         found: Option<Vec<Candidate>>,
         at_ms: u64,
+        compose_basis: Option<&ComposeBasis>,
     ) -> Result<Vec<Candidate>> {
         let display = raw.trim();
         let normalized = display.to_ascii_lowercase();
@@ -1801,7 +2006,12 @@ impl Engine {
                 head.consumed = leading + letters_to_bytes(display, head.consumed);
                 prefix.insert(0, head);
             }
-            compose_candidates(&mut result, prefix, self.config.max_candidates.max(1));
+            compose_candidates_with(
+                &mut result,
+                prefix,
+                self.config.max_candidates.max(1),
+                compose_basis,
+            );
         }
         if self.config.more_candidates {
             self.append_more_candidates(
@@ -3800,9 +4010,7 @@ fn aux_constraints_hit(aux: &[AuxFilter], words: &[CandidateWord]) -> bool {
         }
         at += count;
     }
-    aux.iter()
-        .enumerate()
-        .all(|(i, f)| f.is_empty() || i < at)
+    aux.iter().enumerate().all(|(i, f)| f.is_empty() || i < at)
 }
 
 /// 双拼候选用掉的全拼字节数换回双拼键的字节数（一个音节都不到的去掉）。
@@ -3826,6 +4034,174 @@ fn map_shuangpin_consumed(
         };
         used > 0
     });
+}
+
+/// 普通双拼读法有完整覆盖的单个已知整词候选时占主导（包括补全出来的整词）。
+/// 多词拼出来的候选/整句不算，未引导的辅码读法照常参与合并。
+fn plain_is_dominant(found: &[Candidate]) -> bool {
+    found.iter().any(|c| {
+        !is_raw_candidate(c)
+            && c.features.coverage_score >= 1.0
+            && c.words.len() == 1
+            && c.words[0].known
+    })
+}
+
+/// 普通读法合并结果里，整词硬凑整句过滤的基准分（和 `compose_candidates` 的 top_word 一致）。
+fn plain_compose_top_word(
+    plain: &[(crate::shuangpin::Decoded, SyllableGraph, Vec<Candidate>)],
+) -> Option<f64> {
+    let mut top: Option<&Candidate> = None;
+    for (_, _, found) in plain {
+        for c in found {
+            if is_raw_candidate(c) {
+                continue;
+            }
+            top = Some(match top {
+                None => c,
+                Some(best) => {
+                    if c.score > best.score || (c.score == best.score && c.text < best.text) {
+                        c
+                    } else {
+                        best
+                    }
+                }
+            });
+        }
+    }
+    let top = top?;
+    let typed_exists = plain
+        .iter()
+        .flat_map(|(_, _, found)| found.iter())
+        .any(|c| c.features.typo_count == 0.0 && !c.features.fuzzy);
+    let qualifies = top.words.len() == 1
+        && top.words[0].known
+        && top.features.prefix_completion == 0.0
+        && !top.features.fuzzy
+        && (top.features.typo_count == 0.0 || !typed_exists);
+    qualifies.then_some(top.score)
+}
+
+/// `candidate` 的拼音是不是 `decoded` 的前缀；`Some(true)` 表示正好读完。
+fn candidate_pinyin_prefix(
+    candidate: &Candidate,
+    decoded: &crate::shuangpin::Decoded,
+) -> Option<bool> {
+    if candidate.pinyin.trim().is_empty() {
+        return None;
+    }
+    let mut cand = candidate.pinyin.split_whitespace();
+    let mut full = decoded.pinyin.split('\'').filter(|s| !s.is_empty());
+    loop {
+        match (cand.next(), full.next()) {
+            (None, None) => return Some(true),
+            (None, Some(_)) => return Some(false),
+            (Some(_), None) => return None,
+            (Some(a), Some(b)) if a == b => {}
+            (Some(_), Some(_)) => return None,
+        }
+    }
+}
+
+/// 候选已知词真的满足这组辅码约束（字和辅码表也匹配，不只是长度上落着）。
+fn candidate_aux_matches(aux: &[AuxFilter], words: &[CandidateWord]) -> bool {
+    if !aux.iter().any(|f| !f.is_empty()) || !aux_constraints_hit(aux, words) {
+        return false;
+    }
+    let table = AuxTable::builtin();
+    let mut at = 0usize;
+    for w in words {
+        let count = w.pinyin.split_whitespace().count().max(1);
+        let chars: Vec<char> = w.text.chars().collect();
+        let constrained = (at..at + count).any(|i| aux.get(i).is_some_and(|f| !f.is_empty()));
+        if constrained && chars.len() != count {
+            return false;
+        }
+        if chars.len() == count {
+            for (j, &ch) in chars.iter().enumerate() {
+                if let Some(f) = aux.get(at + j) {
+                    if !f.is_empty() && !table.matches(ch, *f) {
+                        return false;
+                    }
+                }
+            }
+        }
+        at += count;
+    }
+    true
+}
+
+/// 混合普通+辅码候选按各自的读法换算 `consumed`：需要辅码约束的候选用满足它的辅码读法，
+/// 其余用普通读法（或合并时的普通基准读法）。
+fn map_shuangpin_consumed_mixed(
+    result: &mut Vec<Candidate>,
+    basis: &crate::shuangpin::Decoded,
+    plain: &[crate::shuangpin::Decoded],
+    aux: &[crate::shuangpin::Decoded],
+    raw: &str,
+    display_len: usize,
+    leading: usize,
+) {
+    result.retain_mut(|c| {
+        let used = if is_raw_candidate(c) {
+            display_len
+        } else {
+            let decoded = choose_mapping_decoded(c, basis, plain, aux);
+            decoded.raw_bytes(c.consumed, display_len)
+        };
+        c.consumed = if used >= display_len {
+            raw.len()
+        } else {
+            leading + used
+        };
+        used > 0
+    });
+}
+
+fn choose_mapping_decoded<'a>(
+    candidate: &Candidate,
+    basis: &'a crate::shuangpin::Decoded,
+    plain: &'a [crate::shuangpin::Decoded],
+    aux: &'a [crate::shuangpin::Decoded],
+) -> &'a crate::shuangpin::Decoded {
+    if !candidate.pinyin.trim().is_empty() {
+        let mut aux_prefix = None;
+        for decoded in aux {
+            if !decoded.aux.iter().any(|f| !f.is_empty()) {
+                continue;
+            }
+            let Some(exact) = candidate_pinyin_prefix(candidate, decoded) else {
+                continue;
+            };
+            if !candidate_aux_matches(&decoded.aux, &candidate.words) {
+                continue;
+            }
+            if exact {
+                return decoded;
+            }
+            if aux_prefix.is_none() {
+                aux_prefix = Some(decoded);
+            }
+        }
+        if let Some(decoded) = aux_prefix {
+            return decoded;
+        }
+        let mut plain_prefix = None;
+        for decoded in plain {
+            if let Some(exact) = candidate_pinyin_prefix(candidate, decoded) {
+                if exact {
+                    return decoded;
+                }
+                if plain_prefix.is_none() {
+                    plain_prefix = Some(decoded);
+                }
+            }
+        }
+        if let Some(decoded) = plain_prefix {
+            return decoded;
+        }
+    }
+    basis
 }
 
 /// 全拼对不上时用的简拼图；走不通时返回 None。
@@ -3993,8 +4369,18 @@ fn sentence_head(result: &[Candidate], normalized: &str) -> Option<Candidate> {
 /// 照着微信输入法的做法：整句只留几个，而且只差最后一个字的整句不留；
 /// 然后是整个输入正好是一个词的候选（同音词），再是句首候选——长的在前、单字在后。
 /// 长输入（4 个音节以上）的第一个整句常常不全对，最好的句首候选放第二位。
+#[cfg(test)]
 fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: usize) {
-    let syllables = syllable_count(result);
+    compose_candidates_with(result, prefix, max, None);
+}
+
+fn compose_candidates_with(
+    result: &mut Vec<Candidate>,
+    prefix: Vec<Candidate>,
+    max: usize,
+    compose_basis: Option<&ComposeBasis>,
+) {
+    let syllables = compose_basis.map_or_else(|| syllable_count(result), |b| b.syllables);
     let cap = sentence_cap(syllables);
     // 原始串记下原来的位置，排完再插回去
     let raw: Vec<(usize, Candidate)> = result
@@ -4016,17 +4402,24 @@ fn compose_candidates(result: &mut Vec<Candidate>, prefix: Vec<Candidate>, max: 
     // 只能排在它后面，不能被它当成硬凑的整个筛掉
     // 纠错出来的词只在没有照着打的读法时才当基准（zhognguo 本来就读不通）：meiyuo 的「没有」（yuo 当成 you）
     // 当基准的话，照着打的「没雨哦」这些整句全被当成硬凑的去掉，纠错就成了「替换」
-    let typed_exists = whole.iter().any(|c| c.features.typo_count == 0.0 && !c.features.fuzzy);
-    let top_word = whole
-        .first()
-        .filter(|c| {
-            c.words.len() == 1
-                && c.words[0].known
-                && c.features.prefix_completion == 0.0
-                && !c.features.fuzzy
-                && (c.features.typo_count == 0.0 || !typed_exists)
-        })
-        .map(|c| c.score);
+    let top_word = match compose_basis {
+        Some(basis) => basis.top_word,
+        None => {
+            let typed_exists = whole
+                .iter()
+                .any(|c| c.features.typo_count == 0.0 && !c.features.fuzzy);
+            whole
+                .first()
+                .filter(|c| {
+                    c.words.len() == 1
+                        && c.words[0].known
+                        && c.features.prefix_completion == 0.0
+                        && !c.features.fuzzy
+                        && (c.features.typo_count == 0.0 || !typed_exists)
+                })
+                .map(|c| c.score)
+        }
+    };
     // 照着打的候选（不纠错、不是模糊音兜底的）
     let typed = |c: &Candidate| c.features.typo_count == 0.0 && !c.features.fuzzy;
     for c in whole {
@@ -4204,6 +4597,7 @@ mod tests {
     use super::*;
     use crate::lexicon::MemoryLexicon;
     use crate::lm::BigramLm;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn engine(tsv: &str) -> Engine {
         let lexicon: Arc<dyn Lexicon> = Arc::new(MemoryLexicon::from_tsv_str(tsv).unwrap());
@@ -5678,6 +6072,64 @@ mod tests {
         }
     }
 
+    /// 数 `visit_char_readings` 被调用几次的词库（测辅码前缀缓存没有整库重扫）。
+    struct CountingLexicon {
+        inner: MemoryLexicon,
+        visits: AtomicUsize,
+    }
+
+    impl CountingLexicon {
+        fn new(tsv: &str) -> Self {
+            Self {
+                inner: MemoryLexicon::from_tsv_str(tsv).unwrap(),
+                visits: AtomicUsize::new(0),
+            }
+        }
+
+        fn visits(&self) -> usize {
+            self.visits.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Lexicon for CountingLexicon {
+        fn lookup(&self, query: &[SyllableQuery]) -> Vec<LexEntry> {
+            self.inner.lookup(query)
+        }
+
+        fn lookup_common(&self, query: &[SyllableQuery]) -> Vec<LexEntry> {
+            self.inner.lookup_common(query)
+        }
+
+        fn lookup_fuzzy(&self, query: &[SyllableQuery], groups: u32) -> Vec<LexEntry> {
+            self.inner.lookup_fuzzy(query, groups)
+        }
+
+        fn visit(&self, query: &[SyllableQuery], common: bool, f: &mut dyn FnMut(&str, f64)) {
+            self.inner.visit(query, common, f);
+        }
+
+        fn prepare_fuzzy(&self) {
+            self.inner.prepare_fuzzy();
+        }
+
+        fn visit_char_readings(&self, f: &mut dyn FnMut(char, SyllableId)) -> bool {
+            self.visits.fetch_add(1, Ordering::SeqCst);
+            self.inner.visit_char_readings(f)
+        }
+
+        fn has_longer(&self, query: &[SyllableQuery]) -> bool {
+            self.inner.has_longer(query)
+        }
+
+        fn total_freq(&self) -> f64 {
+            self.inner.total_freq()
+        }
+
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
+
     #[test]
     fn shuangpin_aux_multi_char_word_reading_is_not_pruned() {
         use crate::shuangpin::Scheme;
@@ -5792,6 +6244,150 @@ mod tests {
         assert_eq!(e.input("nidb").first().map(|x| x.text.as_str()), Some("泥"));
         assert!(e.remove_user_word("泥"));
         assert!(!e.input("nidb").iter().any(|x| x.text == "泥"));
+    }
+
+    fn aux_sequence(e: &Engine, input: &str) -> Vec<(String, usize)> {
+        e.input(input)
+            .into_iter()
+            .map(|c| (c.text, c.consumed))
+            .collect()
+    }
+
+    #[test]
+    fn shuangpin_aux_plain_dominance_matches_disabled() {
+        use crate::shuangpin::Scheme;
+        let tsv = concat!(
+            "shi bai\t失败\t9000\n",
+            "shi\t实\t8000\n",
+            "ji ge\t几个\t9000\n",
+            "ji\t即\t7000\n",
+            "ke yi\t可以\t9000\n",
+            "ke cheng\t课程\t6000\n",
+            "ke\t课\t5000\n",
+            "shen me\t什么\t9000\n",
+            "shen\t神\t7000\n",
+            "shen\t𬳽\t1\n",
+        );
+        let make = || {
+            let lexicon: Arc<dyn Lexicon> = Arc::new(MemoryLexicon::from_tsv_str(tsv).unwrap());
+            let mut e = Engine::new(lexicon, Arc::new(BigramLm::default()));
+            e.set_max_candidates(100);
+            e.set_shuangpin(true);
+            e.set_shuangpin_scheme(Scheme::Xiaohe);
+            e
+        };
+        let on = make();
+        let mut off = make();
+        off.set_shuangpin_aux(false);
+        for input in ["uibd", "uib", "jige", "keyi", "ufme"] {
+            assert_eq!(
+                aux_sequence(&on, input),
+                aux_sequence(&off, input),
+                "完整覆盖的单个已知整词主导时，{input} 开着辅码也该和关掉一模一样"
+            );
+        }
+        assert_eq!(on.input("uibd")[0].text, "失败");
+        assert_eq!(on.input("uib")[0].text, "失败");
+        assert_eq!(on.input("jige")[0].text, "几个");
+        assert_eq!(on.input("keyi")[0].text, "可以");
+        assert_eq!(on.input("ufme")[0].text, "什么");
+    }
+
+    #[test]
+    fn shuangpin_aux_multi_word_sentence_does_not_suppress_aux() {
+        use crate::shuangpin::Scheme;
+        let tsv = concat!(
+            "ni\t你\t9000\n",
+            "rua\t挼\t8000\n",
+            "hao\t好\t8000\n",
+            "nou\t耨\t7000\n",
+            "ni hao\t你好\t10000\n",
+        );
+        let make = || {
+            let lexicon: Arc<dyn Lexicon> = Arc::new(MemoryLexicon::from_tsv_str(tsv).unwrap());
+            let mut e = Engine::new(lexicon, Arc::new(BigramLm::default()));
+            e.set_max_candidates(100);
+            e.set_shuangpin(true);
+            e.set_shuangpin_scheme(Scheme::Xiaohe);
+            e
+        };
+        let on = make();
+        let mut off = make();
+        off.set_shuangpin_aux(false);
+        // 普通读法 你|挼 是全认识的整句，不是单个整词：辅码读法 ni+rx 选「你」照常竞争
+        assert_eq!(on.input("nirx")[0].text, "你", "{:?}", on.input("nirx"));
+        assert_ne!(off.input("nirx")[0].text, "你");
+        // 普通读法 你|好|耨（或 你好|耨）同样是句子，辅码读法选出「你好」排第一
+        assert_eq!(on.input("nihcnz")[0].text, "你好", "{:?}", on.input("nihcnz"));
+        // 合并后普通读法的句子候选不因辅码主读法音节更少被挤掉
+        for (input, plain_text) in [("nirx", "你挼"), ("nihcnz", "你好耨")] {
+            let candidates = on.input(input);
+            assert!(
+                candidates.iter().any(|c| c.text == plain_text),
+                "{input}: {plain_text} 应该保留在合并候选里：{candidates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shuangpin_aux_guided_code_precedes_plain() {
+        use crate::shuangpin::Scheme;
+        let tsv = "shi bai\t失败\t9000\nshi\t实\t8000\n";
+        let make = || {
+            let lexicon: Arc<dyn Lexicon> = Arc::new(MemoryLexicon::from_tsv_str(tsv).unwrap());
+            let mut e = Engine::new(lexicon, Arc::new(BigramLm::default()));
+            e.set_max_candidates(50);
+            e.set_shuangpin(true);
+            e.set_shuangpin_scheme(Scheme::Xiaohe);
+            e
+        };
+        let on = make();
+        let mut off = make();
+        off.set_shuangpin_aux(false);
+        // uibd 没有引导：普通词「失败」不变
+        assert_eq!(aux_sequence(&on, "uibd"), aux_sequence(&off, "uibd"));
+        assert_eq!(on.input("uibd")[0].text, "失败");
+        // ui'bd 显式引导辅码 bd（实），优先于普通读法
+        let guided = on.input("ui'bd");
+        assert_eq!(guided[0].text, "实", "{guided:?}");
+        assert_eq!(guided[0].consumed, 5);
+    }
+
+    #[test]
+    fn shuangpin_aux_prefix_cache_updates_incrementally_without_rescan() {
+        use crate::shuangpin::Scheme;
+        let base = Arc::new(CountingLexicon::new("ni\t你\t9000\n"));
+        let lexicon: Arc<dyn Lexicon> = base.clone();
+        let mut e = Engine::new(lexicon, Arc::new(BigramLm::default()));
+        e.set_max_candidates(50);
+        e.set_shuangpin(true);
+        e.set_shuangpin_scheme(Scheme::Xiaohe);
+        e.prepare_fuzzy();
+        e.prepare_aux_prefixes();
+        assert_eq!(base.visits(), 1);
+        assert!(!e.input("nidb").iter().any(|c| c.text == "泥"));
+        e.add_user_word("ni", "泥", 5000.0).unwrap();
+        assert_eq!(e.input("nidb").first().map(|c| c.text.as_str()), Some("泥"));
+        assert_eq!(base.visits(), 1, "加用户词不该重扫全库");
+        // 只改频次不需要更新缓存，也不该重扫
+        e.add_user_word("ni", "泥", 6000.0).unwrap();
+        assert_eq!(e.input("nidb").first().map(|c| c.text.as_str()), Some("泥"));
+        assert_eq!(base.visits(), 1);
+        // 自定义词直接换词典（以及 Engine::load_custom_words）也增量补前缀
+        e.lexicon().set_custom_tsv("hao\t好\t5000\n");
+        assert_eq!(e.input("hcnz").first().map(|c| c.text.as_str()), Some("好"));
+        assert_eq!(base.visits(), 1);
+        let path =
+            std::env::temp_dir().join(format!("wowtype-aux-custom-{}.tsv", std::process::id()));
+        std::fs::write(&path, "hao\t好\t5000\n").unwrap();
+        e.load_custom_words(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(e.input("hcnz").first().map(|c| c.text.as_str()), Some("好"));
+        assert_eq!(base.visits(), 1);
+        // 删词保留旧前缀是安全超集，但词库里删掉了就不再出词
+        assert!(e.remove_user_word("泥"));
+        assert!(!e.input("nidb").iter().any(|c| c.text == "泥"));
+        assert_eq!(base.visits(), 1);
     }
 
     #[test]

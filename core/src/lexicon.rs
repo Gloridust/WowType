@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::sync::{Arc, RwLock};
 
@@ -1326,11 +1326,37 @@ impl Lexicon for MemoryLexicon {
         for i in 0..self.len() as u32 {
             let word = self.word(i);
             let keys = self.keys_at(i);
-            if word.chars().count() != keys.len() {
+            // 单次遍历字：词的字数必须和音节数一致，不一致的条目整条跳过（不能先回调再发现多字）。
+            let mut buf = ['\0'; 16];
+            let mut extra: Vec<char> = Vec::new();
+            let mut count = 0usize;
+            let mut too_many = false;
+            for ch in word.chars() {
+                if count == keys.len() {
+                    too_many = true;
+                    break;
+                }
+                if count < buf.len() {
+                    buf[count] = ch;
+                } else {
+                    if extra.is_empty() {
+                        extra.extend_from_slice(&buf);
+                    }
+                    extra.push(ch);
+                }
+                count += 1;
+            }
+            if too_many || count != keys.len() {
                 continue;
             }
-            for (ch, &raw) in word.chars().zip(keys) {
-                f(ch, raw & 0x7fff);
+            if extra.is_empty() {
+                for (ch, &raw) in buf[..count].iter().zip(keys) {
+                    f(*ch, raw & 0x7fff);
+                }
+            } else {
+                for (ch, &raw) in extra.iter().zip(keys) {
+                    f(*ch, raw & 0x7fff);
+                }
             }
         }
         true
@@ -1625,6 +1651,8 @@ pub struct UserLexicon {
     custom_lexicon: RwLock<MemoryLexicon>,
     /// 用户词的词典从头建过几次（测试看它，保证载入、改频次不会一个词重建一次）。
     rebuilds: AtomicUsize,
+    /// 叠加词库（用户词、自定义词）结构改动版本；引擎的辅码可行性前缀缓存据此增量补齐。
+    aux_revision: AtomicU64,
 }
 
 /// 用户词库存盘的内容（[`UserLexicon::save_tsv`]）：注释行 + 一行一个 `拼音<TAB>词<TAB>频次`。
@@ -1649,6 +1677,7 @@ impl UserLexicon {
             phrases: RwLock::new(Vec::new()),
             custom_lexicon: RwLock::new(MemoryLexicon::new()),
             rebuilds: AtomicUsize::new(0),
+            aux_revision: AtomicU64::new(0),
         }
     }
 
@@ -1664,10 +1693,20 @@ impl UserLexicon {
         Ok(pinyin)
     }
 
+    /// 叠加词库结构改动版本：引擎模拟内已建的辅码前缀缓存见到版本变了就增量补新词，不用整库重扫。
+    pub(crate) fn aux_revision(&self) -> u64 {
+        self.aux_revision.load(Ordering::Relaxed)
+    }
+
+    fn bump_aux_revision(&self) {
+        self.aux_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// 用户词的词典从头建一遍（调用方拿着写锁）。
     fn rebuild_user(&self, user: &mut UserWords) {
         user.rebuild();
         self.rebuilds.fetch_add(1, Ordering::Relaxed);
+        self.bump_aux_revision();
     }
 
     /// 用户词的词典从头建过几次。
@@ -1690,6 +1729,9 @@ impl UserLexicon {
             // 新词接在最后，和重建出来的顺序一样
             if storable(pinyin, word) {
                 user.slot[i] = user.lexicon.append(pinyin, word, freq).ok();
+                if user.slot[i].is_some() {
+                    self.bump_aux_revision();
+                }
             }
             return Ok(());
         }
@@ -1864,6 +1906,7 @@ impl UserLexicon {
         if let Ok(mut slot) = self.custom_lexicon.write() {
             *slot = lexicon;
         }
+        self.bump_aux_revision();
         count
     }
 

@@ -17,6 +17,7 @@
 //! | 繁体 | 默认关 | `traditional = false` |
 //! | 补全、句首词、后几页补全同音词和单字 | 引擎默认（都开） | 同 |
 //! | 模糊音索引 | `wowtype_engine_new` 里预建（`prepare_fuzzy`） | 同 |
+//! | 双拼辅码可行性前缀表 | `wowtype_engine_new` 里预建（`prepare_aux_prefixes`） | 同 |
 //! | 上文 | 会话只给最后 24 个字节（`session.rs` 的 `CONTEXT_BYTES`） | [`context_tail`] |
 //!
 //! 外壳里有、这里没有的：用户词库、输入习惯（`history.tsv`）、自定义词、领域模型 `words.domain.lm`、

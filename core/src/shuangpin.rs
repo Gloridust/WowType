@@ -606,6 +606,8 @@ pub struct Decoded {
     pub aux: Vec<AuxFilter>,
     /// 完整两键音节数；末尾悬空声母不算
     pub pairs: usize,
+    /// 是否用了 `'` 引导的辅码（`ui'bd` 这样的显式辅码读法）
+    pub guided: bool,
 }
 
 impl Decoded {
@@ -664,6 +666,7 @@ fn decode_with_fuzzy(scheme: Scheme, input: &str, fuzzy_groups: Option<u32>) -> 
         ends: Vec::new(),
         aux: Vec::new(),
         pairs: 0,
+        guided: false,
     }];
     let pair_count = keys.len() / 2;
     for p in 0..pair_count {
@@ -747,6 +750,10 @@ struct AuxSearch<'a> {
     suffix_ok: &'a [bool],
     guide_from: &'a [bool],
     want_guided: bool,
+    /// `Some(len)` 时只枚举恰好一个 `len` 位辅码的音节（单辅码优先的公平枚举）。
+    single_len: Option<usize>,
+    /// 至少几个辅码音节才收（单辅码 pass 为 1，多辅码 pass 为 2）。
+    min_aux_tokens: usize,
     limit: usize,
     out: Vec<Decoded>,
 }
@@ -758,18 +765,19 @@ impl AuxSearch<'_> {
             ends: Vec::new(),
             aux: Vec::new(),
             pairs: 0,
+            guided: false,
         };
-        self.dfs(0, false, false, 0, &mut d);
+        self.dfs(0, false, 0, 0, &mut d);
         self.out
     }
 
-    /// `guided`：已有非空辅码紧跟在隔音符后；`has_aux`：至少一个非空辅码；
+    /// `guided`：已有非空辅码紧跟在隔音符后；`aux_tokens`：已用的非空辅码数；
     /// `complete`：完整两键音节数（末尾悬空声母不算）。
     fn dfs(
         &mut self,
         pos: usize,
         guided: bool,
-        has_aux: bool,
+        aux_tokens: usize,
         complete: usize,
         d: &mut Decoded,
     ) {
@@ -777,9 +785,15 @@ impl AuxSearch<'_> {
             return;
         }
         if pos == self.keys.len() {
-            if has_aux && guided == self.want_guided {
+            let single_ok = self.single_len.map_or(true, |_| aux_tokens == 1);
+            if aux_tokens > 0
+                && guided == self.want_guided
+                && aux_tokens >= self.min_aux_tokens
+                && single_ok
+            {
                 let mut done = d.clone();
                 done.pairs = complete;
+                done.guided = guided;
                 if !self.out.contains(&done) {
                     self.out.push(done);
                 }
@@ -803,7 +817,7 @@ impl AuxSearch<'_> {
                 d.pinyin.push_str(initial);
                 d.ends.push((d.pinyin.len(), self.keys[pos].raw_end));
                 d.aux.push(AuxFilter::NONE);
-                self.dfs(pos + 1, guided, has_aux, complete, d);
+                self.dfs(pos + 1, guided, aux_tokens, complete, d);
                 d.aux.pop();
                 d.ends.pop();
                 d.pinyin.truncate(old_len);
@@ -813,14 +827,31 @@ impl AuxSearch<'_> {
         let guide_here = pos + 2 < self.keys.len()
             && self.keys[pos + 1].apostrophe_after
             && self.keys[pos + 2].ch.is_ascii_lowercase();
-        // 引导分支长辅码优先；直接辅助先按普通双拼配对，再试 1/2 位辅码
-        let aux_lens: &[usize] = match (self.want_guided, guide_here) {
-            (true, true) => &[2, 1, 0],
-            (true, false) => &[0, 1, 2],
-            (false, true) => &[0],
-            (false, false) => &[0, 1, 2],
+        // 引导分支长辅码优先；单辅码 pass 把一个位置先用满 2 位再 1 位、逐个位置试；
+        // 多辅码 pass 先试辅码多的分支，尽快填满上限。
+        let mut choices = [0usize; 3];
+        let n_choices: usize = if self.want_guided {
+            if guide_here {
+                choices = [2, 1, 0];
+            } else {
+                choices = [0, 1, 2];
+            }
+            3
+        } else if let Some(len) = self.single_len {
+            if aux_tokens == 0 && !guide_here {
+                choices[0] = len;
+                choices[1] = 0;
+                2
+            } else {
+                1
+            }
+        } else if guide_here {
+            1
+        } else {
+            choices = [2, 1, 0];
+            3
         };
-        for &aux_len in aux_lens {
+        for &aux_len in &choices[..n_choices] {
             if self.out.len() >= self.limit {
                 return;
             }
@@ -836,7 +867,7 @@ impl AuxSearch<'_> {
             let raw_end = self.keys[token_end - 1].raw_end;
             let filter = aux_filter_from_keys(self.keys, pos + 2, aux_len);
             let next_guided = guided || (guide_here && aux_len > 0);
-            let next_has_aux = has_aux || aux_len > 0;
+            let next_aux_tokens = aux_tokens + usize::from(aux_len > 0);
             let complete_next = complete + 1;
             for &(syllable, id) in &self.pair_options[pos] {
                 if aux_len > 0 && !(self.feasible)(id, filter) {
@@ -849,7 +880,7 @@ impl AuxSearch<'_> {
                 d.pinyin.push_str(syllable);
                 d.ends.push((d.pinyin.len(), raw_end));
                 d.aux.push(filter);
-                self.dfs(token_end, next_guided, next_has_aux, complete_next, d);
+                self.dfs(token_end, next_guided, next_aux_tokens, complete_next, d);
                 d.aux.pop();
                 d.ends.pop();
                 d.pinyin.truncate(old_len);
@@ -867,6 +898,10 @@ impl AuxSearch<'_> {
 /// 末尾允许一个不带辅码的悬空声母。`feasible` 按音节与辅码前缀裁剪不可能的分支。
 /// 隔音符 `'` 照常跳过后再配对，并推进前一个键的结束位置；紧随音节后的 `'`
 /// 把后面的辅码读法排在前面。
+///
+/// 长的、可行的输入里单辅码读法很多：先枚举只有一个辅码音节的读法（2 位完整辅码
+/// 每个位置都试一遍，再试 1 位前缀），最后才枚举多个辅码音节，免得上限被末尾的
+/// 辅码组合占满、前面和中间位置的辅码读法反而漏掉。
 pub fn decode_aux(
     scheme: Scheme,
     input: &str,
@@ -926,9 +961,7 @@ pub fn decode_aux(
             if end > keys.len() {
                 break;
             }
-            if aux_len > 0
-                && !(pos + 2..end).all(|i| keys[i].ch.is_ascii_lowercase())
-            {
+            if aux_len > 0 && !(pos + 2..end).all(|i| keys[i].ch.is_ascii_lowercase()) {
                 continue;
             }
             if suffix_ok[end] {
@@ -941,10 +974,7 @@ pub fn decode_aux(
     let mut guide_from = vec![false; keys.len() + 1];
     for pos in (0..keys.len()).rev() {
         let mut ok = false;
-        if pos + 2 < keys.len()
-            && keys[pos + 1].apostrophe_after
-            && !pair_options[pos].is_empty()
-        {
+        if pos + 2 < keys.len() && keys[pos + 1].apostrophe_after && !pair_options[pos].is_empty() {
             for aux_len in 1..=2usize {
                 let end = pos + 2 + aux_len;
                 if end > keys.len() {
@@ -975,10 +1005,33 @@ pub fn decode_aux(
             suffix_ok: &suffix_ok,
             guide_from: &guide_from,
             want_guided: true,
+            single_len: None,
+            min_aux_tokens: 1,
             limit: MAX_AUX_READINGS,
             out,
         };
         out = search.run();
+    }
+    if out.len() < MAX_AUX_READINGS {
+        for len in [2usize, 1] {
+            if out.len() >= MAX_AUX_READINGS {
+                break;
+            }
+            let search = AuxSearch {
+                scheme,
+                keys: &keys,
+                pair_options: &pair_options,
+                feasible,
+                suffix_ok: &suffix_ok,
+                guide_from: &guide_from,
+                want_guided: false,
+                single_len: Some(len),
+                min_aux_tokens: 1,
+                limit: MAX_AUX_READINGS,
+                out,
+            };
+            out = search.run();
+        }
     }
     if out.len() < MAX_AUX_READINGS {
         let search = AuxSearch {
@@ -989,6 +1042,8 @@ pub fn decode_aux(
             suffix_ok: &suffix_ok,
             guide_from: &guide_from,
             want_guided: false,
+            single_len: None,
+            min_aux_tokens: 2,
             limit: MAX_AUX_READINGS,
             out,
         };
@@ -1030,6 +1085,7 @@ pub fn abbrev(scheme: Scheme, input: &str) -> Option<Decoded> {
         ends: Vec::new(),
         aux: Vec::new(),
         pairs: 0,
+        guided: false,
     };
     for (i, &b) in input.as_bytes().iter().enumerate() {
         if b == b'\'' {
@@ -1349,6 +1405,62 @@ mod tests {
         assert!(decode_aux(Scheme::Xiaohe, "nihc", None, &|_, _| false).is_empty());
         // 微软分号不能做辅码
         assert!(decode_aux(Scheme::Microsoft, "m;;", None, &all).is_empty());
+    }
+
+    #[test]
+    fn aux_decode_long_input_fair_single_aux_enumeration() {
+        let all = |_: SyllableId, _: AuxFilter| true;
+        let input = "nirxnihcnihcnihcnihc";
+        let r = decode_aux(Scheme::Xiaohe, input, None, &all);
+        assert!(!r.is_empty());
+        // 第一个音节 ni 带两位辅码 rx，后面全按普通双拼配对
+        assert!(
+            r.iter()
+                .any(|d| d.aux.first() == Some(&AuxFilter::parse("rx").unwrap())
+                    && d.pinyin == "ni'ni'hao'ni'hao'ni'hao'ni'hao"
+                    && d.ends.last().is_some_and(|&(_, raw)| raw == input.len())),
+            "{r:?}"
+        );
+        // 中间音节（第 5 个音节 ni）带单辅码 hc 的读法也在上限内保留
+        let mid = AuxFilter::parse("hc").unwrap();
+        assert!(
+            r.iter().any(|d| {
+                d.aux.iter().filter(|f| !f.is_empty()).count() == 1
+                    && d.aux.get(4) == Some(&mid)
+                    && d.ends.last().is_some_and(|&(_, raw)| raw == input.len())
+            }),
+            "{:?}",
+            r.iter().map(|d| (&d.pinyin, &d.aux)).collect::<Vec<_>>()
+        );
+        for d in &r {
+            assert_eq!(
+                d.ends.last().map(|&(_, raw)| raw),
+                Some(input.len()),
+                "{d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn aux_decode_rejects_digits_slashes_and_handles_apostrophes() {
+        let all = |_: SyllableId, _: AuxFilter| true;
+        for bad in ["ni9x", "ni/x", "/nirx", "ni rx"] {
+            assert!(
+                decode_aux(Scheme::Xiaohe, bad, None, &all).is_empty(),
+                "{bad}"
+            );
+        }
+        for input in ["'nirx", "nirx'", "ni'rx", "ni''rx", "ni'rx'"] {
+            let r = decode_aux(Scheme::Xiaohe, input, None, &all);
+            assert!(!r.is_empty(), "{input}");
+            for d in &r {
+                assert_eq!(
+                    d.ends.last().map(|&(_, raw)| raw),
+                    Some(input.len()),
+                    "{input}: {d:?}"
+                );
+            }
+        }
     }
 
     #[test]
