@@ -122,6 +122,12 @@ def run(app):
     def spin():
         win.page_row.set_value(7)
         check(win.page_row.get_value() == 7, "每页个数没变")
+        check(win.history_weight_row.get_title() == "用户习惯权重（%）", "用户习惯权重的名字不对")
+        check(win.values["HistoryWeight"] == "100", "用户习惯权重默认不是 100%")
+        win.history_weight_row.set_value(500)
+        check(win.values["HistoryWeight"] == "500", "用户习惯权重没存成 500")
+        win.history_weight_row.set_value(100)
+        check(win.values["HistoryWeight"] == "100", "用户习惯权重没改回 100")
         win.font_row.set_value(14)
     step("数字框", spin)
 

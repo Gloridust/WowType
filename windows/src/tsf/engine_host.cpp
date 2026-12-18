@@ -177,6 +177,7 @@ void EngineHost::applyEngineSettings(WowtypeEngineHandle *engine) {
     }
     wowtype_engine_set_shuangpin_abbrev(engine, config_.flag("ShuangpinAbbrev"));
     wowtype_engine_set_typo_correction(engine, config_.flag("TypoCorrection"));
+    wowtype_engine_set_history_weight(engine, config_.number("HistoryWeight"));
     wowtype_engine_set_rare_ext_chars(engine, config_.flag("RareExtChars"));
     if (config_.flag("Traditional") && !conversionLoaded_) {
         const std::wstring s2t = resource(L"s2t.tsv");

@@ -119,6 +119,7 @@ public final class Engine {
         }
         wowtype_engine_set_shuangpin_abbrev(handle, config.shuangpinAbbrev ? 1 : 0)
         wowtype_engine_set_typo_correction(handle, config.typoCorrection ? 1 : 0)
+        wowtype_engine_set_history_weight(handle, Int32(config.historyWeight))
         wowtype_engine_set_rare_ext_chars(handle, config.rareExtChars ? 1 : 0)
         if config.traditional && !conversionLoaded {
             if let conversion, wowtype_engine_load_conversion(handle, conversion) > 0 {

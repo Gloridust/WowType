@@ -149,6 +149,10 @@ pub struct EngineConfig {
     pub auto_learn_threshold: u32,
     /// 按错键纠错（相邻键、两键按反、多按/漏按）。双拼下不生效。
     pub typo_correction: bool,
+    /// 用户习惯权重（倍率）：乘在选词热度上（排序特征 `history_hot_val` 和「选过的词提前」用的热度）。
+    /// 默认 1.0，和以前一样；0.0 不按选词习惯排。基础词频、语言模型、搭配不受影响。
+    /// 配置项 `HistoryWeight` 是百分比（100 对应这里 1.0，0–1000%）。
+    pub history_weight: f32,
     /// 最后一个音节的补全（zhongg -> 中国、xiangqingjia 也出「想请教」）。只给评测、不变量检查关掉了对比用：
     /// 补全和纠错一样只能「加」候选（不变量 `completion-only-adds`）。
     pub completion: bool,
@@ -211,6 +215,7 @@ impl Default for EngineConfig {
             auto_learn: true,
             auto_learn_threshold: 3,
             typo_correction: true,
+            history_weight: 1.0,
             completion: true,
             prefix_candidates: 16,
             more_candidates: true,
@@ -987,6 +992,16 @@ impl Engine {
 
     pub fn set_typo_correction(&mut self, on: bool) {
         self.config.typo_correction = on;
+        self.ranking_changed();
+    }
+
+    /// 用户习惯权重（见 [`EngineConfig::history_weight`]），0.0–10.0。
+    pub fn set_history_weight(&mut self, weight: f32) {
+        self.config.history_weight = if weight.is_finite() {
+            weight.clamp(0.0, 10.0)
+        } else {
+            1.0
+        };
         self.ranking_changed();
     }
 
@@ -3112,6 +3127,13 @@ impl Engine {
                 (hot, heat(exact) as f32, merged.count as f32, (1.0 + seconds).ln() as f32)
             })
             .unwrap_or_default();
+        // 用户习惯权重只乘在选词热度上：排序特征、选过的词提前 / 顶替首选用的热度都跟着缩放；
+        // 基础词频、语言模型、搭配不动。默认 1.0，和以前一个样。
+        let history_weight = self.config.history_weight;
+        let history_hot_val = history_hot_val * history_weight;
+        let picked = picked * history_weight;
+        let history_count = history_count * history_weight;
+        let history_time_diff = history_time_diff * history_weight;
 
         // 上下文：用候选首词去查二元分。
         //
@@ -5124,6 +5146,57 @@ mod tests {
             "选过多次的词应当排到前面: {:?}",
             after.iter().map(|c| c.text.as_str()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn history_weight_scales_only_user_habit() {
+        let build = |weight: f32| {
+            let lexicon: Arc<dyn Lexicon> = Arc::new(
+                MemoryLexicon::from_tsv_str("shu\t数\t900000\nshu\t树\t28000\n").unwrap(),
+            );
+            let lm: Arc<dyn LanguageModel> = Arc::new(BigramLm::default());
+            let e = Engine::new(lexicon, lm).with_config(EngineConfig {
+                auto_learn: false,
+                history_weight: weight,
+                ..EngineConfig::default()
+            });
+            for _ in 0..13 {
+                e.record_selection_at("数", 1_000);
+            }
+            for _ in 0..15 {
+                e.record_selection_at("树", 1_000);
+            }
+            e
+        };
+        let texts = |e: &Engine| -> Vec<String> {
+            e.input_at("shu", 1_000).into_iter().map(|c| c.text).collect()
+        };
+        assert_eq!(texts(&build(1.0))[0], "数", "默认权重和以前一样，基础词频差 32 倍时仍是「数」在前");
+        assert_eq!(texts(&build(0.0))[0], "数", "权重 0 不按选过的词提前");
+        assert_eq!(
+            texts(&build(0.0)),
+            texts(&{
+                let lexicon: Arc<dyn Lexicon> = Arc::new(
+                    MemoryLexicon::from_tsv_str("shu\t数\t900000\nshu\t树\t28000\n").unwrap(),
+                );
+                let lm: Arc<dyn LanguageModel> = Arc::new(BigramLm::default());
+                Engine::new(lexicon, lm).with_config(EngineConfig {
+                    auto_learn: false,
+                    history_weight: 0.0,
+                    ..EngineConfig::default()
+                })
+            }),
+            "权重 0 时选过和没选过排法一样"
+        );
+        assert_eq!(texts(&build(10.0))[0], "树", "权重拉满时用户常选的「树」压过 32 倍基础词频差");
+
+        let mut e = build(1.0);
+        e.set_history_weight(10.0);
+        assert_eq!(texts(&e)[0], "树", "set_history_weight 改完马上生效");
+        e.set_history_weight(-1.0);
+        assert_eq!(e.config().history_weight, 0.0);
+        e.set_history_weight(f32::NAN);
+        assert_eq!(e.config().history_weight, 1.0);
     }
 
     #[test]

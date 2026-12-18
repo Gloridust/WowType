@@ -220,6 +220,9 @@ public struct WowtypeConfig: Equatable {
     public var fuzzyUnIong = false
     public var fuzzyEngOng = false
     public var typoCorrection = true
+    /// 用户习惯权重（%）：100 是以前的权重，0 不按选过的词提前，最大 1000（10 倍）。
+    /// 乘在选词热度上（排序特征 history_hot_val 和选过的词提前用的热度）；基础词库、语言模型、搭配不变。
+    public var historyWeight = 100
     public var rareExtChars = false
     /// 输入框里的拼音用空格分音节（ni hao），不用 '；网页代码块里留下半截拼音时打开（#247）
     public var inlineSpaceSeparator = false
@@ -428,7 +431,8 @@ public struct WowtypeConfig: Equatable {
         "Fuzzy", "FuzzyZh", "FuzzyCh", "FuzzySh", "FuzzyNL", "FuzzyFH", "FuzzyRL",
         "FuzzyAn", "FuzzyEn", "FuzzyIn", "FuzzyIan", "FuzzyUan", "FuzzyUn",
         "FuzzyAnAi", "FuzzyHuangWang", "FuzzyUnIong", "FuzzyEngOng",
-        "TypoCorrection", "RareExtChars", "InlineSpaceSeparator", "InputScheme", "ShuangpinScheme", "ShuangpinShowKeys",
+        "TypoCorrection", "HistoryWeight", "RareExtChars", "InlineSpaceSeparator", "InputScheme", "ShuangpinScheme",
+        "ShuangpinShowKeys",
         "ShuangpinAbbrev", "WubiAutoCommit", "WubiHint", "ShiftToggle", "InitialMode", "WindowMode",
         "Traditional",
         "PunctuationStyle", "AutoPairPunct", "DateTime", "Calculator", "EmojiSuggest", "AutoSpace", "AutoSpaceLetters",
@@ -479,6 +483,8 @@ public struct WowtypeConfig: Equatable {
             if let v = matchName(value, ArrowKeys.allCases.map(\.rawValue)) { arrowKeys = ArrowKeys(rawValue: v)! }
         case "PageSize":
             if let n = Int(value) { pageSize = min(max(n, 3), 9) }
+        case "HistoryWeight":
+            if let n = Int(value) { historyWeight = min(max(n, 0), 1000) }
         case "InputScheme":
             if let v = matchName(value, InputScheme.allCases.map(\.rawValue)) { inputScheme = InputScheme(rawValue: v)! }
         case "ShuangpinScheme":
@@ -542,6 +548,7 @@ public struct WowtypeConfig: Equatable {
         case "CandidateLayout": return horizontal ? "Horizontal" : "Vertical"
         case "ArrowKeys": return arrowKeys.rawValue
         case "PageSize": return String(pageSize)
+        case "HistoryWeight": return String(historyWeight)
         case "InputScheme": return inputScheme.rawValue
         case "ShuangpinScheme": return shuangpinScheme
         case "ShiftToggle": return shiftToggle.rawValue
@@ -747,6 +754,8 @@ public struct WowtypeConfig: Equatable {
         FuzzyEngOng=\(b(d.fuzzyEngOng))
         # 按错键自动纠正
         TypoCorrection=\(b(d.typoCorrection))
+        # 用户习惯权重（%）：100 和以前一样，0 不按选过的词提前，最大 1000（10 倍）；只乘在选词热度上
+        HistoryWeight=\(d.historyWeight)
         # 候选末尾也列出扩展 B 区以后的生僻字（常见字体显示不了，默认关）
         RareExtChars=\(b(d.rareExtChars))
         # 输入框里的拼音用空格分音节（ni hao），不用 '；网页代码块里留下半截拼音时打开

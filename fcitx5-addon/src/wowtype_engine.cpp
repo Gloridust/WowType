@@ -1552,6 +1552,7 @@ void WowtypeEngine::applyConfig() {
     }
     autoPairPunct_ = envOr("WOWTYPE_AUTO_PAIR_PUNCT", *config_.autoPairPunct);
     typo_ = envOr("WOWTYPE_TYPO", *config_.typo);
+    historyWeight_ = std::clamp(*config_.historyWeight, 0, 1000);
     rareExt_ = envOr("WOWTYPE_RARE_EXT", *config_.rareExt);
     inlineSpace_ = *config_.inlineSpace;
     shuangpin_ = envOr("WOWTYPE_SHUANGPIN", *config_.inputScheme == WowtypeInputScheme::Shuangpin);
@@ -1664,7 +1665,8 @@ void WowtypeEngine::applyConfig() {
 
     WLOG_I() << "WowType: 设置 " << (horizontal_ ? "横排" : "竖排")
              << (arrowKeys_ == WowtypeArrowKeys::Caret ? " 左右键移光标" : "") << " 每页" << pageSize_
-             << " 模糊音=" << fuzzy_ << "(" << fuzzyGroups_ << ")" << " 纠错=" << typo_ << " 扩展区生僻字=" << rareExt_ << " 双拼=" << shuangpin_
+             << " 模糊音=" << fuzzy_ << "(" << fuzzyGroups_ << ")" << " 纠错=" << typo_
+             << " 用户习惯权重=" << historyWeight_ << "% 扩展区生僻字=" << rareExt_ << " 双拼=" << shuangpin_
              << "(" << shuangpinScheme_ << (shuangpinAbbrev_ ? "，简拼" : "") << ")" << " 五笔=" << wubi_ << " Shift切换=" << static_cast<int>(shiftToggle_)
              << " 繁体=" << traditional_ << " 语音键=" << voiceKey_.toString()
              << " emoji推荐=" << emojiSuggest_ << " 表情键=" << emojiKey_.toString()
@@ -1695,6 +1697,7 @@ void WowtypeEngine::applyCoreSettings() {
     }
     wowtype_engine_set_shuangpin_abbrev(core_, shuangpinAbbrev_ ? 1 : 0);
     wowtype_engine_set_typo_correction(core_, typo_ ? 1 : 0);
+    wowtype_engine_set_history_weight(core_, historyWeight_);
     wowtype_engine_set_rare_ext_chars(core_, rareExt_ ? 1 : 0);
     if (traditional_ && !conversionLoaded_) {
         const std::string s2t = findDataFile("WOWTYPE_S2T", "s2t.tsv");

@@ -307,6 +307,10 @@ int main(int argc, char **argv) {
         // #268：双拼的简拼默认开，文件里写 False 才关
         check(d.flag("ShuangpinAbbrev") && c.flag("ShuangpinAbbrev"), "双拼简拼默认开");
         check(!Config::parse("ShuangpinAbbrev=False\n").flag("ShuangpinAbbrev"), "ShuangpinAbbrev=False 关掉双拼简拼");
+        check(d.number("HistoryWeight") == 100 && Config::parse("HistoryWeight=250\n").number("HistoryWeight") == 250
+                  && Config::parse("HistoryWeight=9999\n").number("HistoryWeight") == 1000
+                  && Config::parse("HistoryWeight=abc\n").number("HistoryWeight") == 100,
+              "HistoryWeight 默认 100，范围 0–1000");
     }
 
     // ---------------------------------------------------------------- 设置窗口的主题和强调色（和 Linux、macOS 一样）

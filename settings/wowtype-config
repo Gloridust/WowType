@@ -368,6 +368,8 @@ DEFAULTS = {
     "FuzzyUnIong": "False",
     "FuzzyEngOng": "False",
     "TypoCorrection": "True",
+    # 用户习惯权重（%）：100 是原来的权重，0 不按选过的词提前；只乘在选词热度上
+    "HistoryWeight": "100",
     "RareExtChars": "False",
     "InlineSpaceSeparator": "False",
     "InputScheme": "Quanpin",
@@ -431,6 +433,7 @@ DEFAULTS = {
 # 数字项的范围（界面上的数字框），和插件的 IntConstrain 一样
 RANGES = {
     "PageSize": (3, 9),
+    "HistoryWeight": (0, 1000),
     "TranslateIdleMinutes": (0, 240),
     "VoiceSilenceTimeout": (0, 60000),
 }
@@ -6730,6 +6733,16 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.fuzzy_row.add_row(self.make_switch(key, title, None))
         pinyin.add(self.fuzzy_row)
         pinyin.add(self.make_switch("TypoCorrection", "按错键自动纠正", "zhognguo → 中国（全拼时）"))
+        self.history_weight_row = SpinRow.new_with_range(*RANGES["HistoryWeight"], 10)
+        self.history_weight_row.set_title("用户习惯权重（%）")
+        self.history_weight_row.set_subtitle("100 和以前一样，0 不按选过的词提前；只影响用户习惯得分")
+        try:
+            self.history_weight_row.set_value(int(self.values["HistoryWeight"]))
+        except ValueError:
+            self.history_weight_row.set_value(int(DEFAULTS["HistoryWeight"]))
+        self.history_weight_row.connect("notify::value", lambda row, _p: self.set_value(
+            "HistoryWeight", str(int(row.get_value()))))
+        pinyin.add(self.history_weight_row)
         pinyin.add(self.make_switch("Traditional", "繁体字", None))
         rare = self.make_switch("RareExtChars", "更多生僻字", "要装能显示它们的字体，比如 fonts-hanazono")
         self.add_info(rare, "候选里也列出极少用的生僻字。系统自带的字体一般显示不了，会是方块。")
@@ -8711,6 +8724,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.layout_row.set_selected(0)
             self.arrow_row.set_selected(self.arrow_names.index(DEFAULTS["ArrowKeys"]))
             self.page_row.set_value(int(DEFAULTS["PageSize"]))
+            self.history_weight_row.set_value(int(DEFAULTS["HistoryWeight"]))
             for key, row in self.switches.items():
                 row.set_active(DEFAULTS[key] == "True")
             self.set_developer_switch(False)

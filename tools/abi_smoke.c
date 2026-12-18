@@ -76,6 +76,9 @@ int main(int argc, char **argv) {
     check(c && !has_candidate(c, "中国"), "纠错关闭后 zhonggup 不出 中国");
     wowtype_candidates_free(c);
     wowtype_engine_set_typo_correction(e, 1);
+    check(wowtype_engine_set_history_weight(e, 100) == 0, "set_history_weight");
+    wowtype_engine_set_history_weight(e, 1000);
+    wowtype_engine_set_history_weight(e, 100);
     check(wowtype_engine_set_max_candidates(e, 5) == 0, "set_max_candidates");
 
     check(wowtype_engine_record_selection(e, "你好") == 0, "record_selection");

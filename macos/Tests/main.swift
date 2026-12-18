@@ -614,6 +614,9 @@ do {
     check(d.horizontal && d.pageSize == 9 && d.pageKeys == 1, "默认横排、每页 9 个、- = 翻页")
     check(!d.fuzzy && d.fuzzyGroups == 1 | 2 | 4 | 64 | 128 | 256 | 512 | 1024, "默认模糊音关，分组同核心默认", "\(d.fuzzyGroups)")
     check(d.typoCorrection && !d.rareExtChars && !d.shuangpin && d.shuangpinScheme == "Ziranma", "默认纠错开、双拼关（自然码）")
+    check(d.historyWeight == 100 && WowtypeConfig.parse("HistoryWeight=250\n").historyWeight == 250
+              && WowtypeConfig.parse("HistoryWeight=9999").historyWeight == 1000,
+          "用户习惯权重默认 100，超出范围夹到 1000")
     check(d.shuangpinAbbrev && !WowtypeConfig.parse("ShuangpinAbbrev=False\n").shuangpinAbbrev, "双拼简拼默认开，写 False 关")
     check(d.shiftToggle == .both && !d.traditional && !d.halfwidthPunct && d.selectKeys == .off, "默认 Shift 切换、简体、全角标点")
     check(d.pickChar && d.dateTime && d.calculator && d.emojiSuggest && d.autoSpaceFlags == 0 && d.lexicon.isEmpty,
@@ -949,6 +952,7 @@ do {
     all.horizontal = false
     all.arrowKeys = .caret
     all.pageSize = 4
+    all.historyWeight = 500
     all.candidateFontSize = 22
     all.inputScheme = .wubi86
     all.shuangpinScheme = "PinyinJiajia"
