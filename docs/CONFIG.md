@@ -169,6 +169,7 @@ InputScheme=Quanpin
 ShuangpinScheme=Ziranma
 ShuangpinShowKeys=False
 ShuangpinAbbrev=True
+ShuangpinAux=True
 WubiAutoCommit=True
 WubiHint=True
 ShiftToggle=Both
