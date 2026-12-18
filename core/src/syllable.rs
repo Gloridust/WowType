@@ -12,6 +12,8 @@
 
 use std::fmt;
 
+use crate::aux::AuxFilter;
+
 /// 音节 ID，对应 SYLLABLES 的下标。
 pub type SyllableId = u16;
 
@@ -412,7 +414,11 @@ impl Syllable {
 
     /// 转成词典查询键。
     pub fn query(&self, erhua: bool) -> SyllableQuery {
-        SyllableQuery::Full { id: self.id, erhua }
+        SyllableQuery::Full {
+            id: self.id,
+            erhua,
+            aux: AuxFilter::NONE,
+        }
     }
 }
 
@@ -420,7 +426,11 @@ impl Syllable {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SyllableQuery {
     /// 全拼：按音节 ID 精确匹配；儿化单独标记。
-    Full { id: SyllableId, erhua: bool },
+    Full {
+        id: SyllableId,
+        erhua: bool,
+        aux: AuxFilter,
+    },
     /// 简拼：只给出该音节的首字母。
     Jianpin { letter: u8 },
 }
@@ -429,7 +439,7 @@ impl SyllableQuery {
     /// 用于展示/日志的拼音文本。
     pub fn display(self) -> String {
         match self {
-            Self::Full { id, erhua } => {
+            Self::Full { id, erhua, .. } => {
                 let text = Syllable::from_id(id).map(|s| s.text).unwrap_or("?");
                 if erhua {
                     format!("{text}r")
@@ -443,6 +453,14 @@ impl SyllableQuery {
 
     pub fn is_jianpin(self) -> bool {
         matches!(self, Self::Jianpin { .. })
+    }
+
+    /// 这个查询的辅码约束；简拼不带辅码约束。
+    pub fn aux_filter(&self) -> AuxFilter {
+        match *self {
+            Self::Full { aux, .. } => aux,
+            Self::Jianpin { .. } => AuxFilter::NONE,
+        }
     }
 }
 

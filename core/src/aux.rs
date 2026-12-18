@@ -7,6 +7,9 @@ use anyhow::{bail, Result};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+use crate::lexicon::{LexEntry, Lexicon};
+use crate::syllable::SyllableQuery;
+
 /// 一位或两位辅码约束；空约束表示不加辅码。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct AuxFilter {
@@ -170,9 +173,201 @@ impl AuxPrefixes {
     }
 }
 
+/// 给词典加一层辅码过滤的只读视图。
+///
+/// 查询里没有任何非空辅码约束时所有方法直接委托 `inner`；有约束时按词长和每个
+/// 带约束位置对应字的辅码过滤查词结果，查组本身仍由 `inner` 完成。
+pub struct AuxLexicon<'a> {
+    inner: &'a dyn Lexicon,
+    table: &'a AuxTable,
+}
+
+impl<'a> AuxLexicon<'a> {
+    pub fn new(inner: &'a dyn Lexicon, table: &'a AuxTable) -> Self {
+        Self { inner, table }
+    }
+
+    fn has_constraint(query: &[SyllableQuery]) -> bool {
+        query.iter().any(|q| !q.aux_filter().is_empty())
+    }
+
+    /// 词长与查询音节数相同，且每个带约束位置的字在表里有码、满足约束。
+    fn matches(&self, word: &str, query: &[SyllableQuery]) -> bool {
+        word.chars().count() == query.len()
+            && word.chars().zip(query).all(|(ch, q)| {
+                let filter = q.aux_filter();
+                filter.is_empty() || self.table.matches(ch, filter)
+            })
+    }
+
+    fn retain_matches(&self, query: &[SyllableQuery], found: &mut Vec<LexEntry>) {
+        if Self::has_constraint(query) {
+            found.retain(|e| self.matches(&e.word, query));
+        }
+    }
+}
+
+impl Lexicon for AuxLexicon<'_> {
+    fn lookup(&self, query: &[SyllableQuery]) -> Vec<LexEntry> {
+        let mut found = self.inner.lookup(query);
+        self.retain_matches(query, &mut found);
+        found
+    }
+
+    fn lookup_common(&self, query: &[SyllableQuery]) -> Vec<LexEntry> {
+        let mut found = self.inner.lookup_common(query);
+        self.retain_matches(query, &mut found);
+        found
+    }
+
+    fn lookup_fuzzy(&self, query: &[SyllableQuery], groups: u32) -> Vec<LexEntry> {
+        let mut found = self.inner.lookup_fuzzy(query, groups);
+        self.retain_matches(query, &mut found);
+        found
+    }
+
+    fn prepare_fuzzy(&self) {
+        self.inner.prepare_fuzzy();
+    }
+
+    fn has_longer(&self, query: &[SyllableQuery]) -> bool {
+        self.inner.has_longer(query)
+    }
+
+    fn total_freq(&self) -> f64 {
+        self.inner.total_freq()
+    }
+
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn visit(&self, query: &[SyllableQuery], common: bool, f: &mut dyn FnMut(&str, f64)) {
+        if !Self::has_constraint(query) {
+            self.inner.visit(query, common, f);
+            return;
+        }
+        let found = if common {
+            self.lookup_common(query)
+        } else {
+            self.lookup(query)
+        };
+        found.iter().for_each(|e| f(&e.word, e.freq));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lexicon::{Lexicon, MemoryLexicon, UserLexicon};
+    use crate::syllable::{Syllable, SyllableId, SyllableQuery};
+    use std::sync::Arc;
+
+    fn full(id: SyllableId, aux: AuxFilter) -> SyllableQuery {
+        SyllableQuery::Full {
+            id,
+            erhua: false,
+            aux,
+        }
+    }
+
+    #[test]
+    fn aux_lexicon_filters_by_char_code() {
+        let lex =
+            MemoryLexicon::from_tsv_str("ni\t你\t100\nni\t泥\t50\nni hao\t你好\t80\n").unwrap();
+        let table = AuxTable::from_tsv_str("你\trx\n泥\tnx\n好\tnz\n").unwrap();
+        let view = AuxLexicon::new(&lex, &table);
+        let ni = Syllable::from_text("ni").unwrap().id;
+        let hao = Syllable::from_text("hao").unwrap().id;
+        let q = [full(ni, AuxFilter::parse("rx").unwrap())];
+        let hits: Vec<_> = view.lookup(&q).into_iter().map(|e| e.word).collect();
+        assert_eq!(hits, vec!["你"]);
+        // 两位词：第二个音节约束只匹配「好」
+        let q2 = [
+            full(ni, AuxFilter::NONE),
+            full(hao, AuxFilter::parse("nz").unwrap()),
+        ];
+        let hits2: Vec<_> = view.lookup(&q2).into_iter().map(|e| e.word).collect();
+        assert_eq!(hits2, vec!["你好"]);
+        // 一个音节查询不匹配两个字词
+        let q3 = [full(hao, AuxFilter::NONE)];
+        assert!(view.lookup(&q3).iter().all(|e| e.word.chars().count() == 1));
+        // 无约束时顺序/条目和直接查一样
+        let plain = [full(ni, AuxFilter::NONE)];
+        assert_eq!(
+            view.lookup(&plain)
+                .iter()
+                .map(|e| (&e.word, e.freq))
+                .collect::<Vec<_>>(),
+            lex.lookup(&plain)
+                .iter()
+                .map(|e| (&e.word, e.freq))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn aux_lexicon_unknown_char_and_user_word() {
+        let base = Arc::new(MemoryLexicon::from_tsv_str("ni hao\t你好\t80\n").unwrap());
+        let user = UserLexicon::new(base);
+        user.add("jia yi", "甲乙", 70.0).unwrap();
+        // 表里没有「好」：在「好」上带约束不匹配，不带约束照常查得到「你好」
+        let table = AuxTable::from_tsv_str("你\trx\n甲\tab\n乙\tcd\n").unwrap();
+        let view = AuxLexicon::new(&user, &table);
+        let ni = Syllable::from_text("ni").unwrap().id;
+        let hao = Syllable::from_text("hao").unwrap().id;
+        assert!(view
+            .lookup(&[
+                full(ni, AuxFilter::parse("rx").unwrap()),
+                full(hao, AuxFilter::parse("nz").unwrap()),
+            ])
+            .is_empty());
+        let plain = [full(ni, AuxFilter::NONE), full(hao, AuxFilter::NONE)];
+        assert!(view.lookup(&plain).iter().any(|e| e.word == "你好"));
+        let jia = Syllable::from_text("jia").unwrap().id;
+        let yi = Syllable::from_text("yi").unwrap().id;
+        let user_q = [
+            full(jia, AuxFilter::parse("ab").unwrap()),
+            full(yi, AuxFilter::parse("cd").unwrap()),
+        ];
+        assert_eq!(
+            view.lookup_common(&user_q)
+                .iter()
+                .map(|e| e.word.as_str())
+                .collect::<Vec<_>>(),
+            vec!["甲乙"]
+        );
+    }
+
+    #[test]
+    fn aux_lexicon_visit_and_delegation() {
+        let lex =
+            MemoryLexicon::from_tsv_str("ni\t你\t100\nni\t泥\t50\nni hao\t你好\t80\n").unwrap();
+        let table = AuxTable::from_tsv_str("你\trx\n泥\tnx\n好\tnz\n").unwrap();
+        let view = AuxLexicon::new(&lex, &table);
+        let ni = Syllable::from_text("ni").unwrap().id;
+        let hao = Syllable::from_text("hao").unwrap().id;
+        let constrained = [full(ni, AuxFilter::parse("rx").unwrap())];
+        let mut visited = Vec::new();
+        view.visit(&constrained, false, &mut |word, freq| {
+            visited.push((word.to_string(), freq))
+        });
+        assert_eq!(visited, vec![("你".to_string(), 100.0)]);
+        let plain = [full(ni, AuxFilter::NONE), full(hao, AuxFilter::NONE)];
+        let mut from_view = Vec::new();
+        let mut from_inner = Vec::new();
+        view.visit(&plain, false, &mut |w, f| {
+            from_view.push((w.to_string(), f))
+        });
+        lex.visit(&plain, false, &mut |w, f| {
+            from_inner.push((w.to_string(), f))
+        });
+        assert_eq!(from_view, from_inner);
+        assert_eq!(view.has_longer(&plain), lex.has_longer(&plain));
+        assert_eq!(view.len(), lex.len());
+        assert_eq!(view.total_freq(), lex.total_freq());
+        view.prepare_fuzzy();
+    }
 
     #[test]
     fn aux_table_parses_and_matches() {

@@ -1225,7 +1225,7 @@ impl MemoryLexicon {
             let mut hash = KEY_HASH_SEED;
             let mut erhua = false;
             for q in query {
-                if let SyllableQuery::Full { id, erhua: e } = q {
+                if let SyllableQuery::Full { id, erhua: e, .. } = q {
                     hash = key_hash_step(hash, SyllableKey::new(*id, *e));
                     erhua |= *e;
                 }
@@ -1234,7 +1234,7 @@ impl MemoryLexicon {
                 let key = self.full.key(g);
                 key.len() == query.len()
                     && key.iter().zip(query).all(|(&raw, q)| match q {
-                        SyllableQuery::Full { id, erhua } => {
+                        SyllableQuery::Full { id, erhua, .. } => {
                             raw == raw_key(SyllableKey::new(*id, *erhua))
                         }
                         SyllableQuery::Jianpin { .. } => false,
@@ -1249,7 +1249,7 @@ impl MemoryLexicon {
                 let key: Vec<SyllableKey> = query
                     .iter()
                     .map(|q| match q {
-                        SyllableQuery::Full { id, erhua } => SyllableKey::new(*id, *erhua),
+                        SyllableQuery::Full { id, erhua, .. } => SyllableKey::new(*id, *erhua),
                         _ => unreachable!(),
                     })
                     .collect();
@@ -1325,7 +1325,7 @@ impl Lexicon for MemoryLexicon {
         let mut hash = KEY_HASH_SEED;
         let mut erhua = false;
         for q in query {
-            if let SyllableQuery::Full { id, erhua: e } = q {
+            if let SyllableQuery::Full { id, erhua: e, .. } = q {
                 hash = key_hash_step(hash, SyllableKey::new(*id, *e));
                 erhua |= *e;
             }
@@ -1340,7 +1340,7 @@ impl Lexicon for MemoryLexicon {
         let key: Vec<SyllableKey> = query
             .iter()
             .filter_map(|q| match q {
-                SyllableQuery::Full { id, erhua } => Some(SyllableKey::new(*id, *erhua)),
+                SyllableQuery::Full { id, erhua, .. } => Some(SyllableKey::new(*id, *erhua)),
                 SyllableQuery::Jianpin { .. } => None,
             })
             .collect();
@@ -1365,7 +1365,7 @@ impl Lexicon for MemoryLexicon {
         let mut key = Vec::with_capacity(query.len());
         for q in query {
             match q {
-                SyllableQuery::Full { id, erhua } => {
+                SyllableQuery::Full { id, erhua, .. } => {
                     if *erhua {
                         return Vec::new();
                     }
@@ -2007,7 +2007,7 @@ fn initial_hash_step(hash: u64, letter: u8) -> u64 {
 fn keys_match(keys: &[u16], query: &[SyllableQuery]) -> bool {
     keys.len() == query.len()
         && query.iter().zip(keys).all(|(q, &raw)| match q {
-            SyllableQuery::Full { id, erhua } => raw == raw_key(SyllableKey::new(*id, *erhua)),
+            SyllableQuery::Full { id, erhua, .. } => raw == raw_key(SyllableKey::new(*id, *erhua)),
             SyllableQuery::Jianpin { letter } => {
                 match crate::syllable::jianpin_required_initial(*letter) {
                     Some(initial) => {

@@ -4313,6 +4313,7 @@ mod tests {
         let q = [SyllableQuery::Full {
             id: shi,
             erhua: false,
+            aux: crate::aux::AuxFilter::NONE,
         }];
         let all: Vec<String> = lex.lookup(&q).into_iter().map(|e| e.word).collect();
         let common: Vec<String> = lex.lookup_common(&q).into_iter().map(|e| e.word).collect();
