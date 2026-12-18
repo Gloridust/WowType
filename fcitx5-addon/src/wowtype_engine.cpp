@@ -1450,6 +1450,7 @@ void WowtypeEngine::applyConfig() {
     clipboardHistory_ = envOr("WOWTYPE_CLIPBOARD_HISTORY", *config_.clipboardHistory);
     shuangpinShowKeys_ = *config_.shuangpinShowKeys;
     shuangpinAbbrev_ = envOr("WOWTYPE_SHUANGPIN_ABBREV", *config_.shuangpinAbbrev);
+    shuangpinAux_ = envOr("WOWTYPE_SHUANGPIN_AUX", *config_.shuangpinAux);
     syncEnabled_ = envOr("WOWTYPE_CLIPBOARD_SYNC", *config_.clipboardSync);
     syncPaste_ = *config_.clipboardSyncPaste;
     // 别的设备复制过来的也放在剪贴板历史里：同步开着时不清
@@ -1578,7 +1579,8 @@ void WowtypeEngine::applyConfig() {
     WLOG_I() << "WowType: 设置 " << (horizontal_ ? "横排" : "竖排")
              << (arrowKeys_ == WowtypeArrowKeys::Caret ? " 左右键移光标" : "") << " 每页" << pageSize_
              << " 模糊音=" << fuzzy_ << "(" << fuzzyGroups_ << ")" << " 纠错=" << typo_ << " 扩展区生僻字=" << rareExt_ << " 双拼=" << shuangpin_
-             << "(" << shuangpinScheme_ << (shuangpinAbbrev_ ? "，简拼" : "") << ")" << " 五笔=" << wubi_ << " Shift切换=" << static_cast<int>(shiftToggle_)
+             << "(" << shuangpinScheme_ << (shuangpinAbbrev_ ? "，简拼" : "")
+             << (shuangpinAux_ ? "，辅助码" : "") << ")" << " 五笔=" << wubi_ << " Shift切换=" << static_cast<int>(shiftToggle_)
              << " 繁体=" << traditional_ << " 语音键=" << voiceKey_.toString()
              << " emoji推荐=" << emojiSuggest_ << " 表情键=" << emojiKey_.toString()
              << " 中英键=" << toggleKey_.toString() << " 互译键=" << translateModeKey_.toString()
@@ -1607,6 +1609,7 @@ void WowtypeEngine::applyCoreSettings() {
         wowtype_engine_set_shuangpin_scheme(core_, "ziranma");
     }
     wowtype_engine_set_shuangpin_abbrev(core_, shuangpinAbbrev_ ? 1 : 0);
+    wowtype_engine_set_shuangpin_aux(core_, shuangpinAux_ ? 1 : 0);
     wowtype_engine_set_typo_correction(core_, typo_ ? 1 : 0);
     wowtype_engine_set_rare_ext_chars(core_, rareExt_ ? 1 : 0);
     if (traditional_ && !conversionLoaded_) {

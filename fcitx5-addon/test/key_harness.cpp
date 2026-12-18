@@ -2223,6 +2223,31 @@ void runCases(Instance &instance) {
     check(preedit(ic.get()) == "vsgo", "双拼编辑区显示打的键：" + preedit(ic.get()));
     type(ic.get(), "<sp>");
     check(ic->committed == "中国", "显示打的键时照样出中国：" + ic->committed);
+    fresh(ic.get());
+    // 双拼辅助码（形码）：默认开，小鹤 ni + 万象形码 rx -> 你；关掉后不再按形码定位
+    {
+        std::ofstream(configDir + "/wowtype.conf")
+            << "InputScheme=Shuangpin\nShuangpinScheme=Xiaohe\n";
+    }
+    addon->reloadConfig();
+    type(ic.get(), "nirx");
+    check(!page(ic.get()).empty() && page(ic.get())[0] == "你",
+          "双拼辅助码 nirx -> 你：" + join(page(ic.get())));
+    type(ic.get(), "<sp>");
+    check(ic->committed == "你", "双拼辅助码选「你」：" + ic->committed);
+    fresh(ic.get());
+    {
+        std::ofstream(configDir + "/wowtype.conf")
+            << "InputScheme=Shuangpin\nShuangpinScheme=Xiaohe\nShuangpinAux=False\n";
+    }
+    addon->reloadConfig();
+    type(ic.get(), "nirx");
+    {
+        const auto cands = page(ic.get());
+        check(cands.empty() || cands[0] != "你",
+              "关掉双拼辅助码后 nirx 不按形码出「你」：" + join(cands));
+    }
+    fresh(ic.get());
     std::filesystem::remove(configDir + "/wowtype.conf");
     addon->reloadConfig();
     fresh(ic.get());
