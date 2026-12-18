@@ -157,6 +157,11 @@ impl AuxPrefixes {
         self.full.insert(code);
     }
 
+    /// 一个码也没有；调用方据此保守放行（单字条目里没有这个音节时不能错剪）。
+    pub fn is_empty(&self) -> bool {
+        self.full.is_empty()
+    }
+
     /// 已插入的码中是否存在以 `filter` 为前缀的码。
     pub fn has(&self, filter: AuxFilter) -> bool {
         match filter.len() {

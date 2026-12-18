@@ -2628,6 +2628,62 @@ fn caret_shuangpin_shows_keys() {
     assert_eq!(texts(&mut session)[0], "中国", "候选照旧按整个输入算");
 }
 
+fn shuangpin_aux_engine() -> &'static Engine {
+    let lexicon: Arc<dyn Lexicon> = Arc::new(
+        MemoryLexicon::from_tsv_str(concat!(
+            "ni\t你\t9000\n",
+            "ni\t泥\t50\n",
+            "ni hao\t你好\t10000\n",
+            "zhong guo\t中国\t8000\n",
+            "zhong\t中\t9000\n",
+            "guo\t国\t9000\n",
+        ))
+        .unwrap(),
+    );
+    let mut engine = Engine::new(lexicon, Arc::new(BigramLm::default()));
+    engine.set_max_candidates(50);
+    engine.set_shuangpin(true);
+    engine.set_shuangpin_scheme(wowtype_core::shuangpin::Scheme::Xiaohe);
+    Box::leak(Box::new(engine))
+}
+
+fn caret_aux_session() -> Session<'static> {
+    let mut session = with(shuangpin_aux_engine());
+    session.configure(Config {
+        arrow_keys: ArrowKeys::Caret,
+        ..Config::default()
+    });
+    session
+}
+
+#[test]
+fn caret_shuangpin_aux_code_commits_word() {
+    // 双拼打到一半用光标在音节后插隔音符和辅码：ni'hc -> ni'rxhc，选中「你好」
+    let mut session = caret_aux_session();
+    type_keys(&mut session, "nihc<left><left>'rx");
+    assert_eq!(session.input(), "ni'rxhc");
+    assert_eq!(texts(&mut session)[0], "你好");
+    let frame = type_keys(&mut session, "<sp>");
+    assert_eq!(frame.commit.as_deref(), Some("你好"));
+    assert_eq!(session.input(), "");
+    assert!(!session.composing());
+}
+
+#[test]
+fn caret_shuangpin_aux_prefix_keeps_remaining_input() {
+    let mut session = caret_aux_session();
+    type_keys(&mut session, "ni'rxqi");
+    let all = session.candidates().to_vec();
+    let ni = all
+        .iter()
+        .find(|c| c.text == "你")
+        .unwrap_or_else(|| panic!("{all:?}"));
+    assert_eq!(ni.consumed, "ni'rx".len());
+    choose_text(&mut session, "你");
+    assert_eq!(session.selected_text(), "你");
+    assert_eq!(session.remaining(), "qi");
+}
+
 // ---- 五笔 ----
 
 /// 节选自 rime-wubi 的 wubi86（LGPL-3.0；scripts/make-wubi.sh 生成的 wubi86.tsv 里原样的几行）：
