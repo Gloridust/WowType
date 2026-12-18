@@ -704,6 +704,21 @@ pub unsafe extern "C" fn wowtype_engine_set_shuangpin_abbrev(
     0
 }
 
+/// 双拼音节后的万象形码辅助码（ABI 1.21 起，默认开）：`ni` + `rx` 只出「你」。
+/// 返回 0 成功，-1 失败。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_set_shuangpin_aux(
+    engine: *mut WowtypeEngineHandle,
+    on: c_int,
+) -> c_int {
+    if engine.is_null() {
+        set_last_error("engine is null");
+        return -1;
+    }
+    unsafe { &mut *engine }.engine.set_shuangpin_aux(on != 0);
+    0
+}
+
 /// 这个双拼方案有没有用分号键（微软、搜狗、紫光的 ing）。不认识的方案返回 0。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_shuangpin_uses_semicolon(name: *const c_char) -> c_int {
@@ -1245,7 +1260,7 @@ pub extern "C" fn wowtype_abi_version() -> c_int {
 
 /// C 接口版本，和 `wowtype_core.h` 里的 `WOWTYPE_ABI_VERSION_*` 一致（测试会比对）。
 pub const ABI_VERSION_MAJOR: c_int = 1;
-pub const ABI_VERSION_MINOR: c_int = 20;
+pub const ABI_VERSION_MINOR: c_int = 21;
 
 /// WowType 版本号字符串。
 #[no_mangle]
@@ -1302,7 +1317,7 @@ mod tests {
         };
         assert_eq!(read("WOWTYPE_ABI_VERSION_MAJOR"), ABI_VERSION_MAJOR);
         assert_eq!(read("WOWTYPE_ABI_VERSION_MINOR"), ABI_VERSION_MINOR);
-        assert_eq!(wowtype_abi_version(), 1020);
+        assert_eq!(wowtype_abi_version(), 1021);
     }
 
     #[test]

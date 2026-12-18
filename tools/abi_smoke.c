@@ -121,6 +121,9 @@ int main(int argc, char **argv) {
     check(c && has_candidate(c, "中国"), "shuangpin abbrev: vg -> 中国");
     wowtype_candidates_free(c);
     check(wowtype_engine_set_shuangpin_abbrev(NULL, 1) == -1, "set_shuangpin_abbrev(NULL) 返回 -1");
+    check(wowtype_engine_set_shuangpin_aux(e, 1) == 0, "set_shuangpin_aux");
+    check(wowtype_engine_set_shuangpin_aux(e, 0) == 0, "set_shuangpin_aux");
+    check(wowtype_engine_set_shuangpin_aux(NULL, 1) == -1, "set_shuangpin_aux(NULL) 返回 -1");
     wowtype_engine_set_shuangpin(e, 0);
 
     const char *s2t = argc > 3 ? argv[3] : "";

@@ -16,7 +16,7 @@
  * 删函数或改参数含义时升主版本。外壳启动时用 wowtype_abi_version() 比对主版本。
  * 规则见 docs/ABI.md。 */
 #define WOWTYPE_ABI_VERSION_MAJOR 1
-#define WOWTYPE_ABI_VERSION_MINOR 20
+#define WOWTYPE_ABI_VERSION_MINOR 21
 
 #ifdef __cplusplus
 extern "C" {
@@ -82,6 +82,10 @@ int wowtype_engine_set_shuangpin_scheme(WowtypeEngineHandle *engine, const char 
  * （什么、中国）。同样的键按双拼也读得通、有词时（小鹤的 zg 是 zeng），双拼读出来的排在前面，
  * 简拼的词只往后加。返回 0 成功。 */
 int wowtype_engine_set_shuangpin_abbrev(WowtypeEngineHandle *engine, int on);
+
+/* 双拼音节后的万象形码辅助码（1.21 起），默认开：ni + rx 只出「你」（rx 是「你」的形码）。
+ * 返回 0 成功。 */
+int wowtype_engine_set_shuangpin_aux(WowtypeEngineHandle *engine, int on);
 
 /* 这个双拼方案有没有用分号键（微软、搜狗、紫光的 ing）。 */
 int wowtype_shuangpin_uses_semicolon(const char *name);
