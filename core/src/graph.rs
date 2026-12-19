@@ -3,6 +3,7 @@
 //! 每条边消耗一个音节（全拼）或一个首字母（简拼）。隔音符产生的强制边界
 //! 会禁止跨过该位置的边；儿化边会消耗掉尾部的 r，并把音节标记为儿化。
 
+use crate::aux::AuxFilter;
 use crate::syllable::{
     is_jianpin_letter, jianpin_digraph, parse, ParsedInput, Syllable, SyllableQuery,
     MAX_SYLLABLE_LEN,
@@ -53,6 +54,8 @@ pub struct Edge {
     pub swap: bool,
     /// 补全边：音节比实际输入多出的字母数（0 表示不是补全）。
     pub completion: u8,
+    /// 这个音节的辅码约束；没有约束时为 [`AuxFilter::NONE`]。
+    pub aux: AuxFilter,
 }
 
 /// 边的类型。
@@ -79,11 +82,13 @@ impl Edge {
             EdgeKind::Full { syllable, erhua } => SyllableQuery::Full {
                 id: syllable.id,
                 erhua,
+                aux: self.aux,
             },
             EdgeKind::Jianpin { letter } => SyllableQuery::Jianpin { letter },
             EdgeKind::Pair { first, .. } => SyllableQuery::Full {
                 id: first.id,
                 erhua: false,
+                aux: self.aux,
             },
         }
     }
@@ -95,6 +100,7 @@ impl Edge {
             out.push(SyllableQuery::Full {
                 id: second.id,
                 erhua: false,
+                aux: AuxFilter::NONE,
             });
         }
     }
@@ -167,6 +173,12 @@ impl SyllableGraph {
 
     /// 双拼解码已经确定了每段的边界。只有没凑齐一对键的末段允许补全。
     pub(crate) fn from_shuangpin(pinyin: &str, pairs: usize) -> Self {
+        Self::from_shuangpin_reading(pinyin, pairs, &[])
+    }
+
+    /// 同 [`SyllableGraph::from_shuangpin`]，并给每个音节边挂上对应的辅码约束。
+    /// `aux` 不足时视为 [`AuxFilter::NONE`]；末尾悬空声母的补全边不挂约束。
+    pub(crate) fn from_shuangpin_reading(pinyin: &str, pairs: usize, aux: &[AuxFilter]) -> Self {
         let mut input = ParsedInput {
             letters: Vec::with_capacity(pinyin.len()),
             forced_boundaries: Vec::new(),
@@ -188,7 +200,9 @@ impl SyllableGraph {
             .enumerate()
         {
             if let Some(syllable) = syllable_of(&input.letters[start..end]) {
-                add_edge(&mut edges, full_edge(start, end, syllable, false));
+                let mut edge = full_edge(start, end, syllable, false);
+                edge.aux = aux.get(i).copied().unwrap_or(AuxFilter::NONE);
+                add_edge(&mut edges, edge);
             }
             if i == pairs {
                 add_completion_edges(&input, start, &mut edges);
@@ -320,6 +334,7 @@ fn full_edge(start: usize, end: usize, syllable: Syllable, erhua: bool) -> Edge 
         typo: false,
         swap: false,
         completion: 0,
+        aux: AuxFilter::NONE,
     }
 }
 
@@ -515,6 +530,7 @@ fn build_typo_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
                             typo: true,
                             swap: true,
                             completion: 0,
+                            aux: AuxFilter::NONE,
                         },
                     );
                 }
@@ -580,6 +596,7 @@ fn build_jianpin_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
                             typo: false,
                             swap: false,
                             completion: 0,
+                            aux: AuxFilter::NONE,
                         },
                     );
                 }
@@ -597,6 +614,7 @@ fn build_jianpin_edges(input: &ParsedInput, edges: &mut [Vec<Edge>]) {
                     typo: false,
                     swap: false,
                     completion: 0,
+                    aux: AuxFilter::NONE,
                 },
             );
         }
@@ -769,5 +787,55 @@ mod tests {
         assert!(g.has_complete_path());
         assert!(!g.has_exact_path());
         assert!(typo_graph("nihao").has_exact_path());
+    }
+
+    #[test]
+    fn shuangpin_reading_carries_aux_constraints() {
+        use crate::aux::AuxFilter;
+        let rx = AuxFilter::parse("rx").unwrap();
+        let g = SyllableGraph::from_shuangpin_reading("ni'hao'g", 2, &[rx, AuxFilter::NONE]);
+        let ni = g.edges_from(0);
+        assert_eq!(ni.len(), 1);
+        assert_eq!(ni[0].aux, rx);
+        let q = ni[0].query();
+        assert_eq!(q.aux_filter(), rx);
+        assert!(matches!(q, SyllableQuery::Full { erhua: false, aux, .. } if aux == rx));
+        let hao = g.edges_from(2);
+        assert_eq!(hao.len(), 1);
+        assert_eq!(hao[0].aux, AuxFilter::NONE);
+        // 末尾悬空声母的补全边不挂辅码约束
+        let tail: Vec<_> = g
+            .edges_from(5)
+            .iter()
+            .filter(|e| e.completion > 0)
+            .collect();
+        assert!(!tail.is_empty());
+        assert!(tail.iter().all(|e| e.aux.is_empty()));
+        // 不足长度的 aux 视为 NONE
+        let g2 = SyllableGraph::from_shuangpin_reading("ni", 1, &[]);
+        assert!(g2.edges_from(0).iter().all(|e| e.aux.is_empty()));
+    }
+
+    #[test]
+    fn pair_second_query_has_no_aux() {
+        use crate::aux::AuxFilter;
+        let rx = AuxFilter::parse("rx").unwrap();
+        let edge = Edge {
+            start: 0,
+            end: 4,
+            kind: EdgeKind::Pair {
+                first: Syllable::from_text("ni").unwrap(),
+                second: Syllable::from_text("hao").unwrap(),
+            },
+            typo: true,
+            swap: true,
+            completion: 0,
+            aux: rx,
+        };
+        let mut q = Vec::new();
+        edge.push_queries(&mut q);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].aux_filter(), rx);
+        assert!(q[1].aux_filter().is_empty());
     }
 }

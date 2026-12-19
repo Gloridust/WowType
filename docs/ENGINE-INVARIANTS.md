@@ -142,6 +142,10 @@
 纠错、模糊音兜底、简拼三条是对比着查的：开着时前两页里有它加进来的候选，就把它关掉（`set_typo_correction`、
 `set_fuzzy_fallback`、`set_jianpin_fallback`）再查一次。
 
+双拼辅助码（`ShuangpinAux`）的回归不在逐键检查里（不查 `sp=`），由单元测试守着：关闭、完整覆盖的单个已知整词主导
+或没有已知词命中时与旧行为逐项一致（多词整句不算主导）；显式 `'` 引导的辅码读法优先；其余有命中时和普通读法候选
+同池按分数合并、去重、截断，详见「其它几种机制」的「双拼」条。
+
 怎么跑：
 
 ```bash
@@ -326,6 +330,26 @@ ni 剩下的单字和换切法的词被压到第五页以后；`nihao` 有 14 �
   双拼的简拼（`ShuangpinAbbrev`，#268）照同一条规矩：按双拼读得通、有词时，双拼读出来的候选一个不少、先后不变，
   简拼的词（最多 6 个够常用的整词）插在第 5 个后面（`add_shuangpin_abbrev_words`）；读不通时才整个按简拼出。
   单元测试 `shuangpin_abbrev_keeps_the_typed_syllable_first`，回归集里有 `sp=` 的 `zg` → 增 第一。
+  双拼辅助码（`ShuangpinAux`）分三条：
+  (a) `ShuangpinAux=False`，或者开着但普通读法主导且没有显式 `'` 引导的辅码读法命中（普通读法查询里有完整覆盖的
+  单个已知整词候选：`words.len() == 1` 且 `known`，补全出来的整词也算；多词拼出来的整句不算主导），或者辅码读法
+  没有命中任何已知词时，候选的文本、顺序和 `consumed` 与改动前（没开辅助码）完全一致；单元测试
+  `shuangpin_aux_plain_dominance_matches_disabled`、`shuangpin_aux_plain_input_and_disabled_match_baseline`，
+  另有 `shuangpin_aux_multi_char_word_reading_is_not_pruned`、`shuangpin_aux_partial_reading_survives_unfinished_tail`。
+  (b) 显式 `'` 引导的辅码读法只要有已知词命中就优先：即使普通读法主导也只用引导读法（`ui'bd` → 实，`uibd` → 失败；
+  `shuangpin_aux_guided_code_precedes_plain`、`shuangpin_aux_word_any_syllable_and_guide`）。
+  (c) 普通读法不主导（包括普通读法只能拼出全认识的多词整句时，如 `nirx` 的 你|挼、`nihcnz` 的 你好|耨）、未引导辅码
+  读法有已知词命中时，辅码读法和普通双拼读法（含重码展开的几种读法）的候选放进同一个
+  候选池，按同一套分数排序、去重，再按 `max_candidates` 截断后走正常的候选排序流程：辅码候选可以按分数插在普通读法
+  候选之间，普通读法的候选不保证留在一个单独保留的块里；但候选排序/句首词/翻页长尾仍按普通读法的音节数和语法图做，
+  不会因为辅码主读法音节更少而丢掉普通读法候选（`shuangpin_aux_selects_character_by_shape_code`、
+  `shuangpin_aux_multi_word_sentence_does_not_suppress_aux`、`shuangpin_aux_word_any_syllable_and_guide`、
+  `shuangpin_aux_matches_before_traditional_conversion`，会话层
+  `caret_shuangpin_aux_code_commits_word`、`caret_shuangpin_aux_prefix_keeps_remaining_input`）。长输入先枚举单辅码
+  位置的读法（两位完整辅码优先、再一位前缀），上限内保留前/中位置的读法，所有返回读法消费完整键串
+  （`aux_decode_long_input_fair_single_aux_enumeration`、`aux_decode_rejects_digits_slashes_and_handles_apostrophes`）；
+  辅码可行性前缀缓存载入时预建，用户词/自定义词修改增量补齐而不重扫全库
+  （`shuangpin_aux_prefix_cache_updates_incrementally_without_rescan`）。
 - **神经语言模型重排**：只在束搜索的路径里重排，72bf8e2 以后以照着打的读法为基准；带 `nnlm.bin` 的检查里
   `typed-kept`（加了模型照着打的读法还在）和其余规则见上表。
 - **会话层**（`core/src/session.rs`）：读了候选怎么拼（`compute_candidates`）、翻页、选句首词（`choose_now`）、学习（`learn`、

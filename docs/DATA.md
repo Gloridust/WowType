@@ -346,6 +346,22 @@ macOS `AppState.nnlmPath`）。
 各安装包也就不带它；下载到了但 sha256 对不上时报错退出。`WOWTYPE_NNLM_FILE=<文件>` 用本机的、不下载，
 `WOWTYPE_NO_NNLM=1` 不带它。
 
+### 3.6 双拼形码辅助码表 `core/data/aux.tsv`
+
+WowType 的双拼辅助码用一张内置形码表（`core/src/aux.rs` 的 `AuxTable`），源数据是万象拼音 PRO 的
+`zi.pro.dict.yaml`（nightly 2026-10-22，仓库 `amzxyz/rime-wanxiang-data`，许可证 CC BY 4.0），
+并与同目录的 `chaifen.txt` 拆字码逐字交叉校验：从 `zi.pro.dict.yaml` 的单字行 `字<TAB>拼音;两位辅码`
+只收恰好两位小写 `a-z` 辅码的字，共 43,015 字，覆盖 GB2312 全部 6763 字；这 43,015 字在 `chaifen.txt`
+里的码全部一致。（`zi.pro.dict.yaml` sha256 `b33e8641…`、`chaifen.txt` sha256 `86e636cf…`，完整值在 `core/data/aux.tsv` 表头。）
+
+- 生成：`tools/make-aux.py`（只用标准库），
+  `python3 tools/make-aux.py <zi.pro.dict.yaml> --chaifen <chaifen.txt> -o core/data/aux.tsv`；
+  输出按 Unicode 码位升序，每行 `字<TAB>两位码`，重复生成逐字节一致。
+- 嵌入：`core/src/aux.rs` 的 `AuxTable::builtin()` 用 `include_str!("../data/aux.tsv")` 编译进二进制，
+  **不**放进数据目录、不参与 §3.4 的数据版本标记和 `DATA-MANIFEST`；用户不需要额外下载或放置数据文件。
+- 署名：CC BY 4.0；README「致谢」「许可证」和 `aux.tsv` 表头都写明来源与许可证。它和可选的万象词库包
+  （同一上游，单独下载）是两项数据：辅码表内置，词库包可选。
+
 ## 4. Cell 词典（`cell_dict.*.zh`）
 
 运行中的 WeType 从

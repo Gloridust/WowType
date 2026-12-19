@@ -139,6 +139,9 @@ fn main() {
     };
     let engine = Engine::new(lex, lm).with_config(config);
     engine.prepare_fuzzy();
+    if engine.config().shuangpin {
+        engine.prepare_aux_prefixes();
+    }
     if !english_path.is_empty() {
         engine
             .load_english(&english_path)

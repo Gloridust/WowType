@@ -3638,7 +3638,10 @@ impl<'e> Session<'e> {
         }
         if let Some(engine) = self.engine {
             if engine.config().shuangpin {
-                if self.config.shuangpin_keys {
+                // 光标移进输入中间、或输入里出现隔音符 `'`（辅助码引导符）时，
+                // 原样显示打的键：翻成全拼会把 `'` 当成普通音节分隔符吃掉，
+                // 让人以为 `'` 没按上。
+                if self.config.shuangpin_keys || self.caret.is_some() || input.contains('\'') {
                     return input;
                 }
                 return engine

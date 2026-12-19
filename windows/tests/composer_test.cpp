@@ -290,6 +290,8 @@ int main(int argc, char **argv) {
         // #268：双拼的简拼默认开，文件里写 False 才关
         check(d.flag("ShuangpinAbbrev") && c.flag("ShuangpinAbbrev"), "双拼简拼默认开");
         check(!Config::parse("ShuangpinAbbrev=False\n").flag("ShuangpinAbbrev"), "ShuangpinAbbrev=False 关掉双拼简拼");
+        check(d.flag("ShuangpinAux") && c.flag("ShuangpinAux"), "双拼辅助码默认开");
+        check(!Config::parse("ShuangpinAux=False\n").flag("ShuangpinAux"), "ShuangpinAux=False 关掉双拼辅助码");
     }
 
     // ---------------------------------------------------------------- 设置窗口的主题和强调色（和 Linux、macOS 一样）

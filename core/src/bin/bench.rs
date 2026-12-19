@@ -178,6 +178,9 @@ fn main() {
     }
     // 和 wowtype_engine_new 一样在载入时建好模糊音索引，不算进第一次按键
     engine.prepare_fuzzy();
+    if engine.config().shuangpin {
+        engine.prepare_aux_prefixes();
+    }
     if let Some(path) = &nnlm_path {
         let started = Instant::now();
         engine.load_nnlm(path).expect("载入神经语言模型");

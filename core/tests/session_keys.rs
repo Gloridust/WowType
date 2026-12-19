@@ -2628,6 +2628,84 @@ fn caret_shuangpin_shows_keys() {
     assert_eq!(texts(&mut session)[0], "中国", "候选照旧按整个输入算");
 }
 
+fn shuangpin_aux_engine() -> &'static Engine {
+    let lexicon: Arc<dyn Lexicon> = Arc::new(
+        MemoryLexicon::from_tsv_str(concat!(
+            "ni\t你\t9000\n",
+            "ni\t泥\t50\n",
+            "ni hao\t你好\t10000\n",
+            "zhong guo\t中国\t8000\n",
+            "zhong\t中\t9000\n",
+            "guo\t国\t9000\n",
+        ))
+        .unwrap(),
+    );
+    let mut engine = Engine::new(lexicon, Arc::new(BigramLm::default()));
+    engine.set_max_candidates(50);
+    engine.set_shuangpin(true);
+    engine.set_shuangpin_scheme(wowtype_core::shuangpin::Scheme::Xiaohe);
+    Box::leak(Box::new(engine))
+}
+
+fn caret_aux_session() -> Session<'static> {
+    let mut session = with(shuangpin_aux_engine());
+    session.configure(Config {
+        arrow_keys: ArrowKeys::Caret,
+        ..Config::default()
+    });
+    session
+}
+
+#[test]
+fn caret_shuangpin_aux_guide_shows_raw_keys() {
+    // 双拼里 `'` 是辅码引导符：编辑区要原样显示打的键，不能翻成全拼把 `'` 吃掉。
+    let mut session = caret_aux_session();
+    let frame = type_keys(&mut session, "nihc");
+    assert_eq!(frame.preedit, "ni'hao", "普通双拼仍显示翻好的全拼");
+    let frame = type_keys(&mut session, "<left><left>");
+    assert_eq!(frame.preedit, "nihc", "光标移进中间后显示打的键");
+    let frame = type_keys(&mut session, "'");
+    assert_eq!(session.input(), "ni'hc");
+    assert_eq!(frame.preedit, "ni'hc", "按 ' 立刻能看到引导符");
+    let frame = type_keys(&mut session, "rx");
+    assert_eq!(session.input(), "ni'rxhc");
+    assert_eq!(frame.preedit, "ni'rxhc", "打辅码时原样显示引导符和辅码");
+    // 光标在末尾时直接打 `'` 也看得到（不能翻成全拼把末尾的 `'` 吞掉）
+    let mut end_session = caret_aux_session();
+    type_keys(&mut end_session, "ni");
+    let frame = type_keys(&mut end_session, "'");
+    assert_eq!(end_session.input(), "ni'");
+    assert_eq!(frame.preedit, "ni'");
+}
+
+#[test]
+fn caret_shuangpin_aux_code_commits_word() {
+    // 双拼打到一半用光标在音节后插隔音符和辅码：ni'hc -> ni'rxhc，选中「你好」
+    let mut session = caret_aux_session();
+    type_keys(&mut session, "nihc<left><left>'rx");
+    assert_eq!(session.input(), "ni'rxhc");
+    assert_eq!(texts(&mut session)[0], "你好");
+    let frame = type_keys(&mut session, "<sp>");
+    assert_eq!(frame.commit.as_deref(), Some("你好"));
+    assert_eq!(session.input(), "");
+    assert!(!session.composing());
+}
+
+#[test]
+fn caret_shuangpin_aux_prefix_keeps_remaining_input() {
+    let mut session = caret_aux_session();
+    type_keys(&mut session, "ni'rxqi");
+    let all = session.candidates().to_vec();
+    let ni = all
+        .iter()
+        .find(|c| c.text == "你")
+        .unwrap_or_else(|| panic!("{all:?}"));
+    assert_eq!(ni.consumed, "ni'rx".len());
+    choose_text(&mut session, "你");
+    assert_eq!(session.selected_text(), "你");
+    assert_eq!(session.remaining(), "qi");
+}
+
 // ---- 五笔 ----
 
 /// 节选自 rime-wubi 的 wubi86（LGPL-3.0；scripts/make-wubi.sh 生成的 wubi86.tsv 里原样的几行）：

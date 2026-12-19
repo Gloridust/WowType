@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::sync::{Arc, RwLock};
 
@@ -208,6 +208,14 @@ pub trait Lexicon: Send + Sync {
 
     /// 把模糊音查询要用的索引先建好（载入词库的后台线程里调，免得第一次按键时现建）。默认什么都不做。
     fn prepare_fuzzy(&self) {}
+
+    /// 遍历词典里每个词条中与音节一一对应的字读音 `(字, 音节 ID)`。
+    ///
+    /// 返回 `true` 表示把全部词条都遍历了；返回 `false`（默认）表示无法保证完整，
+    /// 调用方不能据此做剪枝。
+    fn visit_char_readings(&self, _f: &mut dyn FnMut(char, SyllableId)) -> bool {
+        false
+    }
 
     /// 是否存在比 query 更长、且以 query 开头的词。
     ///
@@ -1225,7 +1233,7 @@ impl MemoryLexicon {
             let mut hash = KEY_HASH_SEED;
             let mut erhua = false;
             for q in query {
-                if let SyllableQuery::Full { id, erhua: e } = q {
+                if let SyllableQuery::Full { id, erhua: e, .. } = q {
                     hash = key_hash_step(hash, SyllableKey::new(*id, *e));
                     erhua |= *e;
                 }
@@ -1234,7 +1242,7 @@ impl MemoryLexicon {
                 let key = self.full.key(g);
                 key.len() == query.len()
                     && key.iter().zip(query).all(|(&raw, q)| match q {
-                        SyllableQuery::Full { id, erhua } => {
+                        SyllableQuery::Full { id, erhua, .. } => {
                             raw == raw_key(SyllableKey::new(*id, *erhua))
                         }
                         SyllableQuery::Jianpin { .. } => false,
@@ -1249,7 +1257,7 @@ impl MemoryLexicon {
                 let key: Vec<SyllableKey> = query
                     .iter()
                     .map(|q| match q {
-                        SyllableQuery::Full { id, erhua } => SyllableKey::new(*id, *erhua),
+                        SyllableQuery::Full { id, erhua, .. } => SyllableKey::new(*id, *erhua),
                         _ => unreachable!(),
                     })
                     .collect();
@@ -1314,6 +1322,46 @@ impl Lexicon for MemoryLexicon {
         self.visit_ids(query, common, &mut |i| f(self.word(i), self.freq(i)));
     }
 
+    fn visit_char_readings(&self, f: &mut dyn FnMut(char, SyllableId)) -> bool {
+        for i in 0..self.len() as u32 {
+            let word = self.word(i);
+            let keys = self.keys_at(i);
+            // 单次遍历字：词的字数必须和音节数一致，不一致的条目整条跳过（不能先回调再发现多字）。
+            let mut buf = ['\0'; 16];
+            let mut extra: Vec<char> = Vec::new();
+            let mut count = 0usize;
+            let mut too_many = false;
+            for ch in word.chars() {
+                if count == keys.len() {
+                    too_many = true;
+                    break;
+                }
+                if count < buf.len() {
+                    buf[count] = ch;
+                } else {
+                    if extra.is_empty() {
+                        extra.extend_from_slice(&buf);
+                    }
+                    extra.push(ch);
+                }
+                count += 1;
+            }
+            if too_many || count != keys.len() {
+                continue;
+            }
+            if extra.is_empty() {
+                for (ch, &raw) in buf[..count].iter().zip(keys) {
+                    f(*ch, raw & 0x7fff);
+                }
+            } else {
+                for (ch, &raw) in extra.iter().zip(keys) {
+                    f(*ch, raw & 0x7fff);
+                }
+            }
+        }
+        true
+    }
+
     fn has_longer(&self, query: &[SyllableQuery]) -> bool {
         if query.iter().any(|q| q.is_jianpin()) {
             // 简拼、混合查询按声母剪（只看声母会少剪一些，不会错剪）
@@ -1325,7 +1373,7 @@ impl Lexicon for MemoryLexicon {
         let mut hash = KEY_HASH_SEED;
         let mut erhua = false;
         for q in query {
-            if let SyllableQuery::Full { id, erhua: e } = q {
+            if let SyllableQuery::Full { id, erhua: e, .. } = q {
                 hash = key_hash_step(hash, SyllableKey::new(*id, *e));
                 erhua |= *e;
             }
@@ -1340,7 +1388,7 @@ impl Lexicon for MemoryLexicon {
         let key: Vec<SyllableKey> = query
             .iter()
             .filter_map(|q| match q {
-                SyllableQuery::Full { id, erhua } => Some(SyllableKey::new(*id, *erhua)),
+                SyllableQuery::Full { id, erhua, .. } => Some(SyllableKey::new(*id, *erhua)),
                 SyllableQuery::Jianpin { .. } => None,
             })
             .collect();
@@ -1365,7 +1413,7 @@ impl Lexicon for MemoryLexicon {
         let mut key = Vec::with_capacity(query.len());
         for q in query {
             match q {
-                SyllableQuery::Full { id, erhua } => {
+                SyllableQuery::Full { id, erhua, .. } => {
                     if *erhua {
                         return Vec::new();
                     }
@@ -1486,6 +1534,10 @@ impl Lexicon for FuzzyLexicon<'_> {
         self.inner.lookup_fuzzy(query, groups)
     }
 
+    fn visit_char_readings(&self, f: &mut dyn FnMut(char, SyllableId)) -> bool {
+        self.inner.visit_char_readings(f)
+    }
+
     fn total_freq(&self) -> f64 {
         self.inner.total_freq()
     }
@@ -1599,6 +1651,8 @@ pub struct UserLexicon {
     custom_lexicon: RwLock<MemoryLexicon>,
     /// 用户词的词典从头建过几次（测试看它，保证载入、改频次不会一个词重建一次）。
     rebuilds: AtomicUsize,
+    /// 叠加词库（用户词、自定义词）结构改动版本；引擎的辅码可行性前缀缓存据此增量补齐。
+    aux_revision: AtomicU64,
 }
 
 /// 用户词库存盘的内容（[`UserLexicon::save_tsv`]）：注释行 + 一行一个 `拼音<TAB>词<TAB>频次`。
@@ -1623,6 +1677,7 @@ impl UserLexicon {
             phrases: RwLock::new(Vec::new()),
             custom_lexicon: RwLock::new(MemoryLexicon::new()),
             rebuilds: AtomicUsize::new(0),
+            aux_revision: AtomicU64::new(0),
         }
     }
 
@@ -1638,10 +1693,20 @@ impl UserLexicon {
         Ok(pinyin)
     }
 
+    /// 叠加词库结构改动版本：引擎模拟内已建的辅码前缀缓存见到版本变了就增量补新词，不用整库重扫。
+    pub(crate) fn aux_revision(&self) -> u64 {
+        self.aux_revision.load(Ordering::Relaxed)
+    }
+
+    fn bump_aux_revision(&self) {
+        self.aux_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// 用户词的词典从头建一遍（调用方拿着写锁）。
     fn rebuild_user(&self, user: &mut UserWords) {
         user.rebuild();
         self.rebuilds.fetch_add(1, Ordering::Relaxed);
+        self.bump_aux_revision();
     }
 
     /// 用户词的词典从头建过几次。
@@ -1664,6 +1729,9 @@ impl UserLexicon {
             // 新词接在最后，和重建出来的顺序一样
             if storable(pinyin, word) {
                 user.slot[i] = user.lexicon.append(pinyin, word, freq).ok();
+                if user.slot[i].is_some() {
+                    self.bump_aux_revision();
+                }
             }
             return Ok(());
         }
@@ -1838,6 +1906,7 @@ impl UserLexicon {
         if let Ok(mut slot) = self.custom_lexicon.write() {
             *slot = lexicon;
         }
+        self.bump_aux_revision();
         count
     }
 
@@ -1945,6 +2014,19 @@ impl Lexicon for UserLexicon {
             .for_each(|e| f(&e.word, e.freq));
     }
 
+    fn visit_char_readings(&self, f: &mut dyn FnMut(char, SyllableId)) -> bool {
+        let mut complete = self.base.visit_char_readings(&mut *f);
+        match self.user.read() {
+            Ok(user) => complete &= user.lexicon.visit_char_readings(&mut *f),
+            Err(_) => complete = false,
+        }
+        match self.custom_lexicon.read() {
+            Ok(custom) => complete &= custom.visit_char_readings(&mut *f),
+            Err(_) => complete = false,
+        }
+        complete
+    }
+
     fn has_longer(&self, query: &[SyllableQuery]) -> bool {
         self.base.has_longer(query)
             || self
@@ -2007,7 +2089,7 @@ fn initial_hash_step(hash: u64, letter: u8) -> u64 {
 fn keys_match(keys: &[u16], query: &[SyllableQuery]) -> bool {
     keys.len() == query.len()
         && query.iter().zip(keys).all(|(q, &raw)| match q {
-            SyllableQuery::Full { id, erhua } => raw == raw_key(SyllableKey::new(*id, *erhua)),
+            SyllableQuery::Full { id, erhua, .. } => raw == raw_key(SyllableKey::new(*id, *erhua)),
             SyllableQuery::Jianpin { letter } => {
                 match crate::syllable::jianpin_required_initial(*letter) {
                     Some(initial) => {
@@ -2301,6 +2383,36 @@ mod tests {
         let found = lex.lookup(&[xi.query(false), an.query(false)]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].word, "西安");
+    }
+
+    #[test]
+    fn visit_char_readings_covers_single_and_multi_char_entries() {
+        let base: Arc<dyn Lexicon> = Arc::new(
+            MemoryLexicon::from_tsv_str(
+                "ni\t你\t9000\nhao\t号\t100\nni hao\t你好\t10000\nni\t甲乙\t1\n",
+            )
+            .unwrap(),
+        );
+        let ni = Syllable::from_text("ni").unwrap().id;
+        let hao = Syllable::from_text("hao").unwrap().id;
+        let mut readings = Vec::new();
+        assert!(base.visit_char_readings(&mut |ch, id| readings.push((ch, id))));
+        assert!(readings.contains(&('你', ni)));
+        assert!(readings.contains(&('号', hao)));
+        assert!(readings.contains(&('好', hao)), "{readings:?}");
+        // 字数和音节数对不上的词条跳过
+        assert!(!readings.iter().any(|&(ch, _)| ch == '甲' || ch == '乙'));
+
+        // 用户词和自定义词也一起遍历
+        let user = UserLexicon::new(Arc::new(MemoryLexicon::from_tsv_str("ni\t你\t9\n").unwrap()));
+        user.add("hao", "好", 100.0).unwrap();
+        user.set_custom_tsv("zhong\t忠\n");
+        let zhong = Syllable::from_text("zhong").unwrap().id;
+        let mut overlay = Vec::new();
+        assert!(user.visit_char_readings(&mut |ch, id| overlay.push((ch, id))));
+        assert!(overlay.contains(&('你', ni)));
+        assert!(overlay.contains(&('好', hao)));
+        assert!(overlay.contains(&('忠', zhong)));
     }
 
     #[test]

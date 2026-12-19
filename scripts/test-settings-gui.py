@@ -183,7 +183,7 @@ def run(app):
         win.scheme_checks["Wubi86"].set_active(True)
         pump(0.4)
         check(win.values["InputScheme"] == "Wubi86", "没存成五笔")
-        check(visible(win.scheme_rows["Wubi86"]) == [True, True] and visible(win.scheme_rows["Shuangpin"]) == [False, False, False],
+        check(visible(win.scheme_rows["Wubi86"]) == [True, True] and visible(win.scheme_rows["Shuangpin"]) == [False, False, False, False],
               "五笔时该只出五笔的两个开关")
         check(win.calc_row.get_subtitle().startswith("五笔时打大写 V") and not win.toolbar_row.get_sensitive(),
               "五笔时计算器、工具栏的说明不对")
@@ -194,11 +194,21 @@ def run(app):
         win.scheme_rows["Wubi86"][0].set_active(True)
         win.scheme_checks["Shuangpin"].set_active(True)
         pump(0.4)
-        check(visible(win.scheme_rows["Wubi86"]) == [False, False] and visible(win.scheme_rows["Shuangpin"]) == [True, True, True],
-              "双拼时该只出双拼的三项")
+        check(visible(win.scheme_rows["Wubi86"]) == [False, False] and visible(win.scheme_rows["Shuangpin"]) == [True, True, True, True],
+              "双拼时该只出双拼的四项")
         win.scheme_rows["Shuangpin"][2].set_active(False)
         check(win.values["ShuangpinAbbrev"] == "False", "双拼简拼没存上")
         win.scheme_rows["Shuangpin"][2].set_active(True)
+        win.scheme_rows["Shuangpin"][3].set_active(False)
+        check(win.values["ShuangpinAux"] == "False", "双拼辅助码没存上")
+        pump(0.4)
+        text = open(ns["CONFIG_FILE"], encoding="utf-8").read()
+        check("ShuangpinAux=False" in text, "双拼辅助码没写进文件")
+        win.scheme_rows["Shuangpin"][3].set_active(True)
+        check(win.values["ShuangpinAux"] == "True", "双拼辅助码没改回开")
+        pump(0.4)
+        text = open(ns["CONFIG_FILE"], encoding="utf-8").read()
+        check("ShuangpinAux" not in text, "默认的双拼辅助码不该写进文件")
         text = open(ns["CONFIG_FILE"], encoding="utf-8").read()
         check("InputScheme=Shuangpin" in text and "\nShuangpin=" not in text, "双拼写进文件不对")
         win.scheme_checks["Quanpin"].set_active(True)

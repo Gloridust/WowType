@@ -229,6 +229,8 @@ public struct WowtypeConfig: Equatable {
     public var shuangpinShowKeys = false
     /// 双拼的简拼：每个键都是声母时也当成只打了声母（sm -> 什么，#268）
     public var shuangpinAbbrev = true
+    /// 双拼辅助码（形码）：音节后可直接跟 1～2 位形码定位，如 nirx 选「你」；也支持光标回移后打 ' 再输形码
+    public var shuangpinAux = true
     /// 五笔打满四码、只有一个字词时直接上屏
     public var wubiAutoCommit = true
     /// 五笔候选后面显示还要打的码
@@ -429,7 +431,7 @@ public struct WowtypeConfig: Equatable {
         "FuzzyAn", "FuzzyEn", "FuzzyIn", "FuzzyIan", "FuzzyUan", "FuzzyUn",
         "FuzzyAnAi", "FuzzyHuangWang", "FuzzyUnIong", "FuzzyEngOng",
         "TypoCorrection", "RareExtChars", "InlineSpaceSeparator", "InputScheme", "ShuangpinScheme", "ShuangpinShowKeys",
-        "ShuangpinAbbrev", "WubiAutoCommit", "WubiHint", "ShiftToggle", "InitialMode", "WindowMode",
+        "ShuangpinAbbrev", "ShuangpinAux", "WubiAutoCommit", "WubiHint", "ShiftToggle", "InitialMode", "WindowMode",
         "Traditional",
         "PunctuationStyle", "AutoPairPunct", "DateTime", "Calculator", "EmojiSuggest", "AutoSpace", "AutoSpaceLetters",
         "AutoSpaceDigits", "Lexicon", "Toolbar", "ClipboardHistory",
@@ -453,7 +455,8 @@ public struct WowtypeConfig: Equatable {
         "FuzzyUnIong": \.fuzzyUnIong, "FuzzyEngOng": \.fuzzyEngOng,
         "TypoCorrection": \.typoCorrection, "RareExtChars": \.rareExtChars,
         "InlineSpaceSeparator": \.inlineSpaceSeparator,
-        "ShuangpinShowKeys": \.shuangpinShowKeys, "ShuangpinAbbrev": \.shuangpinAbbrev, "WubiAutoCommit": \.wubiAutoCommit, "WubiHint": \.wubiHint,
+        "ShuangpinShowKeys": \.shuangpinShowKeys, "ShuangpinAbbrev": \.shuangpinAbbrev,
+        "ShuangpinAux": \.shuangpinAux, "WubiAutoCommit": \.wubiAutoCommit, "WubiHint": \.wubiHint,
         "Traditional": \.traditional, "AutoPairPunct": \.autoPairPunct, "PickChar": \.pickChar, "Association": \.association,
         "DateTime": \.dateTime, "Calculator": \.calculator, "EmojiSuggest": \.emojiSuggest,
         "AutoSpace": \.autoSpace, "AutoSpaceLetters": \.autoSpaceLetters, "AutoSpaceDigits": \.autoSpaceDigits,
@@ -761,6 +764,8 @@ public struct WowtypeConfig: Equatable {
         ShuangpinShowKeys=\(b(d.shuangpinShowKeys))
         # 双拼简拼：只打声母也出词（sm 出「什么」），按双拼读得通的排在前面
         ShuangpinAbbrev=\(b(d.shuangpinAbbrev))
+        # 双拼辅助码（形码）：音节后可直接跟 1～2 位形码定位，如 nirx 选「你」；光标回移后打 ' 再输形码也行
+        ShuangpinAux=\(b(d.shuangpinAux))
         # 五笔打满四码、只有一个字词时直接上屏
         WubiAutoCommit=\(b(d.wubiAutoCommit))
         # 五笔候选后面显示还要打的码

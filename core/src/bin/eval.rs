@@ -503,6 +503,9 @@ fn main() {
     );
     let mut engine = Engine::new(lex, lm).with_config(config).with_ranker(ranker);
     engine.prepare_fuzzy();
+    if engine.config().shuangpin {
+        engine.prepare_aux_prefixes();
+    }
     let nnlm_model = nnlm_path.as_ref().map(|path| {
         Arc::new(wowtype_core::nnlm::Nnlm::load(path).unwrap_or_else(|e| fail(&format!("{e:#}"))))
     });
