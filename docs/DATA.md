@@ -365,16 +365,18 @@ WowType 发布的每个数据文件都带一个机器可读的版本标记，插
 
 ### 3.5 WowType 自己的整句增强模型 `nnlm.bin`
 
-微信输入法的 `nlrgpt2_nnlm.bin`（§3.1）不能分发，所以照同样的结构自己训了一个，安装包都带上
+微信输入法的 `nlrgpt2_nnlm.bin`（§3.1）不能分发，所以照同样的结构自己训了一个（现在发的是大一号的），安装包都带上
 （Linux 装到 `/usr/share/wowtype/nnlm.bin`，macOS 在 `WowType.app/Contents/Resources/nnlm.bin`），许可证 CC BY-SA 4.0。
 插件和输入法先用用户导入的微信输入法模型，没有再用它（`fcitx5-addon/src/wowtype_engine.cpp` 的 `findNnlm`、
 macOS `AppState.nnlmPath`）。
 
-- 结构：3 层 GPT-2，d=256、4 头、FFN 1024、最长 512 位置，pre-LN，GELU 用 tanh 近似，输出头和字向量共用；
-  和微信的模型一样大，每步推理的耗时也一样。字表 6995 个字（出现 50 次以上、最多 7000 个），覆盖语料 99.59%。
-- 格式：`WTNN`（`core/src/nnlm.rs` 的 `from_wtnn`，格式写在 `tools/nnlm/train.py` 文件头），权重 float16，8.6 MB
-  （xz 压缩后 7.7 MB）。文件头的说明第一行是版本标记 `wowtype-data: nnlm.bin <版本> <来源>`（§3.4），后面是 JSON。
-  版本 1 的尺寸固定是上面这些；版本 2 在说明后面多 5 个 u32（宽、头数、前馈宽、层数、最多几个位置），
+- 结构：GPT-2，最长 512 位置，pre-LN，GELU 用 tanh 近似，输出头和字向量共用。现在发的是 4 层、d=384、6 头、FFN 1536
+  （998 万参数），比微信的模型大；2026-12-19 以前发的是 3 层、d=256、4 头、FFN 1024，和微信的一样大，
+  现在的每步推理的乘加约是它的 2.4 倍。字表 6995 个字（出现 50 次以上、最多 7000 个），覆盖语料 99.59%。
+- 格式：`WTNN`（`core/src/nnlm.rs` 的 `from_wtnn`，格式写在 `tools/nnlm/train.py` 文件头）。现在发的是版本 3
+  （8 位权重，见下面），10.3 MB（xz 压缩后 9.2 MB）；以前的 3 层模型是版本 1、权重 float16，8.6 MB（7.7 MB）。
+  文件头的说明第一行是版本标记 `wowtype-data: nnlm.bin <版本> <来源>`（§3.4），后面是 JSON。
+  版本 1 的尺寸固定是 3 层、d=256 那一套；版本 2 在说明后面多 5 个 u32（宽、头数、前馈宽、层数、最多几个位置），
   `train.py` 的 `--dim`、`--heads`、`--ff`、`--layers` 不是默认值时就导出成版本 2。读得懂版本 2 的插件才能用这种文件，
   旧插件读到会报「WTNN 版本 2 不认识」、不用它（照常打字，只是没有整句增强）。
 - 版本 3（8 位权重）：和版本 2 一样，只是大矩阵（wte 和每层的 attn_w、proj_w、fc_w、out_w）每行存一个 float32 缩放、
@@ -396,12 +398,26 @@ macOS `AppState.nnlmPath`）。
 - 语料：[LCCC](https://huggingface.co/datasets/thu-coai/lccc)（清华 CoAI 组，MIT，2.4 亿字、1760 万句）
   和中文维基百科（Hugging Face `wikimedia/wikipedia` 的 `20231101.zh`，CC BY-SA 4.0，7.9 亿字、2820 万句）；
   每批里对话语料占 0.6。模型由维基的内容训练而来，按 CC BY-SA 4.0 发布。
-- 训练：20000 步、批 512、序列 96，单卡约 50 分钟（`target/train/nnlm/train.log`），验证集交叉熵 3.21。
-- 效果（`scripts/eval.sh` 加 `--nnlm`，和外壳一样的用法：没有上文时只给 5 个音节以上的输入重排，权重 0.5）：
-  日常整句首选 90.6% → 94.2%，上文 89.1% → 94.0%，其余各组不变，回归集全过。
+- 训练：现在的模型 40000 步、批 512（`--accum 2` 分两小批算）、序列 96，12 GB 的 3060 上 224 分钟
+  （`target/train/nnlm3/train.log`，参数见下面「更大的模型」），验证集交叉熵 2.93；以前的 3 层模型 20000 步、
+  单卡约 50 分钟（`target/train/nnlm/train.log`），验证集交叉熵 3.21。
+- 效果（2026-12-19 量，同一个 `wowtype-eval` 加 `--nnlm`，和外壳一样的用法：没有上文时只给 5 个音节以上的输入重排；
+  两个数是雾凇 / 万象）：
 
-**训练语料的几处改动、更大的模型**（2026-12-17 量过，还没发布。同一个引擎上比，两个词库，`wowtype-eval` 的 CI 13 组加两组开发集，
-外部盲测 1010 条）：
+  | | 不带模型 | 以前的 3 层 | 现在的 4 层 |
+  |---|---|---|---|
+  | 日常整句（138 条）第一个就对 | 92.0% / 87.7% | 94.9% / 92.8% | 96.4% / 96.4% |
+  | 带上文（533 条） | 88.4% / 90.6% | 94.9% / 94.6% | 95.3% / 95.5% |
+  | 切分（88 条） | 61.4% / 59.1% | 73.9% / 75.0% | 79.5% / 79.5% |
+  | 外部盲测（1010 条，九成是长句） | 54.6% / 55.1% | 64.2% / 64.3% | 66.4% / 67.7% |
+  | 逐键平均（`wowtype-bench` 逐键打日常整句） | 2.6 / 3.7 ms | 4.2 / 5.5 ms | 6.1 / 7.7 ms |
+  | 逐键 p99 | 6.2 / 8.7 ms | 11.3 / 13.6 ms | 19.1 / 22.7 ms |
+
+  单独打词的各组不用模型，不变。纠错的几组（自造的按反、漏按，5405 条）换成 4 层以后第一个就对的多 78、109 条，
+  前九个里有的差不多。刚加上 3 层模型时（2026-11，权重 0.5）日常整句 90.6% → 94.2%，上文 89.1% → 94.0%。
+
+**训练语料的几处改动、更大的模型**（2026-12-17 量过；4 层、宽 384 的转成 8 位以后 2026-12-19 发布，就是现在的模型。
+同一个引擎上比，两个词库，`wowtype-eval` 的 CI 13 组加两组开发集，外部盲测 1010 条。这一段里「现在的模型」指当时发的 3 层模型）：
 
 - 维基改用 OpenCC 的 t2s 按词转简体（本机有 libopencc 时；以前按 s2t.tsv 逐字反查，维基里「為」比「为」还多）。
   对话语料（LCCC）发布前按屏蔽词表整句删过，「中国」「支付」「视频」在 3 亿字里一次都没有，模型学成了「聊天里不说这些」：
@@ -422,11 +438,12 @@ macOS `AppState.nnlmPath`）。
   权重照旧 1.5 最好（2、2.5、3 都不如，见 ENGINE.md「长句错在哪一步」）。逐键打日常整句（重排 8 条）平均
   雾凇 4.2 → 6.1 ms、万象 5.2 → 7.3 ms，p99 11 → 19 ms、13 → 22 ms；只重排 6 条时平均 5.6、6.7 ms，p99 17、19 ms。
   #459（退格取回候选、打字提速）合并以后同一时间交替再量（绝对值比上面高一点）：现在的模型平均 4.5 → 3.7 ms、5.5 → 4.7 ms，
-  大模型 6.6 → 5.8 ms、7.8 → 7.0 ms，大模型 p99 20.5 → 19.1 ms、23.6 → 21.6 ms。换成大模型每键平均还是比现在多 1.3～1.5 ms。
+  大模型 6.6 → 5.8 ms、7.8 → 7.0 ms，大模型 p99 20.5 → 19.1 ms、23.6 → 21.6 ms。换成大模型，每键平均比同一时间量的现在的模型多 2.1～2.3 ms（比还没有 #459 的 0.7.18 多 1.3～1.5 ms）。
 - 对话语料按语法把「的」改回「得」「地」再训小模型没用（§3.2）。
 
-当前版本：`2026.11.17.0`，Release [`nnlm-2026.11.17`](https://github.com/Gloridust/WowType/releases/tag/nnlm-2026.11.17)，
-解压后的 sha256 `d50289dfd10c8a4a0da49fc412bdc61a37c6f63ef1a1cbec4bdb74bf5bb7b52b`。
+当前版本：`2026.12.17.0`（4 层、宽 384，WTNN 版本 3），Release [`nnlm-2026.12.17`](https://github.com/Gloridust/WowType/releases/tag/nnlm-2026.12.17)，
+解压后的 sha256 `9bbd4c364134ced1b9ae8f7d0ed0151aa1bfde5c72f4523eee7fc9e567349eb5`。
+上一版 `2026.11.17.0`（3 层、宽 256，WTNN 版本 1），Release [`nnlm-2026.11.17`](https://github.com/Gloridust/WowType/releases/tag/nnlm-2026.11.17)。
 
 **重新训练、发布**：
 
@@ -436,10 +453,13 @@ macOS `AppState.nnlmPath`）。
    `python3 tools/nnlm/train.py --text <目录> --out nnlm.bin --version <日期>.0`，
    版本要比上一版大；导出时标记就写好了，`python3 tools/datamark.py show nnlm.bin` 看一眼。
    更大的模型加 `--layers`、`--dim`、`--heads`、`--ff`（导出成 WTNN 版本 2，上面的参数见「更大的模型」）。
-3. 评测：`scripts/eval.sh <数据目录> --nnlm nnlm.bin`，和不带它的比，贴进提交说明。
-4. 压缩：`xz -9e -k nnlm.bin`（得到 `nnlm.bin.xz`）。
-5. 上传 GitHub Release `nnlm-<日期>`，附件 `nnlm.bin.xz`，说明里写上语料、许可证（CC BY-SA 4.0）和 sha256。
-6. 改 `scripts/make-data.sh` 的 `NNLM_URL`（新 Release 的下载地址）和 `NNLM_SHA256`（**解压后**的 `nnlm.bin` 的 sha256）。
+3. 转成 8 位（WTNN 版本 3，文件小将近一半，准确率不变；要 NumPy）：
+   `python3 tools/nnlm/quantize.py nnlm.bin nnlm-int8.bin`，后面几步用转出来的这个（改名成 `nnlm.bin`）。
+4. 评测：`scripts/eval.sh <数据目录> --nnlm nnlm.bin`，和不带它的比，贴进提交说明。
+5. 压缩：`xz -9e -k nnlm.bin`（得到 `nnlm.bin.xz`）。
+6. 上传 GitHub Release `nnlm-<日期>`（标成预发布、不设为最新版），附件 `nnlm.bin.xz`，说明里写上语料、许可证（CC BY-SA 4.0）
+   和 sha256。
+7. 改 `scripts/make-data.sh` 的 `NNLM_URL`（新 Release 的下载地址）和 `NNLM_SHA256`（**解压后**的 `nnlm.bin` 的 sha256）。
 
 `scripts/make-data.sh` 下载不到这个文件（比如 Release 还没发）时只警告、不带 `nnlm.bin`，别的文件照常生成，
 各安装包也就不带它；下载到了但 sha256 对不上时报错退出。`WOWTYPE_NNLM_FILE=<文件>` 用本机的、不下载，
