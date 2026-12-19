@@ -223,6 +223,9 @@ FCITX_CONFIGURATION(
     fcitx::Option<bool> fuzzyUnIong{this, "FuzzyUnIong", "模糊音：un = iong", false};
     fcitx::Option<bool> fuzzyEngOng{this, "FuzzyEngOng", "模糊音：eng = ong", false};
     fcitx::Option<bool> typo{this, "TypoCorrection", "按错键自动纠正", true};
+    fcitx::Option<int, fcitx::IntConstrain> historyWeight{
+        this, "HistoryWeight", "用户习惯权重（%）：100 和以前一样，0 不按选过的词提前", 100,
+        fcitx::IntConstrain(0, 1000)};
     fcitx::Option<bool> rareExt{this, "RareExtChars", "候选末尾列出扩展 B 区以后的生僻字", false};
     fcitx::Option<bool> inlineSpace{this, "InlineSpaceSeparator",
                                     "输入框里的拼音用空格分音节（网页代码块里留下半截拼音时打开）", false};
@@ -403,6 +406,7 @@ inline void loadWowtypeConfig(WowtypeConfig &config, const fcitx::RawConfig &fil
     config.load(raw);
     // 范围和上面 IntConstrain 的一样；不一样时契约测试（PageSize=12 读成 9）会报错
     clampWowtypeInt(config.pageSize, raw, 3, 9);
+    clampWowtypeInt(config.historyWeight, raw, 0, 1000);
     clampWowtypeInt(config.translateIdleMinutes, raw, 0, 240);
     clampWowtypeInt(config.voiceSilenceTimeout, raw, 0, 60000);
     if (!raw.valueByPath("TranslateLocal") &&
@@ -705,6 +709,8 @@ private:
     /// 打开的模糊音分组（位掩码，见 wowtype_engine_set_fuzzy_groups）。
     unsigned fuzzyGroups_ = 0;
     bool typo_ = true;
+    /// 用户习惯权重（%）：乘在选词热度上，默认 100（和以前一样）
+    int historyWeight_ = 100;
     bool rareExt_ = false;
     bool inlineSpace_ = false; // InlineSpaceSeparator：输入框里的拼音用空格分音节（#247）
     WowtypeSelectKeys selectKeys_ = WowtypeSelectKeys::Off;

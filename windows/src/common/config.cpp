@@ -128,6 +128,8 @@ const std::vector<SettingDef> &settingDefs() {
         {"FuzzyUnIong", T::Bool, "False"},
         {"FuzzyEngOng", T::Bool, "False"},
         {"TypoCorrection", T::Bool, "True"},
+        // 用户习惯权重（%）：100 和以前一样，0 不按选过的词提前；只乘在选词热度上
+        {"HistoryWeight", T::Int, "100", 0, 1000},
         {"RareExtChars", T::Bool, "False"},
         {"InlineSpaceSeparator", T::Bool, "False"},
         {"InputScheme", T::Enum, "Quanpin", 0, 0, {"Quanpin", "Shuangpin", "Wubi86"}},
