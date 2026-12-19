@@ -63,6 +63,8 @@
      "platforms": ["fcitx5", "settings", "macos", "windows"], "note": "每页候选个数"},
     {"key": "CandidateFontSize", "type": "int", "default": 17, "min": 10, "max": 40,
      "platforms": ["macos", "windows"], "note": "候选字号（磅）。只有 macOS、Windows 有（候选框是自己画的）：Linux 上字号跟着 fcitx5 主题"},
+    {"key": "CandidateGlass", "type": "bool", "default": false,
+     "platforms": ["macos"], "note": "候选框毛玻璃效果：True 用系统的透明模糊背景，透出背后的窗口；只有 macOS 有"},
     {"key": "PageKeysMinusEqual", "type": "bool", "default": true,
      "platforms": ["fcitx5", "settings", "macos", "windows"], "note": "翻页键 - ="},
     {"key": "PageKeysBracket", "type": "bool", "default": false,

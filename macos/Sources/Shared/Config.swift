@@ -298,6 +298,8 @@ public struct WowtypeConfig: Equatable {
     public var lexicon = ""
     /// 候选字号（磅），只有 macOS 有：Linux 上字号跟着 fcitx5 主题
     public var candidateFontSize = 17
+    /// 候选框毛玻璃效果（透明模糊背景），只有 macOS 有
+    public var candidateGlass = false
     /// 互译（Shift 在 中 → 英 → 译 之间切）
     public var translate = false
     public var translateTarget = "en"
@@ -422,7 +424,7 @@ public struct WowtypeConfig: Equatable {
 
     /// 认识的键，顺序同模板（文件里没有、又不是默认值的键照这个顺序补在后面）。
     public static let keys = [
-        "CandidateLayout", "ArrowKeys", "PageSize", "CandidateFontSize",
+        "CandidateLayout", "ArrowKeys", "PageSize", "CandidateFontSize", "CandidateGlass",
         "PageKeysMinusEqual", "PageKeysBracket", "PageKeysCommaPeriod", "PageKeysTab", "SelectKeys", "PickChar",
         "Association",
         "Fuzzy", "FuzzyZh", "FuzzyCh", "FuzzySh", "FuzzyNL", "FuzzyFH", "FuzzyRL",
@@ -444,6 +446,7 @@ public struct WowtypeConfig: Equatable {
 
     /// 开关类的键（True / False）
     private static let boolKeys: [String: WritableKeyPath<WowtypeConfig, Bool>] = [
+        "CandidateGlass": \.candidateGlass,
         "PageKeysMinusEqual": \.pageKeysMinus, "PageKeysBracket": \.pageKeysBracket,
         "PageKeysCommaPeriod": \.pageKeysComma, "PageKeysTab": \.pageKeysTab,
         "Fuzzy": \.fuzzy, "FuzzyZh": \.fuzzyZh, "FuzzyCh": \.fuzzyCh, "FuzzySh": \.fuzzySh,
@@ -715,6 +718,8 @@ public struct WowtypeConfig: Equatable {
         PageSize=\(d.pageSize)
         # 候选字号（磅），10–40，只有 macOS 有
         CandidateFontSize=\(d.candidateFontSize)
+        # 候选框毛玻璃效果：True 用系统的透明模糊背景，透出背后的窗口；只有 macOS 有
+        CandidateGlass=\(b(d.candidateGlass))
         # 翻页键（PgUp PgDn 一直能用）
         PageKeysMinusEqual=\(b(d.pageKeysMinus))
         PageKeysBracket=\(b(d.pageKeysBracket))
