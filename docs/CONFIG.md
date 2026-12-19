@@ -441,13 +441,14 @@ cargo run --release -p wowtype-core --bin wowtype-lmbuild -- \
 
 语料是纯文本、一行一段，繁体会转成简体。约 12 亿字、8 线程要 14 分钟，内存峰值约 3GB。
 
-**整句增强模型**：一个按字预测下一个字的小模型（字级神经语言模型），给整句候选重排，长句的首选更准，每次按键多 2ms 左右。
-安装包里自带 WowType 自己训的一份（8.6 MB，装到 `/usr/share/wowtype/nnlm.bin`，macOS 在安装包的 Resources 里，许可证 CC BY-SA 4.0），
+**整句增强模型**：一个按字预测下一个字的小模型（字级神经语言模型），给整句候选重排，长句的首选更准，每次按键平均多 3.5～4 ms。
+安装包里自带 WowType 自己训的一份（10.3 MB，装到 `/usr/share/wowtype/nnlm.bin`，macOS 在安装包的 Resources 里，许可证 CC BY-SA 4.0），
 是用 [LCCC](https://huggingface.co/datasets/thu-coai/lccc)（MIT）加中文维基百科（CC BY-SA 4.0）训练的，开箱即用：
-按 `scripts/eval.sh` 的评测，日常整句的首选从 90.6% 提到 94.2%、带上文的从 89.1% 提到 94.0%，单独打词的各组不变。
+按 `wowtype-eval` 的评测（雾凇词库），日常整句的首选从 92.0% 提到 96.4%、带上文的从 88.4% 提到 95.3%，
+外部盲测的长句从 54.6% 提到 66.4%，单独打词的各组不变。
 来源、训练和发布步骤见 [DATA.md §3.5](DATA.md#35-wowtype-自己的整句增强模型-nnlmbin)。
 
-也可以换成微信输入法自带的那个（`nlrgpt2_nnlm.bin`，效果相近）：模型是腾讯的，WowType 不分发，
+也可以换成微信输入法自带的那个（`nlrgpt2_nnlm.bin`，和 2026-12-19 以前自带的 3 层模型效果相近）：模型是腾讯的，WowType 不分发，
 到微信输入法官网下载 macOS 版（3.0.0）的安装包（.zip，Linux 上也是下这个），
 在「WowType 设置 → 输入 → 整句增强模型」点「导入…」选它，马上生效，不用重启；导入了就先用它，删掉以后换回自带的。
 命令行也行：`python3 tools/install_wetype_nnlm.py <WeType 的 .zip 或 .app>`。版本对不上（MD5 不认识）时不装。

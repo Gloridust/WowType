@@ -171,11 +171,12 @@ if [[ "$actual" != "$LM_SHA256" ]]; then
 fi
 
 # 整句增强模型（nnlm.bin，WTNN）：tools/nnlm/prep_corpus.py 整理语料、tools/nnlm/train.py 训练，
-# xz 压缩后上传 Release（nnlm-<日期>）。换模型时改下面的 URL 和 sha256（sha256 是解压后的 nnlm.bin 的；
+# tools/nnlm/quantize.py 转成 8 位（WTNN 版本 3），xz 压缩后上传 Release（nnlm-<日期>）。
+# 换模型时改下面的 URL 和 sha256（sha256 是解压后的 nnlm.bin 的；
 # 版本标记 train.py 导出时就写在文件头里了）。下载不到（比如 Release 还没发）时只警告、不带它，
 # 别的文件照常生成；下载到了但 sha256 对不上就报错退出。
-NNLM_URL=https://github.com/Gloridust/WowType/releases/download/nnlm-2026.11.17/nnlm.bin.xz
-NNLM_SHA256=d50289dfd10c8a4a0da49fc412bdc61a37c6f63ef1a1cbec4bdb74bf5bb7b52b
+NNLM_URL=https://github.com/Gloridust/WowType/releases/download/nnlm-2026.12.17/nnlm.bin.xz
+NNLM_SHA256=9bbd4c364134ced1b9ae8f7d0ed0151aa1bfde5c72f4523eee7fc9e567349eb5
 rm -f "$OUT/nnlm.bin"
 if [[ "${WOWTYPE_NO_NNLM:-}" == "1" ]]; then
   echo "不带整句增强模型 nnlm.bin（WOWTYPE_NO_NNLM=1）" >&2
@@ -201,7 +202,7 @@ if [[ -f "$OUT/nnlm.bin" ]]; then
     exit 1
   fi
   NNLM_NOTE="
-nnlm.bin 是 WowType 的整句增强模型（字级神经语言模型，WTNN 格式，3 层 GPT-2、宽 256），
+nnlm.bin 是 WowType 的整句增强模型（字级神经语言模型，WTNN 格式版本 3、8 位权重，4 层 GPT-2、宽 384），
 由 WowType 的 tools/nnlm/train.py 从下列语料训练，许可证 CC BY-SA 4.0：
   LCCC（https://huggingface.co/datasets/thu-coai/lccc，清华大学 CoAI 组，MIT）
   中文维基百科（Hugging Face wikimedia/wikipedia 20231101.zh，https://zh.wikipedia.org/，CC BY-SA 4.0）
