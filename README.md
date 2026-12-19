@@ -647,6 +647,7 @@ WOWTYPE_VOICE_WAV=说的话.wav WOWTYPE_VOICE_EXPECT=期望的字 scripts/addon-
 - 从源码构建：[docs/INSTALL.md](docs/INSTALL.md)
 - 卸载：[docs/INSTALL.md](docs/INSTALL.md#卸载)
 - 目前做不到的：[docs/LIMITATIONS.md](docs/LIMITATIONS.md)
+- issue 自动分诊、Claude 修 bug 和评审 PR：[docs/CLAUDE-AUTOMATION.md](docs/CLAUDE-AUTOMATION.md)
 
 ## 致谢
 

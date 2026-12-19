@@ -1,0 +1,27 @@
+name: claude-review-trigger
+
+# 只是个信号：社区 PR 打开、重开、转成可评审时跑一下，什么也不做。真正的评审在 claude-review.yml：
+# 它等这里跑完（workflow_run）再用本仓库的权限和 Claude 凭据跑，PR 的代码一行都不执行。说明见 docs/CLAUDE-AUTOMATION.md。
+#
+# 为什么不直接用 pull_request_target：GitHub 从 2026-12-02 起默认拦下公开仓库的 pull_request_target
+# （要到 Settings → Actions → Policies 另外放行），而 fork 来的 PR 走 pull_request 又拿不到 secret。
+#
+# 这里没有任何权限，也不检出代码。fork 的 PR 能改这个文件，所以 claude-review.yml 会按 GitHub 的数据再核对一遍。
+# 第一次提 PR 的人要维护者点「Approve and run workflows」以后才会跑（和 CI 一起批）。
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  signal:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.user.type != 'Bot' &&
+      !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "社区 PR，等 claude-review 评审"

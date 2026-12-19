@@ -28,7 +28,11 @@ permissions:
 jobs:
   notify:
     runs-on: ubuntu-latest
-    if: ${{ vars.TELEGRAM_CHAT_ID != '' }}
+    # 机器人的回复不推：Claude GitHub App 在 issue 下的进度评论（claude.yml）会触发这里。
+    # 分诊、看板用的是 GITHUB_TOKEN，本来就不触发。
+    if: >-
+      vars.TELEGRAM_CHAT_ID != '' &&
+      !(github.event_name == 'issue_comment' && github.event.comment.user.type == 'Bot')
     steps:
       - uses: actions/checkout@v4
       - name: Render & send to Telegram
