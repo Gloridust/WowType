@@ -3133,7 +3133,6 @@ impl Engine {
         let history_hot_val = history_hot_val * history_weight;
         let picked = picked * history_weight;
         let history_count = history_count * history_weight;
-        let history_time_diff = history_time_diff * history_weight;
 
         // 上下文：用候选首词去查二元分。
         //
