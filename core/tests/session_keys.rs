@@ -2657,6 +2657,28 @@ fn caret_aux_session() -> Session<'static> {
 }
 
 #[test]
+fn caret_shuangpin_aux_guide_shows_raw_keys() {
+    // 双拼里 `'` 是辅码引导符：编辑区要原样显示打的键，不能翻成全拼把 `'` 吃掉。
+    let mut session = caret_aux_session();
+    let frame = type_keys(&mut session, "nihc");
+    assert_eq!(frame.preedit, "ni'hao", "普通双拼仍显示翻好的全拼");
+    let frame = type_keys(&mut session, "<left><left>");
+    assert_eq!(frame.preedit, "nihc", "光标移进中间后显示打的键");
+    let frame = type_keys(&mut session, "'");
+    assert_eq!(session.input(), "ni'hc");
+    assert_eq!(frame.preedit, "ni'hc", "按 ' 立刻能看到引导符");
+    let frame = type_keys(&mut session, "rx");
+    assert_eq!(session.input(), "ni'rxhc");
+    assert_eq!(frame.preedit, "ni'rxhc", "打辅码时原样显示引导符和辅码");
+    // 光标在末尾时直接打 `'` 也看得到（不能翻成全拼把末尾的 `'` 吞掉）
+    let mut end_session = caret_aux_session();
+    type_keys(&mut end_session, "ni");
+    let frame = type_keys(&mut end_session, "'");
+    assert_eq!(end_session.input(), "ni'");
+    assert_eq!(frame.preedit, "ni'");
+}
+
+#[test]
 fn caret_shuangpin_aux_code_commits_word() {
     // 双拼打到一半用光标在音节后插隔音符和辅码：ni'hc -> ni'rxhc，选中「你好」
     let mut session = caret_aux_session();
