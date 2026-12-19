@@ -189,9 +189,24 @@ const std::vector<SettingDef> &settingDefs() {
         {"TranslateLocalModel", T::String, ""},
         {"TranslateLlamaServer", T::String, ""},
         {"TranslateIdleMinutes", T::Int, "5", 0, 240},
-        {"Lexicon", T::String, ""},
+        {"Lexicon", T::String, "wanxiang"},
     };
     return defs;
+}
+
+LexiconChoice lexiconChoice(const std::string &value) {
+    if (value.empty() || value == "wanxiang") {
+        return LexiconChoice::Wanxiang;
+    }
+    return value == "rime-ice" ? LexiconChoice::RimeIce : LexiconChoice::File;
+}
+
+const std::vector<BundledLexicon> &bundledLexicons() {
+    static const std::vector<BundledLexicon> items = {
+        {"wanxiang", "万象拼音", "wanxiang/lexicon.tsv"},
+        {"rime-ice", "雾凇拼音", "lexicon.tsv"},
+    };
+    return items;
 }
 
 const std::vector<IntChoice> &voiceSilenceChoices() {

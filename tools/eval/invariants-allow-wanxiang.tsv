@@ -1,0 +1,5 @@
+# 排序不变量只在默认词库万象上的已知违反：scripts/invariants.sh <数据目录> --lexicon wanxiang 把这里和 invariants-allow.tsv 合在一起用。
+# 格式同 invariants-allow.tsv：规则<TAB>输入<TAB>上文（没有就留空）<TAB>理由。修好了（不再违反）检查会提示删掉。
+# 现在是空的。换默认词库时这里有两条 learned-other-reading：按 tiao 学了「苕」、按 cao 学了「屮」以后，
+# 打 shao、che 时它在第一页以外往前挪了一位。#446（单打一个音节时句首分拆开重算，不再加了又减）修掉了：
+# 同一份万象数据上，#446 合并前的引擎两条都违反，合并后 0 条，删了。

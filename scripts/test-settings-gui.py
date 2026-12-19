@@ -585,7 +585,6 @@ def run(app):
     dialog("恢复默认设置（确定）", win.on_reset, answer=1)
     dialog("导出日志（取消）", win.on_export_log)
     dialog("导入自定义词（取消）", win.on_import_words)
-    dialog("从文件装词库（取消）", lambda: win.on_lexicon_from_file(None))
 
     def setup_button():
         # 测试的会话总线上没有 fcitx5：第一页给「一键设置」；没有插件，也就不提示重启输入法

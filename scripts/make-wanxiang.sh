@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 从万象拼音（rime_wanxiang）生成可选词库包。默认词库仍是雾凇（scripts/make-data.sh），
-# 这个包不进安装包，用户在「WowType 设置 → 词库」里下载切换。
+# 从万象拼音（rime_wanxiang）生成万象词库。0.7.18 以后它是默认词库，scripts/make-data.sh 调这个脚本放进数据目录的
+# wanxiang/，各安装包装到系统数据目录的 wanxiang/ 下（雾凇还是数据目录里的 lexicon.tsv，设置里可以切回去）。
 #
 #   scripts/make-wanxiang.sh [rime_wanxiang 目录] [输出目录] [打包目录]
 #
@@ -8,8 +8,10 @@
 #   lexicon.tsv   中文词库（条数生成时打出来）
 #   LICENSE       万象的许可证（CC BY 4.0），随数据一起分发
 #   SOURCE.txt    数据来源、版本和 WowType 做了哪些改动（CC BY 要求注明）
-#   VERSION       词库包版本
-# 给了打包目录时再打成 wowtype-data-wanxiang-<版本>.tar.gz。
+#   VERSION       万象词库的版本
+# 给了打包目录时再打成 wowtype-data-wanxiang-<版本>.tar.gz：0.7.18 及以前的设置里「下载万象」下的是它，
+# 发版时照旧放到 Release 上（新版不用它）。包里只能有上面四个文件，lexicon.tsv 至少 10 万条，
+# 0.7.18 及以前的版本才肯装（规矩写在 v0.7.18 的 spec/lexicon-pack.json）。
 #
 # 只用万象的词条。它的 .gram 语法模型是 librime 的 octagram 格式，WowType 用不了，
 # 语言模型和英文词表还是默认数据里的 words.lm、english.txt。
@@ -72,7 +74,7 @@ WowType 做的改动（tools/rime2tsv.py、tools/add_hotwords.py，脚本 script
 - 合进 WowType 的热词表 data/hotwords.tsv（AI、工作、网络用语）。
 没有用万象的 .gram 语法模型。
 EOF
-# 词库包版本 = 万象提交日期 + WowType 的修订号（只改了转换方式、热词表时加 REV，万象换新日期时归 0）
+# 万象词库的版本 = 万象提交日期 + WowType 的修订号（只改了转换方式、热词表时加 REV，万象换新日期时归 0）
 # 1：「嗯」加读音 en（#390）。
 # 2：简体单字的繁体写法降到最后（給、過、國不再占第一页）。
 # 3：「嗯」加读音 eng；data/wanxiang-freq.tsv 的词频修正（laoshi 先出「老师」）。
@@ -80,8 +82,8 @@ EOF
 REV=4
 VERSION="${DATE//-/.}.$REV"
 echo "$VERSION" > "$OUT/VERSION"
-# 版本标记（docs/DATA.md「数据版本标记」）。名字不叫 lexicon.tsv：它不是安装包里那份词库的另一版，
-# 用户拿它换掉 ~/.local/share/wowtype/lexicon.tsv 时插件不会当成旧副本让给安装包的雾凇词库
+# 版本标记（docs/DATA.md「数据版本标记」）。名字是它在系统数据目录里的路径 wanxiang/lexicon.tsv，不叫 lexicon.tsv：
+# 它不是雾凇那份 lexicon.tsv 的另一版，用户拿它换掉 ~/.local/share/wowtype/lexicon.tsv 时插件不会当成旧副本让给雾凇
 python3 tools/datamark.py stamp "$OUT/lexicon.tsv" wanxiang/lexicon.tsv "$VERSION" \
   --source "rime_wanxiang ${COMMIT:0:12} (${DATE})"
 

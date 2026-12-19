@@ -10,7 +10,6 @@ extension SettingsModel {
     /// 收集诊断信息（Diagnostics，要几秒：读系统日志）复制到剪贴板，贴到问题里给开发者看
     func copyDiagnostics() {
         var errors: [String] = []
-        if let releaseError { errors.append("查万象词库的发布页：\(releaseError)") }
         if let voiceError { errors.append("语音模型：\(voiceError)") }
         if let localError { errors.append("离线翻译模型：\(localError)") }
         if let error = nnlm.error { errors.append("整句增强模型：\(error)") }

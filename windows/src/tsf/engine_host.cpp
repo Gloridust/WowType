@@ -101,16 +101,40 @@ std::wstring EngineHost::resource(const wchar_t *name) const {
     return fileExists(path) ? path : std::wstring();
 }
 
+// 和 Linux 插件的 resolveLexicon、macOS 的 AppState.lexiconPath 一样（spec/config.json 的 lexicons）：
+// wanxiang / rime-ice 用安装目录 data\ 里的那个，是文件路径、文件在就用它；要的不在依次退到万象、雾凇
 std::wstring EngineHost::lexiconPath() const {
     const std::string configured = config_.value("Lexicon");
-    if (!configured.empty()) {
+    const LexiconChoice choice = lexiconChoice(configured);
+    std::vector<std::string> wanted;
+    if (choice == LexiconChoice::File) {
         const std::wstring path = expandHome(widen(configured));
         if (fileExists(path)) {
             return path;
         }
         log(L"设置里的词库 " + path + L" 不在，用自带的词库");
+    } else {
+        wanted.push_back(choice == LexiconChoice::Wanxiang ? "wanxiang" : "rime-ice");
     }
-    return resource(L"lexicon.tsv");
+    for (const BundledLexicon &item : bundledLexicons()) {
+        wanted.push_back(item.id);
+    }
+    for (const std::string &id : wanted) {
+        for (const BundledLexicon &item : bundledLexicons()) {
+            if (id != item.id) {
+                continue;
+            }
+            std::wstring file = widen(item.file);
+            std::replace(file.begin(), file.end(), L'/', L'\\');
+            if (const std::wstring path = resource(file.c_str()); !path.empty()) {
+                if (choice != LexiconChoice::File && id != wanted.front()) {
+                    log(L"安装目录里没有词库 " + widen(wanted.front()) + L"，用 " + widen(id));
+                }
+                return path;
+            }
+        }
+    }
+    return {};
 }
 
 void EngineHost::loadConfig() {
@@ -140,7 +164,7 @@ void EngineHost::loadConfig() {
         }
         log(L"设置：每页 " + std::to_wstring(config_.pageSize()) + L"，方案 " + widen(config_.value("InputScheme")) +
             L"，Shift 切换 " + widen(config_.value("ShiftToggle")) + L"，词库 " +
-            (config_.value("Lexicon").empty() ? std::wstring(L"自带") : widen(config_.value("Lexicon"))));
+            (config_.value("Lexicon").empty() ? std::wstring(L"（默认）") : widen(config_.value("Lexicon"))));
     }
 }
 
@@ -225,7 +249,7 @@ void EngineHost::applyTranslateSettings() {
 WowtypeEngineHandle *EngineHost::makeEngine() {
     const std::wstring lexicon = lexiconPath();
     if (lexicon.empty()) {
-        log(L"安装目录里没有 data\\lexicon.tsv");
+        log(L"安装目录里没有词库（data\\wanxiang\\lexicon.tsv、data\\lexicon.tsv）");
         return nullptr;
     }
     CreateDirectoryW(dataDir().c_str(), nullptr);

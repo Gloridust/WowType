@@ -216,7 +216,7 @@ TypingStats=False
 DeveloperMode=False
 SettingsTheme=System
 SettingsAccent=Green
-Lexicon=
+Lexicon=wanxiang
 ```
 
 | 键 | 取值 |
@@ -260,7 +260,7 @@ Lexicon=
 | `TranslateLocalModel` | 本地模型文件，留空用 `~/.local/share/wowtype/models/Hy-MT3-1.8B-Q4_K_M.gguf`，见[本地模型](#本地模型离线) |
 | `TranslateLlamaServer` | `llama-server` 的路径，留空先在 `PATH` 里找，再用设置里下载的那份 |
 | `TranslateIdleMinutes` | 本地模型闲置几分钟后释放，0–240，0 表示不自动释放 |
-| `Lexicon` | 词库文件路径，留空用默认的雾凇词库（查找顺序见[数据文件](#数据文件)）。设置界面切到万象时写的是 `~/.local/share/wowtype/dicts/wanxiang/lexicon.tsv`，见[可选词库](#可选词库万象拼音)。文件不存在时退回默认词库；环境变量 `WOWTYPE_LEXICON` 优先 |
+| `Lexicon` | 词库：`wanxiang` 万象拼音（默认）、`rime-ice` 雾凇拼音，两个都在安装包里，见[词库](#词库万象拼音和雾凇拼音)；别的值是词库文件的路径（`~/` 开头换成家目录），文件不存在时退回默认词库。空着和没写一样是默认的万象（0.7.18 及以前下载过万象词库包的例外，见同一节）；环境变量 `WOWTYPE_LEXICON` 优先 |
 
 文件不存在、或者少写了哪一项，就用默认值（就是上面这些）。注释要单独写一行（`#` 开头），不能写在值后面。
 
@@ -272,8 +272,8 @@ Lexicon=
 - `[分组]`（比如 fcitx5 的 `[Hotkey]`）下面的行不是设置项；设置界面写回文件时原样留着。
 - 两边带双引号的值去掉引号，`\\`、`\"`、`\n` 还原成反斜杠、引号、换行。
 
-**改设置项（加键、改名、改默认值、范围、可选值）要先改规格 [`spec/config.json`](../spec/config.json)**（可选词库包的规矩在
-[`spec/lexicon-pack.json`](../spec/lexicon-pack.json)），Linux 插件、设置界面、macOS、Windows 各端的测试都拿它对照，哪一端没跟上 CI 就挂：
+**改设置项（加键、改名、改默认值、范围、可选值）要先改规格 [`spec/config.json`](../spec/config.json)**（`Lexicon` 的值用哪个词库、
+老用户怎么认在它的 `lexicons` 里；0.7.18 及以前下载的万象词库包的格式在 [`spec/lexicon-pack.json`](../spec/lexicon-pack.json)），Linux 插件、设置界面、macOS、Windows 各端的测试都拿它对照，哪一端没跟上 CI 就挂：
 插件在 `scripts/addon-test.sh`、设置界面在 `scripts/test-config-contract.py`、macOS 在 `macos/test.sh`、Windows 在 `windows/test.sh`（CI 的 Windows 任务）。
 两端故意不一样的（比如 `EmojiKey` 的默认值）、只有一端有的项，规格里都写了原因。
 
@@ -343,7 +343,7 @@ macOS 还没有的功能不列；Linux 单独一页的「更新」在「常规�
 
 「常规」页「帮助」里：「复制诊断信息」把版本、数据文件、设置文件（翻译服务只留主机名，像密钥的值打码）、各模型状态和 WowType 最近两小时的系统日志
 复制到剪贴板，贴到问题里；「卸载 WowType」关掉输入法、从系统里去掉、删掉程序，用户数据（`~/Library/Application Support/WowType`）留着，
-命令行是 `WowType --uninstall`。设置里 `Lexicon` 指的文件在、但读不出来时，输入法改用自带的雾凇词库（文件换过了再试）。
+命令行是 `WowType --uninstall`。设置里 `Lexicon` 指的文件在、但读不出来时，输入法改用自带的词库（万象，没有再雾凇；文件换过了再试）。
 
 输入法菜单里 WowType 是灰的、点不动，多半是 macOS 的安全输入（Secure Input）开着：系统这时停用第三方输入法，不是 WowType 坏了。
 
@@ -396,7 +396,8 @@ macOS 还没有的功能不列；Linux 单独一页的「更新」在「常规�
 ## 数据文件
 
 词库和英文词表按这个顺序找，用第一个找到的：环境变量 → 配置里的 `Lexicon`（只管词库） → `~/.local/share/wowtype/` → `/usr/share/wowtype/`。
-都找不到时用只有十几个词的演示词库（能打 `nihao`，但没法日常用）。
+`Lexicon` 是 `wanxiang` 时找 `wanxiang/lexicon.tsv`，是 `rime-ice` 时找 `lexicon.tsv`（都是先用户目录再 `/usr/share/wowtype/`）；
+要的那个没有（旧的数据包、自己编的只带了一个）时依次退到万象、雾凇，都找不到时用只有十几个词的演示词库（能打 `nihao`，但没法日常用）。
 
 例外：`~/.local/share/wowtype/` 里的 `lexicon.tsv`、`english.txt`、`wubi86.tsv` 是 WowType 自己生成的标准数据（第一行是
 `# 由 tools/rime2tsv.py 生成` / `# Rime dictionary`，五笔码表认第一条），`/usr/share/wowtype/` 里也有一份，而且用户目录这份
@@ -408,7 +409,8 @@ macOS 还没有的功能不列；Linux 单独一页的「更新」在「常规�
 
 | 文件 | 内容 |
 |---|---|
-| `lexicon.tsv` | 词库，一行一个：`拼音（空格分隔）<TAB>词<TAB>词频` |
+| `wanxiang/lexicon.tsv` | 默认词库万象拼音，一行一个：`拼音（空格分隔）<TAB>词<TAB>词频`；同一个目录里有它的许可证 `LICENSE`、来源说明 `SOURCE.txt` 和 `VERSION` |
+| `lexicon.tsv` | 雾凇拼音词库，格式一样 |
 | `english.txt` | 英文词表 |
 | `words.lm` | 词级语言模型（哪些词常连着用），有它长句更准；安装包里自带，见下 |
 | `custom.tsv` | [自定义词](#自定义词)：在设置里加的词 |
@@ -418,7 +420,7 @@ macOS 还没有的功能不列；Linux 单独一页的「更新」在「常规�
 | `stats.json` | [打字统计](#打字统计)（默认关，打开了才有）：每天的字数、各类字符数、活跃毫秒、每个键按下的次数、候选位置，不保存输入内容；旁边的 `stats.clear` 是清空计数 |
 | `lexicon.tsv.wcache` | 词库快照，让第二次启动更快（约 0.1 秒，快照直接映射进内存用）；删了会自动重建 |
 | `wtlocal/` | 语音模型（约 130MB），在设置的「语音」页下载或删除；没有它语音输入是关着的（开关灰着打不开），语音键照常交给应用 |
-| `dicts/wanxiang/` | 可选：万象词库包（`lexicon.tsv`、许可证、来源说明），在设置里下载，见下 |
+| `dicts/wanxiang/` | 0.7.18 及以前在设置里下载的万象词库包；升级后换成安装包里的、删掉，见[词库](#词库万象拼音和雾凇拼音) |
 | `wetype/nlrgpt2_nnlm.bin` | 可选：导入的微信输入法的整句增强模型（16MB），有它就先用它，不然用安装包自带的 `nnlm.bin`，见下 |
 | `words.domain.lm` | 可选：自己训的领域词级模型，和 `words.lm` 混着用，见下 |
 
@@ -470,25 +472,42 @@ cargo run --release -p wowtype-core --bin wowtype-lmbuild -- \
 
 想清空学到的东西：退出 fcitx5，删掉 `~/.local/share/wowtype/user.tsv` 和 `history.tsv`，再启动（自定义词不受影响）。
 
-### 可选词库：万象拼音
+### 词库：万象拼音和雾凇拼音
 
-默认词库是[雾凇拼音](https://github.com/iDvel/rime-ice)（随安装包一起装好）。
-另外可以换成从[万象拼音](https://github.com/amzxyz/rime_wanxiang)转换的词库（CC BY 4.0），词更多。
-它不在安装包里，每次发版作为单独的 `wowtype-data-wanxiang-<版本>.tar.gz` 放在 Release 上。
+安装包里有两个词库，在「WowType 设置 → 输入 → 词库」里随时换，几秒后生效，不用重启 fcitx5，自定义词和学到的习惯都保留：
 
-- **切换**：「WowType 设置 → 输入 → 词库」里选「万象拼音」，第一次会下载（约 20 MB，对照 `SHA256SUMS` 校验），装到 `~/.local/share/wowtype/dicts/wanxiang/`，几秒后生效，不用重启 fcitx5。选回「雾凇拼音」就切回去，万象的文件可以在同一个地方删掉。
-  没网时可以用「从文件安装」选手动下载的 `.tar.gz`。
-- **命令行**：`wowtype-config --install-lexicon wanxiang`（下载并切过去，也接受本地 `.tar.gz` 路径），`wowtype-config --use-lexicon rime-ice` 切回默认。
-- **macOS**：设置窗口「输入 → 词库」里一样有「万象拼音」（下载、更新、从文件安装、不用时删除），装到
-  `~/Library/Application Support/WowType/dicts/wanxiang/`。命令行是
-  `"~/Library/Input Methods/WowType.app/Contents/MacOS/WowType" --install-lexicon wanxiang`（或 `.tar.gz` 路径）、
-  `--use-lexicon rime-ice|wanxiang`。包里只许有哪几个文件、少于多少条不装、怎么校验，和 Linux 的规矩一样
-  （`macos/Sources/Shared/LexiconPack.swift`）。正在用万象、开着 `CheckUpdate` 时，输入法每天检查更新时顺带看一眼：
-  发布页上有新版万象就在后台下载、校验、换上（和 Linux 设置界面的后台检查一样，不打扰人；没成功的那一版一天以内不再试）。
-- **代价**：比雾凇多占约 60 MB 内存，第一次载入（建快照）要四五秒，之后启动约 0.1 秒。
+- **万象拼音**（默认，0.7.18 以后）：从[万象拼音 rime_wanxiang](https://github.com/amzxyz/rime_wanxiang)（作者 amzxyz，CC BY 4.0）转换，词更多。
+  装在 `/usr/share/wowtype/wanxiang/`（macOS 在安装包的 `Contents/Resources/wanxiang/`，Windows 在安装目录的 `data\wanxiang\`），
+  万象的许可证 `LICENSE` 和写明来源、版本、改动的 `SOURCE.txt` 跟它放在一起。
+- **雾凇拼音**：0.7.18 及以前的默认词库，从[雾凇拼音 rime-ice](https://github.com/iDvel/rime-ice)（GPL-3.0）转换，就是数据目录里的 `lexicon.tsv`，比万象少占约 60 MB 内存。
+
+配置里写 `Lexicon=wanxiang` 或 `Lexicon=rime-ice`，也可以写自己的词库文件的路径。命令行：`wowtype-config --use-lexicon wanxiang|rime-ice`，
+macOS 是 `"~/Library/Input Methods/WowType.app/Contents/MacOS/WowType" --use-lexicon wanxiang|rime-ice`。
+Windows 的设置窗口里词库还是一个文本框，填 `wanxiang`、`rime-ice` 或词库文件的路径。
+
+**从 0.7.18 及以前升级**（规矩写在 [`spec/config.json`](../spec/config.json) 的 `lexicons`，插件、设置界面、macOS、Windows 的测试都拿它对照）：
+
+- 没动过词库的跟着换到万象：配置里没有 `Lexicon`，或者是空的。0.7.18 及以前空值的意思就是「默认词库」，
+  各端存盘的写法又不一样（Linux 设置界面只写和默认值不一样的项，fcitx5-configtool 每项都写），分不出是不是特意选的雾凇。
+- 明确选过雾凇的留在雾凇。0.7.18 及以前想用雾凇以外的只能先在设置里下载万象词库包，下载时在数据目录建 `dicts/`
+  （Linux `~/.local/share/wowtype/dicts/`，macOS `~/Library/Application Support/WowType/dicts/`），删掉万象也只删 `dicts/wanxiang/`。
+  所以有 `dicts/`、`Lexicon` 又空着或没写的，就是下过万象又选回雾凇的人，读成雾凇。
+- 正在用下载的万象的（`Lexicon` 指着 `dicts/wanxiang/lexicon.tsv`）改成 `Lexicon=wanxiang`，用安装包里的。
+- 这两种人，Linux 在登录后（设置界面的开机任务 `wowtype-config --startup`）或打开设置时、macOS 在输入法启动时把 `Lexicon` 写明，
+  然后删掉下载的万象（`dicts/wanxiang/`，`dicts/` 空了也删），空出五十多 MB。写不进设置文件时什么都不删，下次再试。
+- 分不出来的：0.7.18 及以前指过自己的词库文件、后来点回「雾凇拼音（默认）」、又从没下载过万象的，跟着换到万象，
+  想用雾凇在设置里选回来就行。Windows 以前不能下载万象，都跟着换。
+
+其他：
+
+- **代价**：万象比雾凇多占约 60 MB 内存，安装包大约大 15 MB（装好后多 52 MB）；第一次载入（建快照）要四五秒，之后启动约 0.1 秒。
 - 只用了万象的词条，没有用它的 `.gram` 语法模型（那是 librime 专用的格式）；整句仍靠 WowType 自己的 `words.lm`。
   万象故意收的错音错字词库（`dicts/cuoyin`，如「秘鲁 mì lǔ」）没收，因为 WowType 没有在候选旁提示正确读音的功能。
-- 词库包由 `scripts/make-wanxiang.sh` 生成：拼音去声调，词频整体缩放到和雾凇同一量级，再合进项目热词；包里带万象的 `LICENSE` 和写明来源与改动的 `SOURCE.txt`。
+- 由 `scripts/make-wanxiang.sh` 生成（`scripts/make-data.sh` 调它放进数据目录的 `wanxiang/`）：拼音去声调，
+  词频整体缩放到和雾凇同一量级，再合进项目热词。
+- 排序评测两个词库都跑：雾凇的回归集必须全过，万象和自己的基线比，见 [tools/eval/README.md](../tools/eval/README.md)。
+- 发布页上照旧有 `wowtype-data-wanxiang-<版本>.tar.gz`，是给 0.7.18 及以前的版本在设置里下载用的；
+  新版本不下载它，`wowtype-config --install-lexicon` 只提示一声万象已经在安装包里。
 
 想用自己的词库：任何 Rime 格式的词库（`.dict.yaml`）都能用 `python3 tools/rime2tsv.py xxx.dict.yaml > lexicon.tsv` 转过来。
 

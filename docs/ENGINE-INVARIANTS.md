@@ -173,6 +173,10 @@ scripts/invariants.sh /usr/share/wowtype --inv-limit 0                      # �
 
 **一条都不许违反。** 确实是对的、只是规则太死的，写进 `tools/eval/invariants-allow.tsv`（规则、输入、上文、理由四列），
 不写理由不认；清单里的条目不再违反了，检查也会失败，提醒删掉。现在清单是空的。
+默认词库万象另查一遍（`scripts/invariants.sh <数据目录> --lexicon wanxiang`），再加上 `tools/eval/invariants-allow-wanxiang.tsv`，
+现在也是空的。换默认词库时里面有两条 `learned-other-reading`（按 tiao 学了「苕」，打 shao 时它从第 13 挪到第 12；
+按 cao 学了「屮」，打 che 时从第 12 挪到第 11），是引擎真的漏了（雾凇里这两个字没有第二个读音，查不到），
+#446 修掉了（[ENGINE.md](ENGINE.md)「单个音节不加句首分」那段）：同一份万象数据上 #446 合并前两条都违反，合并后 0 条。
 
 写规则时踩过的坑（都是规则本身太死，已经改了规则，不是引擎的问题）：
 

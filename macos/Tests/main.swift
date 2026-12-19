@@ -616,10 +616,20 @@ do {
     check(d.typoCorrection && !d.rareExtChars && !d.shuangpin && d.shuangpinScheme == "Ziranma", "默认纠错开、双拼关（自然码）")
     check(d.shuangpinAbbrev && !WowtypeConfig.parse("ShuangpinAbbrev=False\n").shuangpinAbbrev, "双拼简拼默认开，写 False 关")
     check(d.shiftToggle == .both && !d.traditional && !d.halfwidthPunct && d.selectKeys == .off, "默认 Shift 切换、简体、全角标点")
-    check(d.pickChar && d.dateTime && d.calculator && d.emojiSuggest && d.autoSpaceFlags == 0 && d.lexicon.isEmpty,
-          "默认以词定字、日期、计算器、emoji 推荐开，自动空格关，自带词库")
+    check(d.pickChar && d.dateTime && d.calculator && d.emojiSuggest && d.autoSpaceFlags == 0 && d.lexicon == "wanxiang",
+          "默认以词定字、日期、计算器、emoji 推荐开，自动空格关，万象词库")
     check(WowtypeConfig.parse(WowtypeConfig.template()) == d, "写出来的设置模板读回来是默认值")
     check(WowtypeConfig.load(path: "/nonexistent/wowtype.conf") == d, "没有设置文件用默认值")
+    check(WowtypeConfig.template().contains("\n# Lexicon=wanxiang\n"), "模板里的词库是注释掉的 wanxiang")
+    // 0.7.18 及以前下过万象词库包（数据目录有 dicts/）：没有设置文件也是雾凇
+    check(WowtypeConfig.load(path: "/nonexistent/wowtype.conf", legacyLexiconDir: true).lexicon == "rime-ice",
+          "没有设置文件、有 dicts/：雾凇")
+    // 迁移旧的万象词库包时读文件里写的原值（不经过默认值）
+    check(WowtypeConfig.rawValue(forKey: "Lexicon", in: "PageSize=5\n") == nil
+          && WowtypeConfig.rawValue(forKey: "Lexicon", in: "Lexicon=\n") == ""
+          && WowtypeConfig.rawValue(forKey: "Lexicon", in: "# Lexicon=wanxiang\nLexicon=a\n Lexicon = \"b c\" \n") == "b c"
+          && WowtypeConfig.rawValue(forKey: "Lexicon", in: "[Group]\nLexicon=a\n") == nil,
+          "读文件里 Lexicon 写的原值")
 
     let text = """
     # 注释
@@ -3016,6 +3026,7 @@ func checkDevLog() {
 checkDevLog()
 
 checkConfigContract()
+checkLexiconContract()
 checkLexiconPackContract()
 
 if getenv("WOWTYPE_EXPECT_FULL_CHARS") != nil {

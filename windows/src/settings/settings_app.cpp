@@ -203,7 +203,7 @@ const std::map<std::string, std::wstring> &labels() {
         {"ShiftToggle", L"单按 Shift 切换中 / 英"},
         {"ToggleKey", L"另设切换中 / 英的快捷键"},
         {"Traditional", L"输出繁体字"},
-        {"Lexicon", L"词库文件（留空用自带的）"},
+        {"Lexicon", L"词库（wanxiang 万象拼音、rime-ice 雾凇拼音，或词库文件的路径）"},
         {"TypingStats", L"打字统计（只在本机记计数，不记内容）"},
         {"DeveloperMode", L"开发者模式（把打的字、候选和选了第几个明文记在本机，调试用）"},
         // 主题、强调色两个下拉框排在同一行（layout），强调色那一行不另写名字
@@ -356,6 +356,33 @@ std::optional<std::string> readFile(const std::wstring &path) {
         text.erase(0, 3);
     }
     return text;
+}
+
+/// 猜拼音用的词库文件：和输入法的 EngineHost::lexiconPath 一样（spec/config.json 的 lexicons），
+/// 自己的词库文件在就用它，wanxiang / rime-ice 用安装目录 data\ 里的那个，不在依次退到万象、雾凇
+std::wstring lexiconFileFor(const std::string &configured) {
+    const LexiconChoice choice = lexiconChoice(configured);
+    std::vector<std::string> wanted;
+    if (choice == LexiconChoice::File) {
+        if (GetFileAttributesW(widen(configured).c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return widen(configured);
+        }
+    } else {
+        wanted.push_back(choice == LexiconChoice::Wanxiang ? "wanxiang" : "rime-ice");
+    }
+    for (const BundledLexicon &item : bundledLexicons()) {
+        wanted.push_back(item.id);
+    }
+    for (const std::string &id : wanted) {
+        for (const BundledLexicon &item : bundledLexicons()) {
+            std::wstring path = installDir() + L"\\data\\" + widen(item.file);
+            std::replace(path.begin(), path.end(), L'/', L'\\');
+            if (id == item.id && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                return path;
+            }
+        }
+    }
+    return installDir() + L"\\data\\lexicon.tsv";
 }
 
 /// 整份写进去：先写临时文件再改名，不会留下写了一半的设置文件（输入法随时会读）。
@@ -720,6 +747,7 @@ private:
     bool downloading_ = false;
     CustomWords words_{std::nullopt};
     std::optional<std::string> lexicon_;
+    std::wstring lexiconFile_; // lexicon_ 是哪个文件读的：设置里换了词库就重读
     bool codeTouched_ = false;
     bool settingCode_ = false;
     HFONT font_ = nullptr;
@@ -1454,8 +1482,9 @@ void SettingsWindow::wordChanged() {
     if (codeTouched_) {
         return;
     }
-    if (!lexicon_) {
-        lexicon_ = readFile(installDir() + L"\\data\\lexicon.tsv").value_or("");
+    if (const std::wstring file = lexiconFileFor(fromControls().value("Lexicon")); !lexicon_ || file != lexiconFile_) {
+        lexiconFile_ = file;
+        lexicon_ = readFile(file).value_or("");
     }
     wchar_t buffer[1024] = {};
     GetWindowTextW(word_, buffer, 1024);
@@ -2192,7 +2221,7 @@ void SettingsWindow::copyDiagnostics() {
     text += "安装目录：" + narrow(installDir()) + "\n数据目录：" + narrow(dataDir()) + "\n\n数据文件：\n";
     for (const auto &[dir, names] :
          {std::pair<std::wstring, std::vector<const wchar_t *>>{installDir() + L"\\data",
-                                                                 {L"lexicon.tsv", L"english.txt", L"words.lm", L"nnlm.bin",
+                                                                 {L"wanxiang\\lexicon.tsv", L"lexicon.tsv", L"english.txt", L"words.lm", L"nnlm.bin",
                                                                   L"s2t.tsv", L"wubi86.tsv", L"DATA-VERSION"}},
           std::pair<std::wstring, std::vector<const wchar_t *>>{dataDir(),
                                                                  {L"user.tsv", L"history.tsv", L"custom.tsv",

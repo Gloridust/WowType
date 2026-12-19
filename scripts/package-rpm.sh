@@ -18,7 +18,8 @@ VERSION=${1:?用法: package-rpm.sh <版本> [输出目录]}
 command -v rpmbuild >/dev/null || { echo "需要 rpmbuild（dnf install rpm-build）" >&2; exit 1; }
 OUT=$(realpath -m "${2:-dist}")
 DATA=$(realpath -m "${WOWTYPE_DATA_DIR:-dist/data}")
-for f in lexicon.tsv english.txt words.lm LICENSE SOURCE.txt; do
+for f in wanxiang/lexicon.tsv wanxiang/LICENSE wanxiang/SOURCE.txt wanxiang/VERSION \
+         lexicon.tsv english.txt words.lm LICENSE SOURCE.txt; do
   [[ -s "$DATA/$f" ]] || { echo "缺 $DATA/${f}，先跑 scripts/make-data.sh" >&2; exit 1; }
 done
 for f in wubi86.tsv WUBI-LICENSE WUBI-SOURCE.txt WUBI-AUTHORS; do
@@ -33,10 +34,11 @@ mkdir -p "$work"/{SOURCES,SPECS,BUILD,BUILDROOT,SRPMS}
 # 只打包构建输入，不带现有 target/、CMake 缓存或 .git：rpmbuild 在独立目录从头编，
 # 不依赖按键测试留下的二进制。
 src="$work/source"
-mkdir -p "$src/dist/data" "$src/packaging"
+mkdir -p "$src/dist/data/wanxiang" "$src/packaging"
 tar --exclude=target --exclude='build*' -cf - \
   Cargo.toml Cargo.lock core voice voice-daemon sync fcitx5-addon icons themes settings README.md |
   tar -xf - -C "$src"
+cp "$DATA"/wanxiang/{lexicon.tsv,LICENSE,SOURCE.txt,VERSION} "$src/dist/data/wanxiang/"
 cp "$DATA"/{lexicon.tsv,english.txt,words.lm,LICENSE,SOURCE.txt} "$src/dist/data/"
 cp "$DATA"/{wubi86.tsv,WUBI-LICENSE,WUBI-SOURCE.txt,WUBI-AUTHORS} "$src/dist/data/"
 if [[ -f "$DATA/VERSION" ]]; then
@@ -64,6 +66,10 @@ WowType — https://github.com/Gloridust/WowType
 插件里编进去的 emoji 关键词（core/src/emoji/cldr.tsv）：
   来自 Unicode CLDR 和 emoji-test.txt，Copyright 1991-2026 Unicode, Inc.，
   Unicode-3.0（https://www.unicode.org/license.txt）。
+
+/usr/share/wowtype/wanxiang/（默认词库）：
+  转换自万象拼音 rime_wanxiang（https://github.com/amzxyz/rime_wanxiang，作者 amzxyz），CC BY 4.0，
+  全文见同目录 LICENSE.wanxiang，版本和 WowType 做的改动见 /usr/share/wowtype/wanxiang/SOURCE.txt。
 
 /usr/share/wowtype/lexicon.tsv、/usr/share/wowtype/english.txt：
   转换自雾凇拼音 rime-ice（https://github.com/iDvel/rime-ice），GPL-3.0，
@@ -106,7 +112,7 @@ Name:           wowtype
 Version:        %{wt_version}
 Release:        1%{?dist}
 Summary:        WeChat-style pinyin input method for fcitx5
-License:        (MIT OR Apache-2.0) AND Apache-2.0 AND Unicode-3.0 AND GPL-3.0-only AND CC-BY-SA-4.0 AND LGPL-3.0-only
+License:        (MIT OR Apache-2.0) AND Apache-2.0 AND Unicode-3.0 AND CC-BY-4.0 AND GPL-3.0-only AND CC-BY-SA-4.0 AND LGPL-3.0-only
 URL:            https://github.com/Gloridust/WowType
 Source0:        wowtype-src.tar.gz
 ExclusiveArch:  x86_64 aarch64
@@ -133,7 +139,7 @@ Recommends:     curl
 
 %description
 拼音输入法：长句、半成品输入、按错键纠错、按用户习惯学习。
-自带雾凇拼音（rime-ice）词库、词级语言模型、整句增强模型和五笔 86 码表（rime-wubi）。
+自带万象拼音（rime_wanxiang，默认）、雾凇拼音（rime-ice）两个词库，词级语言模型、整句增强模型和五笔 86 码表（rime-wubi）。
 装完运行 wowtype-config --setup（或打开应用菜单的「WowType 设置」点「一键设置」），
 把 WowType 加进 fcitx5 的输入法列表。
 
@@ -155,6 +161,9 @@ for bin in wowtype-check wowtype-show wowtype-sync; do
 done
 install -m644 dist/data/lexicon.tsv dist/data/english.txt dist/data/words.lm dist/data/wubi86.tsv \
   %{buildroot}%{_datadir}/wowtype/
+# 默认词库万象（许可证、来源说明在同一个目录）
+install -Dm644 -t %{buildroot}%{_datadir}/wowtype/wanxiang \
+  dist/data/wanxiang/lexicon.tsv dist/data/wanxiang/LICENSE dist/data/wanxiang/SOURCE.txt dist/data/wanxiang/VERSION
 # 数据清单：各数据文件的名字、版本、来源（docs/DATA.md「数据版本标记」）
 if [ -f dist/data/DATA-MANIFEST ]; then
   install -m644 dist/data/DATA-MANIFEST %{buildroot}%{_datadir}/wowtype/
@@ -173,12 +182,14 @@ if [ -f dist/data/VERSION ]; then
 fi
 lic=%{buildroot}%{_licensedir}/wowtype
 install -Dm644 packaging/COPYRIGHT $lic/COPYRIGHT
+install -Dm644 dist/data/wanxiang/LICENSE $lic/LICENSE.wanxiang
 install -Dm644 dist/data/LICENSE $lic/LICENSE.rime-ice
 install -Dm644 dist/data/WUBI-LICENSE $lic/LICENSE.rime-wubi
 
 %files
 %dir %{_licensedir}/wowtype
 %license %{_licensedir}/wowtype/COPYRIGHT
+%license %{_licensedir}/wowtype/LICENSE.wanxiang
 %license %{_licensedir}/wowtype/LICENSE.rime-ice
 %license %{_licensedir}/wowtype/LICENSE.rime-wubi
 %{_docdir}/wowtype/

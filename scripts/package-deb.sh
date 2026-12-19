@@ -2,7 +2,8 @@
 # 打 .deb 包（CI 发版用，本地也能跑）。
 #
 #   scripts/package-deb.sh engine <版本> [输出目录]   安装包：fcitx5 插件 + 设置界面 + 自检工具 + 词库
-#   scripts/package-deb.sh data <数据目录> [输出目录]  不用 deb 的系统用的词库压缩包
+#   scripts/package-deb.sh data <数据目录> [输出目录]  不用 deb 的系统用的词库压缩包（Nix、openSUSE 的源码安装用），
+#                                                     外加给 0.7.18 及以前的版本下载用的万象词库包
 #
 # 词库（scripts/make-data.sh 的产物）直接打进安装包，用户只装一个文件。
 # 数据目录默认 dist/data，WOWTYPE_DATA_DIR=<目录> 可以改。
@@ -51,6 +52,13 @@ build_deb() { # <包名> <版本> <架构> <依赖> <简介> <详细说明>
 }
 
 data_copyright() { # <数据目录>：copyright 里词库那几段
+  echo "Files: usr/share/wowtype/wanxiang/*"
+  echo "Copyright: amzxyz and rime_wanxiang contributors"
+  echo "Comment: 默认词库，转换自万象拼音 rime_wanxiang（https://github.com/amzxyz/rime_wanxiang），"
+  echo " 版本和 WowType 做的改动见 usr/share/wowtype/wanxiang/SOURCE.txt"
+  echo "License: CC-BY-4.0"
+  sed 's/^$/./; s/^/ /' "$1/wanxiang/LICENSE"
+  echo
   echo "Files: usr/share/wowtype/lexicon.tsv usr/share/wowtype/english.txt"
   echo "Comment: 转换自雾凇拼音 rime-ice（https://github.com/iDvel/rime-ice），见 DATA-SOURCE.txt"
   # 语料词频（默认融进 data/tatoeba-freq.tsv）的来源、许可证、署名都在 SOURCE.txt 里
@@ -126,7 +134,8 @@ POSTINST
 }
 
 check_data() { # <数据目录>
-  for f in lexicon.tsv english.txt words.lm LICENSE SOURCE.txt VERSION DATA-MANIFEST; do
+  for f in lexicon.tsv english.txt words.lm LICENSE SOURCE.txt VERSION DATA-MANIFEST \
+           wanxiang/lexicon.tsv wanxiang/LICENSE wanxiang/SOURCE.txt wanxiang/VERSION; do
     [[ -f "$1/$f" ]] || { echo "缺 $1/${f}，先跑 scripts/make-data.sh" >&2; exit 1; }
   done
   for f in wubi86.tsv WUBI-LICENSE WUBI-SOURCE.txt WUBI-AUTHORS; do
@@ -158,8 +167,10 @@ engine)
                       while read -r f; do is_elf "$f" && echo "$f"; done)
   strip --strip-unneeded "${elfs[@]}"
 
-  # 词库：雾凇拼音（GPL-3.0）+ WowType 的词级语言模型（CC BY-SA 4.0）+ 五笔码表（rime-wubi，LGPL-3.0）
-  for f in lexicon.tsv english.txt words.lm wubi86.tsv; do
+  # 词库：万象拼音（默认，CC BY 4.0，许可证和来源说明在同一个目录）+ 雾凇拼音（GPL-3.0）
+  # + WowType 的词级语言模型（CC BY-SA 4.0）+ 五笔码表（rime-wubi，LGPL-3.0）
+  for f in wanxiang/lexicon.tsv wanxiang/LICENSE wanxiang/SOURCE.txt wanxiang/VERSION \
+           lexicon.tsv english.txt words.lm wubi86.tsv; do
     install -Dm644 "$data/$f" "$stage/usr/share/wowtype/$f"
   done
   # 整句增强模型（WowType 自己训的 nnlm.bin，CC BY-SA 4.0）：make-data.sh 下载到了才有，没有就不带
@@ -215,7 +226,7 @@ EOF
   build_deb wowtype "$debver" "$(dpkg --print-architecture)" "$depends" \
     "WeChat-style pinyin input method for fcitx5" \
 "拼音输入法：长句、半成品输入、按错键纠错、按用户习惯学习。
-自带雾凇拼音（rime-ice）词库、词级语言模型、整句增强模型和五笔 86 码表（rime-wubi）。
+自带万象拼音（rime_wanxiang，默认）、雾凇拼音（rime-ice）两个词库，词级语言模型、整句增强模型和五笔 86 码表（rime-wubi）。
 装完打开应用菜单的「WowType 设置」点第一页的「一键设置」（或运行 wowtype-config --setup）。"
   ;;
 
@@ -228,14 +239,24 @@ data)
   tarball="$OUT/wowtype-data-rime-ice-$version.tar.gz"
   # 可复现：固定文件顺序、时间和属主，gzip 不写时间戳。内容不变时每次打出来的包
   # sha256 都一样，打包脚本（如 AUR）钉住的校验和不会因为重新发版而失效。
-  # 整句增强模型 nnlm.bin 有就一起打进去（Nix 包从这个压缩包取数据）
-  files=(lexicon.tsv english.txt words.lm LICENSE SOURCE.txt DATA-MANIFEST
+  # 整句增强模型 nnlm.bin 有就一起打进去（Nix 包从这个压缩包取数据）。名字里的 rime-ice 是历史：
+  # 现在里面也有默认词库万象（wanxiang/），一键安装（openSUSE）、Nix 按这个名字找，就不改了
+  files=(wanxiang/lexicon.tsv wanxiang/LICENSE wanxiang/SOURCE.txt wanxiang/VERSION
+         lexicon.tsv english.txt words.lm LICENSE SOURCE.txt DATA-MANIFEST
          wubi86.tsv WUBI-LICENSE WUBI-SOURCE.txt WUBI-AUTHORS)
   [[ -f "$data/nnlm.bin" ]] && files+=(nnlm.bin)
   tar -C "$data" --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" \
     --owner=0 --group=0 --numeric-owner -cf - \
     "${files[@]}" | gzip -n >"$tarball"
   echo "$tarball"
+  # 万象词库包：0.7.18 及以前的设置里「下载万象」找发布页上的这个文件（新版的万象在安装包里，不用它）。
+  # 只能有这四个文件、放在包的最上层，0.7.18 及以前的版本才肯装
+  wanxiang_version=$(<"$data/wanxiang/VERSION")
+  pack="$OUT/wowtype-data-wanxiang-$wanxiang_version.tar.gz"
+  tar -C "$data/wanxiang" --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" \
+    --owner=0 --group=0 --numeric-owner -cf - \
+    lexicon.tsv LICENSE SOURCE.txt VERSION | gzip -n >"$pack"
+  echo "$pack"
   ;;
 
 *)

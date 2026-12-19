@@ -128,7 +128,7 @@ macos/           macOS 外壳：IMK 输入法 + 设置窗口 + 打包脚本
 
 ## 数据和许可证
 
-- 词库包（rime-ice，GPL-3.0）和 `words.lm`（CC BY-SA 4.0）两边一样打进安装包，许可证说明照搬。
+- 两个词库（默认的万象 rime_wanxiang，CC BY 4.0；雾凇 rime-ice，GPL-3.0）和 `words.lm`（CC BY-SA 4.0）各端一样打进安装包，许可证说明照搬。
 - 微信输入法的模型（语音 `wtlocal`、`nlrgpt2_nnlm.bin`）是腾讯的，**不进任何安装包**，macOS 也一样。语音在 macOS 上和 Linux 一样，用户自己下载模型后才能用。
 
 ## 步骤

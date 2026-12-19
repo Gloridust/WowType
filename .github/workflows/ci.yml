@@ -294,6 +294,8 @@ jobs:
           if (-not (Test-Path -LiteralPath $link)) { throw '开始菜单里没有「WowType 设置」' }
           if (-not (Test-Path $uninstallKey)) { throw '「设置 → 应用」里没有卸载项' }
           if (-not (Test-Path (Join-Path $app 'data\lexicon.tsv'))) { throw '没装词库' }
+          if (-not (Test-Path (Join-Path $app 'data\wanxiang\lexicon.tsv'))) { throw '没装万象词库' }
+          if (-not (Test-Path (Join-Path $app 'data\wanxiang\LICENSE'))) { throw '没装万象的许可证' }
           (Get-ItemProperty $uninstallKey).DisplayName
           if ((Get-ItemProperty "$clsid32\InprocServer32").'(default)' -ne $dll32) { throw '32 位的 InprocServer32 不对' }
           Get-ItemProperty $tipProfile | Format-List
@@ -305,7 +307,7 @@ jobs:
           $env:WOWTYPE_SCREENSHOT_DIR = Join-Path $env:RUNNER_TEMP 'screenshots'
           New-Item -ItemType Directory -Force -Path $env:WOWTYPE_SCREENSHOT_DIR | Out-Null
           # 32 位的应用：32 位编的打字测试程序 → TSF → wowtype32.dll。先跑它：这时还没有词库快照，32 位的进程
-          # 自己从 lexicon.tsv 建（最占内存的时候，看输出里「内存」那几行），后面 64 位的直接读它建的。
+          # 自己从默认词库（万象，data\wanxiang\lexicon.tsv）建（最占内存的时候，看输出里「内存」那几行），后面 64 位的直接读它建的。
           # 学到的词放另一个目录（WOWTYPE_DATA_DIR），不影响后面 64 位的测试；截图放 screenshots\x86
           $typing32 = (Resolve-Path build/windows-x86/Release/wowtype-windows-typing-test.exe).Path
           $shots = $env:WOWTYPE_SCREENSHOT_DIR
@@ -319,9 +321,9 @@ jobs:
             Get-Content (Join-Path $env:LOCALAPPDATA 'WowType\wowtype.log') -Tail 200 -ErrorAction SilentlyContinue
             throw "32 位的打字测试有 $($p.ExitCode) 项没过"
           }
-          # 词库快照（写不进安装目录时在 %LOCALAPPDATA%\wowtype 下）
+          # 词库快照（在词库旁边：雾凇在 data\，默认的万象在 data\wanxiang\；写不进安装目录时在 %LOCALAPPDATA%\wowtype 下）
           function Get-Snapshots {
-            Get-ChildItem (Join-Path $app 'data'), (Join-Path $env:LOCALAPPDATA 'wowtype') -Filter '*.wcache' -ErrorAction SilentlyContinue |
+            Get-ChildItem (Join-Path $app 'data'), (Join-Path $app 'data\wanxiang'), (Join-Path $env:LOCALAPPDATA 'wowtype') -Filter '*.wcache' -ErrorAction SilentlyContinue |
               ForEach-Object { "$($_.FullName) $($_.Length) $($_.LastWriteTimeUtc.Ticks)" }
           }
           $snapshots = Get-Snapshots
@@ -334,7 +336,7 @@ jobs:
           }
           # 64 位的直接读了 32 位建的快照（同一个格式），没有再建一遍
           if (((Get-Snapshots) -join "`n") -ne ($snapshots -join "`n")) { Get-Snapshots; throw '64 位的没读 32 位建的词库快照，又建了一遍' }
-          # 两个进程（两个应用）之间的学习：B 开着，A 学到 shi 的第三个候选；B 不用重开，再打一次就是 A 学到的
+          # 两个进程（两个应用）之间的学习：B 开着，A 学到 ta 的第三个候选（「它」）；B 不用重开，再打一次就是 A 学到的
           # 接着 A 用 Ctrl+退格忘掉它：B 也忘了；B 存过盘以后 A 再合并也不会回来
           $peer = Join-Path $env:RUNNER_TEMP 'peer'
           New-Item -ItemType Directory -Force -Path $peer | Out-Null
@@ -505,8 +507,15 @@ jobs:
           if unzip -l dist/macos/*.zip | grep -Ei 'wtlocal|nlrgpt2|gguf|HY-MT|wetype'; then
             echo "安装包里有不能分发的模型"; exit 1
           fi
-      - name: 自检（载入安装包里的词库打 nihao）
-        run: WOWTYPE_DATA_DIR="$RUNNER_TEMP/wowtype-data" dist/macos/WowType.app/Contents/MacOS/WowType --selftest
+          # 默认词库万象和它的许可证、来源说明（CC BY 4.0 要署名）
+          for f in lexicon.tsv LICENSE SOURCE.txt VERSION; do
+            cmp "$app/Contents/Resources/wanxiang/$f" "dist/data/wanxiang/$f"
+          done
+      - name: 自检（载入安装包里的默认词库万象打 nihao）
+        run: |
+          WOWTYPE_DATA_DIR="$RUNNER_TEMP/wowtype-data" dist/macos/WowType.app/Contents/MacOS/WowType --selftest | tee "$RUNNER_TEMP/selftest.txt"
+          grep -q 'wanxiang/lexicon.tsv：有' "$RUNNER_TEMP/selftest.txt"
+          test -L "$RUNNER_TEMP/wowtype-data/lexicon-wanxiang.tsv"
       - name: 自检以后安装包没被改过（词库快照要写在数据目录，不能写进签过名的安装包）
         run: codesign --verify --strict dist/macos/WowType.app
       - name: 装一遍 pkg（只装给当前用户，不用 sudo）
@@ -537,15 +546,16 @@ jobs:
           path: dist/macos/*.zip
 
   data:
-    name: 词库（rime-ice）
+    name: 词库（万象、雾凇）
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      # 雾凇（lexicon.tsv）和默认的万象（wanxiang/，scripts/make-wanxiang.sh）都进安装包
       - run: scripts/make-data.sh "" dist/data
       # 五笔 86 码表（rime-wubi，LGPL-3.0，钉死的提交）和许可证、作者、来源，和词库放在同一个目录
       - run: scripts/make-wubi.sh "" dist/data
       - name: Nix 包的词库版本
-        # nix/package.nix 固定用某次发布页上的词库包。词库换了版本（rime-ice 更新或 REV 加一）时，
+        # nix/package.nix 固定用某次发布页上的词库包。词库换了版本（rime-ice、万象更新或 REV 加一）时，
         # 新词库包要等这次发版后才有下载地址，所以这里只提醒；发版时 release job 会自动开 PR 改好（.github/scripts/nix-data-pr.sh）。
         run: |
           built=$(<dist/data/VERSION)
@@ -553,6 +563,7 @@ jobs:
           if [ "$built" != "$pinned" ]; then
             echo "::warning title=Nix 词库版本落后::这次构建的词库是 $built，nix/package.nix 还固定在 $pinned。发版时会自动开 PR 更新。"
           fi
+      # 词库压缩包（Nix、openSUSE 用），外加给 0.7.18 及以前的版本下载的 wowtype-data-wanxiang-*.tar.gz，随发布上传
       - run: scripts/package-deb.sh data dist/data dist/pkg
       - uses: actions/upload-artifact@v4
         with:
@@ -564,26 +575,10 @@ jobs:
           name: pkg-data
           path: dist/pkg
 
-  # 可选的万象词库包（不进安装包，用户在设置里下载切换），随发布上传
-  data-wanxiang:
-    name: 词库（万象，可选）
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - run: scripts/make-wanxiang.sh "" dist/wanxiang dist/pkg
-      - uses: actions/upload-artifact@v4
-        with:
-          name: data-wanxiang
-          path: dist/wanxiang
-          retention-days: 7
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pkg-data-wanxiang
-          path: dist/pkg
-
-  # 排序评测：用 data 任务的真实数据（rime-ice 词库 + words.lm + english.txt，两个外壳默认设置下的配置，
-  # 不带神经语言模型）跑 tools/eval/ 下的全部用例。回归集 regress.tsv 必须全过；其余各组的 top1
-  # （同音词组还有「通过」）比 tools/eval/baseline.tsv 低超过 0.5 个百分点就失败。汇总表在这次运行的 Summary 页。
+  # 排序评测：用 data 任务的真实数据（两个词库各跑一遍，words.lm + english.txt，两个外壳默认设置下的配置，
+  # 不带神经语言模型）跑 tools/eval/ 下的全部用例。雾凇：回归集 regress.tsv 必须全过，其余各组的 top1
+  # （同音词组还有「通过」）比 tools/eval/baseline.tsv 低超过 0.5 个百分点就失败；万象：各组（回归集也算）
+  # 和 tools/eval/baseline-wanxiang.tsv 比。汇总表在这次运行的 Summary 页。
   # 本地跑同一套、改了排序怎么更新基线：tools/eval/README.md。
   ranking-eval:
     name: 排序评测（真实词库）
@@ -597,10 +592,12 @@ jobs:
         with:
           name: data
           path: dist/data
-      - name: 词库钉在基线记的 rime-ice 提交上
-        # data 任务克隆的是 rime-ice 最新的提交。和基线记的不一样时，用基线那个提交重新生成词库
-        # （words.lm 用 data 任务下载好的，不再下载），免得 rime-ice 一更新、排序没改也比不过基线
+      - name: 词库钉在基线记的 rime-ice、万象提交上
+        # data 任务克隆的是 rime-ice、万象最新的提交。和基线记的不一样时，用基线那个提交重新生成词库
+        # （words.lm 用 data 任务下载好的，不再下载），免得词库一更新、排序没改也比不过基线
         run: |
+          mkdir -p dist/eval-data
+          # 评测不载入整句增强模型（eval.sh 只用词库、words.lm、english.txt），不用再下载 nnlm.bin
           want=$(awk -F'\t' '$1 == "# 数据" { print $3 }' tools/eval/baseline.tsv)
           have=$(sed -n 's/^版本：\([0-9a-f]*\).*/\1/p' dist/data/SOURCE.txt)
           echo "基线的 rime-ice：${want:-没记}，data 任务的：${have:-不知道}"
@@ -608,14 +605,29 @@ jobs:
             git init -q "$RUNNER_TEMP/rime-ice"
             git -C "$RUNNER_TEMP/rime-ice" fetch -q --depth 1 https://github.com/iDvel/rime-ice.git "$want"
             git -C "$RUNNER_TEMP/rime-ice" checkout -q FETCH_HEAD
-            # 评测不载入整句增强模型（eval.sh 只用 lexicon.tsv、words.lm、english.txt），不用再下载 nnlm.bin
-            WOWTYPE_NO_NNLM=1 WOWTYPE_LM_FILE=dist/data/words.lm scripts/make-data.sh "$RUNNER_TEMP/rime-ice" dist/eval-data
-            echo "EVAL_DATA=dist/eval-data" >> "$GITHUB_ENV"
+            WOWTYPE_NO_NNLM=1 WOWTYPE_NO_WANXIANG=1 WOWTYPE_LM_FILE=dist/data/words.lm \
+              scripts/make-data.sh "$RUNNER_TEMP/rime-ice" dist/eval-data
           else
-            echo "EVAL_DATA=dist/data" >> "$GITHUB_ENV"
+            cp dist/data/lexicon.tsv dist/data/words.lm dist/data/english.txt dist/data/SOURCE.txt dist/data/VERSION dist/eval-data/
           fi
-      - name: 评测（回归集必须全过，其余各组和基线比）
-        run: scripts/eval.sh "$EVAL_DATA"
+          want=$(awk -F'\t' '$1 == "# 数据" { print $3 }' tools/eval/baseline-wanxiang.tsv)
+          have=$(sed -n 's/^版本：\([0-9a-f]*\).*/\1/p' dist/data/wanxiang/SOURCE.txt)
+          echo "基线的万象：${want:-没记}，data 任务的：${have:-不知道}"
+          if [ -n "$want" ] && [ "$want" != "$have" ]; then
+            git init -q "$RUNNER_TEMP/rime_wanxiang"
+            git -C "$RUNNER_TEMP/rime_wanxiang" fetch -q --depth 1 https://github.com/amzxyz/rime_wanxiang.git "$want"
+            git -C "$RUNNER_TEMP/rime_wanxiang" checkout -q FETCH_HEAD
+            scripts/make-wanxiang.sh "$RUNNER_TEMP/rime_wanxiang" dist/eval-data/wanxiang
+          else
+            cp -r dist/data/wanxiang dist/eval-data/
+          fi
+      - name: 评测 · 雾凇（回归集必须全过，其余各组和基线比）
+        run: scripts/eval.sh dist/eval-data
+      - name: 评测 · 万象（默认词库，各组和万象的基线比）
+        if: ${{ !cancelled() }}
+        env:
+          WOWTYPE_EVAL_BIN: target/release/wowtype-eval
+        run: scripts/eval.sh dist/eval-data --lexicon wanxiang
       - name: 排序不变量（全部用例逐键打，一条都不许违反）
         # 「照着打的拼音不被纠错抢第一」「第一个音节的单字一直在」这类规则，见 docs/ENGINE-INVARIANTS.md。
         # 复用上一步编好的 wowtype-eval；不带神经语言模型（data 任务不下载 nnlm.bin），带模型的本地跑：
@@ -623,11 +635,13 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           WOWTYPE_EVAL_BIN: target/release/wowtype-eval
-        run: scripts/invariants.sh "$EVAL_DATA"
+        run: |
+          scripts/invariants.sh dist/eval-data
+          scripts/invariants.sh dist/eval-data --lexicon wanxiang
 
   addon:
     name: 插件 · ${{ matrix.distro }} · ${{ matrix.arch }}
-    needs: [data, data-wanxiang]
+    needs: data
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     container: ${{ matrix.image }}
     strategy:
@@ -682,14 +696,9 @@ jobs:
           path: dist/data
       - name: 按键测试（私有 fcitx5 实例 + 真实词库和语言模型）
         run: WOWTYPE_LM="$PWD/dist/data/words.lm" scripts/addon-test.sh "$PWD/dist/data/lexicon.tsv" "$PWD/dist/data/english.txt"
-      - uses: actions/download-artifact@v4
-        if: matrix.distro == 'ubuntu26.04'
-        with:
-          name: data-wanxiang
-          path: dist/wanxiang
       - name: 按键测试（万象词库）
         if: matrix.distro == 'ubuntu26.04'
-        run: WOWTYPE_LM="$PWD/dist/data/words.lm" scripts/addon-test.sh "$PWD/dist/wanxiang/lexicon.tsv" "$PWD/dist/data/english.txt"
+        run: WOWTYPE_LM="$PWD/dist/data/words.lm" scripts/addon-test.sh "$PWD/dist/data/wanxiang/lexicon.tsv" "$PWD/dist/data/english.txt"
       - name: 版本号
         run: |
           if [ "${GITHUB_REF_TYPE}" = tag ]; then
@@ -714,6 +723,10 @@ jobs:
           # 词库和语言模型在安装包里
           test -s /usr/share/wowtype/words.lm && test -s /usr/share/wowtype/english.txt
           cmp /usr/share/wowtype/lexicon.tsv dist/data/lexicon.tsv
+          # 默认词库万象和它的许可证、来源说明（CC BY 4.0 要署名）
+          cmp /usr/share/wowtype/wanxiang/lexicon.tsv dist/data/wanxiang/lexicon.tsv
+          test -s /usr/share/wowtype/wanxiang/LICENSE && test -s /usr/share/wowtype/wanxiang/SOURCE.txt
+          grep -q 'CC-BY-4.0' /usr/share/doc/wowtype*/copyright
           cmp /usr/share/wowtype/wubi86.tsv dist/data/wubi86.tsv
           # 整句增强模型：data 任务下载到了 nnlm.bin 就必须装上、和它一样；微信输入法的模型永远不许带
           if [ -f dist/data/nnlm.bin ]; then cmp /usr/share/wowtype/nnlm.bin dist/data/nnlm.bin; fi
@@ -795,9 +808,11 @@ jobs:
           test -s /usr/share/wowtype/words.lm
           test -s /usr/share/wowtype/english.txt
           cmp /usr/share/wowtype/lexicon.tsv dist/data/lexicon.tsv
+          cmp /usr/share/wowtype/wanxiang/lexicon.tsv dist/data/wanxiang/lexicon.tsv
           cmp /usr/share/wowtype/words.lm dist/data/words.lm
           cmp /usr/share/wowtype/wubi86.tsv dist/data/wubi86.tsv
           test -s /usr/share/licenses/wowtype/LICENSE.rime-wubi
+          test -s /usr/share/licenses/wowtype/LICENSE.wanxiang
           # 整句增强模型：data 任务下载到了 nnlm.bin 就必须装上、和它一样；微信输入法的模型永远不许带
           if [ -f dist/data/nnlm.bin ]; then cmp /usr/share/wowtype/nnlm.bin dist/data/nnlm.bin; fi
           if find /usr/share/wowtype | grep -Ei 'nlrgpt2|wtlocal|wetype'; then
@@ -879,9 +894,11 @@ jobs:
           test -s /usr/share/wowtype/words.lm
           test -s /usr/share/wowtype/english.txt
           cmp /usr/share/wowtype/lexicon.tsv dist/data/lexicon.tsv
+          cmp /usr/share/wowtype/wanxiang/lexicon.tsv dist/data/wanxiang/lexicon.tsv
           cmp /usr/share/wowtype/words.lm dist/data/words.lm
           cmp /usr/share/wowtype/wubi86.tsv dist/data/wubi86.tsv
           test -s /usr/share/licenses/wowtype/LICENSE.rime-wubi
+          test -s /usr/share/licenses/wowtype/LICENSE.wanxiang
           # 整句增强模型：data 任务下载到了 nnlm.bin 就必须装上、和它一样；微信输入法的模型永远不许带
           if [ -f dist/data/nnlm.bin ]; then cmp /usr/share/wowtype/nnlm.bin dist/data/nnlm.bin; fi
           if find /usr/share/wowtype | grep -Ei 'nlrgpt2|wtlocal|wetype'; then
@@ -946,6 +963,7 @@ jobs:
           test -f /usr/share/fcitx5/addon/wowtype.conf
           test -f /usr/share/fcitx5/inputmethod/wowtype.conf
           wowtype-check --lexicon /usr/share/wowtype/lexicon.tsv --s2t /usr/share/wowtype/s2t.tsv
+          test -s /usr/share/wowtype/wanxiang/lexicon.tsv && test -s /usr/share/wowtype/wanxiang/LICENSE
           # 跨设备复制粘贴的配对工具装上了、起得来
           wowtype-sync status --state /tmp/wowtype-sync-smoke.json | grep -q '"paired":false'
           wowtype-show --lexicon /usr/share/wowtype/lexicon.tsv nihao | tee dist/show.txt
@@ -983,7 +1001,7 @@ jobs:
   release:
     name: 发布
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [installer, core, data, data-wanxiang, addon, arch, fedora, nix, macos-app, windows]
+    needs: [installer, core, data, addon, arch, fedora, nix, macos-app, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -1064,11 +1082,10 @@ jobs:
           输入行为和 Linux、macOS 是同一份，但 Windows 版还没在很多电脑、很多应用上试过；设置窗口「常规」页的「复制诊断信息」贴进 issue 就好。
           还没有的（检查更新、代码签名等）见 [docs/WINDOWS.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/WINDOWS.md)。
 
-          安装包里的词库来自 [rime-ice](https://github.com/iDvel/rime-ice)（GPL-3.0），词频另用了 [Tatoeba](https://tatoeba.org) 的中文句子（CC BY 2.0 FR）统计，词级语言模型 words.lm 和整句增强模型 nnlm.bin 是 CC BY-SA 4.0；详见安装包里的 DATA-SOURCE.txt。
+          安装包里有两个词库：默认的万象拼音转换自 [rime_wanxiang](https://github.com/amzxyz/rime_wanxiang)（CC BY 4.0，见随包的 wanxiang/SOURCE.txt），雾凇拼音来自 [rime-ice](https://github.com/iDvel/rime-ice)（GPL-3.0），设置里随时可以换。雾凇的词频另用了 [Tatoeba](https://tatoeba.org) 的中文句子（CC BY 2.0 FR）统计，词级语言模型 words.lm 和整句增强模型 nnlm.bin 是 CC BY-SA 4.0；详见安装包里的 DATA-SOURCE.txt。
           五笔 86 码表 wubi86.tsv 来自 [rime-wubi](https://github.com/rime/rime-wubi)（LGPL-3.0），作者和钉死的提交见随包的 WUBI-AUTHORS、WUBI-SOURCE.txt。
 
-          可选词库：\`wowtype-data-wanxiang-*.tar.gz\` 是从[万象拼音](https://github.com/amzxyz/rime_wanxiang)（CC BY 4.0）转换的词库，不在安装包里。
-          想用的话在「WowType 设置 → 输入 → 词库」里选「万象拼音」并下载，或运行 \`wowtype-config --install-lexicon wanxiang\`；随时可以切回默认的雾凇。
+          \`wowtype-data-wanxiang-*.tar.gz\` 是给 0.7.18 及以前的版本在设置里下载用的万象词库；新版本的万象已经在安装包里，不用下载它。
 
           EOF
           # 「这一版要注意」单独传一份（RELEASE-NOTES.md）：各端检查更新从这里取更新说明，不用问 GitHub 接口

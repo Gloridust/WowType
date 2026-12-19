@@ -52,7 +52,7 @@
 - **五笔 86**：设置里「输入方案」选「五笔输入」。四码唯一自动上屏、第五码顶字、标点顶字、空码提示，候选后面显示还要打的码；不会打的字按 `z` 临时打拼音，候选后面就是它的五笔码。码表来自 [rime-wubi](https://github.com/rime/rime-wubi)，码位固定、不调频，见[五笔](#五笔)。
 - **图形设置界面**：候选排列、模糊音、语音键都在「WowType 设置」里点一下就改，马上生效；还能加自定义词（人名、公司名、常用的长句、邮箱），加进去的词排第一，简拼也能打；编码可以是 `mail` 这类字母，词里能换行，可以导入导出。
 - **打字统计**（默认关）：在设置的「统计」页打开后，看今天和累计的输入字数、活跃时长、速度、连续天数，以及每个键按了多少次（按键热力图）和候选命中位置。只在本机按天记计数，不记打的字、拼音、按键顺序和时刻，密码框里的不算；随时可以清除，见 [docs/CONFIG.md](docs/CONFIG.md#打字统计)。
-- **快、全在本地**：完整的雾凇拼音词库，按一个键一般几毫秒内出候选；不联网，输入内容不离开你的电脑（语音模型在设置里下载一次；在线互译只在切到「译」时把那句话发给你选的服务）。
+- **快、全在本地**：完整的万象拼音词库（也带着雾凇拼音，设置里随时换），按一个键一般几毫秒内出候选；不联网，输入内容不离开你的电脑（语音模型在设置里下载一次；在线互译只在切到「译」时把那句话发给你选的服务）。
 
 <table>
 <tr>
@@ -513,7 +513,7 @@ vim.api.nvim_create_autocmd("InsertEnter", { callback = function() vim.fn.system
 | 页面 | 能改什么 |
 |---|---|
 | 常规 | 候选排列（横排 / 竖排）、每页个数（3–9）、WowType 绿色主题（见[主题](#主题)）、候选字号、设置窗口自己的主题和强调色。还会检查 WowType 有没有加进 fcitx5 的输入法列表，没有的话一键添加；底下的「帮助」能[导出日志](#出问题时导出日志) |
-| 输入 | 词库（默认雾凇，可下载切换到[万象](docs/CONFIG.md#可选词库万象拼音)）、输入方案（拼音、双拼、五笔）、双拼方案（自然码、小鹤、微软、搜狗、智能 ABC、紫光、拼音加加）、五笔的四码唯一自动上屏和编码提示、默认中/英文（换到新窗口、新应用时用；默认和上次一样）、默认全角/半角、单按哪个 Shift 切中英文（和 fcitx5 抢 Shift 时提示并能一键让出）、另设一个切换中英文的快捷键、互译的快捷键、切到 WowType 时是中文还是英文、模糊音（16 组分别开关：z=zh、c=ch、s=sh、n=l、f=h、r=l、an=ang、an=ai、ian=iang、uan=uang、huang=wang、en=eng、eng=ong、in=ing、un=ong、un=iong）、按错键自动纠正、繁体字、中文标点自动配对、日期时间、计算器、v + 空格工具栏、剪贴板历史、联想、中英文之间自动加空格、分号引号选第 2/3 个候选 |
+| 输入 | 词库（默认万象，可以换成雾凇，见[词库](docs/CONFIG.md#词库万象拼音和雾凇拼音)）、输入方案（拼音、双拼、五笔）、双拼方案（自然码、小鹤、微软、搜狗、智能 ABC、紫光、拼音加加）、五笔的四码唯一自动上屏和编码提示、默认中/英文（换到新窗口、新应用时用；默认和上次一样）、默认全角/半角、单按哪个 Shift 切中英文（和 fcitx5 抢 Shift 时提示并能一键让出）、另设一个切换中英文的快捷键、互译的快捷键、切到 WowType 时是中文还是英文、模糊音（16 组分别开关：z=zh、c=ch、s=sh、n=l、f=h、r=l、an=ang、an=ai、ian=iang、uan=uang、huang=wang、en=eng、eng=ong、in=ing、un=ong、un=iong）、按错键自动纠正、繁体字、中文标点自动配对、日期时间、计算器、v + 空格工具栏、剪贴板历史、联想、中英文之间自动加空格、分号引号选第 2/3 个候选 |
 | 表情 | 打字时推荐 emoji、表情面板快捷键 |
 | 语音 | 下载 / 删除识别模型（有进度、能取消）；下载好模型后才能打开语音输入；语音键（右 Alt / 右 Ctrl / 菜单键 / F8–F10）、识别结果同时复制到剪贴板 |
 | 翻译 | [互译](#互译)开关、翻成哪种语言、正式语气；翻译引擎：本地翻译（默认，下载、闲置释放）、哔哩哔哩（免费，不用 Key；挑模型、测试连接）或自定义翻译服务（服务商、地址、Key、模型、测试连接） |
@@ -607,7 +607,7 @@ WowType 自己的日志在 `~/.local/state/wowtype/wowtype.log`（满 512 KB 换
 ```
 
 引擎用 Rust 写，编成静态库链进 fcitx5 插件。设计思路参考了微信输入法（WeType）3.0 的公开行为和引擎里的符号名，
-但拼音引擎没有用它的任何代码、词库或模型；词库来自开源的雾凇拼音。
+但拼音引擎没有用它的任何代码、词库或模型；词库来自开源的万象拼音和雾凇拼音。
 语音识别用的是微信输入法的离线模型：不随 WowType 分发，第一次用语音时从腾讯的服务器下载，推理代码来自 voicekey（纯 Rust）。实现细节、评测数字和调参方法见 [docs/ENGINE.md](docs/ENGINE.md)。
 
 ## 参与开发
@@ -650,10 +650,10 @@ WOWTYPE_VOICE_WAV=说的话.wav WOWTYPE_VOICE_EXPECT=期望的字 scripts/addon-
 
 ## 致谢
 
-- [雾凇拼音 rime-ice](https://github.com/iDvel/rime-ice)：词库和英文词表（GPL-3.0，随安装包一起分发，许可证见 `/usr/share/doc/wowtype/copyright`）
+- [万象拼音 rime_wanxiang](https://github.com/amzxyz/rime_wanxiang)（作者 amzxyz）：默认词库（CC BY 4.0，随安装包一起分发，许可证和改动说明见 `/usr/share/wowtype/wanxiang/`）
+- [雾凇拼音 rime-ice](https://github.com/iDvel/rime-ice)：另一个词库和英文词表（GPL-3.0，随安装包一起分发，许可证见 `/usr/share/doc/wowtype/copyright`）
 - [Rime 五笔字型 rime-wubi](https://github.com/rime/rime-wubi)：五笔 86 码表（LGPL-3.0，随安装包一起分发；作者见 `WUBI-AUTHORS`，来源和钉死的提交见 `WUBI-SOURCE.txt`）
 - [Tatoeba](https://tatoeba.org)：中文句子统计出的词频（`data/tatoeba-freq.tsv`，只有词频、不含句子），融进安装包的词库；句子许可证 CC BY 2.0 FR，Tatoeba contributors
-- [万象拼音 rime_wanxiang](https://github.com/amzxyz/rime_wanxiang)：可选词库（CC BY 4.0，不在安装包里，在设置里下载）
 - [OpenCC](https://github.com/BYVoid/OpenCC)：简繁对照表（Apache-2.0）
 - [Unicode CLDR](https://cldr.unicode.org/)：emoji 的中英文关键词（Unicode License v3）
 - [fcitx5](https://github.com/fcitx/fcitx5)：输入法框架
@@ -662,4 +662,4 @@ WOWTYPE_VOICE_WAV=说的话.wav WOWTYPE_VOICE_EXPECT=期望的字 scripts/addon-
 
 ## 许可证
 
-代码按 MIT 或 Apache-2.0 双许可证发布，任选其一。安装包里的词库数据遵循 rime-ice 的 GPL-3.0（词频另融进了 Tatoeba 句子统计出的词频，Tatoeba 句子是 CC BY 2.0 FR，署名见 DATA-SOURCE.txt），五笔码表遵循 rime-wubi 的 LGPL-3.0，可选的万象词库包遵循 CC BY 4.0，词级语言模型 `words.lm` 和整句增强模型 `nnlm.bin`（都用 LCCC 和中文维基训练）是 CC BY-SA 4.0，编进程序里的 emoji 关键词来自 Unicode CLDR（Unicode License v3）。
+代码按 MIT 或 Apache-2.0 双许可证发布，任选其一。安装包里的默认词库万象拼音遵循 rime_wanxiang 的 CC BY 4.0，雾凇拼音词库遵循 rime-ice 的 GPL-3.0（词频另融进了 Tatoeba 句子统计出的词频，Tatoeba 句子是 CC BY 2.0 FR，署名见 DATA-SOURCE.txt），五笔码表遵循 rime-wubi 的 LGPL-3.0，词级语言模型 `words.lm` 和整句增强模型 `nnlm.bin`（都用 LCCC 和中文维基训练）是 CC BY-SA 4.0，编进程序里的 emoji 关键词来自 Unicode CLDR（Unicode License v3）。

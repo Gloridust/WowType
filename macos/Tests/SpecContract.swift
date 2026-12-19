@@ -253,6 +253,40 @@ func checkConfigContract() {
     }
 }
 
+/// 词库（spec/config.json 的 lexicons）：安装包带的词库、退路、0.7.18 及以前下载的万象词库包，Lexicon 的值用哪个词库
+func checkLexiconContract() {
+    guard let spec = loadSpec("config.json"), let lex = spec["lexicons"] else {
+        check(false, "契约：规格里有 lexicons")
+        return
+    }
+    check(lex["setting"]?.string == "Lexicon" && WowtypeConfig.keys.contains("Lexicon"), "契约：词库的设置项是 Lexicon")
+    let specItems = (lex["items"]?.array ?? []).map {
+        "\($0["id"]?.string ?? "")|\($0["name"]?.string ?? "")|\($0["file"]?.string ?? "")"
+    }
+    let ourItems = WowtypeConfig.bundledLexicons.map { "\($0.id)|\($0.name)|\($0.file)" }
+    check(specItems == ourItems, "契约：安装包带的词库和规格一样", "\(ourItems)")
+    check((lex["fallback"]?.array ?? []).compactMap { $0.string } == WowtypeConfig.lexiconFallback, "契约：词库的退路和规格一样")
+    check(lex["legacyDir"]?["dir"]?.string == WowtypeConfig.legacyLexiconDir
+          && lex["legacyDir"]?["value"]?.string == WowtypeConfig.legacyLexiconValue
+          && lex["legacyDir"]?["platforms"]?.array?.contains { $0.string == "macos" } == true,
+          "契约：0.7.18 及以前下过万象词库包的认法和规格一样")
+    check((lex["legacyPack"]?["dirs"]?.array ?? []).compactMap { $0.string } == WowtypeConfig.legacyPackDirs,
+          "契约：迁移时删的目录和规格一样")
+    for c in lex["cases"]?.array ?? [] {
+        guard let want = c["lexicon"]?.string, let value = c["value"] else {
+            check(false, "契约：lexicons.cases 的例子写得不全")
+            continue
+        }
+        let legacy = c["legacyDir"]?.bool ?? false
+        let file = value.string.map { "Lexicon=" + $0 + "\n" } ?? "PageSize=5\n"
+        let got = WowtypeConfig.lexiconChoice(WowtypeConfig.parse(file, legacyLexiconDir: legacy).lexicon).rawValue
+        check(got == want, "契约：文件是 \(file.debugDescription)\(legacy ? "、有 dicts/" : "") 时词库是 \(want)", got)
+        if !legacy, let v = value.string {
+            check(WowtypeConfig.lexiconChoice(v).rawValue == want, "契约：Lexicon=\(v.debugDescription) 是 \(want)")
+        }
+    }
+}
+
 func checkLexiconPackContract() {
     guard let pack = loadSpec("lexicon-pack.json") else {
         return

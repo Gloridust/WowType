@@ -2,35 +2,44 @@
 # 排序评测：用一份数据目录（lexicon.tsv、words.lm、english.txt，scripts/make-data.sh 的输出）跑 tools/eval/ 下的
 # 全部用例。配置和两个外壳默认设置下一样（core/src/bin/common/preset.rs）。CI 的「排序评测」任务跑的就是它。
 #
-#   scripts/eval.sh <数据目录> [--update-baseline] [wowtype-eval 的其它参数，比如 --misses]
+#   scripts/eval.sh <数据目录> [--lexicon rime-ice|wanxiang] [--update-baseline] [wowtype-eval 的其它参数，比如 --misses]
 #
-# - regress 组（tools/eval/regress.tsv）必须全过；
-# - 其余各组的 top1（同音词组还有「通过」）和 tools/eval/baseline.tsv 比，低了超过 0.5 个百分点就算没过；
-# - --update-baseline：照样打印和旧基线的对比（贴进提交说明），然后把这次的数字写进 tools/eval/baseline.tsv，不算没过。
+# - 默认测雾凇（数据目录的 lexicon.tsv）：regress 组（tools/eval/regress.tsv）必须全过，
+#   其余各组的 top1（同音词组还有「通过」）和 tools/eval/baseline.tsv 比，低了超过 0.5 个百分点就算没过；
+# - --lexicon wanxiang：测默认词库万象（数据目录的 wanxiang/lexicon.tsv，words.lm、english.txt 还是数据目录里的，
+#   和插件一样），和 tools/eval/baseline-wanxiang.tsv 比。用例是照雾凇写、照雾凇的词频生成的，万象上 regress 不要求全过，
+#   和其余各组一样不许比基线差；
+# - --update-baseline：照样打印和旧基线的对比（贴进提交说明），然后把这次的数字写进基线，不算没过。
 #
 # 有 $GITHUB_STEP_SUMMARY 时把汇总表（Markdown）追加进去。WOWTYPE_EVAL_BIN 指定现成的 wowtype-eval，不给就现编一个。
 # 数据目录不可写时（比如 /usr/share/wowtype）先复制到临时目录：载入词库会在旁边写 .wcache。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-DATA=${1:?用法：scripts/eval.sh <数据目录> [--update-baseline] [wowtype-eval 的参数]}
+DATA=${1:?用法：scripts/eval.sh <数据目录> [--lexicon rime-ice|wanxiang] [--update-baseline] [wowtype-eval 的参数]}
 shift
 EVAL_DIR=tools/eval
-BASELINE=$EVAL_DIR/baseline.tsv
 # 回归集放第一个；组名就是文件名
 SETS=(regress common mid rare jianpin mixed trunc trunc_exact homophone2 homophone3 daily split context)
 
 update=0
+which=rime-ice
 extra=()
-for arg in "$@"; do
-  if [[ "$arg" == "--update-baseline" ]]; then
-    update=1
-  else
-    extra+=("$arg")
-  fi
+while (($#)); do
+  case "$1" in
+    --update-baseline) update=1 ;;
+    --lexicon) which=${2:?--lexicon 要 rime-ice 或 wanxiang}; shift ;;
+    *) extra+=("$1") ;;
+  esac
+  shift
 done
+case "$which" in
+  rime-ice) LEX=lexicon.tsv; BASELINE=$EVAL_DIR/baseline.tsv; strict=(--strict regress) ;;
+  wanxiang) LEX=wanxiang/lexicon.tsv; BASELINE=$EVAL_DIR/baseline-wanxiang.tsv; strict=() ;;
+  *) echo "--lexicon 只认 rime-ice、wanxiang" >&2; exit 2 ;;
+esac
 
-for f in lexicon.tsv words.lm english.txt; do
+for f in "$LEX" words.lm english.txt; do
   if [[ ! -s "$DATA/$f" ]]; then
     echo "数据目录 ${DATA} 里没有 ${f}（要 scripts/make-data.sh 的输出）" >&2
     exit 1
@@ -39,10 +48,11 @@ done
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-if [[ ! -w "$DATA" ]]; then
-  mkdir "$tmp/data"
-  for f in lexicon.tsv words.lm english.txt VERSION SOURCE.txt; do
-    [[ -f "$DATA/$f" ]] && cp "$DATA/$f" "$tmp/data/"
+# 载入词库会在它旁边写 .wcache
+if [[ ! -w "$(dirname "$DATA/$LEX")" ]]; then
+  mkdir -p "$(dirname "$tmp/data/$LEX")"
+  for f in "$LEX" words.lm english.txt "$(dirname "$LEX")/VERSION" "$(dirname "$LEX")/SOURCE.txt"; do
+    [[ -f "$DATA/$f" ]] && cp "$DATA/$f" "$tmp/data/$f"
   done
   DATA=$tmp/data
 fi
@@ -53,7 +63,9 @@ if [[ -z "$BIN" ]]; then
   BIN=${CARGO_TARGET_DIR:-target}/release/wowtype-eval
 fi
 
-args=(--data "$DATA" --strict regress --markdown "$tmp/summary.md")
+# words.lm、english.txt 照插件的找法：数据目录里的（万象的词库在子目录里，旁边没有）
+args=(--lexicon "$DATA/$LEX" --lm "$DATA/words.lm" --english "$DATA/english.txt" ${strict[@]+"${strict[@]}"}
+      --markdown "$tmp/summary.md")
 for name in "${SETS[@]}"; do
   args+=(--eval "$EVAL_DIR/$name.tsv")
 done

@@ -153,13 +153,21 @@ ISSUES_URL = f"{HOMEPAGE}/issues/new"
 CJK_SC_FONTS = ["Noto Sans CJK SC", "Source Han Sans SC", "Source Han Sans CN",
                 "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Droid Sans Fallback"]
 SYSTEM_DATA_DIR = "/usr/share/wowtype"
-LEXICON_CANDIDATES = [
-    os.environ.get("WOWTYPE_LEXICON", ""),
-    os.path.join(DATA_DIR, "lexicon.tsv"),
-    os.path.join(SYSTEM_DATA_DIR, "lexicon.tsv"),
-]
+# 安装包带的两个词库（spec/config.json 的 lexicons）：Lexicon 的值 -> (名字, 数据目录里的位置, 许可证, 项目主页)。
+# 万象是 scripts/make-wanxiang.sh 转的，雾凇是 scripts/make-data.sh 转的
+LEXICONS = {
+    "wanxiang": ("万象拼音", "wanxiang/lexicon.tsv", "CC BY 4.0", "https://github.com/amzxyz/rime_wanxiang"),
+    "rime-ice": ("雾凇拼音", "lexicon.tsv", "GPL-3.0", "https://github.com/iDvel/rime-ice"),
+}
+# 要的词库文件不在时依次退到这几个（插件的 resolveLexicon 一样）
+LEXICON_FALLBACK = ("wanxiang", "rime-ice")
+# 0.7.18 及以前在设置里下载的万象词库包放在 DICTS_DIR/wanxiang/。下载时建 DICTS_DIR，删包只删 wanxiang/，
+# 所以 DICTS_DIR 在就是下过（spec/config.json 的 lexicons.legacyDir、legacyPack）
+DICTS_DIR = os.path.join(DATA_DIR, "dicts")
+LEGACY_PACK_DIRS = ("wanxiang", "wanxiang.new", "wanxiang.old")
 # 安装包系统数据目录里的数据文件（nnlm.bin 是 WowType 自己的字级神经语言模型，WTNN 格式）
-DATA_FILES = ("lexicon.tsv", "english.txt", "words.lm", "nnlm.bin", "wubi86.tsv", "s2t.tsv")
+DATA_FILES = ("wanxiang/lexicon.tsv", "lexicon.tsv", "english.txt", "words.lm", "nnlm.bin", "wubi86.tsv",
+              "s2t.tsv")
 # 系统数据目录里的数据清单：每行 名字<TAB>版本<TAB>sha256<TAB>来源（tools/datamark.py manifest 生成）
 DATA_MANIFEST = os.path.join(SYSTEM_DATA_DIR, "DATA-MANIFEST")
 
@@ -276,7 +284,7 @@ BUNDLED_DATA_MARKERS = {
 OFFICIAL_LM_SIZES = {38455852: "2026.11.09"}  # lm-2026.11.09
 
 
-def stale_bundled_copy(user, system):
+def stale_bundled_copy(user, system, name=None):
     """用户目录里的这份是不是安装包自带数据的旧副本，插件会改用系统目录里安装包带的那份。
 
     和插件的 isStaleBundledCopy（fcitx5-addon/src/data_files.h）同一套规则，系统目录里也要有一份：
@@ -284,8 +292,9 @@ def stale_bundled_copy(user, system):
       或者系统目录那份看不出版本（老安装包），用用户目录的。名字不一样（别的词库）也用用户目录的。
     - 没有标记（加标记以前发布的数据、或者自己做的）：第一行是 WowType 生成的标准数据，而且不比系统目录的新
       （系统目录的时间戳早于 2000 年时看不出新旧，也算）；words.lm 看字节数是不是某一版官方发布的。
-    0.3.4 以前 README 让大家把词库拷进用户目录，后来安装包自带了，那份却一直优先。"""
-    name = os.path.basename(user)
+    0.3.4 以前 README 让大家把词库拷进用户目录，后来安装包自带了，那份却一直优先。
+    name 是数据目录里的位置（万象是 wanxiang/lexicon.tsv），不给是文件名。"""
+    name = name or os.path.basename(user)
     if not os.path.isfile(system):
         return False
     try:
@@ -321,16 +330,50 @@ def without_stale_copy(candidates):
     out = []
     for path in candidates:
         if path and path.startswith(DATA_DIR + os.sep) and os.path.isfile(path):
-            system = os.path.join(SYSTEM_DATA_DIR, os.path.relpath(path, DATA_DIR))
-            if stale_bundled_copy(path, system):
+            name = os.path.relpath(path, DATA_DIR)
+            if stale_bundled_copy(path, os.path.join(SYSTEM_DATA_DIR, name), name):
                 continue
         out.append(path)
     return out
 
 
-def lexicon_in_use_candidates():
-    """插件找默认词库的顺序，去掉用户目录里的旧副本。"""
-    return without_stale_copy(LEXICON_CANDIDATES)
+def lexicon_choice(value):
+    """Lexicon 的值用哪个词库："wanxiang"、"rime-ice" 或 "file"（spec/config.json 的 lexicons）。
+    区分大小写；空值和没写一样是默认的万象（0.7.18 及以前下过万象的老用户 read_config 已经读成 rime-ice）。"""
+    if value in LEXICONS:
+        return value
+    return DEFAULTS["Lexicon"] if value == "" else "file"
+
+
+def bundled_lexicon(which):
+    """安装包带的词库 which（LEXICONS 的键）实际用的文件，和插件的 findDataFile 一样：用户目录里自己放的
+    （不是旧副本）> 系统目录。都没有是 None。"""
+    name = LEXICONS[which][1]
+    for path in without_stale_copy([os.path.join(DATA_DIR, name), os.path.join(SYSTEM_DATA_DIR, name)]):
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def lexicon_in_use(values):
+    """插件实际载入的词库：(种类, 路径)。和插件的 resolveLexicon 一样：环境变量 WOWTYPE_LEXICON >
+    Lexicon（文件不在时依次退到 LEXICON_FALLBACK）。种类是 "env"、"wanxiang"、"rime-ice"、"file"，
+    一个词库都没有时是 (None, None)。"""
+    env = os.environ.get("WOWTYPE_LEXICON", "")
+    if env:
+        return "env", env
+    value = values.get("Lexicon", DEFAULTS["Lexicon"])
+    choice = lexicon_choice(value)
+    if choice == "file":
+        path = os.path.expanduser(value)
+        if os.path.isfile(path):
+            return "file", path
+    elif bundled_lexicon(choice):
+        return choice, bundled_lexicon(choice)
+    for which in LEXICON_FALLBACK:
+        if bundled_lexicon(which):
+            return which, bundled_lexicon(which)
+    return None, None
 
 
 # 五笔码表，和插件找数据文件的顺序一样：环境变量、用户数据目录、系统目录
@@ -424,8 +467,9 @@ DEFAULTS = {
     # 设置窗口自己的主题和强调色（输入法不读），见 SETTINGS_THEMES、SETTINGS_ACCENTS
     "SettingsTheme": "System",
     "SettingsAccent": "Green",
-    # 词库文件，留空用默认的雾凇；切到万象时是 WANXIANG_LEXICON
-    "Lexicon": "",
+    # 词库：wanxiang 万象、rime-ice 雾凇（都在安装包里），别的是词库文件的路径，空值和没写一样是默认的万象。
+    # 空着或没写、DICTS_DIR 在时读成 rime-ice（read_config），见 spec/config.json 的 lexicons
+    "Lexicon": "wanxiang",
 }
 
 # 数字项的范围（界面上的数字框），和插件的 IntConstrain 一样
@@ -1296,6 +1340,10 @@ def read_config():
         values["TranslateLocal"] = "False"
     if "InputScheme" not in seen and old_shuangpin:
         values["InputScheme"] = "Shuangpin"
+    # 0.7.18 及以前下过万象又选回雾凇的：那时写的是空值（这里的设置删掉这一行），不能当成没动过词库换到万象
+    # （插件的 loadWowtypeConfig 一样）
+    if ("Lexicon" not in seen or values["Lexicon"] == "") and os.path.isdir(DICTS_DIR):
+        values["Lexicon"] = "rime-ice"
     return values, extra
 
 
@@ -1326,12 +1374,13 @@ def config_lines(values):
 
     例外是读的时候要按别的项推断的（spec/config.json 的 whenMissing）：TranslateBaseUrl 填了时
     TranslateLocal 缺省读成 False，这时 True 也要明写。InputScheme 推断靠的是旧键 Shuangpin，
-    它读进来就丢了，不会再写回文件，不用管。"""
+    它读进来就丢了，不会再写回文件，不用管。Lexicon 同理：DICTS_DIR 在时空着、没写读成雾凇，选万象要明写。"""
     lines = []
     for key in DEFAULTS:
         value = values.get(key, DEFAULTS[key])
         if value == DEFAULTS[key] and not (key == "TranslateLocal"
-                                           and values.get("TranslateBaseUrl", "").strip()):
+                                           and values.get("TranslateBaseUrl", "").strip()) \
+                and not (key == "Lexicon" and os.path.isdir(DICTS_DIR)):
             continue
         lines.append(f"{key}={quote_value(value)}")
     return lines
@@ -1492,14 +1541,13 @@ class PinyinGuesser:
         threading.Thread(target=self._load, daemon=True).start()
 
     def _load(self):
-        for path in lexicon_in_use_candidates():
-            if path and os.path.exists(path):
-                try:
-                    with open(path, "rb") as f:
-                        self.data = f.read()
-                    return
-                except OSError:
-                    continue
+        _kind, path = lexicon_in_use(read_config()[0])  # 插件在用的词库
+        if path:
+            try:
+                with open(path, "rb") as f:
+                    self.data = f.read()
+            except OSError:
+                pass
 
     def _lookup(self, word):
         data = self.data
@@ -2579,6 +2627,12 @@ def startup_tasks():
         except Exception as e:  # noqa: BLE001
             log(f"提醒重启输入法失败：{e!r}")
     threading.Thread(target=remind).start()
+    try:
+        # 0.7.18 及以前下载的万象词库包换成安装包里的（升级后第一次切到 WowType 时）
+        if migrate_lexicon_pack() is not None:
+            fcitx_call_sync("ReloadAddonConfig", GLib.Variant("(s)", ("wowtype",)))
+    except Exception as e:  # noqa: BLE001  迁移不了也别耽误检查更新
+        log(f"迁移万象词库包失败：{e!r}")
     return background_check()
 
 
@@ -2627,7 +2681,7 @@ def _data_version_note(path):
         return ""
     marker = read_data_marker(path)
     if marker and marker[0] != os.path.basename(path):
-        # 别的数据（万象词库包的标记名字是 wanxiang/lexicon.tsv）
+        # 名字和文件名不一样的（万象的标记名字是 wanxiang/lexicon.tsv）
         return f"，{marker[0]} 版本 {marker[1]}" + (f"（{marker[2]}）" if marker[2] else "")
     found = data_file_version(path)
     if not found:
@@ -2721,17 +2775,25 @@ def collect_diagnostics():
     add("")
 
     add("## 数据文件")
-    kind, path = active_lexicon(values)
-    label = {"rime-ice": "雾凇（默认）", "wanxiang": "万象", "custom": "自己指定"}[kind]
+    kind, path = lexicon_in_use(values)
+    label = {"env": "环境变量 WOWTYPE_LEXICON 指定的", "file": "自己指定的文件", None: "没有（用演示词库）",
+             **{k: v[0] for k, v in LEXICONS.items()}}[kind]
+    wanted = lexicon_choice(values["Lexicon"])
+    if kind in LEXICONS and wanted != kind:
+        label += f"（设置的{LEXICONS[wanted][0] if wanted in LEXICONS else '词库文件'}不在）"
     add(f"  词库：{label}" + (f"，{path}" if path else ""))
-    add(f"  万象词库包：{lexicon_pack_version() or '没装'}")
+    if os.path.isdir(DICTS_DIR):
+        add(f"  {DICTS_DIR}：在（0.7.18 及以前下载过万象词库包，Lexicon 没写时按雾凇）")
     nnlm_kind, nnlm_path = active_nnlm()
     nnlm_label = {"env": "环境变量 WOWTYPE_NNLM 指定的", "imported": "导入的微信输入法模型",
                   "bundled": "WowType 自带的 nnlm.bin", None: "没有"}[nnlm_kind]
     add(f"  整句增强模型：{nnlm_label}" + (f"，{nnlm_path}" if nnlm_path else ""))
     data_files = {os.path.join(folder, name) for folder in (DATA_DIR, SYSTEM_DATA_DIR)
-                  for name in DATA_FILES} | {WANXIANG_LEXICON}
-    for path in [*LEXICON_CANDIDATES, WANXIANG_LEXICON, WANXIANG_LEXICON + ".wcache",
+                  for name in DATA_FILES}
+    lexicons = [os.path.join(folder, LEXICONS[which][1]) for which in LEXICONS
+                for folder in (DATA_DIR, SYSTEM_DATA_DIR)]
+    for path in [os.environ.get("WOWTYPE_LEXICON", ""), *lexicons,
+                 os.path.join(DICTS_DIR, "wanxiang", "lexicon.tsv"),
                  os.path.join(DATA_DIR, "english.txt"), "/usr/share/wowtype/english.txt",
                  os.environ.get("WOWTYPE_LM", ""),
                  os.path.join(DATA_DIR, "words.lm"), "/usr/share/wowtype/words.lm",
@@ -2740,15 +2802,16 @@ def collect_diagnostics():
                  *WUBI_CANDIDATES,
                  os.path.join(DATA_DIR, "s2t.tsv"), os.path.join(SYSTEM_DATA_DIR, "s2t.tsv"),
                  os.path.join(DATA_DIR, "lexicon.tsv.wcache"),
+                 os.path.join(DATA_DIR, "wanxiang", "lexicon.tsv.wcache"),
                  os.path.join(DATA_DIR, "wetype", "nlrgpt2_nnlm.bin"),
                  VOICE_MODEL_DIR]:
         line = _file_line(path)
         if line:
             if path in data_files or os.path.basename(path) in DATA_FILES:
                 line += _data_version_note(path)
-            system = os.path.join(SYSTEM_DATA_DIR, os.path.basename(path))
-            if (path.startswith(DATA_DIR + os.sep) and os.path.isfile(path)
-                    and stale_bundled_copy(path, system)):
+            name = os.path.relpath(path, DATA_DIR) if path.startswith(DATA_DIR + os.sep) else ""
+            if (name in DATA_FILES and os.path.isfile(path)
+                    and stale_bundled_copy(path, os.path.join(SYSTEM_DATA_DIR, name), name)):
                 line += "（安装包自带数据的旧副本，版本不比安装包带的新，插件改用系统目录那份，这份可以删掉）"
             add(line)
     manifest = read_data_manifest()
@@ -3276,10 +3339,6 @@ def background_check():
         return 0
     state["checked"] = time.time()
     write_update_state(state)
-    try:
-        auto_update_lexicon(values, release, state)
-    except Exception as e:  # noqa: BLE001  词库没更新好也别耽误提醒新版本
-        log(f"万象词库自动更新出错：{e!r}")
     if not is_newer(release):
         # 已经是最新版：应用内更新下载的安装包用不上了（每版三十多 MB），清掉
         shutil.rmtree(UPDATE_DIR, ignore_errors=True)
@@ -3304,196 +3363,80 @@ def background_check():
 
 # ---------------------------------------------------------------- 词库
 
-# 默认词库是雾凇（rime-ice），在安装包里。万象拼音（rime_wanxiang）是可选词库包：
-# 每次发版时 CI 用 scripts/make-wanxiang.sh 打成 wowtype-data-wanxiang-<版本>.tar.gz 放在 Release 上，
-# 这里下载、按 SHA256SUMS 校验后解到 DICTS_DIR/wanxiang/，再把 Lexicon= 写进 wowtype.conf
-DICTS_DIR = os.path.join(DATA_DIR, "dicts")
-WANXIANG_DIR = os.path.join(DICTS_DIR, "wanxiang")
-WANXIANG_LEXICON = os.path.join(WANXIANG_DIR, "lexicon.tsv")
-WANXIANG_ASSET = re.compile(r"wowtype-data-wanxiang-([0-9][0-9A-Za-z.]*)\.tar\.gz")
-WANXIANG_PAGE = "https://github.com/amzxyz/rime_wanxiang"
-LEXICON_PACK_FILES = ("lexicon.tsv", "LICENSE", "SOURCE.txt", "VERSION")
-# 包里至少这么多条才算像样的词库（防止下到一个坏包把输入法弄得没词）
-LEXICON_PACK_MIN = 100000
+# 两个词库都在安装包里（LEXICONS）：默认的万象拼音（0.7.18 以后）和雾凇拼音（0.7.18 及以前的默认）。
+# 0.7.18 及以前在设置里下载的万象词库包（DICTS_DIR/wanxiang）用不着了：migrate_lexicon_pack 改用安装包里的，删掉下载的。
 
 
-def active_lexicon(values):
-    """配置里用的是哪个词库：("rime-ice" | "wanxiang" | "custom", 路径)。
-
-    Lexicon 留空或文件不在时插件用默认词库，这里也算 rime-ice。"""
-    path = os.path.expanduser(values.get("Lexicon", "").strip())
-    if not path or not os.path.isfile(path):
-        return "rime-ice", ""
-    if os.path.abspath(path) == os.path.abspath(WANXIANG_LEXICON):
-        return "wanxiang", path
-    return "custom", path
-
-
-def lexicon_pack_version(folder=WANXIANG_DIR):
-    """装好的词库包的版本，没装返回 None。"""
-    if not os.path.isfile(os.path.join(folder, "lexicon.tsv")):
-        return None
+def config_raw_value(key):
+    """wowtype.conf 里 key 这一行写的值（[分组] 前面的，写了几次算最后一次），没有这一行是 None。"""
+    found = None
     try:
-        with open(os.path.join(folder, "VERSION"), encoding="utf-8") as f:
-            return f.read().strip() or "?"
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            for line in f.read().splitlines():
+                if line.strip().startswith("["):
+                    break
+                name, sep, value = line.partition("=")
+                if sep and name.strip() == key:
+                    found = unquote_value(value.strip())
     except OSError:
-        return "?"
+        pass
+    return found
 
 
-def find_lexicon_asset(release, pattern=WANXIANG_ASSET):
-    """发布里的词库包：(文件名, 地址, 版本)，没有返回 None。有好几个时取版本最大的。"""
-    found = []
-    for name, url in (release or {}).get("assets", {}).items():
-        match = pattern.fullmatch(name)
-        if match:
-            found.append((parse_version(match.group(1)), match.group(1), name, url))
-    if not found:
+def migrate_lexicon_pack():
+    """0.7.18 及以前下载的万象词库包（spec/config.json 的 lexicons.legacyPack）：安装包里有万象、DICTS_DIR 在时，
+    - Lexicon 指着包里的 lexicon.tsv（在用下载的万象）：改成 wanxiang；
+    - Lexicon 空着或没有（下过万象又选回了雾凇，read_config 已经读成 rime-ice）：写明 rime-ice；
+    然后删掉 DICTS_DIR 下旧版建的几个目录，DICTS_DIR 空了也删。先存好设置再删：存不了就什么都不删，
+    插件照旧按 DICTS_DIR 认出选回雾凇的人。安装包里没有万象、或者没下过（没有 DICTS_DIR）时什么都不做。
+    返回写明的词库（"wanxiang"、"rime-ice"，Lexicon 原来就写明了是 ""），什么都没做是 None。"""
+    if not os.path.isdir(DICTS_DIR) or not bundled_lexicon("wanxiang"):
         return None
-    _key, version, name, url = max(found)
-    return name, url, version
-
-
-def install_lexicon_pack(tarball, folder=WANXIANG_DIR):
-    """把词库包解到 folder（先解到旁边的临时目录，检查好了再换进去），返回版本。
-
-    只认 LEXICON_PACK_FILES 里的普通文件，别的（目录、链接、../ 路径）一律不解。
-    旧目录连同它的词库快照（lexicon.tsv.wcache）一起删掉，插件下次载入时重建快照。"""
-    import tarfile
-    parent = os.path.dirname(folder)
-    os.makedirs(parent, exist_ok=True)
-    staging = folder + ".new"
-    shutil.rmtree(staging, ignore_errors=True)
-    os.makedirs(staging)
-    try:
-        with tarfile.open(tarball, "r:gz") as tar:
-            for member in tar.getmembers():
-                name = member.name.removeprefix("./")
-                if not name or name == ".":
-                    continue
-                if name not in LEXICON_PACK_FILES or not member.isfile():
-                    raise ValueError(f"词库包里有不认识的文件 {member.name}，不安装")
-                source = tar.extractfile(member)
-                with source, open(os.path.join(staging, name), "wb") as out:
-                    shutil.copyfileobj(source, out)
-        lexicon = os.path.join(staging, "lexicon.tsv")
-        if not os.path.isfile(lexicon):
-            raise ValueError("词库包里没有 lexicon.tsv，不安装")
-        count = 0
-        with open(lexicon, encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("#") or not line.strip():
-                    continue
-                if len(line.rstrip("\n").split("\t")) < 2:
-                    raise ValueError("lexicon.tsv 格式不对（应为 拼音<TAB>词<TAB>频次），不安装")
-                count += 1
-        if count < LEXICON_PACK_MIN:
-            raise ValueError(f"lexicon.tsv 只有 {count} 条，像是不完整，不安装")
-        old = folder + ".old"
-        shutil.rmtree(old, ignore_errors=True)
-        if os.path.exists(folder):
-            os.replace(folder, old)
-        os.replace(staging, folder)
-        shutil.rmtree(old, ignore_errors=True)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    return lexicon_pack_version(folder)
-
-
-def remove_lexicon_pack(folder=WANXIANG_DIR):
-    """删掉词库包（和它的词库快照），返回空出的字节数。"""
-    size = dir_size(folder) if os.path.isdir(folder) else 0
-    shutil.rmtree(folder, ignore_errors=True)
-    return size
-
-
-# 后台更新万象词库失败（下不全、包不对）后，同一版本隔这么久再试，免得每小时都下一遍
-LEXICON_RETRY = 24 * 3600
-
-
-def lexicon_update_plan(values, installed, release, failed=None, now=None):
-    """后台要不要更新万象词库：要就返回发布里的 (文件名, 地址, 版本)，不要是 None。
-
-    只更新装了、正在用的万象（装了没在用的，打开设置「输入 → 词库」时再手动更新）；
-    发布页上的包比装好的新才更新（装好的没写版本也算旧）。failed 是上次失败的 {version, at}。"""
-    if not installed or active_lexicon(values)[0] != "wanxiang":
-        return None
-    asset = find_lexicon_asset(release)
-    if not asset or parse_version(asset[2]) <= parse_version(installed):
-        return None
-    now = time.time() if now is None else now
-    if failed and failed.get("version") == asset[2] and now - failed.get("at", 0) < LEXICON_RETRY:
-        return None
-    return asset
-
-
-def auto_update_lexicon(values, release, state):
-    """--startup 的后台检查顺带做：万象词库有新版就在后台下载、按 SHA256SUMS 校验、换进去
-    （install_lexicon_pack：先解到旁边，检查好了再整个换），再让插件重新读（换词库几秒后生效），不打扰用户。
-    state 是 update-check.json 的内容，失败时记下版本，隔一天再试。"""
-    folder = WANXIANG_DIR
-    installed = lexicon_pack_version(folder)
-    asset = lexicon_update_plan(values, installed, release, state.get("lexicon_failed"))
-    if not asset:
-        return None
-    name, url, version = asset
-    log(f"万象词库 {installed} 有新版 {version}，在后台更新")
-    try:
-        path = download_updates(release, [(name, url)], lambda _done, _total: None)[0]
-        try:
-            version = install_lexicon_pack(path, folder)
-        finally:
-            os.unlink(path)
-    except Exception as e:  # noqa: BLE001  网络错误各式各样；包不对时 install_lexicon_pack 什么都不动
-        state["lexicon_failed"] = {"version": version, "at": time.time()}
-        write_update_state(state)
-        log(f"万象词库 {version} 没更新好：{e}")
-        return None
-    state.pop("lexicon_failed", None)
-    write_update_state(state)
-    running = fcitx_call_sync("ReloadAddonConfig", GLib.Variant("(s)", ("wowtype",))) is not None
-    log(f"万象词库更新到 {version}" + ("，插件在后台换词库" if running else "，fcitx5 下次启动时生效"))
-    return version
-
-
-def install_lexicon_cli(args):
-    """命令行：--install-lexicon wanxiang|<文件.tar.gz> 下载/装上万象并切过去，--use-lexicon rime-ice 切回。"""
+    raw = config_raw_value("Lexicon")
     values, extra = read_config()
-    if args[0] == "--use-lexicon":
-        if args[1:] != ["rime-ice"] and args[1:] != ["wanxiang"]:
-            print("用法：wowtype-config --use-lexicon rime-ice|wanxiang")
-            return 2
-        if args[1] == "wanxiang" and not lexicon_pack_version():
-            print("还没装万象词库，先运行 wowtype-config --install-lexicon wanxiang")
-            return 1
-        values["Lexicon"] = WANXIANG_LEXICON if args[1] == "wanxiang" else ""
-    else:
-        source = args[1] if len(args) > 1 else "wanxiang"
-        if source == "wanxiang":
-            release = fetch_latest()
-            asset = find_lexicon_asset(release)
-            if not asset:
-                print(f"最新版 {release['version']} 的发布页上还没有万象词库包")
-                return 1
-            name, url, version = asset
+    pack = os.path.join(DICTS_DIR, "wanxiang", "lexicon.tsv")
+    if raw and os.path.abspath(os.path.expanduser(raw)) == os.path.abspath(pack):
+        values["Lexicon"] = "wanxiang"
+    changed = values["Lexicon"] != raw
+    if changed:
+        try:
+            # DICTS_DIR 还在，config_lines 会把 wanxiang 也写明
+            write_config(values, extra)
+        except OSError as e:
+            log(f"改不了词库设置，下载的万象词库包先留着：{e}")
+            return None
+    size = 0
+    for name in LEGACY_PACK_DIRS:
+        folder = os.path.join(DICTS_DIR, name)
+        if os.path.isdir(folder) and not os.path.islink(folder):
+            size += dir_size(folder)
+            shutil.rmtree(folder, ignore_errors=True)
+    try:
+        os.rmdir(DICTS_DIR)  # 里面还有别的（用户自己放的）就留着
+    except OSError:
+        pass
+    result = values["Lexicon"] if changed else ""
+    log(f"0.7.18 及以前下载的万象词库包换成安装包里的（空出 {human_size(size)}）" +
+        (f"，词库写明 {result}" if result else ""))
+    return result
 
-            def progress(done, total):
-                text = f"{human_size(done)} / {human_size(total)}" if total else human_size(done)
-                print(f"\r下载 {name}：{text}   ", end="", flush=True)
-            path = download_updates(release, [(name, url)], progress)[0]
-            print()
-        else:
-            path = source
-        version = install_lexicon_pack(path)
-        if source == "wanxiang":
-            os.unlink(path)
-        print(f"万象词库 {version} 装好了：{WANXIANG_DIR}")
-        values["Lexicon"] = WANXIANG_LEXICON
+
+def use_lexicon_cli(args):
+    """命令行：--use-lexicon wanxiang|rime-ice 切词库（两个都在安装包里）。"""
+    if len(args) != 2 or args[1] not in LEXICONS:
+        print("用法：wowtype-config --use-lexicon " + "|".join(LEXICONS))
+        return 2
+    migrate_lexicon_pack()
+    which = args[1]
+    if not bundled_lexicon(which):
+        print(f"这个安装包里没有{LEXICONS[which][0]}（{os.path.join(SYSTEM_DATA_DIR, LEXICONS[which][1])}）")
+        return 1
+    values, extra = read_config()
+    values["Lexicon"] = which
     write_config(values, extra)
-    log(f"词库改为 {active_lexicon(values)[0]}（命令行）")
+    log(f"词库改为 {which}（命令行）")
     running = fcitx_call_sync("ReloadAddonConfig", GLib.Variant("(s)", ("wowtype",))) is not None
-    print("已切到" + ("万象拼音" if values["Lexicon"] else "雾凇拼音（默认）") +
-          ("，fcitx5 正在后台换词库，过几秒生效" if running else "，fcitx5 下次启动时生效"))
+    print(f"已切到{LEXICONS[which][0]}" + ("，fcitx5 正在后台换词库，过几秒生效" if running else "，fcitx5 下次启动时生效"))
     return 0
 
 
@@ -3903,106 +3846,108 @@ def stale_copy_self_test():
 
 
 def lexicon_self_test():
-    """词库包：找发布里的包、解包检查、装上、切换、删掉（不联网）。"""
-    import io
-    import tarfile
+    """词库：认 Lexicon 的值、找安装包带的词库、0.7.18 及以前的老用户、迁移 0.7.18 及以前下载的万象词库包（都在临时目录里）。"""
+    global DATA_DIR, SYSTEM_DATA_DIR, DICTS_DIR, CONFIG_FILE, LOG_FILE
     import tempfile
-    release = {"assets": {"wowtype-data-rime-ice-2026.10.31.2.tar.gz": "u0",
-                          "wowtype-data-wanxiang-2026.11.10.0.tar.gz": "u1",
-                          "wowtype-data-wanxiang-2026.11.9.3.tar.gz": "u2",
-                          "wowtype_0.3.10_ubuntu24.04_amd64.deb": "u3"}}
-    assert find_lexicon_asset(release) == ("wowtype-data-wanxiang-2026.11.10.0.tar.gz", "u1",
-                                           "2026.11.10.0")
-    assert find_lexicon_asset({"assets": {"wowtype-data-rime-ice-1.tar.gz": "x"}}) is None
-    assert find_lexicon_asset(None) is None
-
-    def make_pack(path, files):
-        with tarfile.open(path, "w:gz") as tar:
-            for name, text in files.items():
-                data = text.encode("utf-8")
-                info = tarfile.TarInfo(name)
-                info.size = len(data)
-                tar.addfile(info, io.BytesIO(data))
-    lexicon = "# 测试\n" + "".join(f"ce shi\t测试{i}\t{i}\n" for i in range(LEXICON_PACK_MIN))
-    good = {"lexicon.tsv": lexicon, "LICENSE": "CC BY 4.0", "SOURCE.txt": "src",
-            "VERSION": "2026.11.10.0\n"}
+    for value, want in (("wanxiang", "wanxiang"), ("rime-ice", "rime-ice"), ("", "wanxiang"),
+                        ("Wanxiang", "file"), ("rime_ice", "file"), ("~/词库.tsv", "file")):
+        assert lexicon_choice(value) == want, value
+    saved = (DATA_DIR, SYSTEM_DATA_DIR, DICTS_DIR, CONFIG_FILE, LOG_FILE)
+    env = os.environ.pop("WOWTYPE_LEXICON", None)
     with tempfile.TemporaryDirectory() as tmp:
-        folder = os.path.join(tmp, "dicts", "wanxiang")
-        pack = os.path.join(tmp, "pack.tar.gz")
-        make_pack(pack, good)
-        assert lexicon_pack_version(folder) is None
-        assert install_lexicon_pack(pack, folder) == "2026.11.10.0"
-        assert sorted(os.listdir(folder)) == sorted(LEXICON_PACK_FILES)
-        # 再装一遍（更新）：旧的快照跟着旧目录一起没了
-        with open(os.path.join(folder, "lexicon.tsv.wcache"), "w") as f:
-            f.write("old")
-        make_pack(pack, {**good, "VERSION": "2026.11.11.0"})
-        assert install_lexicon_pack(pack, folder) == "2026.11.11.0"
-        assert not os.path.exists(os.path.join(folder, "lexicon.tsv.wcache"))
-        # 坏包不装，原来的留着
-        for bad in ({**good, "../evil": "x"}, {**good, "bin/sh": "x"},
-                    {"LICENSE": "x", "VERSION": "1"},
-                    {**good, "lexicon.tsv": "ni hao\t你好\t1\n"},
-                    {**good, "lexicon.tsv": "nonsense\n" * LEXICON_PACK_MIN}):
-            make_pack(pack, bad)
-            try:
-                install_lexicon_pack(pack, folder)
-                raise AssertionError(f"坏包应该装不上：{sorted(bad)}")
-            except ValueError:
-                pass
-            assert lexicon_pack_version(folder) == "2026.11.11.0"
-            assert not os.path.exists(folder + ".new")
-        with tarfile.open(pack, "w:gz") as tar:  # 符号链接也不行
-            info = tarfile.TarInfo("lexicon.tsv")
-            info.type = tarfile.SYMTYPE
-            info.linkname = "/etc/passwd"
-            tar.addfile(info)
+        DATA_DIR = os.path.join(tmp, "data")
+        SYSTEM_DATA_DIR = os.path.join(tmp, "system")
+        DICTS_DIR = os.path.join(DATA_DIR, "dicts")
+        CONFIG_FILE = os.path.join(tmp, "conf", "wowtype.conf")
+        LOG_FILE = "0"
         try:
-            install_lexicon_pack(pack, folder)
-            raise AssertionError("链接应该装不上")
-        except ValueError:
-            pass
-        assert remove_lexicon_pack(folder) > 0 and not os.path.exists(folder)
+            def write(path, text="ni hao\t你好\t1\n"):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
 
-        # 从发布页下载：本机起一个假的 Release，按 SHA256SUMS 校验后装上
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        name = "wowtype-data-wanxiang-2026.11.12.0.tar.gz"
-        make_pack(pack, {**good, "VERSION": "2026.11.12.0"})
-        with open(pack, "rb") as f:
-            files = {name: f.read()}
-        files["SHA256SUMS"] = f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n".encode()
+            def lexicon_read(text):
+                write(CONFIG_FILE, text)
+                return read_config()[0]["Lexicon"]
+            wanxiang = os.path.join(SYSTEM_DATA_DIR, "wanxiang", "lexicon.tsv")
+            rime = os.path.join(SYSTEM_DATA_DIR, "lexicon.tsv")
+            assert lexicon_in_use(DEFAULTS) == (None, None)
+            write(rime)
+            assert lexicon_in_use(DEFAULTS) == ("rime-ice", rime), "安装包里没有万象（老数据包）：退到雾凇"
+            write(wanxiang)
+            assert lexicon_in_use(DEFAULTS) == ("wanxiang", wanxiang)
+            assert lexicon_in_use({"Lexicon": ""}) == ("wanxiang", wanxiang), "空值和没写一样"
+            assert lexicon_in_use({"Lexicon": "rime-ice"}) == ("rime-ice", rime)
+            assert lexicon_in_use({"Lexicon": os.path.join(tmp, "没有.tsv")}) == ("wanxiang", wanxiang)
+            mine = os.path.join(tmp, "mine.tsv")
+            write(mine)
+            assert lexicon_in_use({"Lexicon": mine}) == ("file", mine)
+            os.environ["WOWTYPE_LEXICON"] = mine
+            assert lexicon_in_use(DEFAULTS) == ("env", mine)
+            del os.environ["WOWTYPE_LEXICON"]
+            # 用户目录里万象的旧副本让给安装包（标记名字是 wanxiang/lexicon.tsv），版本新的照旧优先
+            write(wanxiang, "# wowtype-data: wanxiang/lexicon.tsv 2026.12.16.1 rime_wanxiang\nni hao\t你好\t2\n")
+            user_copy = os.path.join(DATA_DIR, "wanxiang", "lexicon.tsv")
+            write(user_copy, "# wowtype-data: wanxiang/lexicon.tsv 2026.12.6.0 rime_wanxiang\nni hao\t你好\t1\n")
+            assert bundled_lexicon("wanxiang") == wanxiang
+            write(user_copy, "# wowtype-data: wanxiang/lexicon.tsv 2026.12.20.0 rime_wanxiang\nni hao\t你好\t1\n")
+            assert bundled_lexicon("wanxiang") == user_copy
+            write(user_copy, "# wowtype-data: lexicon.tsv 2026.12.6.0 rime-ice\nni hao\t你好\t1\n")
+            assert bundled_lexicon("wanxiang") == user_copy, "万象的位置放了雾凇：标记名字不一样，照旧优先"
+            os.remove(user_copy)
 
-        class Release(BaseHTTPRequestHandler):
-            def do_GET(self):
-                data = files.get(self.path.lstrip("/"))
-                self.send_response(200 if data is not None else 404)
-                self.send_header("Content-Length", str(len(data or b"")))
-                self.end_headers()
-                self.wfile.write(data or b"")
+            # 0.7.18 及以前的老用户
+            assert lexicon_read("PageSize=5\n") == "wanxiang", "没动过词库：跟着新默认值换到万象"
+            assert lexicon_read("Lexicon=\n") == "", "空的 Lexicon=（macOS 的模板、fcitx5-configtool 写的）：默认的万象"
+            os.makedirs(DICTS_DIR)
+            assert lexicon_read("PageSize=5\n") == "rime-ice", "有 dicts/、没有 Lexicon：0.7.18 及以前下过万象又选回雾凇"
+            assert lexicon_read("Lexicon=\n") == "rime-ice", "有 dicts/、Lexicon 是空的（macOS 选回雾凇）：雾凇"
+            assert lexicon_read("Lexicon=wanxiang\n") == "wanxiang"
+            assert "Lexicon=wanxiang" in config_lines(DEFAULTS), "dicts/ 在时选万象要写明"
+            os.rmdir(DICTS_DIR)
+            assert config_lines(DEFAULTS) == []
 
-            def log_message(self, *_args):
-                pass
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Release)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        base = f"http://127.0.0.1:{server.server_address[1]}"
-        release = {"tag": "v9.9.9", "assets": {n: f"{base}/{n}" for n in files}}
-        global UPDATE_DIR
-        saved_dir, UPDATE_DIR = UPDATE_DIR, os.path.join(tmp, "updates")
-        try:
-            asset_name, url, _version = find_lexicon_asset(release)
-            path = download_updates(release, [(asset_name, url)], lambda *_a: None)[0]
-            assert install_lexicon_pack(path, folder) == "2026.11.12.0"
-            files["SHA256SUMS"] = f"{'0' * 64}  {name}\n".encode()  # 校验和对不上：不装
-            try:
-                download_updates(release, [(asset_name, url)], lambda *_a: None)
-                raise AssertionError("校验和不对应该失败")
-            except RuntimeError:
-                pass
+            # 迁移：选回了雾凇（没有 Lexicon 这一行），下载的包和没装完的临时目录都删掉
+            pack = os.path.join(DICTS_DIR, "wanxiang")
+            write(os.path.join(pack, "lexicon.tsv"))
+            write(os.path.join(pack, "lexicon.tsv.wcache"), "x")
+            write(os.path.join(DICTS_DIR, "wanxiang.new", "lexicon.tsv"))
+            write(CONFIG_FILE, "PageSize=5\n")
+            assert migrate_lexicon_pack() == "rime-ice"
+            assert not os.path.exists(DICTS_DIR)
+            assert read_config()[0]["Lexicon"] == "rime-ice" and read_config()[0]["PageSize"] == "5"
+            assert migrate_lexicon_pack() is None, "只做一次"
+            # 在用下载的万象：改成安装包里的
+            write(os.path.join(pack, "lexicon.tsv"))
+            write(CONFIG_FILE, f"Lexicon={os.path.join(pack, 'lexicon.tsv')}\n")
+            assert migrate_lexicon_pack() == "wanxiang"
+            assert not os.path.exists(DICTS_DIR) and lexicon_read(open(CONFIG_FILE).read()) == "wanxiang"
+            # Lexicon 是空的（macOS 选回雾凇写的）：一样写明 rime-ice
+            write(os.path.join(pack, "lexicon.tsv"))
+            write(CONFIG_FILE, "Lexicon=\nPageSize=5\n")
+            assert migrate_lexicon_pack() == "rime-ice" and not os.path.exists(DICTS_DIR)
+            assert config_raw_value("Lexicon") == "rime-ice"
+            # 写明了的不改；dicts/ 里用户自己放的东西留着，这时选万象也写明
+            write(os.path.join(pack, "lexicon.tsv"))
+            write(os.path.join(DICTS_DIR, "mine.tsv"))
+            write(CONFIG_FILE, "Lexicon=rime-ice\n")
+            assert migrate_lexicon_pack() == ""
+            assert lexicon_read(open(CONFIG_FILE).read()) == "rime-ice" and os.listdir(DICTS_DIR) == ["mine.tsv"]
+            values, extra = read_config()
+            values["Lexicon"] = "wanxiang"
+            write_config(values, extra)
+            assert read_config()[0]["Lexicon"] == "wanxiang"
+            # 安装包里没有万象：什么都不动，插件照旧按 dicts/ 认出选回雾凇的人
+            os.remove(wanxiang)
+            write(os.path.join(pack, "lexicon.tsv"))
+            write(CONFIG_FILE, "PageSize=5\n")
+            assert migrate_lexicon_pack() is None and os.path.isfile(os.path.join(pack, "lexicon.tsv"))
+            assert open(CONFIG_FILE).read() == "PageSize=5\n" and read_config()[0]["Lexicon"] == "rime-ice"
         finally:
-            UPDATE_DIR = saved_dir
-            server.shutdown()
-    assert active_lexicon({"Lexicon": ""}) == ("rime-ice", "")
-    assert active_lexicon({"Lexicon": "/nonexistent/lexicon.tsv"}) == ("rime-ice", "")
+            DATA_DIR, SYSTEM_DATA_DIR, DICTS_DIR, CONFIG_FILE, LOG_FILE = saved
+            os.environ.pop("WOWTYPE_LEXICON", None)
+            if env is not None:
+                os.environ["WOWTYPE_LEXICON"] = env
     print("lexicon self-test ok")
 
 
@@ -4435,78 +4380,6 @@ def restart_self_test():
     unconfigured = "@" + "VERSION@"
     assert not restart_needed("0.4.0", unconfigured) and not restart_needed("", unconfigured)
     assert restart_needed("0.4.1~git1.a", "0.4.1~git2.b")
-
-
-def lexicon_update_self_test():
-    """后台更新万象词库：什么时候更新，更新的整个过程（假的下载，不连 fcitx5）。"""
-    global WANXIANG_DIR, WANXIANG_LEXICON, UPDATE_STATE, LOG_FILE, download_updates, fcitx_call_sync
-    import io
-    import tarfile
-    import tempfile
-    release = {"tag": "v9.9.9", "assets": {"wowtype-data-wanxiang-2026.11.10.0.tar.gz": "u1", "SHA256SUMS": "s"}}
-    saved = (WANXIANG_DIR, WANXIANG_LEXICON, UPDATE_STATE, LOG_FILE, download_updates, fcitx_call_sync)
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            WANXIANG_DIR = os.path.join(tmp, "dicts", "wanxiang")
-            WANXIANG_LEXICON = os.path.join(WANXIANG_DIR, "lexicon.tsv")
-            UPDATE_STATE = os.path.join(tmp, "update-check.json")
-            LOG_FILE = "0"
-            using = {**DEFAULTS, "Lexicon": WANXIANG_LEXICON}
-            asset = ("wowtype-data-wanxiang-2026.11.10.0.tar.gz", "u1", "2026.11.10.0")
-            # 没装、装了没在用：不更新（active_lexicon 要文件在）
-            assert lexicon_update_plan(using, None, release) is None
-            os.makedirs(WANXIANG_DIR)
-            with open(WANXIANG_LEXICON, "w", encoding="utf-8") as f:
-                f.write("ni hao\t你好\t1\n")
-            assert lexicon_update_plan(DEFAULTS, "2026.11.1.0", release) is None
-            assert lexicon_update_plan(using, "2026.11.1.0", release) == asset
-            assert lexicon_update_plan(using, "?", release) == asset  # 没写版本的算旧
-            assert lexicon_update_plan(using, "2026.11.10.0", release) is None
-            assert lexicon_update_plan(using, "2026.12.1.0", release) is None
-            assert lexicon_update_plan(using, "2026.11.1.0", {"assets": {}}) is None
-            failed = {"version": "2026.11.10.0", "at": 1000}
-            assert lexicon_update_plan(using, "2026.11.1.0", release, failed, now=1000 + 3600) is None
-            assert lexicon_update_plan(using, "2026.11.1.0", release, failed, now=1000 + LEXICON_RETRY) == asset
-            assert lexicon_update_plan(using, "2026.11.1.0", release, {"version": "2026.11.9.0", "at": 1000},
-                                       now=1001) == asset
-            # 整个过程：下载（假的）、换进去、让插件重读
-            calls = []
-
-            def fake_call(method, params=None, reply=None):
-                calls.append((method, params.unpack() if params is not None else None))
-                return GLib.Variant("()", ())
-            fcitx_call_sync = fake_call
-            with open(os.path.join(WANXIANG_DIR, "VERSION"), "w", encoding="utf-8") as f:
-                f.write("2026.11.1.0\n")
-
-            def fake_download(_release, files, _progress, text=None):
-                path = os.path.join(tmp, files[0][0])
-                lexicon = text if text is not None else "".join(
-                    f"ce shi\t测试{i}\t{i}\n" for i in range(LEXICON_PACK_MIN))
-                with tarfile.open(path, "w:gz") as tar:
-                    for name, data in (("lexicon.tsv", lexicon), ("VERSION", "2026.11.10.0\n"),
-                                       ("LICENSE", "x"), ("SOURCE.txt", "x")):
-                        info = tarfile.TarInfo(name)
-                        info.size = len(data.encode())
-                        tar.addfile(info, io.BytesIO(data.encode()))
-                return [path]
-            # 坏包：原来的留着，记下失败，不让插件重读；隔一天之内不再试
-            download_updates = lambda r, f, p: fake_download(r, f, p, "ni hao\t你好\t1\n")  # noqa: E731
-            state = {}
-            assert auto_update_lexicon(using, release, state) is None
-            assert lexicon_pack_version(WANXIANG_DIR) == "2026.11.1.0" and calls == []
-            assert state["lexicon_failed"]["version"] == "2026.11.10.0"
-            assert json.load(open(UPDATE_STATE))["lexicon_failed"]["version"] == "2026.11.10.0"
-            assert auto_update_lexicon(using, release, state) is None
-            state["lexicon_failed"]["at"] -= LEXICON_RETRY
-            download_updates = fake_download
-            assert auto_update_lexicon(using, release, state) == "2026.11.10.0"
-            assert lexicon_pack_version(WANXIANG_DIR) == "2026.11.10.0" and "lexicon_failed" not in state
-            assert calls == [("ReloadAddonConfig", ("wowtype",))]
-            assert not [n for n in os.listdir(tmp) if n.endswith(".tar.gz")]  # 下载的包删掉了
-            assert auto_update_lexicon(using, release, state) is None  # 已经是最新
-    finally:
-        WANXIANG_DIR, WANXIANG_LEXICON, UPDATE_STATE, LOG_FILE, download_updates, fcitx_call_sync = saved
 
 
 def setup_self_test():
@@ -5526,6 +5399,13 @@ class SettingsWindow(Adw.ApplicationWindow):
     def __init__(self, app, page=None):
         super().__init__(application=app, title="WowType 设置")
         self.fcitx = Fcitx()
+        try:
+            migrated = migrate_lexicon_pack()  # 0.7.18 及以前下载的万象词库包换成安装包里的
+        except Exception as e:  # noqa: BLE001  迁移不了也要能打开设置
+            log(f"迁移万象词库包失败：{e!r}")
+            migrated = None
+        if migrated is not None:
+            self.fcitx.reload()
         self.guesser = PinyinGuesser()
         self.values, self.extra = read_config()
         self.words = read_custom_words()
@@ -6387,40 +6267,26 @@ class SettingsWindow(Adw.ApplicationWindow):
         group = Adw.PreferencesGroup(title="词库")
         group.set_header_suffix(self.info_button(
             "换词库几秒后生效，自定义词和学到的习惯都会保留。\n\n"
-            "雾凇拼音在安装包里，跟着 WowType 一起更新。\n\n"
-            "万象拼音词更多，比雾凇多占约 60 MB 内存；从 amzxyz/rime_wanxiang（CC BY 4.0）转换，只用了它的词条。"
-            f"装在 {_home(WANXIANG_DIR)}。",
-            [("万象拼音项目主页", WANXIANG_PAGE)]))
-        self.lexicon_busy = False
+            "两个词库都在安装包里，跟着 WowType 一起更新。万象拼音是默认的，词更多，比雾凇多占约 60 MB 内存；"
+            "雾凇拼音是 0.7.18 及以前的默认词库。都只用了它们的词条：万象从 amzxyz/rime_wanxiang（CC BY 4.0）转换，"
+            "雾凇从 iDvel/rime-ice（GPL-3.0）转换。",
+            [(f"{LEXICONS[k][0]}项目主页", LEXICONS[k][3]) for k in LEXICONS]))
         self.lexicon_updating = False
-        self.rime_check = Gtk.CheckButton(valign=Gtk.Align.CENTER)
-        self.wanxiang_check = Gtk.CheckButton(valign=Gtk.Align.CENTER, group=self.rime_check)
-        self.custom_lexicon_check = Gtk.CheckButton(valign=Gtk.Align.CENTER, group=self.rime_check)
-        rime_row = Adw.ActionRow(title="雾凇拼音（默认）", subtitle="在安装包里，不用下载")
-        rime_row.add_prefix(self.rime_check)
-        rime_row.set_activatable_widget(self.rime_check)
-        group.add(rime_row)
-
-        self.wanxiang_row = Adw.ActionRow(title="万象拼音")
-        self.wanxiang_row.add_prefix(self.wanxiang_check)
-        self.wanxiang_row.set_activatable_widget(self.wanxiang_check)
-        self.lexicon_button = Gtk.Button(label="下载", valign=Gtk.Align.CENTER)
-        self.lexicon_button.add_css_class("suggested-action")
-        self.lexicon_button.connect("clicked", lambda _b: self.start_lexicon_install())
-        self.wanxiang_row.add_suffix(self.lexicon_button)
-        self.lexicon_file = Gtk.Button(icon_name="document-open-symbolic", valign=Gtk.Align.CENTER,
-                                       tooltip_text="从文件安装（wowtype-data-wanxiang-*.tar.gz）")
-        self.lexicon_file.add_css_class("flat")
-        self.lexicon_file.connect("clicked", self.on_lexicon_from_file)
-        self.wanxiang_row.add_suffix(self.lexicon_file)
-        self.lexicon_delete = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
-                                         tooltip_text="删除万象拼音")
-        self.lexicon_delete.add_css_class("flat")
-        self.lexicon_delete.connect("clicked", self.on_lexicon_delete)
-        self.wanxiang_row.add_suffix(self.lexicon_delete)
-        group.add(self.wanxiang_row)
-
+        self.lexicon_checks = {}
+        self.lexicon_rows = {}
+        first = None
+        subtitles = {"wanxiang": "词更多（默认）", "rime-ice": "0.7.18 及以前的默认词库，占的内存少"}
+        for which, (name, *_rest) in LEXICONS.items():
+            check = Gtk.CheckButton(valign=Gtk.Align.CENTER, group=first)
+            first = first or check
+            row = Adw.ActionRow(title=name, subtitle=subtitles[which])
+            row.add_prefix(check)
+            row.set_activatable_widget(check)
+            group.add(row)
+            self.lexicon_checks[which] = check
+            self.lexicon_rows[which] = row
         # wowtype.conf 的 Lexicon 指向别的词库文件时才显示（这里不能选文件，和 macOS 的「自定义词库」同名）
+        self.custom_lexicon_check = Gtk.CheckButton(valign=Gtk.Align.CENTER, group=first)
         self.custom_lexicon_row = Adw.ActionRow(title="自定义词库", visible=False)
         self.custom_lexicon_row.add_prefix(self.custom_lexicon_check)
         self.custom_lexicon_row.set_activatable_widget(self.custom_lexicon_check)
@@ -6440,121 +6306,41 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.nnlm_row.add_suffix(self.nnlm_delete)
         group.add(self.nnlm_row)
         self.refresh_nnlm()
-        self.rime_check.connect("toggled", self.on_lexicon_choice)
-        self.wanxiang_check.connect("toggled", self.on_lexicon_choice)
+        for check in self.lexicon_checks.values():
+            check.connect("toggled", self.on_lexicon_choice)
         self.refresh_lexicon()
         return group
 
-    def refresh_lexicon(self, progress=None):
-        if not hasattr(self, "wanxiang_row"):
+    def refresh_lexicon(self):
+        if not hasattr(self, "lexicon_checks"):
             return
-        kind, path = active_lexicon(self.values)
-        version = lexicon_pack_version()
+        value = self.values["Lexicon"]
+        choice = lexicon_choice(value)
         self.lexicon_updating = True
-        self.wanxiang_check.set_active(kind == "wanxiang")
-        self.rime_check.set_active(kind == "rime-ice")
-        self.custom_lexicon_check.set_active(kind == "custom")
+        for which, check in self.lexicon_checks.items():
+            check.set_active(choice == which)
+            # 自己编的、老的数据包可能少一个词库：灰掉，说清楚
+            have = bundled_lexicon(which) is not None
+            self.lexicon_rows[which].set_sensitive(have or choice == which)
+            if not have:
+                self.lexicon_rows[which].set_subtitle("这个安装包里没有")
+        self.custom_lexicon_check.set_active(choice == "file")
         self.lexicon_updating = False
-        self.custom_lexicon_row.set_visible(kind == "custom")
-        self.custom_lexicon_row.set_subtitle(GLib.markup_escape_text(_home(path)) if kind == "custom" else "")
-        asset = find_lexicon_asset(self.release) if getattr(self, "release", None) else None
-        newer = bool(asset and version and parse_version(asset[2]) > parse_version(version))
-        if progress:
-            subtitle = progress
-        elif version:
-            subtitle = f"已下载 {version}" + (f"，有新版 {asset[2]}" if newer else "")
-        elif getattr(self, "release", None) and not asset:
-            subtitle = "暂时没有下载包，可以从文件安装"
-        else:
-            subtitle = "词更多，要下载约 20 MB"
-        self.wanxiang_row.set_subtitle(GLib.markup_escape_text(subtitle))
-        self.lexicon_button.set_label("更新" if version else "下载")
-        self.lexicon_button.set_visible(not self.lexicon_busy and (not version or newer)
-                                        and not (getattr(self, "release", None) and not asset))
-        self.lexicon_file.set_sensitive(not self.lexicon_busy)
-        self.lexicon_delete.set_visible(bool(version) and kind != "wanxiang" and not self.lexicon_busy)
-        self.wanxiang_check.set_sensitive(not self.lexicon_busy)
+        self.custom_lexicon_row.set_visible(choice == "file")
+        if choice == "file":
+            path = os.path.expanduser(value)
+            note = "" if os.path.isfile(path) else "（文件不在，在用默认词库）"
+            self.custom_lexicon_row.set_subtitle(GLib.markup_escape_text(_home(path) + note))
 
     def on_lexicon_choice(self, button):
         if self.lexicon_updating or not button.get_active():
             return
-        if button is self.wanxiang_check and not lexicon_pack_version():
-            # 还没下载：先下载，装好了再切过去
-            self.refresh_lexicon()
-            self.start_lexicon_install()
-            return
-        self.use_lexicon(WANXIANG_LEXICON if button is self.wanxiang_check else "")
-
-    def use_lexicon(self, path, message=None):
-        self.values["Lexicon"] = path
-        self.save_config()  # 每次都让插件重读：词库包更新了、路径没变也要重载
-        log(f"词库改为 {active_lexicon(self.values)[0]}")
-        self.toast(message or (("已切到万象拼音" if path else "已切回雾凇拼音") + "，几秒后生效"))
+        which = next(k for k, check in self.lexicon_checks.items() if check is button)
+        self.values["Lexicon"] = which
+        self.save_config()
+        log(f"词库改为 {which}")
+        self.toast(f"已切到{LEXICONS[which][0]}，几秒后生效")
         self.refresh_lexicon()
-
-    def start_lexicon_install(self, tarball=None):
-        """下载（或者从 tarball 文件）装万象词库，装好后切过去。"""
-        if self.lexicon_busy:
-            return
-        self.lexicon_busy = True
-        self.refresh_lexicon("正在连接…" if tarball is None else "正在安装…")
-        release = getattr(self, "release", None)
-
-        def progress(done, total):
-            text = (f"正在下载：{human_size(done)} / {human_size(total)}（{done * 100 // total}%）"
-                    if total else f"正在下载：{human_size(done)}")
-            GLib.idle_add(self.refresh_lexicon, text)
-
-        def work():
-            error = version = None
-            try:
-                if tarball is None:
-                    latest = release or fetch_latest()
-                    asset = find_lexicon_asset(latest)
-                    if not asset:
-                        raise RuntimeError(f"{latest['version']} 的发布页上还没有万象词库包")
-                    name, url, _version = asset
-                    path = download_updates(latest, [(name, url)], progress)[0]
-                    GLib.idle_add(self.refresh_lexicon, "正在安装…")
-                    try:
-                        version = install_lexicon_pack(path)
-                    finally:
-                        os.unlink(path)
-                else:
-                    version = install_lexicon_pack(tarball)
-            except (OSError, ValueError, RuntimeError) as e:
-                error = str(getattr(e, "reason", None) or e)
-            except Exception as e:  # noqa: BLE001  网络错误各式各样
-                error = str(e)
-            GLib.idle_add(self.lexicon_install_done, error, version)
-        threading.Thread(target=work, daemon=True).start()
-
-    def lexicon_install_done(self, error, version):
-        self.lexicon_busy = False
-        if error:
-            log(f"万象词库没装好：{error}")
-            self.toast(f"万象拼音没装好：{error}")
-            self.refresh_lexicon()
-            return GLib.SOURCE_REMOVE
-        log(f"万象词库 {version} 装好了")
-        self.use_lexicon(WANXIANG_LEXICON, f"已装好万象拼音 {version}，几秒后生效")
-        return GLib.SOURCE_REMOVE
-
-    def on_lexicon_from_file(self, _button):
-        dialog = FileDialog(title="安装万象词库包")
-        patterns = Gtk.FileFilter(name="WowType 词库包（*.tar.gz）")
-        patterns.add_pattern("*.tar.gz")
-        filters = Gio.ListStore.new(Gtk.FileFilter)
-        filters.append(patterns)
-        dialog.set_filters(filters)
-
-        def chosen(dialog, result):
-            try:
-                path = dialog.open_finish(result).get_path()
-            except GLib.Error:
-                return  # 取消
-            self.start_lexicon_install(path)
-        dialog.open(self, None, chosen)
 
     def refresh_nnlm(self):
         have = os.path.isfile(NNLM_FILE)  # 导入的那份（删除按钮只删它）
@@ -6600,14 +6386,6 @@ class SettingsWindow(Adw.ApplicationWindow):
         else:
             self.toast("已删除，重启输入法后不再使用")
         self.refresh_nnlm()
-
-    def on_lexicon_delete(self, _button):
-        if active_lexicon(self.values)[0] == "wanxiang":
-            return
-        size = remove_lexicon_pack()
-        log("删掉了万象词库")
-        self.toast(f"已删除万象拼音，空出 {human_size(size)}")
-        self.refresh_lexicon()
 
     # ---------------- 输入
 
@@ -8526,7 +8304,6 @@ class SettingsWindow(Adw.ApplicationWindow):
         self.check_button.set_sensitive(True)
         self.release = release
         self.update_files = files
-        self.refresh_lexicon()
         if error:
             self.latest_row.set_title("检查更新失败")
             self.latest_row.set_subtitle(GLib.markup_escape_text(f"连不上 GitHub：{error}"))
@@ -8741,7 +8518,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             issue_url=HOMEPAGE + "/issues",
             license_type=Gtk.License.CUSTOM,
             license="代码按 MIT 或 Apache-2.0 双许可证发布。\n"
-                    "词库数据来自 rime-ice（GPL-3.0）。\n"
+                    "词库数据来自 rime_wanxiang（CC BY 4.0）和 rime-ice（GPL-3.0）。\n"
                     "语音模型属于腾讯微信输入法，在设置的「语音」页从腾讯服务器下载，不随 WowType 分发。",
             comments="好用的拼音输入法：整句、简拼、按错键纠正、语音输入。")
         about.present(self)
@@ -8894,14 +8671,16 @@ if __name__ == "__main__":
             except OSError as e:
                 print(f"\n没下载好：{getattr(e, 'reason', None) or e}（再跑一次会接着下）")
                 sys.exit(1)
-    for flag in ("--install-lexicon", "--use-lexicon"):
-        if flag in sys.argv:
-            at = sys.argv.index(flag)
-            try:
-                sys.exit(install_lexicon_cli(sys.argv[at:at + 2]))
-            except (OSError, ValueError, RuntimeError) as e:
-                print(f"\n没装好：{e}")
-                sys.exit(1)
+    if "--install-lexicon" in sys.argv:
+        print("万象拼音现在就在安装包里，不用下载了。切过去：wowtype-config --use-lexicon wanxiang")
+        sys.exit(2)
+    if "--use-lexicon" in sys.argv:
+        at = sys.argv.index("--use-lexicon")
+        try:
+            sys.exit(use_lexicon_cli(sys.argv[at:at + 2]))
+        except OSError as e:
+            print(f"没切好：{e}")
+            sys.exit(1)
     if "--self-test" in sys.argv:
         assert font_size("Sans 11", 10) == 11 and font_size("Sans", 10) == 10
         assert font_size("Noto Sans CJK SC Bold 12.5", 10) == 12.5
@@ -8915,7 +8694,6 @@ if __name__ == "__main__":
         config_write_self_test()
         restart_self_test()
         setup_self_test()
-        lexicon_update_self_test()
         voice_model_self_test()
         sync_self_test()
         lexicon_self_test()

@@ -1,8 +1,9 @@
-// 可选词库包（万象拼音）：Release 上的 wowtype-data-wanxiang-<版本>.tar.gz。
-// 规矩和 Linux 设置（settings/wowtype-config 的 install_lexicon_pack 等）一模一样：
+// 万象拼音词库包：Release 上的 wowtype-data-wanxiang-<版本>.tar.gz。0.7.18 及以前的设置从这里下载万象；
+// 现在万象在安装包里，WowType 不再下载它（CI 照旧发这个包给旧版用）。这些规矩留着对照 spec/lexicon-pack.json，
+// compareVersions、checksums 应用内更新也在用。0.7.18 及以前和 Linux 设置的规矩一模一样：
 // 包里只许有 lexicon.tsv、LICENSE、SOURCE.txt、VERSION 四个普通文件；lexicon.tsv 每行至少「拼音<TAB>词」，
 // 少于 10 万条当成不完整；按 SHA256SUMS 校验，校验值重复、无效、缺失都不装；发布页上有好几个包时取版本最大的。
-// 下载、解压在 App 层（LexiconPackInstaller），这里只放规矩，不依赖 Foundation，测试在 Linux 上也能跑。
+// 这里只放规矩，不依赖 Foundation，测试在 Linux 上也能跑。
 // 规矩以 spec/lexicon-pack.json 为准：改了要先改规格，macos/test.sh 拿规格里的常量和例子对照。
 
 #if canImport(Glibc)

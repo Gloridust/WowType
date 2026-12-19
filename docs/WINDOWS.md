@@ -90,7 +90,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall  # 卸载（�
 ```
 C:\Program Files\WowType\wowtype.dll           64 位的应用用
 C:\Program Files\WowType\wowtype32.dll         32 位的应用用（可选，32 位编的 wowtype.dll 改个名）
-C:\Program Files\WowType\data\lexicon.tsv      词库（必须有）
+C:\Program Files\WowType\data\wanxiang\       默认词库万象拼音（lexicon.tsv、LICENSE、SOURCE.txt、VERSION，安装包带的）
+C:\Program Files\WowType\data\lexicon.tsv      雾凇拼音词库（必须有；设置里 Lexicon=rime-ice 时用，没有万象时也用它）
 C:\Program Files\WowType\data\english.txt      英文词表
 C:\Program Files\WowType\data\words.lm         词级语言模型（可选，没有也能打，候选差一些）
 C:\Program Files\WowType\data\nnlm.bin         整句增强模型（可选）
@@ -128,9 +129,15 @@ TSF 的输入法配置和能力类别（`HKLM\SOFTWARE\Microsoft\CTF\TIP`）在 
 
 两个 DLL 是同一份代码，设置、数据目录、学到的词都是同一份：32 位应用里学到的词，几秒以后 64 位的应用里也有，反过来也一样。
 词库快照（`lexicon.tsv.wcache`）全是定长的整数数组，32、64 位同一个格式、同一个文件，谁先载入谁建。
-32 位的进程地址空间只有 2 GB（大地址感知的 4 GB），词库和模型都算在那个应用头上。CI 上量的（打字测试输出里「内存」那几行）：
-32 位的进程载入词库、`words.lm`、整句模型以后，私有内存多了大约 150 MB（载入途中最多大约 200 MB），地址空间从大约 80 MB
-用到大约 430～480 MB，和 64 位的差不多；打字测试查它不到 1 GB，至少留一半给应用自己。设置窗口、跨设备同步的后台进程只有
+32 位的进程地址空间只有 2 GB（大地址感知的 4 GB），词库和模型都算在那个应用头上。CI 上量的（打字测试输出里「内存」那几行），
+载入词库、`words.lm`、整句模型，没有词库快照、要自己建的那一次：
+
+| 词库 | 私有内存 | 载入途中最多 | 地址空间（载入前大约 80 MB） |
+|---|---:|---:|---:|
+| 万象（默认） | 约 206 MB | 约 261 MB | 约 544～554 MB |
+| 雾凇 | 约 150 MB | 约 200 MB | 约 430～480 MB |
+
+和 64 位的差不多；打字测试查地址空间不到 1 GB，至少留一半给应用自己。设置窗口、跨设备同步的后台进程只有
 64 位的。ARM64 的包不带 32 位的 DLL。
 
 ## 检查更新
@@ -235,7 +242,7 @@ Windows 程序（`b12110` 的 CPU 包，钉死 SHA256，解到 `llama\`；PATH �
 - Microsoft Edge（Chromium 的 TSF，Chrome、VS Code、各种 Electron 应用走同一条路）：在另一个进程里开一个网页输入框，
   **用 `Win + 空格` 切到 WowType**（认准出来的是 WowType 的候选框，不是系统自带的微软拼音），打出你好、候选框在输入框附近、
   数字选候选、打字途中按逗号
-- 两个进程（两个应用）之间：B 开着，A 学到 shi 的第三个候选，B 不用重开再打一次就是它；A 用 Ctrl+退格忘掉它，
+- 两个进程（两个应用）之间：B 开着，A 学到 ta 的第三个候选（「它」；以前用 shi，万象里「是」比第三个「十」高五百多倍，选六次也排不上去），B 不用重开再打一次就是它；A 用 Ctrl+退格忘掉它，
   B 也忘了，B 存过盘以后 A 也没有回来。清空输入框以后不拿上一次上屏的字当上文（和 fcitx5、macOS 一样）
 - 32 位的应用：同一份测试按 32 位编（`cmake -A Win32`），CI 装好以后先跑它（Edge 那段除外），走的是
   系统的按键 → TSF → `wowtype32.dll`，查进程里载入的就是 `wowtype32.dll`。这时还没有词库快照，32 位的进程自己建，

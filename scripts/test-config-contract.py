@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """设置契约：拿 spec/config.json、spec/lexicon-pack.json 对照 Linux 的设置界面和 fcitx5 插件。
 
+spec/config.json 的 lexicons（Lexicon 的值用哪个词库、0.7.18 及以前的老用户怎么认）三端都对照；
+spec/lexicon-pack.json 是给 0.7.18 及以前的版本下载的万象词库包，0.7.18 以后不再下载，这里只对照设置界面还在用的 SHA256SUMS 校验。
+
   python3 scripts/test-config-contract.py                                   # 规格自检 + 设置界面
   python3 scripts/test-config-contract.py --fcitx5 <wowtype-config-dump>    # 再对照 fcitx5 插件
   python3 scripts/test-config-contract.py --windows <wowtype-windows-config-dump>  # 规格自检 + Windows 外壳
@@ -22,9 +25,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import types
 
@@ -180,6 +183,25 @@ def check_spec(spec, pack):
           "规格：哔哩哔哩不在 translateProviders 里（它是单独的引擎）")
     same([e["id"] for e in spec["translateEngines"]["items"]], ["local", "bilibili", "custom"],
          "规格：translateEngines 的顺序")
+
+    lex = spec["lexicons"]
+    ids = [item["id"] for item in lex["items"]]
+    same(lex["setting"], "Lexicon", "规格：lexicons.setting")
+    check(len(ids) == len(set(ids)) and "file" not in ids, "规格：lexicons.items 的 id 重复或叫 file", ids)
+    check(by_key["Lexicon"]["default"] in ids, "规格：Lexicon 的默认值要是 lexicons.items 里的一个", ids)
+    check(set(lex["fallback"]) <= set(ids) and lex["legacyDir"]["value"] in ids,
+          "规格：lexicons 的 fallback、legacyDir.value 要是 items 里的", ids)
+    check(set(lex["legacyDir"]["platforms"]) <= set(ENDS) and set(lex["legacyPack"]["platforms"]) <= set(ENDS),
+          "规格：lexicons 的 platforms 不对")
+    check(all(d.startswith(lex["legacyDir"]["dir"] + "/") for d in lex["legacyPack"]["dirs"]),
+          "规格：lexicons.legacyPack.dirs 要在 legacyDir.dir 下", lex["legacyPack"]["dirs"])
+    for case in lex["cases"]:
+        value, legacy = case["value"], case.get("legacyDir", False)
+        if value in (None, ""):
+            expect = lex["legacyDir"]["value"] if legacy else by_key["Lexicon"]["default"]
+        else:
+            expect = value if value in ids else "file"
+        same(case["lexicon"], expect, f"规格：lexicons.cases 的 {value!r}（legacyDir={legacy}）和 rules 对不上")
 
     pattern = re.compile(re.escape(pack["assetPrefix"]) + "(" + pack["versionPattern"] + ")"
                          + re.escape(pack["assetSuffix"]))
@@ -373,56 +395,42 @@ def check_settings(spec, wc, home):
             same(values[key], expect, f"设置界面：文件是 {case['file']!r} 时 {key}")
 
 
-def make_tar(path, members):
-    """members：[(名字, 内容)]，内容是 None 的是目录。"""
-    with tarfile.open(path, "w:gz") as tar:
-        for name, text in members:
-            info = tarfile.TarInfo(name)
-            if text is None:
-                info.type = tarfile.DIRTYPE
-                tar.addfile(info)
-            else:
-                data = text.encode("utf-8")
-                info.size = len(data)
-                tar.addfile(info, io.BytesIO(data))
-
-
-def try_install(wc, tmp, members, minimum):
-    """装一个词库包，装上了返回 True，被拒（ValueError）返回 False。"""
-    pack = os.path.join(tmp, "pack.tar.gz")
-    folder = os.path.join(tmp, "dicts", "wanxiang")
-    make_tar(pack, members)
-    saved, wc.LEXICON_PACK_MIN = wc.LEXICON_PACK_MIN, minimum
-    try:
-        wc.install_lexicon_pack(pack, folder)
-        return True
-    except ValueError:
-        return False
-    finally:
-        wc.LEXICON_PACK_MIN = saved
-        wc.remove_lexicon_pack(folder)
-
-
 class FakeResponse(io.BytesIO):
     def __init__(self, data):
         super().__init__(data)
         self.headers = {"Content-Length": str(len(data))}
 
 
-def check_settings_lexicon(pack, wc, home):
-    same(sorted(wc.LEXICON_PACK_FILES), sorted(pack["files"]), "设置界面：LEXICON_PACK_FILES")
-    same(wc.LEXICON_PACK_MIN, pack["minEntries"], "设置界面：LEXICON_PACK_MIN")
-    same(os.path.relpath(wc.WANXIANG_DIR, wc.DATA_DIR), pack["folder"], "设置界面：WANXIANG_DIR（在数据目录下）")
-    same(os.path.relpath(wc.WANXIANG_LEXICON, wc.WANXIANG_DIR), "lexicon.tsv", "设置界面：WANXIANG_LEXICON")
-    cases = pack["cases"]
-    for case in cases["assetVersion"]:
-        match = wc.WANXIANG_ASSET.fullmatch(case["name"])
-        same(match.group(1) if match else None, case["version"], f"设置界面：词库包文件名 {case['name']}")
-    for case in cases["pickAsset"]:
-        found = wc.find_lexicon_asset({"assets": {name: f"u{i}" for i, name in enumerate(case["names"])}})
-        same(found[0] if found else None, case["pick"], f"设置界面：从 {case['names']} 里挑词库包")
+def settings_lexicon(wc, home, value, legacy):
+    """设置界面读 wowtype.conf（Lexicon 是 value，None 是没有这一行；legacy 是数据目录里有 dicts/）认出的词库。"""
+    path = os.path.join(home, "wowtype.conf")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("PageSize=5\n" + ("" if value is None else f"Lexicon={value}\n"))
+    dicts = os.path.join(home, "lexicon-data", "dicts")
+    os.makedirs(dicts, exist_ok=True) if legacy else shutil.rmtree(dicts, ignore_errors=True)
+    saved = wc.CONFIG_FILE, wc.DICTS_DIR
+    wc.CONFIG_FILE, wc.DICTS_DIR = path, dicts
+    try:
+        return wc.lexicon_choice(wc.read_config()[0]["Lexicon"])
+    finally:
+        wc.CONFIG_FILE, wc.DICTS_DIR = saved
 
-    # SHA256SUMS：download_updates 从假的发布页下（要的文件内容是空的）
+
+def check_settings_lexicon(spec, pack, wc, home):
+    lex = spec["lexicons"]
+    same({k: (v[0], v[1], v[2], v[3]) for k, v in wc.LEXICONS.items()},
+         {i["id"]: (i["name"], i["file"], i["license"], i["url"]) for i in lex["items"]}, "设置界面：LEXICONS")
+    same(list(wc.LEXICON_FALLBACK), lex["fallback"], "设置界面：LEXICON_FALLBACK")
+    same(os.path.relpath(wc.DICTS_DIR, wc.DATA_DIR), lex["legacyDir"]["dir"], "设置界面：DICTS_DIR（在数据目录下）")
+    same([os.path.join(lex["legacyDir"]["dir"], d) for d in wc.LEGACY_PACK_DIRS], lex["legacyPack"]["dirs"],
+         "设置界面：LEGACY_PACK_DIRS")
+    for case in lex["cases"]:
+        legacy = case.get("legacyDir", False)
+        same(settings_lexicon(wc, home, case["value"], legacy), case["lexicon"],
+             f"设置界面：Lexicon 是 {case['value']!r}（dicts/ {'在' if legacy else '不在'}）时的词库")
+
+    # SHA256SUMS：download_updates 从假的发布页下（要的文件内容是空的）。应用内更新也是这么校验的
+    cases = pack["cases"]
     wanted = cases["checksums"]["wanted"]
     served = {}
 
@@ -447,31 +455,6 @@ def check_settings_lexicon(pack, wc, home):
                   "规格：checksums 能装的例子的 digest 要是空文件的 SHA256", case["digest"])
     finally:
         wc.http_open, wc.UPDATE_DIR = saved
-
-    with tempfile.TemporaryDirectory(dir=home) as tmp:
-        lexicon = "ni\t你\n"
-        for case in cases["entryName"]:
-            raw, name = case["raw"], case["name"]
-            members = [] if name == "lexicon.tsv" else [("lexicon.tsv", lexicon)]
-            members.append((raw, None if name == "" else lexicon))
-            same(try_install(wc, tmp, members, 1), name is not None, f"设置界面：包里有 {raw!r} 时装不装")
-        for case in cases["lexicon"]["cases"]:
-            members = [("lexicon.tsv", case["text"]), ("VERSION", "1\n")]
-            count = case["count"]
-            if count is None:
-                same(try_install(wc, tmp, members, 0), False, f"设置界面：lexicon.tsv 是 {case['text']!r} 时不装")
-            else:
-                same(try_install(wc, tmp, members, count), True,
-                     f"设置界面：lexicon.tsv 是 {case['text']!r} 时有 {count} 条（最少 {count} 条能装）")
-                same(try_install(wc, tmp, members, count + 1), False,
-                     f"设置界面：lexicon.tsv 是 {case['text']!r} 时有 {count} 条（最少 {count + 1} 条不装）")
-        for i, case in enumerate(cases["installedVersion"]):
-            folder = os.path.join(tmp, f"installed{i}")
-            os.makedirs(folder)
-            for name, text in case["files"].items():
-                with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
-                    f.write(text)
-            same(wc.lexicon_pack_version(folder), case["version"], f"设置界面：装好的词库包 {case['files']} 的版本")
 
 
 # ---------------------------------------------------------------- fcitx5 插件（C++）
@@ -549,6 +532,11 @@ def check_fcitx5(spec, exe):
             values = run_dump(exe, "--load-file", path)["values"]
             for key, expect in case["expect"].items():
                 same(values.get(key), expect, f"fcitx5：文件是 {case['file']!r} 时 {key}")
+    for case in spec["lexicons"]["cases"]:
+        legacy = case.get("legacyDir", False)
+        args = ["--lexicon"] + (["--legacy-dir"] if legacy else []) + ([] if case["value"] is None else [case["value"]])
+        same(run_dump(exe, *args)["lexicon"], case["lexicon"],
+             f"fcitx5：Lexicon 是 {case['value']!r}（dicts/ {'在' if legacy else '不在'}）时的词库")
 
 
 def check_windows(spec, exe):
@@ -638,6 +626,15 @@ def check_windows(spec, exe):
             values = run_dump(exe, "--load-file", path)["values"]
             for key, expect in case["expect"].items():
                 same(values.get(key), expect, f"windows：文件是 {case['file']!r} 时 {key}")
+    same([(i["id"], i["name"], i["file"]) for i in run_dump(exe, "--lexicon", "--items")["items"]],
+         [(i["id"], i["name"], i["file"]) for i in spec["lexicons"]["items"]], "windows：安装包带的词库（顺序也是退路）")
+    same([i["id"] for i in spec["lexicons"]["items"]], spec["lexicons"]["fallback"], "规格：Windows 按 items 的顺序退")
+    # Windows 没下载过词库包，不管 legacyDir
+    for case in spec["lexicons"]["cases"]:
+        if case.get("legacyDir"):
+            continue
+        args = ["--lexicon"] + ([] if case["value"] is None else [case["value"]])
+        same(run_dump(exe, *args)["lexicon"], case["lexicon"], f"windows：Lexicon 是 {case['value']!r} 时的词库")
 
 
 def main(argv):
@@ -661,7 +658,7 @@ def main(argv):
         with tempfile.TemporaryDirectory() as home:
             wc = import_settings(home)
             check_settings(spec, wc, home)
-            check_settings_lexicon(pack, wc, home)
+            check_settings_lexicon(spec, pack, wc, home)
         ends = "规格、设置界面"
     if fcitx5:
         check_fcitx5(spec, fcitx5)

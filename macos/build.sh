@@ -3,7 +3,8 @@
 #
 #   macos/build.sh <数据目录> [输出目录]
 #
-# 数据目录是 scripts/make-data.sh 的输出（lexicon.tsv、english.txt、words.lm、LICENSE、SOURCE.txt、VERSION；有 nnlm.bin 也带上），
+# 数据目录是 scripts/make-data.sh 的输出（lexicon.tsv、english.txt、words.lm、LICENSE、SOURCE.txt、VERSION、
+# wanxiang/ 下的万象拼音（lexicon.tsv、LICENSE、SOURCE.txt、VERSION）；有 nnlm.bin 也带上），
 # 加上 scripts/make-wubi.sh 的输出（wubi86.tsv、WUBI-LICENSE、WUBI-AUTHORS、WUBI-SOURCE.txt）。
 # 产物：<输出目录>/WowType.app、WowType-<版本>-macos.pkg（给普通用户双击安装）和 WowType-<版本>-macos.zip
 # （给 macos/install.sh 用）。arm64 + x86_64 通用，ad-hoc 签名，没有 Apple 开发者签名和公证。
@@ -21,7 +22,8 @@ ARCHS=${WOWTYPE_MACOS_ARCHS:-arm64 x86_64}
 export MACOSX_DEPLOYMENT_TARGET=12.0
 TARGET_DIR=target/macos
 
-for f in lexicon.tsv english.txt wubi86.tsv WUBI-LICENSE WUBI-AUTHORS WUBI-SOURCE.txt; do
+for f in lexicon.tsv english.txt wubi86.tsv WUBI-LICENSE WUBI-AUTHORS WUBI-SOURCE.txt \
+         wanxiang/lexicon.tsv wanxiang/LICENSE wanxiang/SOURCE.txt wanxiang/VERSION; do
   [[ -f "$DATA/$f" ]] || { echo "数据目录里没有 $f" >&2; exit 1; }
 done
 
@@ -68,6 +70,9 @@ for lproj in macos/Resources/*.lproj; do
   plutil -lint "$res/$(basename "$lproj")/InfoPlist.strings"
 done
 cp "$DATA/lexicon.tsv" "$DATA/english.txt" "$res/"
+# 默认词库万象拼音（CC BY 4.0）：许可证、来源（署名）、版本跟词库放在一起
+mkdir -p "$res/wanxiang"
+cp "$DATA/wanxiang/lexicon.tsv" "$DATA/wanxiang/LICENSE" "$DATA/wanxiang/SOURCE.txt" "$DATA/wanxiang/VERSION" "$res/wanxiang/"
 [[ -f "$DATA/words.lm" ]] && cp "$DATA/words.lm" "$res/"
 # WowType 自己训的整句增强模型（字级神经语言模型），有就带上；输入法没有用户导入的微信输入法模型时用它
 if [[ -f "$DATA/nnlm.bin" ]]; then cp "$DATA/nnlm.bin" "$res/"; fi
@@ -87,7 +92,7 @@ cp "$DATA/WUBI-AUTHORS" "$res/DATA-WUBI-AUTHORS"
 cp "$DATA/WUBI-SOURCE.txt" "$res/DATA-WUBI-SOURCE.txt"
 
 # 安装包里只能有这些文件（微信输入法的模型 nlrgpt2_nnlm.bin、HY-MT 翻译模型等都不许带；nnlm.bin 是 WowType 自己训的）
-allowed='^(menu\.pdf|caret@2x\.pdf|AppIcon\.icns|[A-Za-z-]+\.lproj|[A-Za-z-]+\.lproj/InfoPlist\.strings|lexicon\.tsv|english\.txt|words\.lm|nnlm\.bin|s2t\.tsv|OPENCC-LICENSE|DATA-LICENSE|DATA-SOURCE\.txt|DATA-VERSION|DATA-MANIFEST|wubi86\.tsv|DATA-WUBI-LICENSE|DATA-WUBI-AUTHORS|DATA-WUBI-SOURCE\.txt)$'
+allowed='^(menu\.pdf|caret@2x\.pdf|AppIcon\.icns|[A-Za-z-]+\.lproj|[A-Za-z-]+\.lproj/InfoPlist\.strings|lexicon\.tsv|wanxiang|wanxiang/(lexicon\.tsv|LICENSE|SOURCE\.txt|VERSION)|english\.txt|words\.lm|nnlm\.bin|s2t\.tsv|OPENCC-LICENSE|DATA-LICENSE|DATA-SOURCE\.txt|DATA-VERSION|DATA-MANIFEST|wubi86\.tsv|DATA-WUBI-LICENSE|DATA-WUBI-AUTHORS|DATA-WUBI-SOURCE\.txt)$'
 bad=$(cd "$res" && find . -mindepth 1 | sed 's#^\./##' | grep -Ev "$allowed" || true)
 if [[ -n "$bad" ]]; then
   echo "安装包里有不该带的文件：" >&2

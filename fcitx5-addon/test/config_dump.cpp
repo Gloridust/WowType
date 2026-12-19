@@ -6,6 +6,10 @@
 //                                        导出读到的值：{"values": {"K": "V", ...}}
 //   wowtype-config-dump --load-file 文件    整个文件按 fcitx5 读 wowtype.conf 的方式读（[分组]、引号转义都照它的规矩），
 //                                        再走 loadWowtypeConfig，导出读到的值（规格里 readRules.cases 的例子用它）
+//   wowtype-config-dump --lexicon [--legacy-dir] [值]
+//                                        文件里 Lexicon 是这个值（不给值是没有这一行；--legacy-dir 是用户数据目录里有 dicts/）
+//                                        时用哪个词库：走 loadWowtypeConfig，再按 data_files.h 的 lexiconChoice 认，
+//                                        {"lexicon": "wanxiang" | "rime-ice" | "file"}（规格里 lexicons.cases）
 
 #include <cstdio>
 #include <string>
@@ -13,6 +17,7 @@
 #include <fcitx-config/iniparser.h>
 #include <fcitx-config/rawconfig.h>
 
+#include "data_files.h"
 #include "wowtype_engine.h"
 
 namespace {
@@ -147,8 +152,27 @@ int main(int argc, char **argv) {
     if (argc == 3 && std::string(argv[1]) == "--load-file") {
         return dumpLoadedFile(argv[2]);
     }
+    if (argc >= 2 && std::string(argv[1]) == "--lexicon") {
+        int next = 2;
+        const bool legacyDir = argc > next && std::string(argv[next]) == "--legacy-dir";
+        next += legacyDir ? 1 : 0;
+        if (argc <= next + 1) {
+            fcitx::RawConfig raw;
+            if (argc == next + 1) {
+                raw.setValueByPath("Lexicon", argv[next]);
+            }
+            WowtypeConfig config;
+            loadWowtypeConfig(config, raw, legacyDir);
+            const std::string out = std::string("{\"lexicon\":") +
+                                    jsonString(wowtype::lexiconChoiceName(wowtype::lexiconChoice(*config.lexicon))) +
+                                    "}\n";
+            std::fputs(out.c_str(), stdout);
+            return 0;
+        }
+    }
     if (argc > 1) {
-        std::fprintf(stderr, "用法：%s [--load 键=值 ... | --load-file 文件]\n", argv[0]);
+        std::fprintf(stderr, "用法：%s [--load 键=值 ... | --load-file 文件 | --lexicon [--legacy-dir] [值]]\n",
+                     argv[0]);
         return 2;
     }
     return dumpOptions();

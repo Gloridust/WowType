@@ -294,8 +294,9 @@ public struct WowtypeConfig: Equatable {
     /// 设置窗口的主题、强调色（只管设置窗口，输入法不读）
     public var settingsTheme = SettingsTheme.system
     public var settingsAccent = "Green"
-    /// 词库文件，空串用安装包里的雾凇词库；文件不在也用自带的
-    public var lexicon = ""
+    /// 词库：wanxiang 万象拼音（默认）、rime-ice 雾凇拼音（都在安装包里），别的是词库文件的路径（文件不在用自带的）；
+    /// 空串和没写一样是默认的万象。见下面的 lexiconChoice、spec/config.json 的 lexicons
+    public var lexicon = "wanxiang"
     /// 候选字号（磅），只有 macOS 有：Linux 上字号跟着 fcitx5 主题
     public var candidateFontSize = 17
     /// 互译（Shift 在 中 → 英 → 译 之间切）
@@ -364,19 +365,25 @@ public struct WowtypeConfig: Equatable {
 
     // MARK: 读写
 
-    /// 读配置文件；读不到（还没建）就是默认值。
-    public static func load(path: String) -> WowtypeConfig {
+    /// 读配置文件；读不到（还没建）就是默认值。legacyLexiconDir 见 parse。
+    public static func load(path: String, legacyLexiconDir: Bool = false) -> WowtypeConfig {
         guard let text = readFile(path) else {
-            return WowtypeConfig()
+            var config = WowtypeConfig()
+            if legacyLexiconDir {
+                config.lexicon = legacyLexiconValue
+            }
+            return config
         }
-        return parse(text)
+        return parse(text, legacyLexiconDir: legacyLexiconDir)
     }
 
     /// 解析 fcitx5 的 INI 格式：一行一个 Key=Value，# 开头是注释，值可以带双引号。
     /// 只认最外层的键（[分组] 下面的不是 WowType 的设置）。同一个键写了几次，算最后一次。
-    public static func parse(_ text: String) -> WowtypeConfig {
+    /// legacyLexiconDir：数据目录里有 dicts/（0.7.18 及以前下过万象词库包），Lexicon 空着或没写读成 rime-ice，见 legacyLexiconValue。
+    public static func parse(_ text: String, legacyLexiconDir: Bool = false) -> WowtypeConfig {
         var config = WowtypeConfig()
         var inGroup = false
+        var sawLexicon = false
         var sawTranslateLocal = false
         var sawInputScheme = false
         var oldShuangpin = false
@@ -401,8 +408,13 @@ public struct WowtypeConfig: Equatable {
                 continue
             }
             config.setValue(value, forKey: key)
+            sawLexicon = sawLexicon || key == "Lexicon"
             sawTranslateLocal = sawTranslateLocal || key == "TranslateLocal"
             sawInputScheme = sawInputScheme || key == "InputScheme"
+        }
+        // 0.7.18 及以前下过万象又选回雾凇的：那时写的是空值（Linux 的设置删掉这一行），不能当成没动过词库换到万象
+        if legacyLexiconDir, !sawLexicon || config.lexicon.isEmpty {
+            config.lexicon = WowtypeConfig.legacyLexiconValue
         }
         if !sawTranslateLocal {
             config.translateLocal = impliedTranslateLocal(baseUrl: config.translateBaseUrl)
@@ -411,6 +423,56 @@ public struct WowtypeConfig: Equatable {
             config.inputScheme = .shuangpin
         }
         return config
+    }
+
+    // MARK: 词库（spec/config.json 的 lexicons；Linux 插件的 data_files.h、设置界面的 LEXICONS 一样）
+
+    public enum LexiconChoice: String {
+        case wanxiang
+        case rimeIce = "rime-ice"
+        case file
+    }
+
+    /// 安装包带的词库：Lexicon 的值、名字、在安装包 Resources 里的位置
+    public static let bundledLexicons: [(id: String, name: String, file: String)] = [
+        ("wanxiang", "万象拼音", "wanxiang/lexicon.tsv"),
+        ("rime-ice", "雾凇拼音", "lexicon.tsv"),
+    ]
+    /// 要的词库文件不在时依次退到这几个
+    public static let lexiconFallback = ["wanxiang", "rime-ice"]
+    /// 0.7.18 及以前在设置里下载的万象词库包放在数据目录的 dicts/wanxiang（下载时建 dicts/，删包只删 wanxiang/）。
+    /// dicts/ 在、Lexicon 空着或没写读成 legacyLexiconValue；迁移时删掉 legacyPackDirs（相对数据目录）
+    public static let legacyLexiconDir = "dicts"
+    public static let legacyLexiconValue = "rime-ice"
+    public static let legacyPackDirs = ["dicts/wanxiang", "dicts/wanxiang.new", "dicts/wanxiang.old"]
+
+    /// Lexicon 的值用哪个词库：区分大小写；空串和没写一样是默认的万象，别的都是文件路径。
+    public static func lexiconChoice(_ value: String) -> LexiconChoice {
+        value.isEmpty ? .wanxiang : LexiconChoice(rawValue: value) ?? .file
+    }
+
+    /// 安装包带的词库 id 在 Resources 里的位置（不认识的 id 是 nil）
+    public static func bundledLexiconFile(_ id: String) -> String? {
+        bundledLexicons.first { $0.id == id }?.file
+    }
+
+    /// 文件原文里 key 这一行写的值（[分组] 前面的，写了几次算最后一次，去掉引号），没有这一行是 nil。
+    public static func rawValue(forKey key: String, in text: String) -> String? {
+        var found: String?
+        for raw in text.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
+            let line = trim(Substring(raw))
+            if line.hasPrefix("[") {
+                break
+            }
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") {
+                continue
+            }
+            guard let eq = line.firstIndex(of: "="), trim(line[..<eq]) == key else {
+                continue
+            }
+            found = unquote(trim(line[line.index(after: eq)...]))
+        }
+        return found
     }
 
     /// 文件里没写 TranslateLocal 时它是什么：0.3.10 及以前没有这一项，已经填好翻译接口（TranslateBaseUrl）的
@@ -670,7 +732,7 @@ public struct WowtypeConfig: Equatable {
     /// 设置窗口保存时用：只把 base → self 改过的键写进文件现在的原文。窗口开着时文件在别处改了
     /// （文本编辑、Linux 同步过来），别处改的键不会被窗口里的旧值盖掉。
     public func merged(changesFrom base: WowtypeConfig, into text: String?) -> String {
-        var target = text.map(WowtypeConfig.parse) ?? WowtypeConfig()
+        var target = text.map { WowtypeConfig.parse($0) } ?? WowtypeConfig()
         for key in WowtypeConfig.keys {
             if let mine = value(forKey: key), mine != base.value(forKey: key) {
                 target.setValue(mine, forKey: key)
@@ -835,8 +897,9 @@ public struct WowtypeConfig: Equatable {
         # 设置窗口的强调色：Green 绿色、Blue 蓝色、Purple 紫色、Orange 橙色、Pink 粉色
         SettingsAccent=\(d.settingsAccent)
 
-        # 词库文件（拼音<TAB>词<TAB>频次），留空用自带的雾凇词库；文件不在也用自带的
-        Lexicon=
+        # 词库：wanxiang 万象拼音（默认，词更多）、rime-ice 雾凇拼音，两个都在安装包里；
+        # 也可以写词库文件（拼音<TAB>词<TAB>频次）的路径，文件不在用默认的
+        Lexicon=\(d.lexicon)
 
         # 互译：打开后单按 Shift 在 中 → 英 → 译 之间切（没配好翻译时只在中英之间切；设了 TranslateModeKey 时用它进出）。
         # 「译」里打的中文攒在候选框里，停 0.5 秒发去翻译，回车上屏译文。打的字会发给下面的服务。

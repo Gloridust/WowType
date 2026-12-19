@@ -28,8 +28,9 @@ import sys
 KEY = "wowtype-data:"
 SCAN_BYTES = 4096
 MANIFEST = "DATA-MANIFEST"
-# 系统数据目录里会有的数据文件（清单按这个顺序列）。nnlm.bin 是 WowType 自己的字级神经语言模型（WTNN）
-DATA_FILES = ("lexicon.tsv", "english.txt", "words.lm", "nnlm.bin", "wubi86.tsv", "s2t.tsv")
+# 系统数据目录里会有的数据文件（清单按这个顺序列，名字是在系统数据目录里的相对路径）。
+# wanxiang/lexicon.tsv 是默认词库万象，lexicon.tsv 是雾凇；nnlm.bin 是 WowType 自己的字级神经语言模型（WTNN）
+DATA_FILES = ("wanxiang/lexicon.tsv", "lexicon.tsv", "english.txt", "words.lm", "nnlm.bin", "wubi86.tsv", "s2t.tsv")
 # 加标记以前发布的官方 words.lm：字节数 -> (版本, 来源)。和插件的 kOfficialLmSizes 一样，以后不用再加
 LEGACY_OFFICIAL_LM = {
     38455852: ("2026.11.09", "lm-2026.11.09（sha256 42cb7c4a7cededa29b1a9ff105530085529fefff96535cc051341ebd51605dbe）"),
@@ -222,21 +223,21 @@ def sha256(path):
 
 
 def manifest(folder, extra=()):
-    """写 folder/DATA-MANIFEST，返回各行。"""
-    paths = [os.path.join(folder, name) for name in DATA_FILES
+    """写 folder/DATA-MANIFEST，返回各行。extra 是别处的文件（core/data/s2t.tsv），按文件名列。"""
+    paths = [(name, os.path.join(folder, name)) for name in DATA_FILES
              if os.path.isfile(os.path.join(folder, name))]
     for path in extra:
-        if os.path.basename(path) in {os.path.basename(p) for p in paths}:
+        if os.path.basename(path) in {name for name, _ in paths}:
             continue
-        paths.append(path)
+        paths.append((os.path.basename(path), path))
     rows = []
-    for path in paths:
+    for want, path in paths:
         found = file_version(path)
         if not found:
             raise ValueError(f"{path} 没有 wowtype-data 标记（tools/datamark.py stamp 加上）")
         name, version, source = found
-        if name != os.path.basename(path):
-            raise ValueError(f"{path} 的标记名字是 {name}，和文件名对不上")
+        if name != want:
+            raise ValueError(f"{path} 的标记名字是 {name}，和它在数据目录里的路径 {want} 对不上")
         rows.append(f"{name}\t{version}\t{sha256(path)}\t{source}")
     if not rows:
         raise ValueError(f"{folder} 里没有数据文件")
@@ -298,9 +299,23 @@ def self_test():
         with open(legacy, "wb") as f:
             f.truncate(38455852)
         assert file_version(legacy)[1] == "2026.11.09"
+        # 万象在 wanxiang/ 下，标记的名字是相对路径 wanxiang/lexicon.tsv，清单排第一个
+        wanxiang = os.path.join(root, "wanxiang", "lexicon.tsv")
+        os.makedirs(os.path.dirname(wanxiang))
+        with open(wanxiang, "w", encoding="utf-8") as f:
+            f.write("# 由 tools/rime2tsv.py 生成，来源：wanxiang.dict.yaml\nni hao\t你好\t1\n")
+        stamp(wanxiang, "lexicon.tsv", "2026.12.16.1", "rime_wanxiang abc")
+        try:
+            manifest(root)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("wanxiang/lexicon.tsv 的标记名字不是相对路径时应该报错")
+        stamp(wanxiang, "wanxiang/lexicon.tsv", "2026.12.16.1", "rime_wanxiang abc")
         rows = manifest(root)
         assert [r.split("\t")[:2] for r in rows] == [
-            ["lexicon.tsv", "2026.11.14.6"], ["words.lm", "2026.11.21.0"], ["wubi86.tsv", "2023.10.25.0"]]
+            ["wanxiang/lexicon.tsv", "2026.12.16.1"], ["lexicon.tsv", "2026.11.14.6"],
+            ["words.lm", "2026.11.21.0"], ["wubi86.tsv", "2023.10.25.0"]]
         with open(os.path.join(root, "english.txt"), "w") as f:
             f.write("# Rime dictionary\nhello\n")
         try:

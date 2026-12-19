@@ -49,6 +49,9 @@
         {"file": "[Hotkey]\nTranslateLocal=False\nTranslateBaseUrl=https://a/v1", "expect": {"TranslateLocal": "True", "TranslateBaseUrl": ""}},
         {"file": "Lexicon=\"/Users/me/词库 \\\"新\\\"\\\\v2.tsv\"", "expect": {"Lexicon": "/Users/me/词库 \"新\"\\v2.tsv"}},
         {"file": "Lexicon=  /a/b.tsv  ", "expect": {"Lexicon": "/a/b.tsv"}},
+        {"file": "Lexicon=", "expect": {"Lexicon": ""}},
+        {"file": "PageSize=5", "expect": {"Lexicon": "wanxiang"}},
+        {"file": "Lexicon=rime-ice", "expect": {"Lexicon": "rime-ice"}},
         {"file": "  TypoCorrection = False\nPageSize\t=\t5", "expect": {"TypoCorrection": "False", "PageSize": "5"}}
       ]
     }
@@ -316,10 +319,67 @@
      "platforms": ["fcitx5", "settings", "macos", "windows"], "note": "llama-server 的路径，留空自己找"},
     {"key": "TranslateIdleMinutes", "type": "int", "default": 5, "min": 0, "max": 240,
      "platforms": ["fcitx5", "settings", "macos", "windows"], "note": "本地模型闲置几分钟后释放内存，0 不释放"},
-    {"key": "Lexicon", "type": "string", "default": "",
+    {"key": "Lexicon", "type": "string", "default": "wanxiang",
      "platforms": ["fcitx5", "settings", "macos", "windows"],
-     "note": "词库文件，留空用自带的雾凇词库；文件不在也用自带的。切到万象时写成数据目录下的 dicts/wanxiang/lexicon.tsv（见 spec/lexicon-pack.json）"}
+     "note": "词库：wanxiang 万象拼音（默认）、rime-ice 雾凇拼音，两个都在安装包里；空值和没写一样是默认的万象；别的值是词库文件的路径。怎么认、文件不在时用哪个、老用户怎么办见 lexicons"}
   ],
+  "lexicons": {
+    "$comment": [
+      "Lexicon 的值用哪个词库。两个词库都在安装包里：万象在系统数据目录的 wanxiang/ 下（scripts/make-wanxiang.sh 的输出），",
+      "雾凇还是系统数据目录的 lexicon.tsv（scripts/make-data.sh）。系统数据目录：Linux /usr/share/wowtype，macOS 安装包的 Resources，",
+      "Windows 安装目录的 data\\。各端都对照：",
+      "  fcitx5   fcitx5-addon/src/data_files.h 的 lexiconChoice、wowtype_engine.h 的 loadWowtypeConfig（wowtype-config-dump --lexicon）、wowtype_engine.cpp 的 resolveLexicon",
+      "  settings settings/wowtype-config 的 LEXICONS、lexicon_choice、read_config、migrate_lexicon_pack（scripts/test-config-contract.py）",
+      "  macos    macos/Sources/Shared/Config.swift 的 WowtypeConfig.lexiconChoice（macos/test.sh）、App/AppState.swift 的 lexiconPath 和迁移",
+      "  windows  windows/src/common/config.cpp 的 lexiconChoice（wowtype-windows-config-dump --lexicon）、tsf/engine_host.cpp 的 lexiconPath"
+    ],
+    "setting": "Lexicon",
+    "items": [
+      {"id": "wanxiang", "name": "万象拼音", "file": "wanxiang/lexicon.tsv", "license": "CC BY 4.0",
+       "url": "https://github.com/amzxyz/rime_wanxiang"},
+      {"id": "rime-ice", "name": "雾凇拼音", "file": "lexicon.tsv", "license": "GPL-3.0",
+       "url": "https://github.com/iDvel/rime-ice"}
+    ],
+    "rules": [
+      "值是某个 items 的 id（区分大小写，两边空白读的时候已经去掉了）就用它；空值和文件里没有这一行一样，用默认的万象（Lexicon 的 default），例外见 legacyDir；别的值都是文件路径（~/ 开头换成家目录）。",
+      "要的词库文件不在时依次退到 fallback 里还在的那个，都不在用演示词库。路径指的文件不在也一样（从 fallback 的第一个开始）。",
+      "环境变量 WOWTYPE_LEXICON 比 Lexicon 优先（Linux 插件；macOS、Windows 的输入法不认环境变量）。"
+    ],
+    "oldUsers": [
+      "0.7.18 及以前默认是雾凇，Lexicon 空着或没有就是默认（雾凇）。设置界面只写和默认值不一样的项，好让没动过的人跟着新默认值走；fcitx5-configtool 每项都写，写的也是空值。所以升级以后：",
+      "Lexicon 空着或没有（没动过词库）：换到万象。",
+      "Lexicon 空着或没有、而用户数据目录里有 legacyDir.dir 目录：留在雾凇。在 0.7.18 及以前想明确选雾凇，只能是下载了万象再选回雾凇：下载时建这个目录，删包时只删 dicts/wanxiang；选回雾凇时 macOS 写空值，Linux 的设置删掉 Lexicon 这一行，只能靠这个目录认出来。",
+      "Lexicon 是 legacyPack 里 lexicon.tsv 的路径（在用下载的万象）：照旧是万象；设置界面迁移时改成 wanxiang。",
+      "认不出的：Lexicon 指过别的词库文件、后来点回「雾凇拼音（默认）」的人（没下过万象包），那时的意思是用默认词库，升级后换到万象，在设置里再选一次雾凇就回去了。Windows 没有下载万象这一项，没人能明确选雾凇，都跟着换。"
+    ],
+    "fallback": ["wanxiang", "rime-ice"],
+    "legacyDir": {
+      "$comment": "Lexicon 空着或没有、而用户数据目录里有 dir 时读成 value。读文件时做（fcitx5 的 loadWowtypeConfig、设置界面的 read_config、macOS 的 WowtypeConfig.parse），设置界面也显示成它。Windows 没有下载过词库包，不用管。迁移以后 Lexicon 写明了，这条就不起作用；设置界面存盘时 Lexicon 等于默认值但这个目录还在（里面有用户自己的东西删不掉）也要写明 wanxiang。",
+      "dir": "dicts",
+      "value": "rime-ice",
+      "platforms": ["fcitx5", "settings", "macos"]
+    },
+    "legacyPack": {
+      "$comment": "0.7.18 及以前在设置里下载的万象词库包。安装包里有万象、dicts/ 在时，Linux 设置界面（wowtype-config --startup 和打开设置时）、macOS 输入法启动时迁移：Lexicon 指着包里的 lexicon.tsv 就改成 wanxiang；Lexicon 空着或没有就写明 rime-ice；然后删掉 dirs 里的目录（只有旧版自己建的这几个），dicts/ 空了也删。先存好设置再删，存不了什么都不删。安装包里没有万象时什么都不动。",
+      "dirs": ["dicts/wanxiang", "dicts/wanxiang.new", "dicts/wanxiang.old"],
+      "platforms": ["settings", "macos"]
+    },
+    "cases": [
+      {"value": "wanxiang", "lexicon": "wanxiang"},
+      {"value": "rime-ice", "lexicon": "rime-ice"},
+      {"value": "", "lexicon": "wanxiang"},
+      {"value": null, "lexicon": "wanxiang"},
+      {"value": "Wanxiang", "lexicon": "file"},
+      {"value": "rime_ice", "lexicon": "file"},
+      {"value": "/usr/share/wowtype/lexicon.tsv", "lexicon": "file"},
+      {"value": "~/.local/share/wowtype/dicts/wanxiang/lexicon.tsv", "lexicon": "file"},
+      {"value": "~/词库.tsv", "lexicon": "file"},
+      {"value": null, "legacyDir": true, "lexicon": "rime-ice"},
+      {"value": "", "legacyDir": true, "lexicon": "rime-ice"},
+      {"value": "wanxiang", "legacyDir": true, "lexicon": "wanxiang"},
+      {"value": "~/.local/share/wowtype/dicts/wanxiang/lexicon.tsv", "legacyDir": true, "lexicon": "file"}
+    ]
+  },
   "fcitx5External": {
     "keys": ["Settings"],
     "note": "fcitx5 配置工具里打开 wowtype-config 的按钮（ExternalOption），不存盘，不算设置项"

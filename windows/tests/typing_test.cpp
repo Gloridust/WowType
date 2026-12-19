@@ -472,8 +472,8 @@ LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
 
 // ---------------------------------------------------------------- 两个进程之间的学习（Windows 上每个应用各有一个引擎）
 //
-//   wowtype-windows-typing-test.exe --peer-wait <目录>   B：先开着，记下 shi 空格出的字，等 A 学完再打一次
-//   wowtype-windows-typing-test.exe --peer-learn <目录>  A：等 B 准备好，连着选 shi 的第三个候选几次（学到它），等存盘
+//   wowtype-windows-typing-test.exe --peer-wait <目录>   B：先开着，记下 ta 空格出的字，等 A 学完再打一次
+//   wowtype-windows-typing-test.exe --peer-learn <目录>  A：等 B 准备好，连着选 ta 的第三个候选几次（学到它），等存盘
 // 两个进程在 <目录> 里用小文件打招呼。B 第二次出的字应该是 A 学到的（各个应用学到的词几秒内都有，docs/WINDOWS.md）。
 // 接着 A 用 Ctrl+退格忘掉这个字：B 也忘了；B 存过盘以后 A 再合并，也不会回来。
 
@@ -514,31 +514,36 @@ std::wstring readFile(const std::wstring &path) {
     return out;
 }
 
-/// 打 shi 空格，返回上屏的那个字（输入框清空后打）。
-std::wstring commitShi() {
+/// 两个进程学的输入：ta（他、她、它）。两个词库的前三个都是这三个字，选两次「它」就排到第一。
+/// 以前是 shi：默认词库换成万象以后，万象里「是」的词频是「十」（第三个）的五百多倍，选六次也排不到第一（雾凇里「是」
+/// 只是「事」的六倍多，选两次就行）。这条测的是两个进程之间学到、忘掉，不是学得多快，所以换成两个词库都学得动的字。
+constexpr const char *kPeerInput = "ta";
+
+/// 打 ta 空格，返回上屏的那个字（输入框清空后打）。
+std::wstring commitPeerInput() {
     clear();
     focus();
-    typeKeys("shi ");
+    typeKeys("ta ");
     pump(400);
     return text();
 }
 
 int peerWait(const std::wstring &dir) {
-    const std::wstring before = commitShi();
-    check(before.size() == 1, "B：shi 空格出一个字", before);
+    const std::wstring before = commitPeerInput();
+    check(before.size() == 1, "B：ta 空格出一个字", before);
     writeFile(dir + L"\\ready", before);
     const bool learned = waitForFile(dir + L"\\learned", 120000);
     check(learned, "B：等到 A 学完");
     pump(1000); // 下一次按键时合并 A 存的
     const std::wstring wanted = readFile(dir + L"\\learned");
-    const std::wstring after = commitShi();
+    const std::wstring after = commitPeerInput();
     check(after == wanted, "B：A 在另一个进程里学到的字，B 不用重开就排到了第一（几秒内各个应用都有）",
           L"之前 " + before + L"，A 学的 " + wanted + L"，现在 " + after);
     writeFile(dir + L"\\b-checked", after);
     // A 忘掉它：B 下一次按键合并以后也忘了
     check(waitForFile(dir + L"\\forgot", 120000), "B：等到 A 忘掉");
     pump(1000);
-    const std::wstring afterForget = commitShi();
+    const std::wstring afterForget = commitPeerInput();
     check(afterForget.size() == 1 && afterForget != wanted, "B：A 在另一个进程里忘掉的字，B 也忘了",
           L"A 忘掉的 " + wanted + L"，现在 " + afterForget);
     // 让 B 存一次盘（存之前先合并 A 存的：A 忘掉的不会被 B 写回去）
@@ -553,11 +558,11 @@ int peerWait(const std::wstring &dir) {
 int peerLearn(const std::wstring &dir) {
     check(waitForFile(dir + L"\\ready", 120000), "A：等到 B 准备好");
     const std::wstring before = readFile(dir + L"\\ready");
-    // 选一次 shi 的第三个候选，记下是哪个字；再选几次同一个字。它学了以后会往前挪：按 1、2、3 找，
+    // 选一次 ta 的第三个候选，记下是哪个字；再选几次同一个字。它学了以后会往前挪：按 1、2、3 找，
     // 选错的紧接着退格（应用删掉，核心把这次学到的退回去）。每次都在清空的输入框里打，上文是空的
     clear();
     focus();
-    typeKeys("shi");
+    typeKeys(kPeerInput);
     tap('3');
     pump(300);
     const std::wstring picked = text();
@@ -565,7 +570,7 @@ int peerLearn(const std::wstring &dir) {
         for (char index = '1'; index <= '3'; ++index) {
             clear();
             focus();
-            typeKeys("shi");
+            typeKeys(kPeerInput);
             tap(index);
             pump(300);
             if (text() == picked) {
@@ -575,8 +580,8 @@ int peerLearn(const std::wstring &dir) {
             pump(200);
         }
     }
-    const std::wstring top = commitShi();
-    check(picked.size() == 1 && picked != before, "A：选了 shi 的第三个候选", picked);
+    const std::wstring top = commitPeerInput();
+    check(picked.size() == 1 && picked != before, "A：选了 ta 的第三个候选", picked);
     check(top == picked, "A：选了几次以后它排到了第一", L"选的 " + picked + L"，现在第一 " + top);
     // 等存盘（学到了词最多隔 2 秒存一次，存盘在核心的线程上）
     pump(4000);
@@ -589,21 +594,21 @@ int peerLearn(const std::wstring &dir) {
     pump(1000);
     clear();
     focus();
-    typeKeys("shi");
+    typeKeys(kPeerInput);
     sendKey(VK_CONTROL, false);
     tap(VK_BACK);
     sendKey(VK_CONTROL, true);
     pump(300);
     tap(VK_ESCAPE);
     pump(300);
-    const std::wstring afterForget = commitShi();
+    const std::wstring afterForget = commitPeerInput();
     check(afterForget.size() == 1 && afterForget != top, "A：Ctrl+退格忘掉学到的字", L"忘掉的 " + top + L"，现在 " + afterForget);
     pump(1500);
     writeFile(dir + L"\\forgot", top);
     // B 存过盘（B 内存里还有这个字的时候学的那些）：A 合并以后也不会回来
     check(waitForFile(dir + L"\\b-saved", 120000), "A：等到 B 存盘");
     pump(1000);
-    const std::wstring last = commitShi();
+    const std::wstring last = commitPeerInput();
     check(last.size() == 1 && last != top, "A：B 存过盘以后，A 忘掉的字也没有回来", L"忘掉的 " + top + L"，现在 " + last);
     return g_failures;
 }

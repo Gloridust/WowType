@@ -344,9 +344,10 @@ FCITX_CONFIGURATION(
     fcitx::Option<int, fcitx::IntConstrain> translateIdleMinutes{
         this, "TranslateIdleMinutes", "本地模型闲置几分钟后释放内存（0 不释放）", 5,
         fcitx::IntConstrain(0, 240)};
-    // 词库文件（拼音<TAB>词<TAB>频次）。WowType 设置里切换「万象」时写成
-    // ~/.local/share/wowtype/dicts/wanxiang/lexicon.tsv；文件不在就用默认的
-    fcitx::Option<std::string> lexicon{this, "Lexicon", "词库文件（留空用自带的雾凇词库）", ""};
+    // 词库：wanxiang（默认）、rime-ice 是安装包带的两个，别的值是词库文件（拼音<TAB>词<TAB>频次）的路径；
+    // 空值和没写一样是默认的万象。怎么认、老用户怎么办见 data_files.h 的 lexiconChoice（spec/config.json 的 lexicons）
+    fcitx::Option<std::string> lexicon{this, "Lexicon", "词库（wanxiang 万象、rime-ice 雾凇，或词库文件的路径）",
+                                       "wanxiang"};
     fcitx::ExternalOption settings{this, "Settings", "自定义词和更多设置", "wowtype-config"};);
 
 /// 键名、默认值、范围、可选值以 spec/config.json 为准（设置契约），改这里要先改规格；
@@ -398,9 +399,15 @@ inline fcitx::RawConfig wowtypeTopLevel(const fcitx::RawConfig &raw) {
     return out;
 }
 
-inline void loadWowtypeConfig(WowtypeConfig &config, const fcitx::RawConfig &file) {
+/// legacyLexiconDir：用户数据目录里有 dicts/（0.7.18 及以前下过万象词库包，见 data_files.h 的 kLegacyLexiconDir）。
+inline void loadWowtypeConfig(WowtypeConfig &config, const fcitx::RawConfig &file,
+                              bool legacyLexiconDir = false) {
     const fcitx::RawConfig raw = wowtypeTopLevel(file);
     config.load(raw);
+    // 0.7.18 及以前下过万象又在设置里选回雾凇的：那时写的是空值（Linux 的设置删掉这一行），不能当成没动过词库换到万象
+    if (const std::string *lexicon = raw.valueByPath("Lexicon"); legacyLexiconDir && (!lexicon || lexicon->empty())) {
+        config.lexicon.setValue("rime-ice");
+    }
     // 范围和上面 IntConstrain 的一样；不一样时契约测试（PageSize=12 读成 9）会报错
     clampWowtypeInt(config.pageSize, raw, 3, 9);
     clampWowtypeInt(config.translateIdleMinutes, raw, 0, 240);
