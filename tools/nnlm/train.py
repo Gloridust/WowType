@@ -28,6 +28,7 @@ WTNN 格式（小端）：
 说明的第一行是数据版本标记 `wowtype-data: nnlm.bin <版本> <来源>`（在文件前 4096 字节里，插件和设置界面
 按它认用户目录里的旧副本，见 docs/DATA.md），后面是 JSON（名字、版本、语料、许可证）。
 矩阵都按 [输出, 输入] 行存（和 PyTorch 的 Linear.weight 一样）。
+版本 3（大矩阵存成 8 位，文件小一半）不在这里导出，用 tools/nnlm/quantize.py 从这里导出的文件转。
 """
 
 import argparse
