@@ -5,6 +5,16 @@
 
 DIR 里是 tools/nnlm/prep_corpus.py 生成的 wiki.txt、lccc.txt（一行一句的简体纯文本）。要 PyTorch（有 CUDA 更好）。
 
+对话语料 LCCC 发布前按一张屏蔽词表整句删过：3 亿字里「中国」「支付」「母亲」「视频」「合同」「预算」一次都没有，
+「草」「税」「轮」「靠」「抽」「插」「余」这些字整个没有（「支持」却有 3 万次）。照常训，模型学到的是「聊天里不会说这些」，
+「手机支付」比「手机制服」低 6 个 nat。所以对话语料那几行算损失时，把屏蔽掉的接法从 softmax 里拿掉
+（[`lccc_mask`]：前一个字后面接这个字，维基里按比例该出现 10 次以上、对话里一次没有；或者这个字在对话里一次没有），
+这些接法只从维基学，对话语料不再当反例。--no-lccc-mask 关掉。
+
+对话语料里「的、地、得」「在、再」也常混着写（「慢慢的」是「慢慢地」的 6 倍，「写的好」比「写得好」多，「在也不」1390 次），
+照常训，模型就学会了把「写得不太清楚」打成「写的」、「再核对一遍」打成「在核对」。所以对话语料那几行的答案是这几个字之一时，
+损失按「这一组里任何一个」算（log 这一组的概率之和）：对话语料只教「这儿该有个 de / zai」，用哪个字只从维基学。--lccc-merge 改分组。
+
 结构和 nnlm.rs 的推理代码一一对应：GPT-2，默认 3 层、宽 256、4 个头、前馈 1024（和微信输入法自带的那个
 同样大小），--layers、--dim、--heads、--ff 可以改；最多 512 个位置，LayerNorm 在前，GELU 用 tanh 近似，
 输出层和字向量共用（logit = wte[字]·y）。编号 0 = 填充，1 = <unk>，2 = <s>（和 nnlm.rs 的约定一样）。
@@ -21,7 +31,6 @@ WTNN 格式（小端）：
 """
 
 import argparse
-import collections
 import json
 import math
 import os
@@ -79,33 +88,90 @@ class Model(nn.Module):
         return self.lnf(x) @ self.wte.weight.T
 
 
+def codepoints(path, chunk=1 << 26):
+    """逐块读一行一句的文本，每块在换行处切开，给出码位数组（uint32，换行是 10，每块以换行结尾）。"""
+    with open(path, "rb") as f:
+        rest = b""
+        while True:
+            block = f.read(chunk)
+            if not block:
+                break
+            block = rest + block
+            cut = block.rfind(b"\n") + 1
+            rest = block[cut:]
+            if cut:
+                yield np.frombuffer(block[:cut].decode("utf-8").encode("utf-32-le"), dtype=np.uint32)
+        if rest:
+            yield np.frombuffer((rest.decode("utf-8") + "\n").encode("utf-32-le"), dtype=np.uint32)
+
+
 def build_vocab(paths, max_chars, min_count):
-    counts = collections.Counter()
+    counts = np.zeros(0x110000, dtype=np.int64)
     for path in paths:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                counts.update(line.rstrip("\n"))
-    chars = [c for c, n in counts.most_common(max_chars) if n >= min_count and not c.isspace()]
-    total = sum(counts.values())
-    covered = sum(counts[c] for c in chars)
-    print(f"字表 {len(chars)} 个字，覆盖 {covered / total:.4%}")
+        for arr in codepoints(path):
+            counts += np.bincount(arr, minlength=0x110000)
+    counts[10] = 0
+    # 次数从多到少，一样多的按码位（确定性）；取前 max_chars 个里够 min_count、不是空白的
+    order = np.lexsort((np.arange(counts.size), -counts))[:max_chars]
+    chars = [chr(c) for c in order if counts[c] >= min_count and not chr(c).isspace()]
+    covered = sum(int(counts[ord(c)]) for c in chars)
+    print(f"字表 {len(chars)} 个字，覆盖 {covered / max(1, int(counts.sum())):.4%}")
     return {c: SPECIAL + i for i, c in enumerate(chars)}
 
 
 def encode(path, vocab, out):
-    """一行一句 -> <s> 字 字 ... 的 uint16 流；返回每句开头（<s>）的位置。"""
-    ids, starts = [], []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.rstrip("\n")
-            if not line:
-                continue
-            starts.append(len(ids))
-            ids.append(BOS)
-            ids.extend(vocab.get(c, UNK) for c in line)
-    arr = np.asarray(ids, dtype=np.uint16)
-    arr.tofile(out)
-    return np.asarray(starts, dtype=np.int64), len(arr)
+    """一行一句 -> <s> 字 字 ... 的 uint16 流（空行跳过）；返回每句开头（<s>）的位置和总长。"""
+    table = np.full(0x110000, UNK, dtype=np.uint16)
+    for c, i in vocab.items():
+        table[ord(c)] = i
+    table[10] = BOS
+    parts = []
+    for arr in codepoints(path):
+        # 每行结尾的换行换成下一行开头的 <s>：块里是 字… <s> 字… <s>，前面补一个 <s>、去掉最后一个
+        ids = table[arr]
+        parts.append(np.concatenate(([BOS], ids[:-1])).astype(np.uint16))
+    ids = np.concatenate(parts) if parts else np.zeros(0, dtype=np.uint16)
+    # 空行：<s> 后面紧跟 <s>（或者在最后）的那个 <s> 不要
+    bos = ids == BOS
+    empty = bos & np.concatenate((bos[1:], [True]))
+    ids = ids[~empty]
+    ids.tofile(out)
+    return np.flatnonzero(ids == BOS).astype(np.int64), len(ids)
+
+
+def pair_counts(path, vocab_size, chunk=1 << 27):
+    """uint16 流里相邻两个编号 (a, b) 各出现几次：[V, V] 的 int64。"""
+    data = np.memmap(path, dtype=np.uint16, mode="r")
+    counts = np.zeros(vocab_size * vocab_size, dtype=np.int64)
+    for start in range(0, max(0, len(data) - 1), chunk):
+        part = np.asarray(data[start:start + chunk + 1], dtype=np.int64)
+        counts += np.bincount(part[:-1] * vocab_size + part[1:], minlength=counts.size)
+    return counts.reshape(vocab_size, vocab_size)
+
+
+def lccc_mask(work, vocab_size, min_pair=10.0, min_char=20.0):
+    """对话语料（LCCC）被屏蔽词表删掉的接法：[V, V] 的 bool，mask[a, b] 是「a 后面接 b」在对话语料里算损失时不算。
+
+    - 两个字：(a, b) 在对话语料里一次没有，可按维基里 a 后面接 b 的比例，对话里 a 出现的次数该有 min_pair 次以上；
+    - 一个字：b 在对话语料里一次没有，按两边总字数折算该有 min_char 次以上（「草」「税」「轮」整个被删的字）。
+    只挑对话语料里一次都没有的，所以拿掉以后对话语料里不会有哪个字算不了损失。存在 WORK/lccc_mask.npy。"""
+    path = os.path.join(work, "lccc_mask.npy")
+    if os.path.exists(path):
+        mask = np.load(path)
+        if mask.shape == (vocab_size, vocab_size):
+            return mask
+    lccc = pair_counts(os.path.join(work, "lccc.u16"), vocab_size)
+    wiki = pair_counts(os.path.join(work, "wiki.u16"), vocab_size)
+    expected = lccc.sum(1, keepdims=True) * (wiki / np.maximum(wiki.sum(1, keepdims=True), 1))
+    mask = (lccc == 0) & (expected >= min_pair)
+    lccc_chars, wiki_chars = lccc.sum(0), wiki.sum(0)
+    gone = (lccc_chars == 0) & (wiki_chars * (lccc_chars.sum() / max(1, wiki_chars.sum())) >= min_char)
+    mask |= gone[None, :]
+    # 填充、<unk>、<s> 不动：句子在哪儿结束照常从对话语料学
+    mask[:, :SPECIAL] = False
+    mask[:SPECIAL - 1, :] = False
+    np.save(path, mask)
+    return mask
 
 
 class Stream:
@@ -162,11 +228,15 @@ def main():
     ap.add_argument("--work", help="放编码后的语料和检查点的目录，默认 --text 目录")
     ap.add_argument("--steps", type=int, default=20000)
     ap.add_argument("--batch", type=int, default=512)
+    ap.add_argument("--accum", type=int, default=1, help="每步分几次算、梯度攒起来再更新（显存不够时用，等效的批大小不变）")
     ap.add_argument("--seq", type=int, default=96)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--max-chars", type=int, default=7000)
     ap.add_argument("--min-count", type=int, default=50)
     ap.add_argument("--lccc-weight", type=float, default=0.6, help="每批里对话语料占的比例")
+    ap.add_argument("--no-lccc-mask", action="store_true", help="对话语料被屏蔽词表删掉的接法也照常当反例（见文件头）")
+    ap.add_argument("--lccc-merge", default="的地得,在再",
+                    help="对话语料里常混着写的字，逗号分开几组；对话语料只学「是这一组里的一个」（见文件头），空的不合并")
     ap.add_argument("--version", default=time.strftime("%Y.%m.%d.0"))
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--dim", type=int, default=D, help="宽（每个头 dim/heads 维）")
@@ -247,32 +317,75 @@ def main():
         return args.lr * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * progress)))
 
     n_lccc = int(args.batch * args.lccc_weight)
+    mask = None
+    if n_lccc and not args.no_lccc_mask:
+        found = lccc_mask(work, vocab_size)
+        inv = {i: c for c, i in vocab.items()}
+        whole = np.flatnonzero(found[SPECIAL:].all(0))
+        print(f"对话语料拿掉的接法 {int(found.sum())} 个，其中整个没有的字 {len(whole)} 个："
+              + "".join(inv.get(int(i), "") for i in whole[:60]))
+        mask = torch.from_numpy(found).to(device)
+    # 对话语料混着写的几组字：group_of[编号] = 第几组（-1 不在哪组里），groups[k] = 这一组的编号
+    groups = []
+    for spec in filter(None, (args.lccc_merge or "").split(",")):
+        ids = [vocab[c] for c in spec if c in vocab]
+        if len(ids) >= 2:
+            groups.append(torch.tensor(ids, device=device))
+    group_of = torch.full((vocab_size,), -1, dtype=torch.long, device=device)
+    for k, ids in enumerate(groups):
+        group_of[ids] = k
+    if n_lccc and groups:
+        print("对话语料只学「是这一组里的一个」：" + "、".join("".join(c for c, i in vocab.items() if i in set(g.tolist()))
+                                                         for g in groups))
+
+    # 每次算的一小批：前 chat_rows 行是对话语料，后面是维基（--accum 把一步拆成几小批，比例不变）
+    accum = max(1, args.accum)
+    chat_rows = round(n_lccc / accum)
+    wiki_rows = args.batch // accum - chat_rows
 
     def get_batch(valid=False):
-        rows = torch.cat([streams["lccc"].batch(n_lccc, rng, valid),
-                          streams["wiki"].batch(args.batch - n_lccc, rng, valid)])
+        rows = torch.cat([streams["lccc"].batch(chat_rows, rng, valid),
+                          streams["wiki"].batch(wiki_rows, rng, valid)])
         rows = rows.to(device, non_blocking=True)
         return rows[:, :-1], rows[:, 1:]
 
     def loss_of(x, y):
         with torch.autocast(device_type=device, dtype=torch.bfloat16, enabled=device == "cuda"):
             logits = model(x)
-        return F.cross_entropy(logits.float().reshape(-1, vocab_size), y.reshape(-1), ignore_index=PAD)
+        logits = logits.float()
+        if mask is not None and chat_rows:
+            # 前 chat_rows 行是对话语料：被屏蔽词表删掉的接法不进 softmax（它们从来不是这几行的答案）
+            logits[:chat_rows].masked_fill_(mask[x[:chat_rows]], float("-inf"))
+        if not (chat_rows and groups):
+            return F.cross_entropy(logits.reshape(-1, vocab_size), y.reshape(-1), ignore_index=PAD)
+        # 逐位置的交叉熵 = log Σ exp(全部) − 答案的 logit；对话语料里答案在某一组里时，答案的 logit 换成这一组的
+        # log Σ exp，也就是再减去（这一组的 log Σ exp − 答案的 logit）。修正量只在对话语料那几行、这几个字上算，
+        # 不另外开整个词表那么大的张量（显存和不合并时一样）
+        loss = F.cross_entropy(logits.reshape(-1, vocab_size), y.reshape(-1), ignore_index=PAD,
+                               reduction="none").view_as(y)
+        chat, chat_y = logits[:chat_rows], y[:chat_rows]
+        own = chat.gather(-1, chat_y.unsqueeze(-1)).squeeze(-1)
+        fix = torch.zeros_like(own)
+        for k, ids in enumerate(groups):
+            fix = torch.where(group_of[chat_y] == k, torch.logsumexp(chat[..., ids], -1) - own, fix)
+        loss = torch.cat([loss[:chat_rows] - fix, loss[chat_rows:]])
+        return loss[y != PAD].mean()
 
     started = time.time()
     for step in range(first, args.steps + 1):
         for g in opt.param_groups:
             g["lr"] = lr_at(step)
-        x, y = get_batch()
-        loss = loss_of(x, y)
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        for _ in range(accum):
+            x, y = get_batch()
+            loss = loss_of(x, y)
+            (loss / accum).backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         if step % 500 == 0 or step == args.steps:
             model.eval()
             with torch.no_grad():
-                vl = sum(loss_of(*get_batch(valid=True)).item() for _ in range(8)) / 8
+                vl = sum(loss_of(*get_batch(valid=True)).item() for _ in range(8 * accum)) / (8 * accum)
             model.train()
             print(f"step {step} train {loss.item():.3f} valid {vl:.3f} "
                   f"({(time.time() - started) / 60:.1f} 分钟)", flush=True)
