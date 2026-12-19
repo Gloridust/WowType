@@ -276,6 +276,8 @@ private struct GeneralPage: View {
         }
         PrefGroup("外观") {
             StepperRow(title: "候选字号", value: $model.config.candidateFontSize, range: 10...40)
+            RowDivider()
+            SwitchRow(title: "毛玻璃候选框", subtitle: "用系统的透明模糊背景，透出背后的窗口", isOn: $model.config.candidateGlass)
         }
         // 设置窗口自己的样子（不管候选框），和 Linux、Windows 的设置窗口一样
         PrefGroup("设置窗口") {

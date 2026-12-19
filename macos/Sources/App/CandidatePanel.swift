@@ -29,8 +29,20 @@ struct CandidateTheme {
         highlight: .rgb(0x13B57C), highlightText: .rgb(0xFFFFFF), arrow: .rgb(0x3CCB93),
         row: .rgb(0x13B57C, alpha: 0.2))
 
-    static func matching(_ appearance: NSAppearance) -> CandidateTheme {
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+    /// 毛玻璃模式：底色透明，交给面板背后的 NSVisualEffectView；字、选中色不变
+    static let glassLight = CandidateTheme(
+        background: .clear, border: .rgb(0x000000, alpha: 0.10), text: .rgb(0x1D2321), label: .rgb(0x7A8580),
+        highlight: .rgb(0x0EAF76), highlightText: .rgb(0xFFFFFF), arrow: .rgb(0x0EAF76),
+        row: .rgb(0x0EAF76, alpha: 0.12))
+    static let glassDark = CandidateTheme(
+        background: .clear, border: .rgb(0xFFFFFF, alpha: 0.12), text: .rgb(0xE6EAE8), label: .rgb(0x8E9894),
+        highlight: .rgb(0x13B57C), highlightText: .rgb(0xFFFFFF), arrow: .rgb(0x3CCB93),
+        row: .rgb(0x13B57C, alpha: 0.2))
+
+    static func matching(_ appearance: NSAppearance, glass: Bool = false) -> CandidateTheme {
+        let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        if glass { return isDark ? glassDark : glassLight }
+        return isDark ? dark : light
     }
 }
 
@@ -284,6 +296,10 @@ struct CandidateLayout {
 
 /// 照 CandidateLayout 画候选框。颜色按自己的外观（跟着系统的浅色 / 深色）挑。
 final class CandidateView: NSView {
+    /// 毛玻璃模式：不画不透明底色，由面板的 NSVisualEffectView 透出背后的窗口
+    var glass = false {
+        didSet { needsDisplay = true }
+    }
     var layout: CandidateLayout? {
         didSet { needsDisplay = true }
     }
@@ -379,7 +395,7 @@ final class CandidateView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let layout else { return }
-        let theme = CandidateTheme.matching(effectiveAppearance)
+        let theme = CandidateTheme.matching(effectiveAppearance, glass: glass)
 
         let panel = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
                                  xRadius: CandidateLayout.cornerRadius - 0.5,
@@ -445,7 +461,17 @@ final class CandidateView: NSView {
 
 final class CandidatePanel {
     private let panel: NSPanel
+    private let container = NSView()
+    private let effect = NSVisualEffectView()
     private let view = CandidateView()
+    /// 毛玻璃（CandidateGlass）：用系统的透明模糊背景，默认关
+    var glass = false {
+        didSet {
+            view.glass = glass
+            effect.isHidden = !glass
+            panel.invalidateShadow()
+        }
+    }
     /// 候选的字号（磅）；序号小一号
     var fontSize: CGFloat = 17
     /// 输入框这一行和候选框之间
@@ -492,7 +518,22 @@ final class CandidatePanel {
         // 鼠标能点候选、翻页箭头，能滚轮翻页（CandidateView）；面板不会变成前台窗口，应用的输入框一直是焦点
         panel.ignoresMouseEvents = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        panel.contentView = view
+        container.frame = NSRect(x: 0, y: 0, width: 100, height: 30)
+        container.wantsLayer = true
+        container.layer?.cornerRadius = CandidateLayout.cornerRadius
+        container.layer?.masksToBounds = true
+        effect.frame = container.bounds
+        effect.autoresizingMask = [.width, .height]
+        effect.material = .popover
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.isEmphasized = false
+        effect.isHidden = true
+        view.frame = container.bounds
+        view.autoresizingMask = [.width, .height]
+        container.addSubview(effect)
+        container.addSubview(view)
+        panel.contentView = container
     }
 
     func hide() {
