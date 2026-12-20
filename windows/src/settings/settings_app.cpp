@@ -170,7 +170,7 @@ const std::vector<Page> &pages() {
                    "Lexicon", "TypingStats", "SettingsTheme", "SettingsAccent"}},
         {L"候选", {"CandidateLayout", "PageSize", "CandidateFontSize", "ArrowKeys", "PageKeysMinusEqual",
                    "PageKeysBracket", "PageKeysCommaPeriod", "PageKeysTab", "SelectKeys", "PickChar", "Association"}},
-        {L"输入", {"TypoCorrection", "RareExtChars", "InlineSpaceSeparator", "DateTime", "Calculator", "AutoSpace", "AutoSpaceLetters",
+        {L"输入", {"TypoCorrection", "HistoryWeight", "RareExtChars", "InlineSpaceSeparator", "DateTime", "Calculator", "AutoSpace", "AutoSpaceLetters",
                    "AutoSpaceDigits", "EmojiSuggest",
                    // 开发者模式排在最后：勾上要先确认，下面是导出、清空打字记录的两个按钮（docs/DEVLOG.md）
                    "DeveloperMode"}},
@@ -220,6 +220,7 @@ const std::map<std::string, std::wstring> &labels() {
         {"PickChar", L"以词定字（[ ] 取首字、末字）"},
         {"Association", L"上屏以后的联想"},
         {"TypoCorrection", L"按错键纠错"},
+        {"HistoryWeight", L"用户习惯权重（%，100 是默认）"},
         {"RareExtChars", L"出生僻字（CJK 扩展区）"},
         {"InlineSpaceSeparator", L"输入框里的拼音用空格分音节（不用 '）"},
         {"DateTime", L"日期时间候选（riqi、shijian）"},

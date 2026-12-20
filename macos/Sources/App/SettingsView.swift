@@ -548,6 +548,9 @@ private struct InputPage: View {
             RowDivider()
             SwitchRow(title: "按错键自动纠正", subtitle: "zhognguo → 中国（全拼时）", isOn: $model.config.typoCorrection)
             RowDivider()
+            StepperRow(title: "用户习惯权重（%）", subtitle: "100 和以前一样，0 不按选过的词提前",
+                       value: $model.config.historyWeight, range: 0...1000)
+            RowDivider()
             SwitchRow(title: "繁体字", isOn: $model.config.traditional)
             RowDivider()
             SwitchRow(title: "更多生僻字", subtitle: "要装能显示它们的字体，比如花园明朝",

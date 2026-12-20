@@ -164,6 +164,7 @@ FuzzyHuangWang=False
 FuzzyUnIong=False
 FuzzyEngOng=False
 TypoCorrection=True
+HistoryWeight=100
 RareExtChars=False
 InlineSpaceSeparator=False
 InputScheme=Quanpin
@@ -225,6 +226,7 @@ Lexicon=
 | `ArrowKeys` | 打字途中方向键做什么（#129），设置界面里叫「方向键」：`Candidates`「都用来选词」（默认），跟着候选排列，横排 `←` `→` 选词、`↑` 上一页、`↓` 展开更多候选，竖排 `↑` `↓` 选词、`←` `→` 翻页；`Caret`「左右键移动光标」，横排竖排都是 `↑` `↓` 选词（到了一页的两头接着翻页），`←` `→` 在拼音里移动光标：打的字母插在光标处，退格删光标前一个，`Home`、`End`、`Delete` 也管光标，到了两头再按什么也不做；方向键不翻页，翻页用 `PgUp` `PgDn` 和翻页键，横排也不展开面板。双拼时光标在中间，编辑区显示打的键；「译」里拼音在原文框里，没有光标 |
 | `PageSize` | 每页候选个数，3–9 |
 | `VoiceSilenceTimeout` | 点按说话（点一下语音键开始说）时没声音多久自动结束，毫秒，0–60000，默认 `1500`（1.5 秒）。设置「语音」页里叫「停顿多久自动结束」，能选 1.5、3、5、10、30 秒和「不自动结束」（`0`：只有再点一下语音键才结束，`Esc` 取消）。一次最长录 2 分钟，到了照常出结果。长按说话松开就结束，不受这一项影响（#285） |
+| `HistoryWeight` | 用户习惯权重（%）：0–1000，默认 `100`，和以前一样；`0` 不按选过的词提前，最大 `1000`（10 倍）。只乘在选词热度上（排序特征 `history_hot_val`，和「选过的词提前 / 顶替首选」看的热度）；基础词库词频、语言模型、搭配不受影响。设置界面在「输入」页的「拼音」一组。对基础词频差得多的同音单字，要把权重调得很高（接近 `1000`）才盖得过词频差；例如词库频次差 32 倍、`history.tsv` 里两个词的热度是 15 和 12.96，约 `850` 以上时更常选的那个才排第一 |
 | `Fuzzy`、`TypoCorrection`、`Traditional`、`DateTime`、`Calculator`、`Toolbar`、`ClipboardHistory`、`Voice`、`VoiceCopy`、`EmojiSuggest`、`Translate`、`TranslateFormal`、`TranslateOneShot`、`CheckUpdate`、`BetaUpdates`、`TypingStats` | `True` / `False` |
 | `ClipboardSync`、`ClipboardSyncLan`、`ClipboardSyncRelayUrl`、`ClipboardSyncDeviceName`、`ClipboardSyncPaste` | [跨设备复制粘贴](SYNC.md)：总开关（默认关）、局域网直连（默认开）、自建中转服务的地址（空着不用）、这台设备的名字（空着用主机名）、收到的也放进系统剪贴板（默认开）。配对在设置界面里做，组密钥存在 `~/.config/wowtype/sync.json`，中转服务的访问口令存在 `~/.config/wowtype/sync-relay.key`（macOS、Windows 在各自的数据目录里），都不写进 `wowtype.conf`。Windows 没有最后一项，收到的总是放进系统剪贴板 |
 | `AutoSpace`、`AutoSpaceLetters`、`AutoSpaceDigits` | 中英文之间自动加空格：总开关（默认关）、汉字和字母之间、汉字和数字之间。要应用报告光标前的文字才生效（终端等不支持），密码、网址、邮箱输入框不加 |
