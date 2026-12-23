@@ -271,7 +271,7 @@ let arguments = CommandLine.arguments
 if arguments.count > 1 {
     let ok: Bool
     switch arguments[1] {
-    case "--register": ok = Installer.register()
+    case "--register": ok = Installer.register(cleanup: arguments.dropFirst(2).first == "--cleanup")
     case "--enable": ok = Installer.enable()
     case "--select": ok = Installer.select()
     case "--disable": ok = Installer.disable()
@@ -290,7 +290,7 @@ if arguments.count > 1 {
         ok = true
     case "--mode": ok = modeCommand(Array(arguments.dropFirst()))
     default:
-        print("用法：WowType [--register | --enable | --select | --disable | --selftest | --settings [页面] | --version |\n"
+        print("用法：WowType [--register [--cleanup] | --enable | --select | --disable | --selftest | --settings [页面] | --version |\n"
               + "              --install-lexicon [wanxiang | 文件.tar.gz] | --use-lexicon rime-ice|wanxiang |\n"
               + "              --download-model | --install-voice-model [语音包.apk] |\n"
               + "              --remove-voice-model | --voice-test 说的话.wav | --uninstall |\n"

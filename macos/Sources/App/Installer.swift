@@ -10,16 +10,59 @@ enum Installer {
     static let bundleID = Bundle.main.bundleIdentifier ?? "io.github.gloridust.inputmethod.WowType"
     static var modeID: String { bundleID + ".Hans" }
 
-    static func register() -> Bool {
+    // 只在安装脚本显式要求时清理。日常启动、手动登记、--enable 的重试都不动其他副本。
+    static func register(cleanup: Bool = false) -> Bool {
+        if cleanup {
+            let copies = NSWorkspace.shared.urlsForApplications(withBundleIdentifier: bundleID)
+            refreshLaunchServices(installed: Bundle.main.bundleURL, home: FileManager.default.homeDirectoryForCurrentUser,
+                                  registered: copies) { flag, path in
+                try LocalModelInstaller.run(lsregister, [flag, path], timeout: 3)
+            }
+        }
         let status = TISRegisterInputSource(Bundle.main.bundleURL as CFURL)
         print(status == noErr ? "已登记 \(Bundle.main.bundleURL.path)" : "登记失败（\(status)）")
         return status == noErr
     }
 
+    /// 只撤销当前用户构建、解压的同名同 ID 副本的登记，不删除文件。
+    /// 不处理其他用户、系统安装、外置卷或指向正式安装的符号链接。
+    static func refreshLaunchServices(installed: URL, home: URL, registered: [URL],
+                                      run: (String, String) throws -> Void) {
+        let fm = FileManager.default
+        let app = installed.resolvingSymlinksInPath()
+        let userApp = home.appendingPathComponent("Library/Input Methods/WowType.app")
+        let systemApp = URL(fileURLWithPath: "/Library/Input Methods/WowType.app")
+        guard [userApp, systemApp].contains(where: { $0.resolvingSymlinksInPath().path == app.path }) else { return }
+
+        let roots = [home, fm.temporaryDirectory, URL(fileURLWithPath: "/tmp")]
+            .map { $0.resolvingSymlinksInPath().path + "/" }
+        var seen = Set<String>()
+        var failures = 0
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        for url in registered where url.isFileURL {
+            let copy = url.resolvingSymlinksInPath()
+            guard copy.path != app.path, copy.lastPathComponent == "WowType.app",
+                  copy.deletingLastPathComponent().lastPathComponent != "Input Methods",
+                  roots.contains(where: { copy.path.hasPrefix($0) }),
+                  seen.insert(copy.path).inserted,
+                  let attrs = try? fm.attributesOfItem(atPath: copy.path),
+                  (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == geteuid(),
+                  Bundle(url: copy)?.bundleIdentifier == bundleID else { continue }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                NSLog("WowType: 清理 LaunchServices 登记超时，跳过剩余副本")
+                break
+            }
+            do { try run("-u", copy.path) } catch { failures += 1 }
+        }
+        // 即使个别副本注销失败，也刷新正式版本，随后照常调用 TISRegisterInputSource。
+        do { try run("-f", app.path) } catch { failures += 1 }
+        if failures > 0 { NSLog("WowType: LaunchServices 有 %d 项操作失败，继续登记输入法", failures) }
+    }
+
     /// 这个安装包登记过的输入源（includeAllInstalled：没打开的也要列出来）。
-    private static func sources() -> [TISInputSource] {
+    private static func sources(all: Bool = true) -> [TISInputSource] {
         let filter = [kTISPropertyBundleID as String: bundleID] as CFDictionary
-        guard let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource] else {
+        guard let list = TISCreateInputSourceList(filter, all)?.takeRetainedValue() as? [TISInputSource] else {
             return []
         }
         return list
@@ -35,32 +78,119 @@ enum Installer {
         return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue())
     }
 
-    private static func mode() -> TISInputSource? {
-        sources().first { string($0, kTISPropertyInputSourceID) == modeID }
+    private static func source(_ id: String, all: Bool = true) -> TISInputSource? {
+        sources(all: all).first { string($0, kTISPropertyInputSourceID) == id }
+    }
+
+    // 子模式的 enabled 位在主输入法关闭后也可能为真。另查只列已启用项的 TIS 列表和
+    // AppKit 输入框能用的列表，不能仅凭 TISEnableInputSource 返回 noErr 就报告成功。
+    struct SourceStatus {
+        let parent: Bool?
+        let mode: Bool?
+        let selectable: Bool
+        let listed: Bool
+        let selected: Bool
+
+        var ready: Bool { parent == true && mode == true && selectable && listed }
+
+        var summary: String {
+            func label(_ enabled: Bool?) -> String {
+                guard let enabled else { return "未登记" }
+                return enabled ? "已打开" : "没打开"
+            }
+            return "主输入法\(label(parent))，简体模式\(label(mode))，"
+                + "TIS 可选=\(selectable)，输入框可用=\(listed)，当前选中=\(selected)"
+        }
+    }
+
+    static func status() -> SourceStatus {
+        let installed = sources()
+        func enabled(_ id: String) -> Bool? {
+            installed.first { string($0, kTISPropertyInputSourceID) == id }
+                .map { bool($0, kTISPropertyInputSourceIsEnabled) }
+        }
+        let selectable = source(modeID, all: false).map { bool($0, kTISPropertyInputSourceIsSelectCapable) } ?? false
+        // 不激活这个输入框，不改变前台应用或当前输入源。
+        let view = NSTextView(frame: .zero)
+        let context = NSTextInputContext(client: view)
+        return SourceStatus(parent: enabled(bundleID), mode: enabled(modeID), selectable: selectable,
+                            listed: context.keyboardInputSources?.contains(modeID) == true,
+                            selected: currentSource() == .wowType && context.selectedKeyboardInputSource == modeID)
+    }
+
+    // 只在安装命令中等待系统更新登记，输入法运行时不会走这里。每次都重新取对象，
+    // 登记前的 TISInputSource 可能仍保留旧状态。
+    static func ensureEnabled(read: () -> SourceStatus, open: (String) -> Void,
+                              registerAgain: () -> Void, wait: () -> Void) -> Bool {
+        func attempt() -> Bool {
+            let before = read()
+            if before.ready { return true }
+            guard before.parent != nil else { return false }
+            // 主项关闭，或两项都开但可用列表缺失时，从主项开始刷新。
+            if before.parent == false || before.mode == true {
+                open(bundleID)
+                wait()
+            }
+            let after = read()
+            if after.ready { return true }
+            if after.mode != nil { open(modeID) }
+            for _ in 0..<5 {
+                wait()
+                if read().ready { return true }
+            }
+            return false
+        }
+        if attempt() { return true }
+        registerAgain()
+        wait()
+        return attempt()
+    }
+
+    // 系统可能短暂激活后立即回退，连续两次都在可用列表中且被选中才确认。
+    static func confirmSelection(read: () -> SourceStatus, wait: () -> Void) -> Bool {
+        var previous = false
+        for _ in 0..<5 {
+            wait()
+            let current = read()
+            let selected = current.ready && current.selected
+            if previous && selected { return true }
+            previous = selected
+        }
+        return false
+    }
+
+    private static func waitForUpdate() {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
     }
 
     static func enable() -> Bool {
-        guard let source = mode() else {
-            print("没找到输入源 \(modeID)：先 --register，可能要等几秒或重新登录")
-            return false
-        }
-        if bool(source, kTISPropertyInputSourceIsEnabled) {
-            print("已经打开了")
-            return true
-        }
-        let status = TISEnableInputSource(source)
-        print(status == noErr ? "已打开 \(modeID)" : "打开失败（\(status)）")
-        return status == noErr
+        _ = NSApplication.shared
+        let ok = ensureEnabled(read: status, open: { id in
+            guard let item = source(id) else { return }
+            let result = TISEnableInputSource(item)
+            if result != noErr { print("打开 \(id) 失败（\(result)）") }
+        }, registerAgain: { _ = register() }, wait: waitForUpdate)
+        print(ok ? "已打开 \(modeID)" : "打开失败：\(sourceSummary)")
+        return ok
     }
 
     static func select() -> Bool {
-        guard let source = mode() else {
-            print("没找到输入源 \(modeID)")
+        _ = NSApplication.shared
+        guard status().ready, let item = source(modeID, all: false) else {
+            print("输入源不可用，请先 --enable：\(sourceSummary)")
             return false
         }
-        let status = TISSelectInputSource(source)
-        print(status == noErr ? "已切到 WowType" : "切换失败（\(status)）")
-        return status == noErr
+        let result = TISSelectInputSource(item)
+        guard result == noErr else {
+            print("切换失败（\(result)）")
+            return false
+        }
+        if confirmSelection(read: status, wait: waitForUpdate) {
+            print("系统当前输入源为 WowType")
+            return true
+        }
+        print("未确认切换：\(sourceSummary)")
+        return false
     }
 
     static func disable() -> Bool {
@@ -72,22 +202,25 @@ enum Installer {
         return ok
     }
 
-    /// 系统现在用的输入源是不是 WowType（InitialMode 用来分清切走了输入法还是只换了应用）；问不到是 nil。在主线程上调。
-    static var isCurrentSource: Bool? {
-        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return nil }
-        if let bundle = string(source, kTISPropertyBundleID) {
-            return bundle == bundleID
-        }
-        return string(source, kTISPropertyInputSourceID).map { $0.hasPrefix(bundleID) }
+    // 只记录类别，不记录应用、窗口或输入内容。安全输入时不把临时英文键盘算成切走。
+    enum CurrentSource: String {
+        case wowType, abc, other, unknown, secure
+
+        var switchedAway: Bool { self == .abc || self == .other }
+    }
+
+    static func currentSource() -> CurrentSource {
+        if IsSecureEventInputEnabled() { return .secure }
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return .unknown }
+        let id = string(source, kTISPropertyInputSourceID)
+        if id == "com.apple.keylayout.ABC" { return .abc }
+        let bundle = string(source, kTISPropertyBundleID)
+        if bundle == bundleID || id == modeID || id == bundleID { return .wowType }
+        return id == nil && bundle == nil ? .unknown : .other
     }
 
     /// 诊断信息用：系统里登记了没有、打开了没有、是不是正在用（在主线程上调）
-    static var sourceSummary: String {
-        guard let source = mode() else { return "系统里没有登记（没找到 \(modeID)）" }
-        let enabled = bool(source, kTISPropertyInputSourceIsEnabled)
-        let selected = bool(source, kTISPropertyInputSourceIsSelected)
-        return "已登记，" + (enabled ? "已打开" : "没打开") + (selected ? "，正在用" : "")
-    }
+    static var sourceSummary: String { status().summary }
 
     // MARK: 卸载
 

@@ -3,6 +3,9 @@
 import AppKit
 import Carbon
 import CWowtype
+import os
+
+let inputSourceLog = Logger(subsystem: "WowType", category: "inputSource")
 
 final class AppState: NSObject {
     static let shared = AppState()
@@ -60,15 +63,26 @@ final class AppState: NSObject {
     private(set) var switchGeneration = 1
     /// 切走过 WowType（停用以后系统当前的输入源不是它）：下一次有输入框用到 WowType 时开新的一轮
     private var switchedAway = false
-    /// 停用以后过这么久再看系统当前的输入源（切输入法时系统先停用、再换输入源）
-    private let switchCheckDelay: TimeInterval = 0.3
+    var readInputSource: () -> Installer.CurrentSource = Installer.currentSource
+    private var switchCheck = 0
 
-    /// 输入控制器停用了（切输入法、换应用、点到别处都会）：过一会儿看系统现在用的还是不是 WowType，
-    /// 不是就记下切走了。安全输入开着（密码框里系统临时换成英文键盘）时不算，和 Linux 一样。
+    /// 系统可能先停用再更换输入源。通知若漏掉或合并，等 300ms 才查会漏掉快速往返。
+    /// 先看一次，再在主队列下一轮、切换途中和原来的延迟点补查。重新激活就作废旧检查，
+    /// 单纯换焦点（一直是 WowType）不重置中英文模式。
     func noteDeactivated() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + switchCheckDelay) { [weak self] in
-            guard let self, !IsSecureEventInputEnabled(), Installer.isCurrentSource == false else { return }
-            self.switchedAway = true
+        switchCheck += 1
+        let check = switchCheck
+        func sample() {
+            guard switchCheck == check, !switchedAway else { return }
+            let source = readInputSource()
+            if source.switchedAway {
+                switchedAway = true
+                inputSourceLog.notice("observed away source=\(source.rawValue, privacy: .public)")
+            }
+        }
+        sample()
+        for delay in [0.0, 0.04, 0.3] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { sample() }
         }
     }
 
@@ -87,6 +101,7 @@ final class AppState: NSObject {
     /// 输入控制器启用了：切走过就开新的一轮，返回现在是第几轮、这一下是不是刚从别的输入法切回来
     /// （刚切回来按 InitialMode，不按 WindowMode，和 Linux 一样）。
     func noteActivated() -> (generation: Int, switchedBack: Bool) {
+        switchCheck += 1
         let switchedBack = switchedAway
         if switchedAway {
             switchedAway = false
@@ -111,10 +126,21 @@ final class AppState: NSObject {
     /// 进程启动时调一次（main.swift）。用选择器而不是 block：deliverImmediately 只有这个注册入口有。
     /// 选择器要在主线程的 run loop 上送，输入源变更通知是系统全局派发的。
     func watchInputSourceChanges() {
-        DistributedNotificationCenter.default().addObserver(
+        let center = DistributedNotificationCenter.default()
+        center.addObserver(
+            self, selector: #selector(enabledSourcesChanged(_:)),
+            name: NSNotification.Name(kTISNotifyEnabledKeyboardInputSourcesChanged as String),
+            object: nil, suspensionBehavior: .deliverImmediately)
+        center.addObserver(
             self, selector: #selector(inputSourceChanged(_:)),
             name: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
             object: nil, suspensionBehavior: .deliverImmediately)
+    }
+
+    // 用户也可能是主动移除输入法。这里只留下诊断记录，不能自动把它加回去。
+    @objc private func enabledSourcesChanged(_ notification: Notification) {
+        let summary = Installer.sourceSummary
+        inputSourceLog.notice("enabled list changed: \(summary, privacy: .public)")
     }
 
     @objc private func inputSourceChanged(_ notification: Notification) {
@@ -125,7 +151,9 @@ final class AppState: NSObject {
     /// 正常切换（菜单栏、系统快捷键）里 deactivateServer 已经收过了，这里是空转；
     /// 切到 WowType、问不到当前输入源、安全输入开着（密码框里系统临时换键盘，不算切走）时不动。
     private func finalizeIfSwitchedAway() {
-        guard Installer.isCurrentSource == false, !IsSecureEventInputEnabled() else { return }
+        let source = readInputSource()
+        inputSourceLog.notice("notification source=\(source.rawValue, privacy: .public)")
+        guard source.switchedAway else { return }
         switchedAway = true
         activeController?.finalizeStrandedComposition()
     }

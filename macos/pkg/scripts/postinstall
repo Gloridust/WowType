@@ -29,13 +29,13 @@ bin="$app/Contents/MacOS/WowType"
 # preinstall 停掉旧进程以后、新文件落盘之前，系统可能已经把旧程序又拉起来了（按一次键就会）：
 # 再停一次，下面登记完拉起来的才是新版。不然装完菜单里还是旧版本，要注销才换
 /usr/bin/pkill -x -u "$(id -u "${user:-$(id -un)}" 2>/dev/null || id -u)" WowType 2>/dev/null || true
-as_user "$bin" --register || echo "WowType postinstall: 登记失败"
+as_user "$bin" --register --cleanup || echo "WowType postinstall: 登记失败"
 # 菜单栏的输入法菜单会缓存图标：升级换了图标时不重启它，菜单栏还是旧图标，要注销才变。系统会马上把它拉起来。
 as_user /usr/bin/killall TextInputMenuAgent 2>/dev/null || true
 # 刚登记完系统可能还没列出来，等一下再打开
 for _ in 1 2 3 4 5; do
-  if as_user "$bin" --enable >/dev/null 2>&1; then
-    as_user "$bin" --select >/dev/null 2>&1 || true
+  if as_user "$bin" --enable; then
+    as_user "$bin" --select || echo "WowType postinstall: 已启用，但未确认切换"
     echo "WowType postinstall: 已打开 $app"
     exit 0
   fi
