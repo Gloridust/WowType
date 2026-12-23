@@ -81,6 +81,7 @@ pub const SYMBOLS: &[Symbol] = &[
     s("₽", &["lubu", "卢布", "ruble"]),
     s("₹", &["lubi", "卢比", "rupee"]),
     s("₿", &["bitebi", "比特币", "bitcoin"]),
+    s("Ӿ", &["nano", "xno"]),
     s("％", &["baifenhao", "百分号"]),
     s("‰", &["qianfenhao"]),
     s("‱", &["wanfenhao"]),
