@@ -158,6 +158,7 @@ public struct CandidatePage: Equatable {
     public var aux: String? = nil
     /// 竖排：一行一个（设置里 CandidateLayout=Vertical、工具栏）
     public var vertical = false
+    public var verticalFirstNearCaret = false
     /// 候选前面画序号。上屏以后的联想没按 Tab 进联想行时不画：这时数字不选联想，照常交给应用
     public var labels = true
     /// 互译时候选上下多出来的两行；不在互译时 nil。互译时没有候选（只攒着原文）也画框
@@ -434,7 +435,7 @@ public final class Composer {
     // MARK: 按键
 
     /// 处理一次按下；返回 true 表示吃掉了这个键（不交给应用）。
-    public func handle(_ key: KeyInput) -> Bool {
+    public func handle(_ key: KeyInput, reversedColumn: Bool = false) -> Bool {
         if key.release {
             return false
         }
@@ -445,8 +446,17 @@ public final class Composer {
             toggleEmojiPanel()
             return true
         }
+        // 倒序只影响在候选之间上下移动；快捷键和候选编号仍用原来的键。
+        var candidateKey = key
+        if reversedColumn && key.modifiers.isDisjoint(with: [.control, .option, .command]) {
+            switch key.keysym {
+            case Keysym.up: candidateKey.keysym = Keysym.down
+            case Keysym.down: candidateKey.keysym = Keysym.up
+            default: break
+            }
+        }
         if openPanel != nil {
-            return handleToolKey(key)
+            return handleToolKey(candidateKey)
         }
         if let action = modeKeyAction(key) {
             // 另设的切换键（中 ↔ 英，在「译」里回中文）、进出「译」的键：会话切；
@@ -475,9 +485,9 @@ public final class Composer {
             return sendToSession(key)
         }
         if !composing {
-            return handleIdle(key)
+            return handleIdle(candidateKey)
         }
-        return handleComposing(key)
+        return handleComposing(candidateKey)
     }
 
     /// Shift 的按下 / 松开（macOS 的 flagsChanged）。这一下切了模式时返回 true。
@@ -931,6 +941,7 @@ public final class Composer {
         guard !texts.isEmpty || aux != nil else { return nil }
         var page = CandidatePage(texts: texts, cursor: Int(f.cand_cursor), hasPrev: f.has_prev != 0,
                                  hasNext: f.has_next != 0, expanded: f.panel == 1, aux: aux, vertical: !config.horizontal)
+        page.verticalFirstNearCaret = page.vertical && config.verticalFirstNearCaret
         page.labels = !(f.panel == WOWTYPE_PANEL_ASSOCIATION && f.cand_cursor < 0)
         page.comments = comments
         return page

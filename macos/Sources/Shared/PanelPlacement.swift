@@ -31,14 +31,15 @@ public enum PanelPlacement {
     /// 第一个候选总看得见（#227：以前先夹左边、再夹右边，长句的候选把框撑得比屏幕宽时整个往左推，
     /// 越打越往左，第一个候选被挤出屏幕）。上下也一样，太高时顶上（第一行）留在屏幕里。
     public static func origin(width: Double, height: Double, line: PanelRect, visible: PanelRect,
-                              leading: Double, gap: Double) -> (x: Double, y: Double) {
+                              leading: Double, gap: Double) -> (x: Double, y: Double, above: Bool) {
         var x = line.minX - leading
         var y = line.minY - height - gap
-        if y < visible.minY {
+        let above = y < visible.minY
+        if above {
             y = line.maxY + gap
         }
         x = max(min(x, visible.maxX - width), visible.minX)
         y = min(max(y, visible.minY), visible.maxY - height)
-        return (x, y)
+        return (x, y, above)
     }
 }

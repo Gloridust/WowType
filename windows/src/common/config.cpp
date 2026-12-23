@@ -106,6 +106,7 @@ const std::vector<SettingDef> &settingDefs() {
         {"ArrowKeys", T::Enum, "Candidates", 0, 0, {"Candidates", "Caret"}},
         {"PageSize", T::Int, "9", 3, 9},
         {"CandidateFontSize", T::Int, "17", 10, 40},
+        {"VerticalFirstNearCaret", T::Bool, "False"},
         {"PageKeysMinusEqual", T::Bool, "True"},
         {"PageKeysBracket", T::Bool, "False"},
         {"PageKeysCommaPeriod", T::Bool, "False"},

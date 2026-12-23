@@ -22,6 +22,7 @@ final class FakeTextInput: NSObject, IMKTextInput {
     /// 最后一次 setMarkedText 的属性（输入法给的下划线）
     private(set) var markedAttributes: [NSAttributedString.Key: Any] = [:]
     private(set) var lineRectRequests = 0
+    var caretLine = NSRect(x: 200, y: 600, width: 1, height: 18)
 
     init(reliable: Bool = true) {
         self.reliable = reliable
@@ -81,7 +82,7 @@ final class FakeTextInput: NSObject, IMKTextInput {
 
     func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>!) -> [AnyHashable: Any]! {
         lineRectRequests += 1
-        lineRect?.pointee = NSRect(x: 200, y: 600, width: 1, height: 18)
+        lineRect?.pointee = caretLine
         return [:]
     }
 
