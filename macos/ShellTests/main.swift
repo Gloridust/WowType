@@ -12,6 +12,7 @@ import AppKit
 
 setUpHarness()
 runKeyTests()
+runInputSourceTests()
 let shown = windowsOnScreen()
 check(shown.isEmpty, "测试进程没有窗口上屏", "\(shown)")
 print(failures == 0 ? "全部通过" : "\(failures) 项失败")

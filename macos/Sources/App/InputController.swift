@@ -109,6 +109,7 @@ class WowTypeInputController: IMKInputController {
         syncComposer()
         if !request.isEmpty {
             composer.setMode(named: request)
+            logMode("external")
         }
         return composer.modeName
     }
@@ -260,6 +261,7 @@ class WowTypeInputController: IMKInputController {
             }
         }
         AppState.shared.activeController = self
+        logMode(switchedBack ? "activate-return" : "activate")
         // 开发者模式的记录里带上是在哪个应用里打的（关着时只是记个名字，什么都不写）
         DevLog.setApp(textInput?.bundleIdentifier() ?? "")
         // 剪贴板历史（设置里打开时）：切换输入框时看一眼（和 Linux 一样，另外打开工具栏的剪贴板页时也看）
@@ -290,7 +292,13 @@ class WowTypeInputController: IMKInputController {
         return nil
     }
 
+    private func logMode(_ event: String) {
+        let source = AppState.shared.readInputSource()
+        inputSourceLog.notice("\(event, privacy: .public) source=\(source.rawValue, privacy: .public) mode=\(self.composer.modeName, privacy: .public) generation=\(self.initialModeGeneration)")
+    }
+
     override func deactivateServer(_ sender: Any!) {
+        logMode("deactivate")
         finalizeStrandedComposition()
         // 是不是切走了输入法：过一会儿看系统现在用的输入源（InitialMode）
         AppState.shared.noteDeactivated()
@@ -430,6 +438,7 @@ extension WowTypeInputController: TextClient {
     /// 切到中 / 英 / 译以后在光标下面亮一下「中」「英」「译 中→英」，过一会儿收起；还有没上屏的字时不画
     /// （候选框正画着它们）。
     private func showModeHint() {
+        logMode("mode-change")
         guard !composer.hasPendingText else { return }
         let label: String
         switch composer.mode {
