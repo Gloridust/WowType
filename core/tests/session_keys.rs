@@ -1596,6 +1596,8 @@ fn forget_by_index_keeps_cursor_and_page() {
 
     // 越界的不算
     assert!(!session.forget(2).handled);
+    // 忘词后列表重排，回车仍确认当前高亮的词。
+    assert_eq!(type_keys(&mut session, "<cr>").commit.as_deref(), Some("霜"));
 }
 
 /// 一段一段选出来、进了用户词库的词，在第二页上也按序号忘掉，候选框停在第二页。

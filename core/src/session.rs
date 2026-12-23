@@ -2978,6 +2978,7 @@ impl<'e> Session<'e> {
         if self.wubi_code() {
             return;
         }
+        let candidate_navigated = self.candidate_navigated;
         let Some(chosen) = self.candidates().get(index) else {
             return;
         };
@@ -2985,13 +2986,8 @@ impl<'e> Session<'e> {
             return;
         }
         self.forgot = true;
-        let (page, cursor, expanded, grid_cursor, candidate_navigated) = (
-            self.page,
-            self.cursor,
-            self.expanded,
-            self.grid_cursor,
-            self.candidate_navigated,
-        );
+        let (page, cursor, expanded, grid_cursor) =
+            (self.page, self.cursor, self.expanded, self.grid_cursor);
         self.fresh = false;
         let n = self.candidates().len();
         if n == 0 {
