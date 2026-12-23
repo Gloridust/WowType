@@ -519,7 +519,7 @@ final class CandidatePanel {
                                           line: anchor, visible: visible,
                                           leading: Double(CandidateLayout.inset.width + CandidateLayout.cellPadding.width),
                                           gap: Double(gap))
-        if point.above && page.vertical && !page.expanded && !page.texts.isEmpty {
+        if point.above && page.verticalFirstNearCaret && page.vertical && !page.expanded && !page.texts.isEmpty {
             layout = CandidateLayout(page: page, fontSize: fontSize, above: true)
         }
         self.layout = layout

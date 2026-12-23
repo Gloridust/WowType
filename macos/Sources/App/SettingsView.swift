@@ -255,6 +255,11 @@ private struct GeneralPage: View {
             PickerRow(title: "排列方向", selection: $model.config.horizontal,
                       options: [("横排", true), ("竖排", false)])
             RowDivider()
+            if !model.config.horizontal {
+                SwitchRow(title: "首选候选词靠近光标", subtitle: "候选框在光标上方时，从下往上排列",
+                          isOn: $model.config.verticalFirstNearCaret)
+                RowDivider()
+            }
             PickerRow(title: "方向键", subtitle: arrowKeysSubtitle,
                       info: "选「左右键移动光标」时，← → 把光标移进打了一半的拼音，打的字母插在光标处，"
                           + "退格删光标前一个，Home、End、Delete 也管用；↑ ↓ 选词，到了一页的两头接着翻页。"

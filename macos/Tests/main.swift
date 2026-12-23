@@ -951,6 +951,7 @@ do {
     all.arrowKeys = .caret
     all.pageSize = 4
     all.candidateFontSize = 22
+    all.verticalFirstNearCaret = true
     all.inputScheme = .wubi86
     all.shuangpinScheme = "PinyinJiajia"
     all.shiftToggle = .off

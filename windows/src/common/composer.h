@@ -36,6 +36,7 @@ struct CandidatePage {
     std::optional<std::string> aux;
     /// 竖排：一行一个
     bool vertical = false;
+    bool verticalFirstNearCaret = false;
     /// 候选前面画序号。上屏以后的联想没按 Tab 进联想行时不画
     bool labels = true;
     /// 互译时候选上下多出来的两行
@@ -53,7 +54,7 @@ struct CandidatePage {
     bool operator==(const CandidatePage &o) const {
         return texts == o.texts && comments == o.comments && cursor == o.cursor && hasPrev == o.hasPrev &&
                hasNext == o.hasNext && expanded == o.expanded && aux == o.aux && vertical == o.vertical &&
-               labels == o.labels && translate == o.translate;
+               verticalFirstNearCaret == o.verticalFirstNearCaret && labels == o.labels && translate == o.translate;
     }
 };
 

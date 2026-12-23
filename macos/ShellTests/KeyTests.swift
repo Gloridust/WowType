@@ -321,7 +321,7 @@ func runKeyTests() {
 
     // 竖排
     do {
-        let (c, _) = session(["CandidateLayout": "Vertical"])
+        let (c, _) = session(["CandidateLayout": "Vertical", "VerticalFirstNearCaret": "True"])
         type(c, "shi")
         let cells = panel?.cells ?? []
         check(cells.count == 9 && cells.allSatisfy(\.leading), "竖排一行一个、靠左", "\(cells.count)")
@@ -335,7 +335,16 @@ func runKeyTests() {
     }
 
     do {
-        let (c, f) = session(["CandidateLayout": "Vertical", "ArrowKeys": "Caret"])
+        let (normal, clientBelow) = session(["CandidateLayout": "Vertical"])
+        clientBelow.caretLine.origin = NSPoint(x: NSScreen.main?.visibleFrame.midX ?? 200,
+                                               y: (NSScreen.main?.visibleFrame.minY ?? 0) + 1)
+        type(normal, "shi")
+        check(panel?.reversedColumn == false, "默认关闭：光标上方的竖排候选保持从上往下")
+        press(normal, .down)
+        check(current == 1, "默认关闭：下键选第二个")
+        normal.commitComposition(clientBelow)
+
+        let (c, f) = session(["CandidateLayout": "Vertical", "ArrowKeys": "Caret", "VerticalFirstNearCaret": "True"])
         // 无显示器时生产代码用原点为零的可见区域，测试仍可把光标放在底部。
         let visible = NSScreen.main?.visibleFrame
         f.caretLine.origin = NSPoint(x: visible?.midX ?? 200, y: (visible?.minY ?? 0) + 1)
@@ -386,7 +395,7 @@ func runKeyTests() {
             check(false, "倒序候选的鼠标测试需要候选视图")
         }
 
-        let (horizontal, client) = session()
+        let (horizontal, client) = session(["VerticalFirstNearCaret": "True"])
         client.caretLine = f.caretLine
         type(horizontal, "shi")
         press(horizontal, .down)

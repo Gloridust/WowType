@@ -930,9 +930,14 @@ int main(int argc, char **argv) {
     {
         Config config;
         config.setValue("CandidateLayout", "Vertical");
+        auto [normal, normalClient] = fresh(config);
+        type(*normal, "shi");
+        check(normalClient->page && !normalClient->page->verticalFirstNearCaret, "默认竖排不倒序");
+        config.setValue("VerticalFirstNearCaret", "True");
         auto [c, client] = fresh(config);
         type(*c, "shi");
         const auto page = client->texts();
+        check(client->page && client->page->verticalFirstNearCaret, "开启竖排首选靠近光标");
         c->handle(KeyInput::key(keysym::up, mod::numlock), true);
         check(client->page && client->page->cursor == 1, "倒序竖排按上键选第二项");
         c->handle(KeyInput::key(keysym::down), true);

@@ -605,6 +605,7 @@ std::optional<CandidatePage> Composer::candidatePage(const WowtypeFrame *frame) 
     page.hasNext = frame->has_next != 0;
     page.expanded = frame->panel == WOWTYPE_PANEL_EXPANDED;
     page.vertical = !config_.horizontal();
+    page.verticalFirstNearCaret = page.vertical && config_.flag("VerticalFirstNearCaret");
     page.labels = !(frame->panel == WOWTYPE_PANEL_ASSOCIATION && frame->cand_cursor < 0);
     return page;
 }

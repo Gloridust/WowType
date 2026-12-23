@@ -158,6 +158,7 @@ public struct CandidatePage: Equatable {
     public var aux: String? = nil
     /// 竖排：一行一个（设置里 CandidateLayout=Vertical、工具栏）
     public var vertical = false
+    public var verticalFirstNearCaret = false
     /// 候选前面画序号。上屏以后的联想没按 Tab 进联想行时不画：这时数字不选联想，照常交给应用
     public var labels = true
     /// 互译时候选上下多出来的两行；不在互译时 nil。互译时没有候选（只攒着原文）也画框
@@ -940,6 +941,7 @@ public final class Composer {
         guard !texts.isEmpty || aux != nil else { return nil }
         var page = CandidatePage(texts: texts, cursor: Int(f.cand_cursor), hasPrev: f.has_prev != 0,
                                  hasNext: f.has_next != 0, expanded: f.panel == 1, aux: aux, vertical: !config.horizontal)
+        page.verticalFirstNearCaret = page.vertical && config.verticalFirstNearCaret
         page.labels = !(f.panel == WOWTYPE_PANEL_ASSOCIATION && f.cand_cursor < 0)
         page.comments = comments
         return page

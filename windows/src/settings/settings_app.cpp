@@ -168,7 +168,8 @@ const std::vector<Page> &pages() {
                    "WindowMode", "PunctuationStyle", "InitialMode", "ShiftToggle", "ToggleKey", "Traditional",
                    "Lexicon", "TypingStats", "SettingsTheme", "SettingsAccent"}},
         {L"候选", {"CandidateLayout", "PageSize", "CandidateFontSize", "ArrowKeys", "PageKeysMinusEqual",
-                   "PageKeysBracket", "PageKeysCommaPeriod", "PageKeysTab", "SelectKeys", "PickChar", "Association"}},
+                   "PageKeysBracket", "PageKeysCommaPeriod", "PageKeysTab", "SelectKeys", "PickChar", "Association",
+                   "VerticalFirstNearCaret"}},
         {L"输入", {"TypoCorrection", "RareExtChars", "InlineSpaceSeparator", "DateTime", "Calculator", "AutoSpace", "AutoSpaceLetters",
                    "AutoSpaceDigits", "EmojiSuggest",
                    // 开发者模式排在最后：勾上要先确认，下面是导出、清空打字记录的两个按钮（docs/DEVLOG.md）
@@ -208,6 +209,7 @@ const std::map<std::string, std::wstring> &labels() {
         // 主题、强调色两个下拉框排在同一行（layout），强调色那一行不另写名字
         {"SettingsTheme", L"设置窗口的主题、强调色"},
         {"CandidateLayout", L"候选排列"},
+        {"VerticalFirstNearCaret", L"首选候选词靠近光标（候选框在光标上方时从下往上排列）"},
         {"PageSize", L"每页候选个数（3–9）"},
         {"CandidateFontSize", L"候选字号（10–40）"},
         {"ArrowKeys", L"打字途中方向键"},
@@ -669,6 +671,12 @@ private:
     HBRUSH fieldBrush_ = nullptr;
     std::string lookApplied_;
     UINT dpi_ = 96;
+    HWND candidateLayout_ = nullptr;
+    HWND verticalFirstNearCaret_ = nullptr;
+    void refreshVerticalOption() {
+        const bool vertical = SendMessageW(candidateLayout_, CB_GETCURSEL, 0, 0) == 1;
+        ShowWindow(verticalFirstNearCaret_, page_ == pageNamed(L"候选") && vertical ? SW_SHOW : SW_HIDE);
+    }
     std::vector<Row> rows_;
     int page_ = 0;
     Config base_;
@@ -777,6 +785,11 @@ void SettingsWindow::build() {
                                                       (def->type == SettingType::Int ? ES_NUMBER : 0),
                                     id++);
                 break;
+            }
+            if (std::string(key) == "CandidateLayout") {
+                candidateLayout_ = row.control;
+            } else if (std::string(key) == "VerticalFirstNearCaret") {
+                verticalFirstNearCaret_ = row.control;
             }
             rows_.push_back(row);
         }
@@ -1059,6 +1072,7 @@ void SettingsWindow::showPage(int page) {
             ShowWindow(row.note, show);
         }
     }
+    refreshVerticalOption();
     refreshTranslate();
     ShowWindow(nnlm_, page == pageNamed(L"输入") ? SW_SHOW : SW_HIDE);
     ShowWindow(devlogExport_, page == pageNamed(L"输入") ? SW_SHOW : SW_HIDE);
@@ -1134,6 +1148,7 @@ void SettingsWindow::load() {
         syncTokenLoaded_.pop_back();
     }
     SetWindowTextW(syncToken_, widen(syncTokenLoaded_).c_str());
+    refreshVerticalOption();
     translate_.load(base_);
     syncTranslateControls();
     if (!lookApplied_.empty()) {
@@ -2400,6 +2415,10 @@ LRESULT SettingsWindow::handle(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_COMMAND:
+        if (HIWORD(wParam) == CBN_SELCHANGE && reinterpret_cast<HWND>(lParam) == candidateLayout_) {
+            refreshVerticalOption();
+            return 0;
+        }
         switch (LOWORD(wParam)) {
         case kIdSave:
             save();

@@ -278,20 +278,25 @@ void CandidateWindow::show(const CandidatePage &page, const RECT &anchor, int fo
     MONITORINFO monitor{};
     monitor.cbSize = sizeof monitor;
     GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &monitor);
-    const RECT work = monitor.rcWork;
-    const bool above = anchor.bottom + 2 + static_cast<int>(height_ * scale + 0.5f) > work.bottom;
-    if (above && page_.vertical && !page_.expanded && !page_.texts.empty()) {
+    RECT work = monitor.rcWork;
+    int x = anchor.left;
+    int y = anchor.bottom + 2;
+    const bool above = y + static_cast<int>(height_ * scale + 0.5f) > work.bottom;
+    if (above && page_.verticalFirstNearCaret && page_.vertical && !page_.expanded && !page_.texts.empty()) {
         reversedColumn_ = true;
         layout();
     }
     const int w = static_cast<int>(width_ * scale + 0.5f);
     const int h = static_cast<int>(height_ * scale + 0.5f);
-    const int x = std::max(static_cast<int>(work.left), std::min(static_cast<int>(anchor.left),
-                                                               static_cast<int>(work.right) - w));
-    int y = above ? anchor.top - h - 2 : anchor.bottom + 2;
-    // 框比屏幕还高时，倒序首选靠近光标的一端仍留在屏幕里。
-    y = reversedColumn_ && h > work.bottom - work.top
-        ? static_cast<int>(work.bottom) - h : std::max(static_cast<int>(work.top), y);
+    if (above) {
+        y = anchor.top - h - 2;
+        // 倒序时若整框放不下，允许顶部出屏，保证首选所在的底端可见。
+        if (reversedColumn_ && h > work.bottom - work.top) {
+            work.top = work.bottom - h;
+        }
+    }
+    x = std::max(static_cast<int>(work.left), std::min(x, static_cast<int>(work.right) - w));
+    y = std::max(static_cast<int>(work.top), y);
     SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     if (target_) {
         target_->Resize(D2D1::SizeU(static_cast<UINT32>(w), static_cast<UINT32>(h)));
