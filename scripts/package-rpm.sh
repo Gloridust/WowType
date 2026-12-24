@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 用 rpmbuild 从当前源码打 Fedora 安装包（.rpm）。
 #   scripts/package-rpm.sh <版本> [输出目录]
-# 需要 rpm-build rust cargo cmake extra-cmake-modules gcc-c++ fcitx5-devel alsa-lib-devel；
+# 需要 rpm-build rust cargo cmake extra-cmake-modules gcc-c++ fcitx5-devel alsa-lib-devel
+# wayland-devel cairo-devel pango-devel glib2-devel；
 # 词库用 scripts/make-data.sh 的产物，默认 dist/data（WOWTYPE_DATA_DIR=<目录> 可以改）。
 #
 # 版本号可以带 ~（0.3.6~git20261110.abc1234），RPM 把 ~ 排在正式版之前。
@@ -118,6 +119,10 @@ BuildRequires:  extra-cmake-modules
 BuildRequires:  gcc-c++
 BuildRequires:  fcitx5-devel
 BuildRequires:  alsa-lib-devel
+BuildRequires:  wayland-devel
+BuildRequires:  cairo-devel
+BuildRequires:  pango-devel
+BuildRequires:  glib2-devel
 Requires:       fcitx5
 # 设置界面要 PyGObject + GTK 4 + libadwaita：缺了的话应用菜单里点「WowType 设置」没反应，
 # 插件在后台叫的 wowtype-config --startup（检查更新、默认主题、提醒重启输入法）也跑不了
@@ -126,9 +131,19 @@ Requires:       gtk4
 Requires:       libadwaita
 # PyGObject 载入 Gtk 时要 cairo-1.0.typelib，在这个包里
 Requires:       gobject-introspection
+# 语音输入经 ALSA（cpal）采麦克风；Fedora 上 ALSA default 由 pipewire-alsa 接到 PipeWire，
+# 还需要 pipewire 守护进程和 wireplumber 管理设备
+Requires:       pipewire
+Requires:       pipewire-alsa
+Requires:       wireplumber
+# 语音模型、更新和互译走 HTTPS，要校验证书
+Requires:       ca-certificates
 # emoji 候选要彩色 emoji 字体才画得出来
 Recommends:     google-noto-color-emoji-fonts
-# 互译用 curl 发请求
+# 复制到系统剪贴板（语音「同时复制」/ 跨设备粘贴）：Wayland 用 wl-copy，X11 用 xclip/xsel
+Recommends:     wl-clipboard
+Recommends:     xclip
+# 互译和跨设备中转用 curl 发请求
 Recommends:     curl
 
 %description

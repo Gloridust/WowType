@@ -29,6 +29,7 @@
 #include <fcitx-utils/keysym.h>
 #include <fcitx-utils/trackableobject.h>
 
+#include "treeland_overlay.h"
 #include "wowtype_core.h"
 
 namespace fcitx {
@@ -639,12 +640,18 @@ private:
     /// done：识别完了（语音浮条显示「识别完成」再淡出），否则直接收起。
     void clearVoice(bool done = false);
     void cancelVoice();
-    /// GNOME 下由 WowType 扩展画语音浮条、展开面板的网格：插件经 D-Bus 把状态发给它。
+    /// GNOME / Treeland 下由 WowType 扩展/浮层画语音浮条、展开面板的网格：插件经 D-Bus 把状态发给它。
     void setupOverlays();
     /// 展开面板的网格（#270）：盯着扩展登记的名字，收回执和鼠标点的格子。
     void setupGridOverlay();
-    /// 扩展在跑、而且没被认定画不出来：展开面板交给扩展画网格，kimpanel 只拿到一个空列表。
+    /// 当前桌面是不是 Treeland（DDE + Wayland），以及 Treeland 的浮层只适用于原生 wayland_v2 前端。
+    /// 其它前端（DBus、XWayland）继续走候选框里的文字提示/文字网格。
+    bool overlayAllowedFor(fcitx::InputContext *ic) const;
+    /// 在 Treeland 上启动进程内的 Wayland 浮层渲染线程；非 Treeland 或已启动过就什么都不做。
+    void startTreelandOverlay();
+    /// 扩展/浮层在跑、而且没被认定画不出来：展开面板交给它画网格，kimpanel 只拿到一个空列表。
     bool gridOverlay() const { return overlayBus_ && !gridOwner_.empty() && !gridBroken_; }
+    bool gridOverlayFor(fcitx::InputContext *ic) const { return gridOverlay() && overlayAllowedFor(ic); }
     /// 把展开面板这一屏的格子发给扩展；header 是本来画在 kimpanel 上的提示和编辑区。
     void sendGridOverlay(fcitx::InputContext *ic, WowtypeState *state, const std::string &header);
     /// 让扩展收起网格（不再显示展开面板了）。
@@ -660,8 +667,9 @@ private:
     void onGridUiEvent(fcitx::Event &event);
     /// 在会话总线上登记 org.wowtype.Input（外部命令切模式）。
     void setupControl();
-    /// 扩展在跑、而且没被认定画不出来（#170）：语音提示交给浮条。
+    /// 扩展/浮层在跑、而且没被认定画不出来（#170）：语音提示交给浮条。
     bool voiceOverlay() const { return !overlayOwner_.empty() && !overlayBroken_; }
+    bool voiceOverlayFor(fcitx::InputContext *ic) const { return voiceOverlay() && overlayAllowedFor(ic); }
     void sendVoiceOverlay(fcitx::InputContext *ic, uint32_t state, const std::string &label,
                           int level);
     /// 发了状态一直等不到扩展的回执：认定浮条画不出来，这次和以后都在候选框里提示。
@@ -823,10 +831,16 @@ private:
     /// 这次重置是应用对自己刚发的键的反应（GTK 挪光标、删字时会重置输入法），不是用户点了别处。
     bool resetFromOwnKeys(fcitx::InputContext *ic) const;
 
-    // 语音浮条（GNOME 扩展画）：单独一条会话总线连接，盯着扩展注册的名字
+    // 语音浮条（GNOME 扩展 / Treeland 进程内浮层画）：单独一条会话总线连接，盯着服务和回执
     std::unique_ptr<fcitx::dbus::Bus> overlayBus_;
     std::unique_ptr<fcitx::dbus::ServiceWatcher> overlayWatcher_;
     std::unique_ptr<fcitx::dbus::ServiceWatcherEntry> overlayWatch_;
+    /// 当前桌面是 Treeland（DDE + Wayland）；Treeland 下由插件进程内的 Wayland 渲染线程接管浮层。
+    bool treelandDesktop_ = false;
+    bool treelandOverlayStarted_ = false;
+    std::unique_ptr<wowtype::TreelandOverlay> treelandOverlay_;
+    /// 这次语音提示是不是已经交给外部浮条画了（清空时要给它发 Hide/Done，即使输入框已经没了）。
+    bool voiceOverlayUsed_ = false;
     /// 扩展在总线上的唯一名；空表示扩展没在跑，用候选框里的文字提示。
     std::string overlayOwner_;
     /// 扩展画好一次状态回一个 Ack。这次说话发出第一个状态的时间、收到回执没有；
@@ -836,7 +850,7 @@ private:
     bool overlayAcked_ = false;
     bool overlayBroken_ = false;
 
-    // 展开面板的网格（GNOME 扩展画，#270），和语音浮条共用 overlayBus_。
+    // 展开面板的网格（GNOME 扩展 / Treeland 浮层画，#270），和语音浮条共用 overlayBus_。
     // 每发一屏 serial 加一，扩展画好了回 Ack(serial)；最早一个没回执的发出去的时刻是 gridPendingSince_，
     // 等不到就把 gridBroken_ 置上、退回 kimpanel 的列表；之后迟到的回执（扩展只是慢）再把它清掉。
     std::unique_ptr<fcitx::dbus::ServiceWatcherEntry> gridWatch_;

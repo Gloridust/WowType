@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(wowtype-fcitx5 VERSION 0.7.18 LANGUAGES CXX)
+project(wowtype-fcitx5 VERSION 0.7.18 LANGUAGES C CXX)
 
 # fcitx5 5.1 的头文件用到了 std::span、std::source_location
 set(CMAKE_CXX_STANDARD 20)
@@ -172,6 +172,54 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../icons/hicolor"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/icons"
     FILES_MATCHING PATTERN "*.png" PATTERN "*.svg"
 )
+
+
+# Treeland（DDE 的 Wayland 合成器）浮层：语音输入浮条和展开候选网格。
+# 和 GNOME 扩展/其它桌面共用同一份插件构建，运行时检测到 DDE + Wayland 才启用。
+find_package(PkgConfig REQUIRED)
+find_program(WAYLAND_SCANNER wayland-scanner)
+if(NOT WAYLAND_SCANNER)
+    message(FATAL_ERROR "找不到 wayland-scanner，请安装 wayland 开发包")
+endif()
+pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
+pkg_check_modules(CAIRO REQUIRED IMPORTED_TARGET cairo)
+pkg_check_modules(PANGOCAIRO REQUIRED IMPORTED_TARGET pangocairo)
+pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
+
+set(_wowtype_wayland_generated_dir "${CMAKE_CURRENT_BINARY_DIR}/generated-wayland")
+set(_wowtype_wayland_protocols
+    "xdg-shell"
+    "xdg-toplevel-tag-v1"
+    "fractional-scale-v1"
+    "viewporter")
+set(_wowtype_wayland_protocol_sources)
+set(_wowtype_wayland_protocol_headers)
+foreach(_proto IN LISTS _wowtype_wayland_protocols)
+    set(_xml "${CMAKE_CURRENT_SOURCE_DIR}/protocols/${_proto}.xml")
+    set(_header "${_wowtype_wayland_generated_dir}/${_proto}-client-protocol.h")
+    set(_source "${_wowtype_wayland_generated_dir}/${_proto}-protocol.c")
+    add_custom_command(
+        OUTPUT "${_header}" "${_source}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_wowtype_wayland_generated_dir}"
+        COMMAND "${WAYLAND_SCANNER}" client-header "${_xml}" "${_header}"
+        COMMAND "${WAYLAND_SCANNER}" private-code "${_xml}" "${_source}"
+        DEPENDS "${_xml}"
+        VERBATIM)
+    list(APPEND _wowtype_wayland_protocol_sources "${_source}")
+    list(APPEND _wowtype_wayland_protocol_headers "${_header}")
+endforeach()
+
+target_sources(wowtype PRIVATE
+    src/treeland_overlay.cpp
+    ${_wowtype_wayland_protocol_sources}
+    ${_wowtype_wayland_protocol_headers})
+target_include_directories(wowtype PRIVATE
+    "${_wowtype_wayland_generated_dir}")
+target_link_libraries(wowtype PRIVATE
+    PkgConfig::WAYLAND_CLIENT
+    PkgConfig::CAIRO
+    PkgConfig::PANGOCAIRO
+    PkgConfig::GIO)
 
 # 绿色主题：fcitx5 经典界面主题（KDE、X11 等用它画候选框）和 GNOME 的 kimpanel 配色扩展
 option(WOWTYPE_INSTALL_THEMES "Install the WowType fcitx5 themes and GNOME Shell extension" ON)

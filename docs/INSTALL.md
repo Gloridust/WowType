@@ -95,6 +95,7 @@ curl -fsSL https://cdn.jsdelivr.net/gh/Gloridust/WowType@main/install.sh | WOWTY
 sudo apt update
 sudo apt install build-essential pkg-config cmake extra-cmake-modules git curl xz-utils \
   libasound2-dev libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev \
+  libwayland-dev libcairo2-dev libpango1.0-dev libglib2.0-dev \
   fcitx5 fcitx5-frontend-all fcitx5-config-qt im-config \
   python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1
 ```
@@ -120,6 +121,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --profile m
 sudo apt update
 sudo apt install build-essential pkg-config cmake extra-cmake-modules git curl xz-utils \
   libasound2-dev libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev \
+  libwayland-dev libcairo2-dev libpango1.0-dev libglib2.0-dev \
   fcitx5 fcitx5-frontend-gtk3 fcitx5-frontend-gtk4 fcitx5-frontend-qt5 fcitx5-config-qt im-config \
   python3 python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1
 ```
@@ -131,6 +133,7 @@ Rust 照上面的方法装，编译、安装照[第 4 节](#4-通用源码编译
 ```bash
 sudo pacman -Syu --needed base-devel rust cmake extra-cmake-modules pkgconf git curl xz \
   fcitx5 fcitx5-gtk fcitx5-qt fcitx5-configtool alsa-lib \
+  wayland cairo pango glib2 \
   python python-gobject gtk4 libadwaita
 ```
 
@@ -143,6 +146,7 @@ Manjaro 在自己的仓库内完整升级后，本机编译下面的安装包。
 ```bash
 sudo dnf install rust cargo gcc-c++ make cmake extra-cmake-modules pkgconf-pkg-config git curl xz \
   fcitx5 fcitx5-devel alsa-lib-devel \
+  wayland-devel cairo-devel pango-devel glib2-devel \
   fcitx5-configtool fcitx5-gtk3 fcitx5-gtk4 fcitx5-qt5 fcitx5-qt6 \
   python3 python3-gobject gtk4 libadwaita gobject-introspection
 ```
@@ -158,6 +162,7 @@ GTK 和 Qt 前端显式安装各自的版本子包，适用于禁用弱依赖的
 sudo zypper refresh
 sudo zypper install rust cargo gcc-c++ make cmake extra-cmake-modules pkgconf-pkg-config git curl xz \
   fcitx5 fcitx5-devel fcitx5-configtool fcitx5-gtk3 fcitx5-gtk4 fcitx5-qt5 fcitx5-qt6 alsa-devel \
+  wayland-devel cairo-devel pango-devel glib2-devel \
   python3 python3-gobject python3-gobject-Gdk \
   typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1
 ```
@@ -248,6 +253,7 @@ sudo cmake --install build-text
 |---|---|
 | Debian / Ubuntu | `im-config -n fcitx5`，然后重新登录 |
 | KDE Plasma Wayland | 系统设置 → 虚拟键盘 → Fcitx 5，由 KWin 启动输入法 |
+| DDE / Treeland（Wayland） | 桌面自己启动 fcitx5，保持它设好的 `QT_IM_MODULES=wayland;fcitx` 和未设置的 `GTK_IM_MODULE`，不需要 `im-config`，也不要装 `fcitx5-autostart`；语音浮条和展开网格由插件内建的 Wayland 渲染经 Treeland 的 `org.deepin.treeland.im-candidate-panel` 面板 tag 显示（只对原生 text-input 应用；其它输入框仍用候选框文字提示） |
 | Fedora 的其他桌面 | 可安装 `fcitx5-autostart`，或使用 `im-chooser` 选择 Fcitx 5 |
 | Arch / openSUSE 的 X11 桌面 | 在桌面自启动项中启用 Fcitx 5，并按下面设置 X11 环境变量 |
 | GNOME / 其他 Wayland 合成器 | 按合成器的启动方式配置 Fcitx 5；GNOME 可安装 Input Method Panel 扩展 |
