@@ -1,6 +1,7 @@
 #include "wowtype_engine.h"
 #include "clipboard_copy.h"
 #include "data_files.h"
+#include "treeland.h"
 #include "wowtype_log.h"
 
 #include <algorithm>
@@ -203,11 +204,11 @@ std::string userConfigDir() {
     return {};
 }
 
-// 语音浮条：WowType 的 GNOME 扩展注册这个名字，插件把语音状态发给它画。
+// 语音浮条：WowType 的 GNOME 扩展或 Treeland 进程内浮层注册这个名字，插件把语音状态发给它画。
 // 信号 State(u 状态, s 文字, i 音量 0–100, i x, i y, i w, i h, b 相对窗口, d 缩放)，
 // x/y/w/h 是光标矩形，和 kimpanel 的 SetSpotRect / SetRelativeSpotRectV2 同一个意思。
-// 扩展画好了回一个 Ack(u 状态) 给插件；一次说话里等了 kOverlayAckUsec 还没有回执（扩展在这个
-// GNOME 上画出错、或者是不会回执的旧版扩展），就改在候选框里提示，不会什么都不显示（#170）。
+// 画好了回一个 Ack(u 状态) 给插件；一次说话里等了 kOverlayAckUsec 还没有回执（扩展/浮层画出错、
+// 或者是不会回执的旧版扩展），就改在候选框里提示，不会什么都不显示（#170）。
 constexpr const char *kOverlayService = "io.github.gloridust.WowType.VoiceOverlay";
 constexpr const char *kOverlayPath = "/io/github/gloridust/WowType";
 constexpr const char *kOverlayInterface = "io.github.gloridust.WowType.Voice1";
@@ -219,7 +220,7 @@ constexpr uint32_t kOverlayError = 4;
 constexpr uint64_t kOverlayAckUsec = 800 * 1000;
 
 // 展开面板的网格（#270）：GNOME 下 kimpanel 只会把整行涂绿，看不出光标在哪个词上。
-// WowType 的扩展登记 kGridService，插件把这一屏的格子发给它画真正的 6×6 网格，只有光标处那一格高亮：
+// GNOME 扩展或 Treeland 浮层登记 kGridService，插件把这一屏的格子发给它画真正的 6×6 网格，只有光标处那一格高亮：
 //   插件 -> 扩展  Show(u serial, as 格子, u 第一格的全局下标, u 光标的全局下标, u 列数, u 第几屏, u 共几屏,
 //                      s 提示, i x, i y, i w, i h, b 相对窗口, d 缩放,
 //                      ay 每格能不能「忘掉这个词」，1 能（#229，加在末尾，旧扩展不看）)
@@ -228,9 +229,9 @@ constexpr uint64_t kOverlayAckUsec = 800 * 1000;
 //                 Select(u serial, u 下标)  点了一格（全局下标）
 //                 Forget(u serial, u 下标)  右键点了一格、选了「忘掉这个词」（#229）
 //                 Page(u serial, i 方向)    点了翻页按钮（-1 上一页，+1 下一页）
-// 光标矩形和语音浮条、kimpanel 的一样。扩展回执期间 kimpanel 拿到的是一个空列表（提示、编辑区也挪进网格），
-// 它的候选框整个不画；扩展没登记这个名字（没装、停用了、只会画语音浮条的旧版）就照旧把网格拼成几行给 kimpanel，
-// 发了 kGridAckUsec 还没有回执也退回去。
+// 光标矩形和语音浮条、kimpanel 的一样。扩展/浮层回执期间 kimpanel 拿到的是一个空列表（提示、编辑区也挪进网格），
+// 它的候选框整个不画；没有登记这个名字（没装、停用了、只会画语音浮条的旧版、非 Treeland 支持的前端）
+// 就照旧把网格拼成几行给 kimpanel，发了 kGridAckUsec 还没有回执也退回去。
 constexpr const char *kGridService = "io.github.gloridust.WowType.CandidateGrid";
 constexpr const char *kGridInterface = "io.github.gloridust.WowType.Grid1";
 constexpr uint64_t kGridAckUsec = 500 * 1000;
@@ -995,10 +996,11 @@ bool WowtypeEngine::setModeByName(const std::string &mode) {
 }
 
 void WowtypeEngine::setupOverlays() {
-    // WOWTYPE_VOICE_OVERLAY=0：不用 GNOME 扩展的浮条，一直用候选框里的文字提示；
+    // WOWTYPE_VOICE_OVERLAY=0：不用 GNOME 扩展 / Treeland 浮层的浮条，一直用候选框里的文字提示；
     // WOWTYPE_GRID_OVERLAY=0：展开面板一直拼成几行交给 kimpanel
     const bool voice = envFlag("WOWTYPE_VOICE_OVERLAY", true);
     const bool grid = envFlag("WOWTYPE_GRID_OVERLAY", true);
+    treelandDesktop_ = wowtype::isTreelandDesktop();
     if (!voice && !grid) {
         return;
     }
@@ -1013,33 +1015,33 @@ void WowtypeEngine::setupOverlays() {
         if (grid) {
             setupGridOverlay();
         }
-        if (!voice) {
-            return;
+        if (voice) {
+            overlayWatch_ = overlayWatcher_->watchService(
+                kOverlayService,
+                [this](const std::string &, const std::string &, const std::string &owner) {
+                    if (owner != overlayOwner_) {
+                        overlayOwner_ = owner;
+                        // 换了一个扩展/浮层实例（重新登录、扩展重载）：再给浮条一次机会
+                        overlayBroken_ = false;
+                        overlayAcked_ = false;
+                        overlaySentAt_ = 0;
+                        WLOG_I() << "WowType: 语音浮条" << (owner.empty() ? "不在了" : "就绪");
+                    }
+                });
+            overlayAckSlot_ = overlayBus_->addMatch(
+                fcitx::dbus::MatchRule(kOverlayService, kOverlayPath, kOverlayInterface, "Ack"),
+                [this](fcitx::dbus::Message &msg) {
+                    uint32_t state = kOverlayHide;
+                    msg >> state;
+                    // 只算这次说话里、显示出来的状态的回执：上一次收起时的回执可能这时才到
+                    if (msg.sender() == overlayOwner_ && overlaySentAt_ && state != kOverlayHide &&
+                        state != kOverlayDone) {
+                        overlayAcked_ = true;
+                    }
+                    return true;
+                });
         }
-        overlayWatch_ = overlayWatcher_->watchService(
-            kOverlayService,
-            [this](const std::string &, const std::string &, const std::string &owner) {
-                if (owner != overlayOwner_) {
-                    overlayOwner_ = owner;
-                    // 换了一个扩展实例（重新登录、扩展重载）：再给浮条一次机会
-                    overlayBroken_ = false;
-                    overlayAcked_ = false;
-                    overlaySentAt_ = 0;
-                    WLOG_I() << "WowType: 语音浮条" << (owner.empty() ? "不在了" : "就绪");
-                }
-            });
-        overlayAckSlot_ = overlayBus_->addMatch(
-            fcitx::dbus::MatchRule(kOverlayService, kOverlayPath, kOverlayInterface, "Ack"),
-            [this](fcitx::dbus::Message &msg) {
-                uint32_t state = kOverlayHide;
-                msg >> state;
-                // 只算这次说话里、显示出来的状态的回执：上一次收起时的回执可能这时才到
-                if (msg.sender() == overlayOwner_ && overlaySentAt_ && state != kOverlayHide &&
-                    state != kOverlayDone) {
-                    overlayAcked_ = true;
-                }
-                return true;
-            });
+        startTreelandOverlay();
     } catch (const std::exception &e) {
         // 没有会话总线（比如测试里）：用文字提示
         WLOG_I() << "WowType: 连不上会话总线，语音用文字提示：" << e.what();
@@ -1054,6 +1056,28 @@ void WowtypeEngine::setupOverlays() {
         overlayWatch_.reset();
         overlayWatcher_.reset();
         overlayBus_.reset();
+    }
+}
+
+bool WowtypeEngine::overlayAllowedFor(fcitx::InputContext *ic) const {
+    if (!treelandDesktop_) {
+        return true;
+    }
+    return ic && wowtype::overlayAllowedFor(true, ic->frontendName());
+}
+
+void WowtypeEngine::startTreelandOverlay() {
+    if (!treelandDesktop_ || treelandOverlayStarted_) {
+        return;
+    }
+    try {
+        auto overlay = std::make_unique<wowtype::TreelandOverlay>();
+        overlay->start();
+        treelandOverlay_ = std::move(overlay);
+        treelandOverlayStarted_ = true;
+        WLOG_I() << "WowType: 启动 Treeland 浮层";
+    } catch (const std::exception &e) {
+        WLOG_W() << "WowType: Treeland 浮层启动失败，改用候选框提示：" << e.what();
     }
 }
 
@@ -1091,8 +1115,11 @@ void WowtypeEngine::sendVoiceOverlay(fcitx::InputContext *ic, uint32_t state,
     msg << state << label << static_cast<int32_t>(std::clamp(level, 0, 100)) << c.x << c.y << c.w
         << c.h << c.relative << c.scale;
     msg.send();
-    if (state != kOverlayHide && state != kOverlayDone && !overlaySentAt_) {
-        overlaySentAt_ = fcitx::now(CLOCK_MONOTONIC);
+    if (state != kOverlayHide && state != kOverlayDone) {
+        voiceOverlayUsed_ = true;
+        if (!overlaySentAt_) {
+            overlaySentAt_ = fcitx::now(CLOCK_MONOTONIC);
+        }
     }
 }
 
@@ -1102,7 +1129,7 @@ void WowtypeEngine::checkOverlayAck(fcitx::InputContext *ic) {
         return;
     }
     overlayBroken_ = true;
-    WLOG_W() << "WowType: 语音浮条没有回应（GNOME 扩展画的时候出错了？），改在候选框里提示；"
+    WLOG_W() << "WowType: 语音浮条没有回应（GNOME 扩展 / Treeland 浮层画的时候出错了？），改在候选框里提示；"
                 "重新登录后会再试浮条";
     // 正留着的错误提示马上换到候选框里；录音、识别中的提示下一轮就按候选框画
     if (voiceErrorUntil_ && !voiceErrorText_.empty()) {
@@ -1249,7 +1276,7 @@ void WowtypeEngine::checkGridAck() {
     }
     gridBroken_ = true;
     gridPendingSince_ = 0;
-    WLOG_W() << "WowType: 展开面板的网格没有回应（GNOME 扩展画的时候出错了？），改用 kimpanel 的列表";
+    WLOG_W() << "WowType: 展开面板的网格没有回应（GNOME 扩展 / Treeland 浮层画的时候出错了？），改用 kimpanel 的列表";
     // 扩展要是晚一步画出来了，叫它收起；正显示着的这一屏马上换成 kimpanel 的列表
     auto *ic = gridIc_.get();
     hideGridOverlay();
@@ -1686,6 +1713,10 @@ WowtypeEngine::~WowtypeEngine() {
     gridEventWatchers_.clear();
     if (gridIc_.get()) {
         hideGridOverlay();
+    }
+    if (treelandOverlay_) {
+        treelandOverlay_->stop();
+        treelandOverlay_.reset();
     }
     // 退出时不能无限等（#244：桌面会话结束时 fcitx5 卡在这里，等到被 SIGTERM）。后台还在载入词库的，
     // 最多等几秒；还没好就交给一个分离的线程等它载完再释放，这里不管了（进程反正要退出）
@@ -2563,8 +2594,8 @@ void WowtypeEngine::fillGridPanel(fcitx::InputContext *ic, WowtypeState *state) 
     const auto &all = state->candidates_;
     const std::size_t n = all.size();
     state->gridCursor_ = std::min(state->gridCursor_, n - 1);
-    if (gridOverlay()) {
-        // GNOME 扩展画真正的网格，只有光标处那一格高亮、点格子选词（#270）。本来画在 kimpanel 候选框上的
+    if (gridOverlayFor(ic)) {
+        // GNOME 扩展 / Treeland 浮层画真正的网格，只有光标处那一格高亮、点格子选词（#270）。本来画在 kimpanel 候选框上的
         // 提示和编辑区（应用自己不画编辑区时）挪到网格上面，kimpanel 什么都不画
         auto &panel = ic->inputPanel();
         sendGridOverlay(ic, state, panel.auxUp().toString() + panel.preedit().toString());
@@ -3290,8 +3321,8 @@ bool WowtypeEngine::pollVoice() {
     switch (phase) {
     case WOWTYPE_VOICE_LISTENING: {
         const int level = wowtype_voice_level(voice_);
-        if (voiceOverlay()) {
-            // 浮条由 GNOME 扩展画，这里只留编辑区里识别到一半的字
+        if (voiceOverlayFor(ic)) {
+            // 浮条由 GNOME 扩展 / Treeland 浮层画，这里只留编辑区里识别到一半的字
             showVoice(ic, {}, text);
             sendVoiceOverlay(ic, kOverlayListening, "正在听…", level);
             return true;
@@ -3305,7 +3336,7 @@ bool WowtypeEngine::pollVoice() {
         return true;
     }
     case WOWTYPE_VOICE_RECOGNIZING: {
-        if (voiceOverlay()) {
+        if (voiceOverlayFor(ic)) {
             showVoice(ic, {}, text);
             sendVoiceOverlay(ic, kOverlayRecognizing, "识别中…", 0);
             return true;
@@ -3337,7 +3368,7 @@ bool WowtypeEngine::pollVoice() {
     case WOWTYPE_VOICE_ERROR:
         WLOG_I() << "WowType: 语音 " << text;
         voiceErrorText_ = text;
-        if (voiceOverlay()) {
+        if (voiceOverlayFor(ic)) {
             showVoice(ic, {}, {});
             sendVoiceOverlay(ic, kOverlayError, text, 0);
         } else {
@@ -3365,7 +3396,7 @@ bool WowtypeEngine::pollVoice() {
     default:
         if (voiceErrorUntil_ && fcitx::now(CLOCK_MONOTONIC) < voiceErrorUntil_) {
             // 浮条 1.5 秒收不到信号会自己收起：提示要留得更久时接着发
-            if (voiceOverlay()) {
+            if (voiceOverlayFor(ic)) {
                 sendVoiceOverlay(ic, kOverlayError, voiceErrorText_, 0);
             }
             return true;
@@ -3410,10 +3441,11 @@ void WowtypeEngine::showVoice(fcitx::InputContext *ic, const std::string &status
 }
 
 void WowtypeEngine::clearVoice(bool done) {
-    if (voiceShowing_ && voiceOverlay()) {
+    if (voiceShowing_ && voiceOverlayUsed_) {
         sendVoiceOverlay(voiceIc_.get(), done ? kOverlayDone : kOverlayHide,
                          done ? "识别完成" : "", 0);
     }
+    voiceOverlayUsed_ = false;
     voiceShowing_ = false;
     overlaySentAt_ = 0;
     overlayAcked_ = false;

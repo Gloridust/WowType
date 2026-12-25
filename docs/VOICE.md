@@ -101,6 +101,21 @@ Wayland 下这是唯一不需要额外权限的做法：键本来就送到输入
 | 模型线程 | 同上 | 第一次按热键时把模型读进内存，只做一次；还没读完时音频先攒着。不下载：模型不在磁盘上时不开麦克风，`poll` 返回出错，文字是「没有语音模型，请在「WowType 设置 → 语音」里下载」，`model_state` 返回 `MODEL_MISSING` |
 | 插件 | `fcitx5-addon/src/wowtype_engine.cpp` | 热键按下/松开都吃掉（免得应用把单按 Alt 当成打开菜单）；50ms 定时轮询；编辑区显示中间结果，前面是麦克风图标和跟着音量动的波形（不写说明文字，免得和识别出的字混在一起）；结果用 `commitString` 上屏 |
 
+### 语音浮条（Treeland / DDE Wayland）
+
+DDE 的 Wayland 会话是 Treeland，它不运行 GNOME Shell 扩展。Treeland 浮层直接编进同一份
+`libwowtype.so` 里，不是单独的可执行文件或可选构建选项。插件检测到桌面是 DDE 且会话是 Wayland 时，
+在进程内建立一条独立的 Wayland 客户端连接和渲染线程。它只使用 wayland-protocols 的
+`xdg_toplevel_tag_manager_v1` 给自己的窗口设置 `org.deepin.treeland.im-candidate-panel` 标签：
+Treeland 的 `IMCandidatePanelManager` 会把它放进 popup 容器、去掉装饰、不抢键盘焦点、跳过任务栏/切换器，
+并按聚焦 text-input 的光标矩形自动定位。
+
+- 语音浮条和 6×6 展开网格都复用上面同一套会话总线协议（`VoiceOverlay/Voice1`、`CandidateGrid/Grid1`）。
+- Treeland 的 tag 面板需要 text-input 光标锚点，所以只对 fcitx5 的 `wayland_v2` 原生输入应用启用；
+  Qt/GTK 客户端自绘或 XWayland/XIM 应用继续退回候选框里的文字提示/文字网格。
+- 它不依赖 Treeland 私有特权协议；非 DDE/Wayland 桌面不会创建 Wayland 连接或注册这些服务。
+  用 `WOWTYPE_VOICE_OVERLAY=0` / `WOWTYPE_GRID_OVERLAY=0` 可以照常关掉浮层/网格。
+
 ### 语音浮条（GNOME）
 
 fcitx5 的候选框只能显示文字，画不出宣传片里那条带动画的语音条，所以在 GNOME 上由 WowType 的 GNOME 扩展

@@ -24,6 +24,7 @@
 
 #include "clipboard_copy.h"
 #include "data_files.h"
+#include "treeland.h"
 #include <fcitx/addonmanager.h>
 #include <fcitx/candidatelist.h>
 #include <fcitx/inputmethodentry.h>
@@ -4465,6 +4466,59 @@ void runDataFileCase() {
     fs::remove_all(root);
 }
 
+void runTreelandDetectCase() {
+    // 只检查纯函数；调用前保存并恢复环境变量，避免影响后面的按键用例。
+    auto saveEnv = [](const char *name) {
+        const char *v = std::getenv(name);
+        return std::optional<std::string>(v ? std::string(v) : std::string());
+    };
+    auto restoreEnv = [](const char *name, const std::optional<std::string> &v) {
+        if (v) {
+            ::setenv(name, v->c_str(), 1);
+        } else {
+            ::unsetenv(name);
+        }
+    };
+    const auto oldDesktop = saveEnv("XDG_CURRENT_DESKTOP");
+    const auto oldType = saveEnv("XDG_SESSION_TYPE");
+    const auto oldWayland = saveEnv("WAYLAND_DISPLAY");
+    const auto oldCompositor = saveEnv("DDE_CURRENT_COMPOSITOR");
+    const auto set = [](const char *k, const std::optional<std::string> &v) {
+        if (v) ::setenv(k, v->c_str(), 1); else ::unsetenv(k);
+    };
+    set("XDG_CURRENT_DESKTOP", std::nullopt);
+    set("XDG_SESSION_TYPE", std::nullopt);
+    set("WAYLAND_DISPLAY", std::nullopt);
+    set("DDE_CURRENT_COMPOSITOR", std::nullopt);
+    check(!wowtype::isTreelandDesktop(), "Treeland 识别：没有桌面环境变量时不是 Treeland");
+
+    set("XDG_CURRENT_DESKTOP", std::string("DDE"));
+    set("XDG_SESSION_TYPE", std::string("x11"));
+    check(!wowtype::isTreelandDesktop(), "Treeland 识别：DDE + X11 不是 Treeland");
+    set("XDG_SESSION_TYPE", std::string("wayland"));
+    check(wowtype::isTreelandDesktop(), "Treeland 识别：DDE + Wayland 是 Treeland");
+    set("XDG_CURRENT_DESKTOP", std::string("Deepin"));
+    check(wowtype::isTreelandDesktop(), "Treeland 识别：Deepin + Wayland 是 Treeland");
+    set("XDG_CURRENT_DESKTOP", std::string("ubuntu:GNOME"));
+    check(!wowtype::isTreelandDesktop(), "Treeland 识别：GNOME Wayland 不是 Treeland");
+    set("XDG_CURRENT_DESKTOP", std::nullopt);
+    set("XDG_SESSION_TYPE", std::nullopt);
+    set("WAYLAND_DISPLAY", std::string("wayland-0"));
+    check(!wowtype::isTreelandDesktop(), "Treeland 识别：没有 DDE 的 Wayland 不是 Treeland");
+    set("DDE_CURRENT_COMPOSITOR", std::string("TreeLand"));
+    check(wowtype::isTreelandDesktop(), "Treeland 识别：DDE_CURRENT_COMPOSITOR + Wayland 是 Treeland");
+
+    check(wowtype::overlayAllowedFor(false, "wowtype-harness"), "Treeland 浮层：非 Treeland 不限制前端");
+    check(wowtype::overlayAllowedFor(true, "wayland_v2"), "Treeland 浮层：wayland_v2 交给合成器 tag 面板");
+    check(!wowtype::overlayAllowedFor(true, "dbus"), "Treeland 浮层：dbus 前端继续用候选框提示");
+    check(!wowtype::overlayAllowedFor(true, "wowtype-harness"), "Treeland 浮层：测试前端回退候选框");
+
+    restoreEnv("XDG_CURRENT_DESKTOP", oldDesktop);
+    restoreEnv("XDG_SESSION_TYPE", oldType);
+    restoreEnv("WAYLAND_DISPLAY", oldWayland);
+    restoreEnv("DDE_CURRENT_COMPOSITOR", oldCompositor);
+}
+
 void runClipboardCase() {
     const auto dir = std::filesystem::temp_directory_path() /
                      ("wowtype-clip-" + std::to_string(::getpid()));
@@ -4526,6 +4580,7 @@ int main(int argc, char **argv) {
     mainDispatcher.schedule([&instance]() {
         runCases(instance);
         runDataFileCase();
+        runTreelandDetectCase();
         runClipboardCase();
         runModeCase(instance, [&instance]() {
         runTranslateCase(instance, [&instance]() {

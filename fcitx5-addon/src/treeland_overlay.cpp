@@ -1,0 +1,2208 @@
+// WowType 的 Treeland 浮层：语音输入浮条（Voice1）和展开候选网格（Grid1）。
+//
+// Treeland 是 DDE 的 Wayland 合成器。这里在插件进程内开一条独立的 Wayland 客户端连接，
+// 给两个 xdg_toplevel 设置公开的 "org.deepin.treeland.im-candidate-panel" 标签，由 Treeland
+// 的 IMCandidatePanelManager 放进 popup 容器、去掉装饰、不抢键盘焦点，并按 text-input 光标定位。
+// 不使用任何 Treeland 私有协议。
+//
+// 和 GNOME 扩展（themes/gnome-shell/...）共用会话总线协议：
+//   VoiceOverlay / Voice1：State(u state, s label, i level, i x, i y, i w, i h, b relative, d scale)
+//                         <- Ack(u state)
+//   CandidateGrid / Grid1：Show(u serial, as cells, u first, u cursor, u cols, u page, u pages,
+//                               s header, i x, i y, i w, i h, b relative, d scale, ay forgettable)
+//                         <- Ack(u serial) / Select(uu) / Forget(uu) / Page(ui)
+//                         Hide(u serial)
+// 坐标参数来自 fcitx5，但 tag 面板由合成器定位，这里只按逻辑尺寸绘制。
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include "treeland_overlay.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <cairo/cairo.h>
+#include <gio/gio.h>
+#include <glib-unix.h>
+#include <pango/pangocairo.h>
+#include <wayland-client.h>
+
+#include "fractional-scale-v1-client-protocol.h"
+#include "viewporter-client-protocol.h"
+#include "xdg-shell-client-protocol.h"
+#include "xdg-toplevel-tag-v1-client-protocol.h"
+
+namespace {
+
+constexpr const char *kTag = "org.deepin.treeland.im-candidate-panel";
+constexpr const char *kPath = "/io/github/gloridust/WowType";
+constexpr const char *kVoiceService = "io.github.gloridust.WowType.VoiceOverlay";
+constexpr const char *kVoiceInterface = "io.github.gloridust.WowType.Voice1";
+constexpr const char *kGridService = "io.github.gloridust.WowType.CandidateGrid";
+constexpr const char *kGridInterface = "io.github.gloridust.WowType.Grid1";
+
+constexpr uint32_t kVoiceHide = 0;
+constexpr uint32_t kVoiceListening = 1;
+constexpr uint32_t kVoiceRecognizing = 2;
+constexpr uint32_t kVoiceDone = 3;
+constexpr uint32_t kVoiceError = 4;
+
+constexpr int kShadowMargin = 8;
+constexpr int kGridColsDefault = 6;
+constexpr int64_t kVoiceDoneHoldMs = 350;
+constexpr int64_t kVoiceStaleMs = 1500;
+constexpr double kPi = 3.14159265358979323846;
+
+// 防止异常信号或极端文本撑爆 shm buffer / 布局。
+constexpr size_t kMaxVoiceLabelBytes = 512;
+constexpr size_t kMaxGridHeaderBytes = 1024;
+constexpr size_t kMaxCellBytes = 256;
+constexpr size_t kMaxGridCells = 64;
+constexpr uint32_t kMaxGridCols = 16;
+constexpr uint32_t kMaxGridFirst = 1000000000u;
+constexpr int kMaxSurfaceDimension = 16384;
+constexpr size_t kMaxBufferBytes = 64 * 1024 * 1024;
+
+constexpr double kGreenR = 14.0 / 255.0;
+constexpr double kGreenG = 175.0 / 255.0;
+constexpr double kGreenB = 118.0 / 255.0;
+
+int64_t monotonicMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+double clampD(double v, double a, double b) { return std::max(a, std::min(b, v)); }
+int iceil(double v) { return static_cast<int>(std::ceil(v)); }
+int iround(double v) { return static_cast<int>(std::llround(v)); }
+
+struct Color {
+    double r = 0, g = 0, b = 0, a = 1;
+};
+
+void setSource(cairo_t *cr, Color c) { cairo_set_source_rgba(cr, c.r, c.g, c.b, c.a); }
+
+struct Palette {
+    Color panel{1, 1, 1, 1};
+    Color border{220.0 / 255.0, 227.0 / 255.0, 223.0 / 255.0, 1};
+    Color text{29.0 / 255.0, 35.0 / 255.0, 33.0 / 255.0, 1};
+    Color comment{122.0 / 255.0, 133.0 / 255.0, 128.0 / 255.0, 1};
+    Color error{229.0 / 255.0, 72.0 / 255.0, 77.0 / 255.0, 1};
+    Color highlight{kGreenR, kGreenG, kGreenB, 1};
+    Color highlightText{1, 1, 1, 1};
+};
+
+Palette lightPalette() { return Palette{}; }
+
+Palette darkPalette() {
+    Palette p;
+    p.panel = {37.0 / 255.0, 41.0 / 255.0, 43.0 / 255.0, 1};
+    p.border = {59.0 / 255.0, 65.0 / 255.0, 68.0 / 255.0, 1};
+    p.text = {230.0 / 255.0, 234.0 / 255.0, 232.0 / 255.0, 1};
+    p.comment = {142.0 / 255.0, 152.0 / 255.0, 148.0 / 255.0, 1};
+    p.error = {255.0 / 255.0, 128.0 / 255.0, 132.0 / 255.0, 1};
+    return p;
+}
+
+void pathRoundedRect(cairo_t *cr, double x, double y, double w, double h, double r) {
+    r = std::min(r, std::min(w / 2.0, h / 2.0));
+    if (r <= 0) {
+        cairo_rectangle(cr, x, y, w, h);
+        return;
+    }
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r, r, -kPi / 2, 0);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0, kPi / 2);
+    cairo_arc(cr, x + r, y + h - r, r, kPi / 2, kPi);
+    cairo_arc(cr, x + r, y + r, r, kPi, 1.5 * kPi);
+    cairo_close_path(cr);
+}
+
+void fillRoundedRect(cairo_t *cr, double x, double y, double w, double h, double r, Color c) {
+    pathRoundedRect(cr, x, y, w, h, r);
+    setSource(cr, c);
+    cairo_fill(cr);
+}
+
+void drawPanelShadow(cairo_t *cr, double x, double y, double w, double h, double r) {
+    // 近似浮层阴影：几层半透明圆角矩形，避免引入额外依赖。
+    for (int i = 5; i >= 1; --i) {
+        const double pad = i * 1.4;
+        fillRoundedRect(cr, x - pad, y - pad + 3.0, w + pad * 2, h + pad * 2, r + pad,
+                        Color{29.0 / 255.0, 35.0 / 255.0, 33.0 / 255.0, 0.028});
+    }
+}
+
+PangoFontDescription *makeFont(double px, PangoWeight weight = PANGO_WEIGHT_NORMAL) {
+    PangoFontDescription *desc = pango_font_description_new();
+    pango_font_description_set_family(desc, "Sans");
+    // Pango 的字号是 point；96dpi 下 1px = 0.75pt。Cairo 的缩放由 CTM 处理，这里按逻辑像素给。
+    pango_font_description_set_size(desc, static_cast<int>(std::llround(px * 0.75 * PANGO_SCALE)));
+    pango_font_description_set_weight(desc, weight);
+    return desc;
+}
+
+struct TextMetrics {
+    int w = 0;
+    int h = 0;
+};
+
+TextMetrics measureText(PangoContext *ctx, const std::string &text, PangoFontDescription *font) {
+    if (text.empty()) {
+        return {};
+    }
+    PangoLayout *layout = pango_layout_new(ctx);
+    pango_layout_set_font_description(layout, font);
+    pango_layout_set_text(layout, text.c_str(), static_cast<int>(text.size()));
+    int w = 0, h = 0;
+    pango_layout_get_pixel_size(layout, &w, &h);
+    g_object_unref(layout);
+    return {w, h};
+}
+
+void drawText(cairo_t *cr, const std::string &text, PangoFontDescription *font, Color color,
+              double x, double y) {
+    if (text.empty()) {
+        return;
+    }
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    pango_layout_set_font_description(layout, font);
+    pango_layout_set_text(layout, text.c_str(), static_cast<int>(text.size()));
+    cairo_move_to(cr, x, y);
+    setSource(cr, color);
+    pango_cairo_show_layout(cr, layout);
+    g_object_unref(layout);
+}
+
+struct Rect {
+    double x = 0, y = 0, w = 0, h = 0;
+    bool contains(double px, double py) const {
+        return px >= x && py >= y && px < x + w && py < y + h;
+    }
+};
+
+struct Buffer {
+    wl_buffer *buffer = nullptr;
+    void *data = nullptr;
+    size_t size = 0;
+    int width = 0;
+    int height = 0;
+    int stride = 0;
+    bool busy = false;
+    wl_buffer_listener listener{};
+
+    Buffer(wl_shm *shm, int w, int h) : width(w), height(h) {
+        stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, w);
+        if (stride <= 0) {
+            return;
+        }
+        size = static_cast<size_t>(stride) * static_cast<size_t>(h);
+        if (size > kMaxBufferBytes) {
+            size = 0;
+            return;
+        }
+        const int fd = memfd_create("wowtype-treeland", MFD_CLOEXEC);
+        if (fd < 0 || ftruncate(fd, static_cast<off_t>(size)) != 0) {
+            if (fd >= 0) {
+                close(fd);
+            }
+            return;
+        }
+        data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (data == MAP_FAILED) {
+            data = nullptr;
+            close(fd);
+            return;
+        }
+        wl_shm_pool *pool = wl_shm_create_pool(shm, fd, static_cast<int>(size));
+        if (!pool) {
+            munmap(data, size);
+            data = nullptr;
+            close(fd);
+            return;
+        }
+        buffer = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_ARGB8888);
+        wl_shm_pool_destroy(pool);
+        close(fd);
+        if (!buffer) {
+            munmap(data, size);
+            data = nullptr;
+            return;
+        }
+        listener.release = [](void *user, wl_buffer *) {
+            static_cast<Buffer *>(user)->busy = false;
+        };
+        wl_buffer_add_listener(buffer, &listener, this);
+    }
+
+    ~Buffer() {
+        if (buffer) {
+            wl_buffer_destroy(buffer);
+        }
+        if (data) {
+            munmap(data, size);
+        }
+    }
+};
+
+/// 截断到不超过 maxBytes 的完整 UTF-8 字符边界。
+void truncateUtf8(std::string &s, size_t maxBytes) {
+    if (s.size() <= maxBytes) {
+        return;
+    }
+    size_t n = maxBytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) {
+        --n;
+    }
+    s.resize(n);
+}
+
+/// g_source_remove() 只查全局默认 GMainContext；后台线程里的 source 必须按线程默认 context 销毁。
+void removeThreadSource(guint &id) {
+    if (!id) {
+        return;
+    }
+    if (GMainContext *ctx = g_main_context_get_thread_default()) {
+        if (GSource *source = g_main_context_find_source_by_id(ctx, id)) {
+            g_source_destroy(source);
+        }
+    }
+    id = 0;
+}
+
+struct App;
+
+struct OverlaySurface {
+    App *app = nullptr;
+    wl_surface *surface = nullptr;
+    wp_fractional_scale_v1 *fractional = nullptr;
+    wp_viewport *viewport = nullptr;
+    xdg_surface *xdgSurface = nullptr;
+    xdg_toplevel *toplevel = nullptr;
+    bool configured = false;
+    bool awaitingConfigure = false;
+    bool mapped = false;
+    uint32_t scale120 = 120;
+    bool redrawPending = false;
+    std::vector<std::unique_ptr<Buffer>> buffers;
+    std::vector<std::unique_ptr<Buffer>> blankBuffers;
+    xdg_surface_listener xdgSurfaceListener{};
+    xdg_toplevel_listener xdgToplevelListener{};
+    wp_fractional_scale_v1_listener fractionalListener{};
+
+    OverlaySurface(App *owner, const char *title);
+    ~OverlaySurface();
+
+    bool valid() const { return surface && xdgSurface && toplevel; }
+    void setInputRegion(const Rect *rect);
+    bool draw(int w, int h, const std::function<void(cairo_t *)> &paint, const Rect *inputRect);
+    void hide();
+    bool takeRedrawPending();
+    void handleConfigured();
+    void handlePreferredScale(uint32_t scale);
+};
+
+struct GridCell {
+    int localIndex = -1;
+    int globalIndex = -1;
+    Rect rect;
+};
+
+struct GridLayout {
+    double logicalW = 0, logicalH = 0;
+    Rect panel;
+    Rect headerRect;
+    std::vector<GridCell> cells;
+    Rect prevRect, nextRect, pageRect;
+    bool hasPager = false;
+    bool prevEnabled = false, nextEnabled = false;
+    int cursorRow = 0;
+    int cols = kGridColsDefault;
+};
+
+struct App {
+    GMainLoop *loop = nullptr;
+    GCancellable *portalCancel = nullptr;
+    bool quitRequested = false;
+    GDBusConnection *dbus = nullptr;
+    guint voiceNameId = 0;
+    guint gridNameId = 0;
+
+    wl_display *display = nullptr;
+    wl_registry *registry = nullptr;
+    wl_compositor *compositor = nullptr;
+    uint32_t compositorVersion = 0;
+    wl_shm *shm = nullptr;
+    wl_seat *seat = nullptr;
+    wl_pointer *pointer = nullptr;
+    wl_pointer_listener pointerListener{};
+    wl_seat_listener seatListener{};
+    wl_registry_listener registryListener{};
+    xdg_wm_base *xdgWmBase = nullptr;
+    xdg_wm_base_listener xdgWmBaseListener{};
+    xdg_toplevel_tag_manager_v1 *tagManager = nullptr;
+    wp_fractional_scale_manager_v1 *fractionalManager = nullptr;
+    wp_viewporter *viewporter = nullptr;
+    guint waylandSourceId = 0;
+    guint voiceSignalId = 0;
+    guint gridShowSignalId = 0;
+    guint gridHideSignalId = 0;
+    guint portalSignalId = 0;
+    bool nameLost = false;
+
+    std::unique_ptr<OverlaySurface> voiceSurface;
+    std::unique_ptr<OverlaySurface> gridSurface;
+
+    PangoContext *pangoCtx = nullptr;
+    PangoFontDescription *voiceLabelFont = nullptr;
+    PangoFontDescription *voiceTagFont = nullptr;
+    PangoFontDescription *gridTextFont = nullptr;
+    PangoFontDescription *gridLabelFont = nullptr;
+    PangoFontDescription *gridHeaderFont = nullptr;
+    PangoFontDescription *gridPagerFont = nullptr;
+    PangoFontDescription *menuFont = nullptr;
+    PangoFontDescription *menuHintFont = nullptr;
+    Palette palette = lightPalette();
+
+    // 语音浮条状态
+    bool voiceVisible = false;
+    uint32_t voiceState = kVoiceHide;
+    std::string voiceLabel;
+    int voiceLevel = 0;
+    std::string voiceSender;
+    int64_t lastVoiceSignalMs = 0;
+    int64_t voiceDoneDeadlineMs = 0;
+    bool voiceAckPending = false;
+    gint64 voiceLastFrameUs = 0;
+    double voiceT = 0;
+    double voiceSmoothLevel = 0;
+    double voiceLevelTarget = 0;
+    std::array<double, 24> voiceBars{};
+    guint voiceTimerId = 0;
+
+    // 候选网格状态
+    bool gridVisible = false;
+    uint32_t gridSerial = 0;
+    uint32_t gridFirst = 0;
+    uint32_t gridCursor = 0;
+    uint32_t gridCols = kGridColsDefault;
+    uint32_t gridPage = 0;
+    uint32_t gridPages = 0;
+    std::vector<std::string> gridCells;
+    std::vector<uint8_t> gridForgettable;
+    std::string gridHeader;
+    std::string gridSender;
+    guint gridSenderWatch = 0;
+    GridLayout gridLayout;
+    bool gridAckPending = false;
+    int hoverCell = -1;
+    int hoverPager = 0; // -1 prev, +1 next
+    wl_surface *pointerSurface = nullptr;
+    bool pointerKnown = false;
+    double pointerX = 0, pointerY = 0;
+    int menuCell = -1;
+    double menuAnchorX = 0, menuAnchorY = 0;
+    Rect menuItemRect;
+
+    ~App();
+
+    bool initWayland();
+    bool initDbus();
+    void run();
+    void quit();
+    bool onWaylandReadable();
+    void onConfigured(OverlaySurface *surface);
+    void onScaleChanged();
+    void clearPointerState();
+    void onVoiceSignal(const char *sender, GVariant *params);
+    void onGridShow(const char *sender, GVariant *params);
+    void onGridHide();
+    void onPointerEnter(wl_surface *surface, double x, double y);
+    void onPointerMotion(wl_surface *surface, double x, double y);
+    void onPointerLeave(wl_surface *surface);
+    void onPointerButton(wl_surface *surface, uint32_t button);
+    void showVoiceSurface();
+    void hideVoice();
+    bool renderVoice();
+    void tickVoice();
+    void ensureVoiceTimer();
+    void stopVoiceTimer();
+    void showGrid();
+    void hideGrid();
+    bool renderGrid();
+    void updateGridHover();
+    void closeMenu();
+    void openMenu(int localIndex);
+    void emitAckVoice(uint32_t state);
+    void emitAckGrid(uint32_t serial);
+    void emitGridAction(const char *signal, GVariant *params);
+    void watchGridSender(const std::string &sender);
+    void drawVoice(cairo_t *cr);
+    GridLayout layoutGrid() const;
+    void drawGrid(cairo_t *cr);
+    void drawGridCell(cairo_t *cr, const GridCell &cell, const std::string &text, bool active,
+                      bool hovered, bool cursorRow);
+    void drawPager(cairo_t *cr);
+    void drawMenu(cairo_t *cr);
+    void queryDarkMode();
+    void setColorScheme(uint32_t scheme);
+};
+
+App::~App() {
+    quitRequested = true;
+    stopVoiceTimer();
+    if (gridSenderWatch) {
+        g_bus_unwatch_name(gridSenderWatch);
+        gridSenderWatch = 0;
+    }
+    removeThreadSource(waylandSourceId);
+    if (voiceNameId) {
+        g_bus_unown_name(voiceNameId);
+        voiceNameId = 0;
+    }
+    if (gridNameId) {
+        g_bus_unown_name(gridNameId);
+        gridNameId = 0;
+    }
+    if (dbus) {
+        for (guint *id : {&portalSignalId, &gridHideSignalId, &gridShowSignalId, &voiceSignalId}) {
+            if (*id) {
+                g_dbus_connection_signal_unsubscribe(dbus, *id);
+                *id = 0;
+            }
+        }
+    }
+    if (portalCancel) {
+        g_cancellable_cancel(portalCancel);
+        g_object_unref(portalCancel);
+        portalCancel = nullptr;
+    }
+    voiceSurface.reset();
+    gridSurface.reset();
+    if (pointer) {
+        wl_pointer_destroy(pointer);
+        pointer = nullptr;
+    }
+    if (seat) {
+        wl_seat_destroy(seat);
+        seat = nullptr;
+    }
+    if (xdgWmBase) {
+        xdg_wm_base_destroy(xdgWmBase);
+        xdgWmBase = nullptr;
+    }
+    if (tagManager) {
+        xdg_toplevel_tag_manager_v1_destroy(tagManager);
+        tagManager = nullptr;
+    }
+    if (fractionalManager) {
+        wp_fractional_scale_manager_v1_destroy(fractionalManager);
+        fractionalManager = nullptr;
+    }
+    if (viewporter) {
+        wp_viewporter_destroy(viewporter);
+        viewporter = nullptr;
+    }
+    if (shm) {
+        wl_shm_destroy(shm);
+        shm = nullptr;
+    }
+    if (compositor) {
+        wl_compositor_destroy(compositor);
+        compositor = nullptr;
+    }
+    if (registry) {
+        wl_registry_destroy(registry);
+        registry = nullptr;
+    }
+    if (display) {
+        wl_display_disconnect(display);
+        display = nullptr;
+    }
+    auto freeFont = [](PangoFontDescription *&f) {
+        if (f) {
+            pango_font_description_free(f);
+            f = nullptr;
+        }
+    };
+    freeFont(voiceLabelFont);
+    freeFont(voiceTagFont);
+    freeFont(gridTextFont);
+    freeFont(gridLabelFont);
+    freeFont(gridHeaderFont);
+    freeFont(gridPagerFont);
+    freeFont(menuFont);
+    freeFont(menuHintFont);
+    if (pangoCtx) {
+        g_object_unref(pangoCtx);
+        pangoCtx = nullptr;
+    }
+    if (dbus) {
+        g_object_unref(dbus);
+        dbus = nullptr;
+    }
+    if (loop) {
+        g_main_loop_unref(loop);
+        loop = nullptr;
+    }
+}
+
+// Forward declarations for C callbacks.
+void handleRegistryGlobal(void *data, wl_registry *registry, uint32_t name, const char *iface,
+                          uint32_t version);
+void handleRegistryGlobalRemove(void *data, wl_registry *, uint32_t name);
+void handleXdgWmBasePing(void *data, xdg_wm_base *base, uint32_t serial);
+void handleXdgSurfaceConfigure(void *data, xdg_surface *surface, uint32_t serial);
+void handleXdgToplevelConfigure(void *data, xdg_toplevel *toplevel, int32_t w, int32_t h,
+                                wl_array *states);
+void handleXdgToplevelClose(void *data, xdg_toplevel *toplevel);
+void handleXdgtoplevelConfigureBounds(void *, xdg_toplevel *, int32_t, int32_t) {}
+void handleXdgtoplevelWmCapabilities(void *, xdg_toplevel *, wl_array *) {}
+void handleFractionalPreferredScale(void *data, wp_fractional_scale_v1 *, uint32_t scale);
+void handleSeatName(void *, wl_seat *, const char *);
+void handleSeatCapabilities(void *data, wl_seat *seat, uint32_t caps);
+void handlePointerEnter(void *data, wl_pointer *, uint32_t serial, wl_surface *surface, wl_fixed_t sx,
+                        wl_fixed_t sy);
+void handlePointerLeave(void *data, wl_pointer *, uint32_t serial, wl_surface *surface);
+void handlePointerMotion(void *data, wl_pointer *, uint32_t time, wl_fixed_t sx, wl_fixed_t sy);
+void handlePointerButton(void *data, wl_pointer *, uint32_t serial, uint32_t time, uint32_t button,
+                         uint32_t state);
+void handlePointerAxis(void *, wl_pointer *, uint32_t, uint32_t, wl_fixed_t);
+void handlePointerFrame(void *, wl_pointer *);
+void handlePointerAxisSource(void *, wl_pointer *, uint32_t);
+void handlePointerAxisStop(void *, wl_pointer *, uint32_t, uint32_t);
+void handlePointerAxisDiscrete(void *, wl_pointer *, uint32_t, int32_t);
+
+OverlaySurface::OverlaySurface(App *owner, const char *title) : app(owner) {
+    surface = wl_compositor_create_surface(app->compositor);
+    if (!surface) {
+        return;
+    }
+    if (app->fractionalManager && app->viewporter) {
+        fractional = wp_fractional_scale_manager_v1_get_fractional_scale(app->fractionalManager, surface);
+        if (fractional) {
+            fractionalListener.preferred_scale = handleFractionalPreferredScale;
+            wp_fractional_scale_v1_add_listener(fractional, &fractionalListener, this);
+        }
+    }
+    if (app->viewporter) {
+        viewport = wp_viewporter_get_viewport(app->viewporter, surface);
+    }
+    xdgSurface = xdg_wm_base_get_xdg_surface(app->xdgWmBase, surface);
+    if (!xdgSurface) {
+        return;
+    }
+    xdgSurfaceListener.configure = handleXdgSurfaceConfigure;
+    xdg_surface_add_listener(xdgSurface, &xdgSurfaceListener, this);
+    toplevel = xdg_surface_get_toplevel(xdgSurface);
+    if (!toplevel) {
+        return;
+    }
+    xdgToplevelListener.configure = handleXdgToplevelConfigure;
+    xdgToplevelListener.close = handleXdgToplevelClose;
+    xdgToplevelListener.configure_bounds = handleXdgtoplevelConfigureBounds;
+    xdgToplevelListener.wm_capabilities = handleXdgtoplevelWmCapabilities;
+    xdg_toplevel_add_listener(toplevel, &xdgToplevelListener, this);
+    xdg_toplevel_set_title(toplevel, title);
+    xdg_toplevel_set_app_id(toplevel, "io.github.gloridust.WowType");
+    // 标记成 Treeland 的输入法候选面板：合成器会把它放进 popup 容器并按 text-input 光标定位。
+    xdg_toplevel_tag_manager_v1_set_toplevel_tag(app->tagManager, toplevel, kTag);
+    setInputRegion(nullptr);
+    awaitingConfigure = true;
+    wl_surface_commit(surface);
+}
+
+OverlaySurface::~OverlaySurface() {
+    blankBuffers.clear();
+    buffers.clear();
+    if (toplevel) {
+        xdg_toplevel_destroy(toplevel);
+    }
+    if (xdgSurface) {
+        xdg_surface_destroy(xdgSurface);
+    }
+    if (fractional) {
+        wp_fractional_scale_v1_destroy(fractional);
+    }
+    if (viewport) {
+        wp_viewport_destroy(viewport);
+    }
+    if (surface) {
+        wl_surface_destroy(surface);
+    }
+}
+
+void OverlaySurface::setInputRegion(const Rect *rect) {
+    if (!surface || !app->compositor) {
+        return;
+    }
+    wl_region *region = wl_compositor_create_region(app->compositor);
+    if (!region) {
+        return;
+    }
+    if (rect && rect->w > 0 && rect->h > 0) {
+        wl_region_add(region, iround(rect->x), iround(rect->y), iceil(rect->w), iceil(rect->h));
+    }
+    wl_surface_set_input_region(surface, region);
+    wl_region_destroy(region);
+}
+
+bool OverlaySurface::draw(int w, int h, const std::function<void(cairo_t *)> &paint,
+                          const Rect *inputRect) {
+    if (!surface || w <= 0 || h <= 0) {
+        return false;
+    }
+    if (!configured) {
+        // 未配置时先做一次无 buffer 的初始 commit 并等 configure/ack，才能 attach buffer。
+        if (!awaitingConfigure) {
+            awaitingConfigure = true;
+            wl_surface_commit(surface);
+            wl_display_flush(app->display);
+        }
+        return false;
+    }
+    const double scaledW = static_cast<double>(w) * scale120 / 120.0;
+    const double scaledH = static_cast<double>(h) * scale120 / 120.0;
+    if (!(scaledW >= 1.0) || !(scaledH >= 1.0) || scaledW > kMaxSurfaceDimension ||
+        scaledH > kMaxSurfaceDimension) {
+        return false;
+    }
+    const int pixelW = std::max(1, iround(scaledW));
+    const int pixelH = std::max(1, iround(scaledH));
+    if (pixelW > kMaxSurfaceDimension || pixelH > kMaxSurfaceDimension) {
+        return false;
+    }
+    Buffer *buf = nullptr;
+    for (auto it = buffers.begin(); it != buffers.end();) {
+        auto &candidate = *it;
+        if (!candidate->busy && (candidate->width != pixelW || candidate->height != pixelH)) {
+            it = buffers.erase(it);
+            continue;
+        }
+        if (!buf && !candidate->busy && candidate->width == pixelW && candidate->height == pixelH) {
+            buf = candidate.get();
+        }
+        ++it;
+    }
+    if (!buf) {
+        // 合成器暂时没释放旧 buffer 时最多保留 4 块；等下次 release 事件再重画。
+        if (buffers.size() >= 4) {
+            redrawPending = true;
+            return false;
+        }
+        auto fresh = std::make_unique<Buffer>(app->shm, pixelW, pixelH);
+        if (!fresh->buffer) {
+            return false;
+        }
+        buf = fresh.get();
+        buffers.push_back(std::move(fresh));
+    }
+
+    cairo_surface_t *cs = cairo_image_surface_create_for_data(
+        static_cast<unsigned char *>(buf->data), CAIRO_FORMAT_ARGB32, pixelW, pixelH, buf->stride);
+    if (cairo_surface_status(cs) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(cs);
+        return false;
+    }
+    cairo_t *cr = cairo_create(cs);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_scale(cr, static_cast<double>(pixelW) / static_cast<double>(w),
+                static_cast<double>(pixelH) / static_cast<double>(h));
+    paint(cr);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+
+    if (inputRect) {
+        setInputRegion(inputRect);
+    }
+    wl_surface_attach(surface, buf->buffer, 0, 0);
+    if (viewport) {
+        wl_surface_set_buffer_scale(surface, 1);
+        wp_viewport_set_destination(viewport, w, h);
+    } else {
+        const int integerScale = std::max(1, iround(static_cast<double>(scale120) / 120.0));
+        wl_surface_set_buffer_scale(surface, integerScale);
+    }
+    if (app->compositorVersion >= 4) {
+        wl_surface_damage_buffer(surface, 0, 0, pixelW, pixelH);
+    } else {
+        wl_surface_damage(surface, 0, 0, w, h);
+    }
+    wl_surface_commit(surface);
+    buf->busy = true;
+    mapped = true;
+    redrawPending = false;
+    wl_display_flush(app->display);
+    return true;
+}
+
+void OverlaySurface::hide() {
+    if (!surface || !mapped) {
+        return;
+    }
+    // 不用 attach(NULL) unmap：Treeland 不会在 unmap 后的 bufferless commit 上重新发
+    // configure，再次 attach buffer 会触发 XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER。
+    // 这里改用 1x1 全透明 buffer 保持 surface 已 map，清空输入区域即可隐形。
+    Buffer *blank = nullptr;
+    for (auto it = blankBuffers.begin(); it != blankBuffers.end();) {
+        if (!(*it)->busy) {
+            if (!blank) {
+                blank = it->get();
+                ++it;
+            } else {
+                it = blankBuffers.erase(it);
+            }
+        } else {
+            ++it;
+        }
+    }
+    if (!blank) {
+        auto fresh = std::make_unique<Buffer>(app->shm, 1, 1);
+        if (!fresh->buffer) {
+            return;
+        }
+        blank = fresh.get();
+        blankBuffers.push_back(std::move(fresh));
+    }
+    setInputRegion(nullptr);
+    wl_surface_attach(surface, blank->buffer, 0, 0);
+    wl_surface_set_buffer_scale(surface, 1);
+    if (viewport) {
+        wp_viewport_set_destination(viewport, 1, 1);
+    }
+    if (app->compositorVersion >= 4) {
+        wl_surface_damage_buffer(surface, 0, 0, 1, 1);
+    } else {
+        wl_surface_damage(surface, 0, 0, 1, 1);
+    }
+    wl_surface_commit(surface);
+    wl_display_flush(app->display);
+    blank->busy = true;
+    mapped = false;
+    redrawPending = false;
+}
+
+bool OverlaySurface::takeRedrawPending() {
+    const bool pending = redrawPending;
+    redrawPending = false;
+    return pending;
+}
+
+void OverlaySurface::handleConfigured() {
+    configured = true;
+    awaitingConfigure = false;
+    if (app) {
+        app->onConfigured(this);
+    }
+}
+
+void OverlaySurface::handlePreferredScale(uint32_t scale) {
+    if (!viewport || scale == 0) {
+        return;
+    }
+    scale = std::clamp(scale, 60u, 600u);
+    if (scale == scale120) {
+        return;
+    }
+    scale120 = scale;
+    app->onScaleChanged();
+}
+
+void handleRegistryGlobal(void *data, wl_registry *registry, uint32_t name, const char *iface,
+                          uint32_t version) {
+    auto *app = static_cast<App *>(data);
+    if (std::strcmp(iface, wl_compositor_interface.name) == 0) {
+        const uint32_t bound = std::min(version, 4u);
+        app->compositor = static_cast<wl_compositor *>(
+            wl_registry_bind(registry, name, &wl_compositor_interface, bound));
+        app->compositorVersion = bound;
+    } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
+        app->shm = static_cast<wl_shm *>(
+            wl_registry_bind(registry, name, &wl_shm_interface, std::min(version, 1u)));
+    } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
+        app->seat = static_cast<wl_seat *>(
+            wl_registry_bind(registry, name, &wl_seat_interface, std::min(version, 5u)));
+        if (app->seat) {
+            app->seatListener.capabilities = handleSeatCapabilities;
+            app->seatListener.name = handleSeatName;
+            wl_seat_add_listener(app->seat, &app->seatListener, app);
+        }
+    } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0) {
+        app->xdgWmBase = static_cast<xdg_wm_base *>(
+            wl_registry_bind(registry, name, &xdg_wm_base_interface, std::min(version, 4u)));
+        if (app->xdgWmBase) {
+            app->xdgWmBaseListener.ping = handleXdgWmBasePing;
+            xdg_wm_base_add_listener(app->xdgWmBase, &app->xdgWmBaseListener, app);
+        }
+    } else if (std::strcmp(iface, xdg_toplevel_tag_manager_v1_interface.name) == 0) {
+        app->tagManager = static_cast<xdg_toplevel_tag_manager_v1 *>(wl_registry_bind(
+            registry, name, &xdg_toplevel_tag_manager_v1_interface, std::min(version, 1u)));
+    } else if (std::strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0) {
+        app->fractionalManager = static_cast<wp_fractional_scale_manager_v1 *>(wl_registry_bind(
+            registry, name, &wp_fractional_scale_manager_v1_interface, std::min(version, 1u)));
+    } else if (std::strcmp(iface, wp_viewporter_interface.name) == 0) {
+        app->viewporter = static_cast<wp_viewporter *>(
+            wl_registry_bind(registry, name, &wp_viewporter_interface, std::min(version, 1u)));
+    }
+}
+
+void handleRegistryGlobalRemove(void *, wl_registry *, uint32_t) {}
+
+void handleXdgWmBasePing(void *, xdg_wm_base *base, uint32_t serial) { xdg_wm_base_pong(base, serial); }
+
+void handleXdgSurfaceConfigure(void *data, xdg_surface *surface, uint32_t serial) {
+    xdg_surface_ack_configure(surface, serial);
+    static_cast<OverlaySurface *>(data)->handleConfigured();
+}
+
+void handleXdgToplevelConfigure(void *, xdg_toplevel *, int32_t, int32_t, wl_array *) {}
+void handleXdgToplevelClose(void *, xdg_toplevel *) {
+    // 输入法候选面板没有用户可关闭的窗口；忽略合成器的 close 请求，别把
+    // surface 藏了以后又被 50ms 的语音轮询重新画出来。
+}
+
+void handleFractionalPreferredScale(void *data, wp_fractional_scale_v1 *, uint32_t scale) {
+    static_cast<OverlaySurface *>(data)->handlePreferredScale(scale);
+}
+
+void handleSeatName(void *, wl_seat *, const char *) {}
+
+void handleSeatCapabilities(void *data, wl_seat *seat, uint32_t caps) {
+    auto *app = static_cast<App *>(data);
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !app->pointer) {
+        app->pointer = wl_seat_get_pointer(seat);
+        app->pointerListener.enter = handlePointerEnter;
+        app->pointerListener.leave = handlePointerLeave;
+        app->pointerListener.motion = handlePointerMotion;
+        app->pointerListener.button = handlePointerButton;
+        app->pointerListener.axis = handlePointerAxis;
+        app->pointerListener.frame = handlePointerFrame;
+        app->pointerListener.axis_source = handlePointerAxisSource;
+        app->pointerListener.axis_stop = handlePointerAxisStop;
+        app->pointerListener.axis_discrete = handlePointerAxisDiscrete;
+        wl_pointer_add_listener(app->pointer, &app->pointerListener, app);
+    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && app->pointer) {
+        wl_pointer_destroy(app->pointer);
+        app->pointer = nullptr;
+        app->clearPointerState();
+    }
+}
+
+void handlePointerEnter(void *data, wl_pointer *, uint32_t, wl_surface *surface, wl_fixed_t sx,
+                        wl_fixed_t sy) {
+    static_cast<App *>(data)->onPointerEnter(surface, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+}
+
+void handlePointerLeave(void *data, wl_pointer *, uint32_t, wl_surface *surface) {
+    static_cast<App *>(data)->onPointerLeave(surface);
+}
+
+void handlePointerMotion(void *data, wl_pointer *, uint32_t, wl_fixed_t sx, wl_fixed_t sy) {
+    static_cast<App *>(data)->onPointerMotion(nullptr, wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+}
+
+void handlePointerButton(void *data, wl_pointer *, uint32_t, uint32_t, uint32_t button,
+                         uint32_t state) {
+    if (state != WL_POINTER_BUTTON_STATE_PRESSED) {
+        return;
+    }
+    static_cast<App *>(data)->onPointerButton(nullptr, button);
+}
+
+void handlePointerAxis(void *, wl_pointer *, uint32_t, uint32_t, wl_fixed_t) {}
+void handlePointerFrame(void *, wl_pointer *) {}
+void handlePointerAxisSource(void *, wl_pointer *, uint32_t) {}
+void handlePointerAxisStop(void *, wl_pointer *, uint32_t, uint32_t) {}
+void handlePointerAxisDiscrete(void *, wl_pointer *, uint32_t, int32_t) {}
+
+bool App::initWayland() {
+    display = wl_display_connect(nullptr);
+    if (!display) {
+        std::fprintf(stderr, "wowtype-treeland: cannot connect to Wayland display\n");
+        return false;
+    }
+    registry = wl_display_get_registry(display);
+    registryListener.global = handleRegistryGlobal;
+    registryListener.global_remove = handleRegistryGlobalRemove;
+    wl_registry_add_listener(registry, &registryListener, this);
+    if (wl_display_roundtrip(display) < 0) {
+        std::fprintf(stderr, "wowtype-treeland: Wayland registry roundtrip failed\n");
+        return false;
+    }
+    if (!compositor || !shm || !xdgWmBase || !tagManager) {
+        std::fprintf(stderr,
+                     "wowtype-treeland: missing Wayland globals (compositor=%d shm=%d "
+                     "xdg_wm_base=%d xdg_toplevel_tag_manager_v1=%d)\n",
+                     compositor != nullptr, shm != nullptr, xdgWmBase != nullptr,
+                     tagManager != nullptr);
+        return false;
+    }
+    // fractional-scale 必须配合 viewporter 才能用；缺一个就当普通 1x 处理。
+    if (fractionalManager && !viewporter) {
+        wp_fractional_scale_manager_v1_destroy(fractionalManager);
+        fractionalManager = nullptr;
+    }
+    pangoCtx = pango_font_map_create_context(pango_cairo_font_map_get_default());
+    pango_cairo_context_set_resolution(pangoCtx, 96.0);
+    voiceLabelFont = makeFont(15.0, PANGO_WEIGHT_MEDIUM);
+    voiceTagFont = makeFont(12.5);
+    gridTextFont = makeFont(14.5);
+    gridLabelFont = makeFont(11.5);
+    gridHeaderFont = makeFont(13.5);
+    gridPagerFont = makeFont(11.5);
+    menuFont = makeFont(13.5);
+    menuHintFont = makeFont(11.5);
+    voiceSurface = std::make_unique<OverlaySurface>(this, "WowType 语音浮条");
+    gridSurface = std::make_unique<OverlaySurface>(this, "WowType 候选网格");
+    if (!voiceSurface->valid() || !gridSurface->valid()) {
+        std::fprintf(stderr, "wowtype-treeland: failed to create overlay surfaces\n");
+        return false;
+    }
+    if (wl_display_roundtrip(display) < 0) {
+        std::fprintf(stderr, "wowtype-treeland: Wayland configure roundtrip failed\n");
+        return false;
+    }
+    // 初始 commit 之后两个 surface 通常已收到 configure；没收到就等主循环处理。
+    return true;
+}
+
+void App::setColorScheme(uint32_t scheme) {
+    palette = scheme == 1 ? darkPalette() : lightPalette();
+    if (voiceVisible) {
+        renderVoice();
+    }
+    if (gridVisible) {
+        renderGrid();
+    }
+}
+
+void App::queryDarkMode() {
+    if (!dbus) {
+        return;
+    }
+    if (!portalCancel) {
+        portalCancel = g_cancellable_new();
+    }
+    g_dbus_connection_call(
+        dbus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings", "ReadOne",
+        g_variant_new("(ss)", "org.freedesktop.appearance", "color-scheme"),
+        G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, portalCancel,
+        [](GObject *source, GAsyncResult *res, gpointer data) {
+            auto *app = static_cast<App *>(data);
+            GError *err = nullptr;
+            GVariant *result = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
+            if (err) {
+                g_error_free(err);
+                return;
+            }
+            if (!result) {
+                return;
+            }
+            GVariant *inner = nullptr;
+            g_variant_get(result, "(v)", &inner);
+            if (inner) {
+                if (g_variant_is_of_type(inner, G_VARIANT_TYPE_UINT32)) {
+                    app->setColorScheme(g_variant_get_uint32(inner));
+                }
+                g_variant_unref(inner);
+            }
+            g_variant_unref(result);
+        },
+        this);
+}
+
+void appNameAcquired(GDBusConnection *, const gchar *, gpointer) {}
+void appNameLost(GDBusConnection *, const gchar *, gpointer data) {
+    auto *app = static_cast<App *>(data);
+    app->nameLost = true;
+    std::fprintf(stderr, "wowtype-treeland: D-Bus name lost, exiting\n");
+    app->quit();
+}
+void appBusClosed(GDBusConnection *, gboolean, GError *, gpointer data) {
+    static_cast<App *>(data)->quit();
+}
+
+bool App::initDbus() {
+    if (!loop) {
+        loop = g_main_loop_new(g_main_context_get_thread_default(), FALSE);
+    }
+    GError *err = nullptr;
+    gchar *address = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    if (!address) {
+        std::fprintf(stderr, "wowtype-treeland: cannot resolve session bus address: %s\n",
+                     err ? err->message : "unknown error");
+        if (err) {
+            g_error_free(err);
+        }
+        return false;
+    }
+    // 私有连接：不和宿主进程其它 GIO 使用者共用连接/回调上下文，也不因总线断开把 fcitx5 一起退出。
+    dbus = g_dbus_connection_new_for_address_sync(
+        address,
+        static_cast<GDBusConnectionFlags>(G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+                                          G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION),
+        nullptr, nullptr, &err);
+    g_free(address);
+    if (!dbus) {
+        std::fprintf(stderr, "wowtype-treeland: cannot connect to session bus: %s\n",
+                     err ? err->message : "unknown error");
+        if (err) {
+            g_error_free(err);
+        }
+        return false;
+    }
+    g_dbus_connection_set_exit_on_close(dbus, FALSE);
+    g_signal_connect(dbus, "closed", G_CALLBACK(appBusClosed), this);
+    // 信号订阅先于服务名登记：插件一旦看到服务名就可能立刻发第一条 State/Show。
+    voiceSignalId = g_dbus_connection_signal_subscribe(
+        dbus, nullptr, kVoiceInterface, "State", kPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+        [](GDBusConnection *, const gchar *sender, const gchar *, const gchar *,
+           const gchar *, GVariant *params, gpointer data) {
+            if (g_variant_is_of_type(params, G_VARIANT_TYPE("(usiiiiibd)"))) {
+                static_cast<App *>(data)->onVoiceSignal(sender, params);
+            }
+            return;
+        },
+        this, nullptr);
+    gridShowSignalId = g_dbus_connection_signal_subscribe(
+        dbus, nullptr, kGridInterface, "Show", kPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+        [](GDBusConnection *, const gchar *sender, const gchar *, const gchar *,
+           const gchar *, GVariant *params, gpointer data) {
+            if (g_variant_is_of_type(params, G_VARIANT_TYPE("(uasuuuuusiiiibday)"))) {
+                static_cast<App *>(data)->onGridShow(sender, params);
+            }
+            return;
+        },
+        this, nullptr);
+    gridHideSignalId = g_dbus_connection_signal_subscribe(
+        dbus, nullptr, kGridInterface, "Hide", kPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+        [](GDBusConnection *, const gchar *sender, const gchar *, const gchar *,
+           const gchar *, GVariant *params, gpointer data) {
+            (void)params;
+            auto *app = static_cast<App *>(data);
+            if (!app->gridSender.empty() && g_strcmp0(sender, app->gridSender.c_str()) == 0) {
+                app->onGridHide();
+            }
+            return;
+        },
+        this, nullptr);
+    portalSignalId = g_dbus_connection_signal_subscribe(
+        dbus, "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Settings",
+        "SettingChanged", "/org/freedesktop/portal/desktop", nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+        [](GDBusConnection *, const gchar *, const gchar *, const gchar *, const gchar *,
+           GVariant *params, gpointer data) {
+            if (g_variant_is_of_type(params, G_VARIANT_TYPE("(ssv)"))) {
+                const gchar *ns = nullptr;
+                const gchar *key = nullptr;
+                GVariant *value = nullptr;
+                g_variant_get(params, "(&s&sv)", &ns, &key, &value);
+                if (ns && key && value) {
+                    if (g_strcmp0(ns, "org.freedesktop.appearance") == 0 &&
+                        g_strcmp0(key, "color-scheme") == 0 &&
+                        g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32)) {
+                        static_cast<App *>(data)->setColorScheme(g_variant_get_uint32(value));
+                    }
+                    g_variant_unref(value);
+                }
+            }
+            return;
+        },
+        this, nullptr);
+    voiceNameId = g_bus_own_name_on_connection(dbus, kVoiceService, G_BUS_NAME_OWNER_FLAGS_NONE,
+                                               appNameAcquired, appNameLost, this, nullptr);
+    gridNameId = g_bus_own_name_on_connection(dbus, kGridService, G_BUS_NAME_OWNER_FLAGS_NONE,
+                                              appNameAcquired, appNameLost, this, nullptr);
+    if (!voiceNameId || !gridNameId) {
+        return false;
+    }
+    queryDarkMode();
+    return true;
+}
+
+void App::emitAckVoice(uint32_t state) {
+    if (!dbus || voiceSender.empty()) {
+        return;
+    }
+    GError *err = nullptr;
+    g_dbus_connection_emit_signal(dbus, voiceSender.c_str(), kPath, kVoiceInterface, "Ack",
+                                  g_variant_new("(u)", state), &err);
+    if (err) {
+        g_error_free(err);
+    }
+}
+
+void App::emitAckGrid(uint32_t serial) {
+    if (!dbus || gridSender.empty()) {
+        return;
+    }
+    GError *err = nullptr;
+    g_dbus_connection_emit_signal(dbus, gridSender.c_str(), kPath, kGridInterface, "Ack",
+                                  g_variant_new("(u)", serial), &err);
+    if (err) {
+        g_error_free(err);
+    }
+}
+
+void App::emitGridAction(const char *signal, GVariant *params) {
+    if (!dbus || gridSender.empty()) {
+        if (params) {
+            g_variant_unref(g_variant_ref_sink(params));
+        }
+        return;
+    }
+    GError *err = nullptr;
+    g_dbus_connection_emit_signal(dbus, gridSender.c_str(), kPath, kGridInterface, signal, params,
+                                  &err);
+    if (err) {
+        g_error_free(err);
+    }
+}
+
+// D-Bus Signal parsing helpers.
+bool readU32(GVariant *tuple, gsize index, uint32_t *out) {
+    GVariant *v = g_variant_get_child_value(tuple, index);
+    if (!v) {
+        return false;
+    }
+    const bool ok = g_variant_is_of_type(v, G_VARIANT_TYPE_UINT32);
+    if (ok) {
+        *out = g_variant_get_uint32(v);
+    }
+    g_variant_unref(v);
+    return ok;
+}
+
+bool readI32(GVariant *tuple, gsize index, int32_t *out) {
+    GVariant *v = g_variant_get_child_value(tuple, index);
+    if (!v) {
+        return false;
+    }
+    const bool ok = g_variant_is_of_type(v, G_VARIANT_TYPE_INT32);
+    if (ok) {
+        *out = g_variant_get_int32(v);
+    }
+    g_variant_unref(v);
+    return ok;
+}
+
+bool readBool(GVariant *tuple, gsize index, bool *out) {
+    GVariant *v = g_variant_get_child_value(tuple, index);
+    if (!v) {
+        return false;
+    }
+    const bool ok = g_variant_is_of_type(v, G_VARIANT_TYPE_BOOLEAN);
+    if (ok) {
+        *out = g_variant_get_boolean(v);
+    }
+    g_variant_unref(v);
+    return ok;
+}
+
+bool readDouble(GVariant *tuple, gsize index, double *out) {
+    GVariant *v = g_variant_get_child_value(tuple, index);
+    if (!v) {
+        return false;
+    }
+    const bool ok = g_variant_is_of_type(v, G_VARIANT_TYPE_DOUBLE);
+    if (ok) {
+        *out = g_variant_get_double(v);
+    }
+    g_variant_unref(v);
+    return ok;
+}
+
+bool readString(GVariant *tuple, gsize index, std::string *out) {
+    GVariant *v = g_variant_get_child_value(tuple, index);
+    if (!v) {
+        return false;
+    }
+    bool ok = g_variant_is_of_type(v, G_VARIANT_TYPE_STRING);
+    if (ok) {
+        gsize len = 0;
+        const gchar *text = g_variant_get_string(v, &len);
+        if (len > 64 * 1024) {
+            ok = false;
+        } else {
+            out->assign(text, len);
+        }
+    }
+    g_variant_unref(v);
+    return ok;
+}
+
+bool readStrings(GVariant *tuple, gsize index, std::vector<std::string> *out) {
+    GVariant *v = g_variant_get_child_value(tuple, index);
+    if (!v) {
+        return false;
+    }
+    if (!g_variant_is_of_type(v, G_VARIANT_TYPE("as"))) {
+        g_variant_unref(v);
+        return false;
+    }
+    const gsize n = g_variant_n_children(v);
+    if (n > kMaxGridCells) {
+        g_variant_unref(v);
+        return false;
+    }
+    out->clear();
+    out->reserve(n);
+    for (gsize i = 0; i < n; ++i) {
+        GVariant *s = g_variant_get_child_value(v, i);
+        out->emplace_back(g_variant_get_string(s, nullptr));
+        g_variant_unref(s);
+    }
+    g_variant_unref(v);
+    return true;
+}
+
+bool readBytes(GVariant *tuple, gsize index, std::vector<uint8_t> *out) {
+    GVariant *v = g_variant_get_child_value(tuple, index);
+    if (!v) {
+        return false;
+    }
+    if (!g_variant_is_of_type(v, G_VARIANT_TYPE("ay"))) {
+        g_variant_unref(v);
+        return false;
+    }
+    gsize n = 0;
+    const guint8 *data = static_cast<const guint8 *>(g_variant_get_fixed_array(v, &n, 1));
+    if (n > kMaxGridCells) {
+        g_variant_unref(v);
+        return false;
+    }
+    out->clear();
+    if (n > 0 && data) {
+        out->assign(data, data + n);
+    }
+    g_variant_unref(v);
+    return true;
+}
+
+void App::onVoiceSignal(const char *sender, GVariant *params) {
+    if (g_variant_n_children(params) < 9) {
+        return;
+    }
+    uint32_t state = kVoiceHide;
+    std::string label;
+    int32_t level = 0, x = 0, y = 0, w = 0, h = 0;
+    bool relative = false;
+    double scale = 1.0;
+    if (!readU32(params, 0, &state) || !readString(params, 1, &label) || !readI32(params, 2, &level) ||
+        !readI32(params, 3, &x) || !readI32(params, 4, &y) || !readI32(params, 5, &w) ||
+        !readI32(params, 6, &h) || !readBool(params, 7, &relative) || !readDouble(params, 8, &scale)) {
+        return;
+    }
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+    (void)relative;
+    (void)scale;
+    voiceSender = sender ? sender : "";
+    lastVoiceSignalMs = monotonicMs();
+    if (state == kVoiceHide) {
+        hideVoice();
+        return;
+    }
+    truncateUtf8(label, kMaxVoiceLabelBytes);
+    voiceState = state;
+    voiceLabel = std::move(label);
+    voiceLevel = std::clamp(level, 0, 100);
+    voiceDoneDeadlineMs = 0;
+    if (state == kVoiceListening) {
+        voiceLevelTarget = clampD((1.6 * std::pow(clampD((voiceLevel - 20.0) / 60.0, 0.0, 1.0), 0.9)), 0.0, 1.0);
+    } else {
+        voiceLevelTarget = 0;
+    }
+    if (state == kVoiceDone) {
+        voiceDoneDeadlineMs = lastVoiceSignalMs + kVoiceDoneHoldMs;
+    }
+    showVoiceSurface();
+    if (renderVoice()) {
+        emitAckVoice(state);
+        voiceAckPending = false;
+    } else {
+        voiceAckPending = true;
+    }
+}
+
+void App::showVoiceSurface() {
+    if (!voiceVisible) {
+        voiceVisible = true;
+        voiceLastFrameUs = 0;
+        voiceT = 0;
+        voiceBars.fill(0);
+        voiceSmoothLevel = 0;
+    }
+    ensureVoiceTimer();
+}
+
+void App::hideVoice() {
+    if (voiceSurface) {
+        voiceSurface->hide();
+    }
+    voiceVisible = false;
+    voiceState = kVoiceHide;
+    voiceDoneDeadlineMs = 0;
+    voiceAckPending = false;
+    stopVoiceTimer();
+}
+
+void App::ensureVoiceTimer() {
+    if (voiceTimerId) {
+        return;
+    }
+    // g_timeout_add 挂到全局默认 context；这里要挂到当前线程的 GMainContext。
+    GSource *source = g_timeout_source_new(16);
+    g_source_set_callback(source, [](gpointer data) -> gboolean {
+        static_cast<App *>(data)->tickVoice();
+        return G_SOURCE_CONTINUE;
+    }, this, nullptr);
+    voiceTimerId = g_source_attach(source, g_main_context_get_thread_default());
+    g_source_unref(source);
+}
+
+void App::stopVoiceTimer() {
+    removeThreadSource(voiceTimerId);
+}
+
+double followD(double cur, double target, double rate, double dt) {
+    return cur + (target - cur) * (1.0 - std::exp(-rate * dt));
+}
+
+double voiceBarTarget(const App *app, size_t i) {
+    if (app->voiceState == kVoiceRecognizing) {
+        return 0.12 * std::max(0.0, std::sin(app->voiceT * 7.0 - static_cast<double>(i) * 0.45));
+    }
+    if (app->voiceState != kVoiceListening) {
+        return 0.0;
+    }
+    const double t = app->voiceT;
+    const double syl = 0.5 + 0.5 * std::sin(2 * kPi * 3.1 * t - static_cast<double>(i) * 0.35 +
+                                            0.8 * std::sin(2 * kPi * 0.8 * t));
+    const double v = 0.3 + 0.7 * std::abs(std::sin(2 * kPi * (1.7 + 0.23 * static_cast<double>(i)) * t +
+                                                      static_cast<double>(i) * 2.1));
+    return app->voiceSmoothLevel * (0.25 + 0.75 * syl) * v;
+}
+
+void App::tickVoice() {
+    if (!voiceVisible) {
+        return;
+    }
+    const int64_t nowMs = monotonicMs();
+    const gint64 nowUs = g_get_monotonic_time();
+    const double dt = voiceLastFrameUs ? std::min(0.1, static_cast<double>(nowUs - voiceLastFrameUs) / 1e6)
+                                       : 1.0 / 60.0;
+    voiceLastFrameUs = nowUs;
+    voiceT += dt;
+    if (nowMs - lastVoiceSignalMs > kVoiceStaleMs && voiceState != kVoiceDone) {
+        hideVoice();
+        return;
+    }
+    if (voiceDoneDeadlineMs && nowMs >= voiceDoneDeadlineMs) {
+        hideVoice();
+        return;
+    }
+    if (voiceState == kVoiceListening) {
+        voiceSmoothLevel = followD(voiceSmoothLevel, voiceLevelTarget,
+                                   voiceLevelTarget > voiceSmoothLevel ? 18.0 : 5.0, dt);
+    } else {
+        voiceSmoothLevel = followD(voiceSmoothLevel, 0.0, 5.0, dt);
+    }
+    for (size_t i = 0; i < voiceBars.size(); ++i) {
+        voiceBars[i] = followD(voiceBars[i], voiceBarTarget(this, i), 16.0, dt);
+    }
+    renderVoice();
+}
+
+struct VoiceLayout {
+    double logicalW = 0, logicalH = 0;
+    Rect pill;
+    Rect mic;
+    Rect label;
+    Rect tag;
+    Rect wave;
+    bool showTag = true;
+};
+
+VoiceLayout layoutVoice(const App *app) {
+    VoiceLayout out;
+    const int labelW = measureText(app->pangoCtx, app->voiceLabel, app->voiceLabelFont).w;
+    const bool showTag = app->voiceState != kVoiceError;
+    const int tagW = showTag ? measureText(app->pangoCtx, "离线", app->voiceTagFont).w : 0;
+    const double leftPad = 4, rightPad = 16, topPad = 3, bottomPad = 3;
+    const double micSize = 46;
+    const double labelGap = 4;
+    const double tagGap = 8;
+    const double waveGap = 18;
+    const double waveW = 130;
+    const double pillW = leftPad + micSize + labelGap + labelW + (showTag ? tagGap + tagW : 0) + waveGap +
+                         waveW + rightPad;
+    const double pillH = topPad + micSize + bottomPad;
+    out.logicalW = pillW + 2 * kShadowMargin;
+    out.logicalH = pillH + 2 * kShadowMargin;
+    out.pill = {static_cast<double>(kShadowMargin), static_cast<double>(kShadowMargin), pillW, pillH};
+    double x = out.pill.x + leftPad;
+    out.mic = {x, out.pill.y + topPad, micSize, micSize};
+    x += micSize + labelGap;
+    out.label = {x, out.pill.y, static_cast<double>(labelW), pillH};
+    x += labelW;
+    if (showTag) {
+        x += tagGap;
+        out.tag = {x, out.pill.y, static_cast<double>(tagW), pillH};
+        x += tagW;
+    }
+    x += waveGap;
+    out.wave = {x, out.pill.y + (pillH - 34.0) / 2.0, waveW, 34.0};
+    out.showTag = showTag;
+    return out;
+}
+
+bool App::renderVoice() {
+    if (!voiceVisible || !voiceSurface) {
+        return false;
+    }
+    VoiceLayout layout = layoutVoice(this);
+    auto *self = this;
+    const bool ok = voiceSurface->draw(iceil(layout.logicalW), iceil(layout.logicalH),
+                                       [self](cairo_t *cr) { self->drawVoice(cr); }, nullptr);
+    if (ok && voiceAckPending) {
+        emitAckVoice(voiceState);
+        voiceAckPending = false;
+    }
+    return ok;
+}
+
+void App::drawVoice(cairo_t *cr) {
+    VoiceLayout layout = layoutVoice(this);
+    const Rect &pill = layout.pill;
+    drawPanelShadow(cr, pill.x, pill.y, pill.w, pill.h, 14.0);
+    fillRoundedRect(cr, pill.x, pill.y, pill.w, pill.h, 14.0, palette.panel);
+    cairo_save(cr);
+    pathRoundedRect(cr, pill.x + 0.75, pill.y + 0.75, pill.w - 1.5, pill.h - 1.5, 13.5);
+    setSource(cr, palette.border);
+    cairo_set_line_width(cr, 1.5);
+    cairo_stroke(cr);
+    cairo_restore(cr);
+
+    // 话筒
+    const double micSize = 46.0;
+    const double cx = layout.mic.x + micSize / 2.0;
+    const double cy = layout.mic.y + micSize / 2.0;
+    const double haloR = 16.0 + (22.5 - 16.0) * clampD(voiceSmoothLevel, 0, 1);
+    setSource(cr, Color{kGreenR, kGreenG, kGreenB, 0.16});
+    cairo_arc(cr, cx, cy, haloR, 0, 2 * kPi);
+    cairo_fill(cr);
+    setSource(cr, Color{kGreenR, kGreenG, kGreenB, 1});
+    cairo_arc(cr, cx, cy, 15.0, 0, 2 * kPi);
+    cairo_fill(cr);
+    setSource(cr, Color{1, 1, 1, 1});
+    pathRoundedRect(cr, cx - 3.2, cy - 8.2, 6.4, 10.8, 3.2);
+    cairo_fill(cr);
+    cairo_set_line_width(cr, 1.6);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_arc(cr, cx, cy - 1.4, 5.4, 0.15 * kPi, 0.85 * kPi);
+    cairo_stroke(cr);
+    cairo_move_to(cr, cx, cy + 4);
+    cairo_line_to(cr, cx, cy + 7.2);
+    cairo_stroke(cr);
+
+    // 文字：按垂直居中的方式画
+    if (!voiceLabel.empty()) {
+        const TextMetrics m = measureText(pangoCtx, voiceLabel, voiceLabelFont);
+        const Color labelColor = voiceState == kVoiceError ? palette.error : palette.text;
+        drawText(cr, voiceLabel, voiceLabelFont, labelColor, layout.label.x,
+                 layout.label.y + (layout.label.h - m.h) / 2.0);
+    }
+    if (layout.showTag) {
+        const TextMetrics m = measureText(pangoCtx, "离线", voiceTagFont);
+        drawText(cr, "离线", voiceTagFont, palette.comment, layout.tag.x,
+                 layout.tag.y + (layout.tag.h - m.h) / 2.0);
+    }
+
+    // 24 根音量条
+    constexpr int kBarCount = 24;
+    constexpr double kBarW = 3.0;
+    constexpr double kBarPitch = 5.5;
+    constexpr double kBarMin = 4.0;
+    constexpr double kBarMax = 30.0;
+    const double env = voiceState == kVoiceListening ? clampD(voiceSmoothLevel, 0, 1) : 0.0;
+    setSource(cr, Color{kGreenR, kGreenG, kGreenB, 0.55 + 0.45 * env});
+    for (int i = 0; i < kBarCount; ++i) {
+        const double t = clampD(voiceBars[static_cast<size_t>(i)], 0.0, 1.0);
+        const double bh = kBarMin + (kBarMax - kBarMin) * t;
+        pathRoundedRect(cr, layout.wave.x + i * kBarPitch, layout.wave.y + (34.0 - bh) / 2.0,
+                        kBarW, bh, kBarW / 2.0);
+        cairo_fill(cr);
+    }
+}
+
+void App::onGridShow(const char *sender, GVariant *params) {
+    if (g_variant_n_children(params) < 15) {
+        return;
+    }
+    uint32_t serial = 0, first = 0, cursor = 0, cols = 0, page = 0, pages = 0;
+    std::string header;
+    int32_t x = 0, y = 0, w = 0, h = 0;
+    bool relative = false;
+    double scale = 1.0;
+    std::vector<std::string> cells;
+    std::vector<uint8_t> forgettable;
+    if (!readU32(params, 0, &serial) || !readStrings(params, 1, &cells) || !readU32(params, 2, &first) ||
+        !readU32(params, 3, &cursor) || !readU32(params, 4, &cols) || !readU32(params, 5, &page) ||
+        !readU32(params, 6, &pages) || !readString(params, 7, &header) || !readI32(params, 8, &x) ||
+        !readI32(params, 9, &y) || !readI32(params, 10, &w) || !readI32(params, 11, &h) ||
+        !readBool(params, 12, &relative) || !readDouble(params, 13, &scale) ||
+        !readBytes(params, 14, &forgettable)) {
+        return;
+    }
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+    (void)relative;
+    (void)scale;
+    if (cells.size() > kMaxGridCells || first > kMaxGridFirst) {
+        return;
+    }
+    for (auto &cell : cells) {
+        truncateUtf8(cell, kMaxCellBytes);
+    }
+    truncateUtf8(header, kMaxGridHeaderBytes);
+    const uint32_t safeCols = std::clamp(cols, 1u, kMaxGridCols);
+    if (!cells.empty()) {
+        const uint32_t last = first + static_cast<uint32_t>(cells.size()) - 1;
+        cursor = std::clamp(cursor, first, last);
+    } else {
+        cursor = first;
+    }
+    gridSender = sender ? sender : "";
+    watchGridSender(gridSender);
+    gridSerial = serial;
+    gridFirst = first;
+    gridCursor = cursor;
+    gridCols = safeCols;
+    gridPage = page;
+    gridPages = pages;
+    gridCells = std::move(cells);
+    gridForgettable = std::move(forgettable);
+    gridHeader = std::move(header);
+    gridVisible = true;
+    menuCell = -1;
+    menuItemRect = {};
+    hoverCell = -1;
+    hoverPager = 0;
+    gridLayout = layoutGrid();
+    if (renderGrid()) {
+        emitAckGrid(gridSerial);
+        gridAckPending = false;
+    } else {
+        gridAckPending = true;
+    }
+}
+
+void App::onGridHide() {
+    hideGrid();
+}
+
+void App::hideGrid() {
+    if (gridSurface) {
+        gridSurface->hide();
+    }
+    gridVisible = false;
+    gridAckPending = false;
+    menuCell = -1;
+    menuItemRect = {};
+    hoverCell = -1;
+    hoverPager = 0;
+}
+
+void App::watchGridSender(const std::string &sender) {
+    if (gridSenderWatch && gridSender == sender) {
+        return;
+    }
+    if (gridSenderWatch) {
+        g_bus_unwatch_name(gridSenderWatch);
+        gridSenderWatch = 0;
+    }
+    if (!sender.empty()) {
+        gridSenderWatch = g_bus_watch_name_on_connection(
+            dbus, sender.c_str(), G_BUS_NAME_WATCHER_FLAGS_NONE, nullptr,
+            [](GDBusConnection *, const gchar *name, gpointer data) {
+                auto *app = static_cast<App *>(data);
+                if (app->gridSender == name) {
+                    app->hideGrid();
+                }
+            },
+            this, nullptr);
+    }
+}
+
+GridLayout App::layoutGrid() const {
+    GridLayout out;
+    const int n = static_cast<int>(gridCells.size());
+    const int cols = std::clamp(static_cast<int>(gridCols), 1, static_cast<int>(kMaxGridCols));
+    const int rows = n > 0 ? (n + cols - 1) / cols : 0;
+    const uint32_t relativeCursor = gridCursor >= gridFirst ? gridCursor - gridFirst : 0;
+    const int cursorRow =
+        n > 0 ? std::min(rows - 1, static_cast<int>(relativeCursor / static_cast<uint32_t>(cols))) : 0;
+    out.cols = cols;
+    out.cursorRow = cursorRow;
+    const int labelW = measureText(pangoCtx, "1", gridLabelFont).w;
+    std::vector<int> colW(static_cast<size_t>(cols), 0);
+    std::vector<int> rowH(static_cast<size_t>(rows), 0);
+    const double padX = 8.0, padY = 5.0;
+    for (int i = 0; i < n; ++i) {
+        const int r = i / cols;
+        const int c = i % cols;
+        const TextMetrics m = measureText(pangoCtx, gridCells[static_cast<size_t>(i)], gridTextFont);
+        const int cw = static_cast<int>(std::ceil(labelW + 4 + m.w + padX * 2));
+        const int ch = static_cast<int>(std::ceil(std::max(m.h, measureText(pangoCtx, "1", gridLabelFont).h) + padY * 2));
+        colW[static_cast<size_t>(c)] = std::max(colW[static_cast<size_t>(c)], cw);
+        rowH[static_cast<size_t>(r)] = std::max(rowH[static_cast<size_t>(r)], ch);
+    }
+    const double headerH = gridHeader.empty() ? 0.0
+                                               : measureText(pangoCtx, gridHeader, gridHeaderFont).h + 4.0;
+    const TextMetrics pagerText = measureText(pangoCtx, "1/1", gridPagerFont);
+    const bool hasPager = gridPages > 1;
+    const double pagerH = hasPager ? std::max(26.0, pagerText.h + 8.0) : 0.0;
+    double gridW = 0;
+    for (int w : colW) {
+        gridW += w;
+    }
+    gridW += 2.0 * (cols - 1);
+    double gridH = 0;
+    for (int h : rowH) {
+        gridH += h;
+    }
+    gridH += 2.0 * std::max(0, rows - 1);
+    const double headerW = gridHeader.empty() ? 0.0 : measureText(pangoCtx, gridHeader, gridHeaderFont).w;
+    // 页码按钮：‹ (约 18) + 页码文字 + 间隔 + › (约 18)
+    const double pagerW = hasPager ? (18 + 8 + pagerText.w + 8 + 18) : 0.0;
+    const double contentW = std::max({gridW, headerW, pagerW});
+    const double contentPadX = 8.0, contentPadY = 6.0;
+    const double panelW = contentW + 2 * contentPadX;
+    const double panelH = 2 * contentPadY + (headerH > 0 ? headerH : 0) + gridH + pagerH;
+    out.panel = {static_cast<double>(kShadowMargin), static_cast<double>(kShadowMargin), panelW, panelH};
+    out.logicalW = panelW + 2 * kShadowMargin;
+    out.logicalH = panelH + 2 * kShadowMargin;
+    double y = out.panel.y + contentPadY;
+    if (headerH > 0) {
+        out.headerRect = {out.panel.x + contentPadX, y, headerW, headerH - 4.0};
+        y += headerH;
+    }
+    double gy = y;
+    for (int r = 0; r < rows; ++r) {
+        double gx = out.panel.x + contentPadX;
+        for (int c = 0; c < cols; ++c) {
+            const int idx = r * cols + c;
+            if (idx >= n) {
+                break;
+            }
+            Rect cellRect{gx, gy, static_cast<double>(colW[static_cast<size_t>(c)]),
+                          static_cast<double>(rowH[static_cast<size_t>(r)])};
+            out.cells.push_back({idx, static_cast<int>(gridFirst) + idx, cellRect});
+            gx += colW[static_cast<size_t>(c)] + 2.0;
+        }
+        gy += rowH[static_cast<size_t>(r)] + 2.0;
+    }
+    if (hasPager) {
+        const double py = out.panel.y + panelH - contentPadY - pagerH;
+        const double right = out.panel.x + panelW - contentPadX;
+        const double nextW = 18.0;
+        const double prevW = 18.0;
+        out.nextRect = {right - nextW, py, nextW, pagerH};
+        out.pageRect = {out.nextRect.x - 8.0 - pagerText.w, py, static_cast<double>(pagerText.w), pagerH};
+        out.prevRect = {out.pageRect.x - 8.0 - prevW, py, prevW, pagerH};
+        out.hasPager = true;
+        out.prevEnabled = gridPage > 0;
+        out.nextEnabled = gridPage + 1 < gridPages;
+    }
+    return out;
+}
+
+bool App::renderGrid() {
+    if (!gridVisible || !gridSurface) {
+        return false;
+    }
+    gridLayout = layoutGrid();
+    Rect inputRect = gridLayout.panel;
+    auto *self = this;
+    const bool ok = gridSurface->draw(iceil(gridLayout.logicalW), iceil(gridLayout.logicalH),
+                                      [self](cairo_t *cr) { self->drawGrid(cr); }, &inputRect);
+    if (ok && gridAckPending) {
+        emitAckGrid(gridSerial);
+        gridAckPending = false;
+    }
+    return ok;
+}
+
+void App::drawGrid(cairo_t *cr) {
+    const Rect &panel = gridLayout.panel;
+    drawPanelShadow(cr, panel.x, panel.y, panel.w, panel.h, 14.0);
+    fillRoundedRect(cr, panel.x, panel.y, panel.w, panel.h, 14.0, palette.panel);
+    cairo_save(cr);
+    pathRoundedRect(cr, panel.x + 0.75, panel.y + 0.75, panel.w - 1.5, panel.h - 1.5, 13.5);
+    setSource(cr, palette.border);
+    cairo_set_line_width(cr, 1.5);
+    cairo_stroke(cr);
+    cairo_restore(cr);
+
+    if (!gridHeader.empty()) {
+        drawText(cr, gridHeader, gridHeaderFont, palette.text, gridLayout.headerRect.x,
+                 gridLayout.headerRect.y);
+    }
+    const int n = static_cast<int>(gridCells.size());
+    for (int i = 0; i < n; ++i) {
+        const GridCell &cell = gridLayout.cells[static_cast<size_t>(i)];
+        const int row = i / gridLayout.cols;
+        drawGridCell(cr, cell, gridCells[static_cast<size_t>(i)],
+                     static_cast<uint32_t>(cell.globalIndex) == gridCursor, i == hoverCell,
+                     row == gridLayout.cursorRow);
+    }
+    if (gridLayout.hasPager) {
+        drawPager(cr);
+    }
+    if (menuCell >= 0) {
+        drawMenu(cr);
+    }
+}
+
+void App::drawGridCell(cairo_t *cr, const GridCell &cell, const std::string &text, bool active,
+                       bool hovered, bool cursorRow) {
+    const Rect &r = cell.rect;
+    if (active) {
+        fillRoundedRect(cr, r.x, r.y, r.w, r.h, 9.0, palette.highlight);
+    } else if (hovered) {
+        fillRoundedRect(cr, r.x, r.y, r.w, r.h, 9.0,
+                        Color{kGreenR, kGreenG, kGreenB, palette.panel.r > 0.5 ? 0.10 : 0.18});
+    }
+    const TextMetrics tm = measureText(pangoCtx, text, gridTextFont);
+    const int labelW = measureText(pangoCtx, "1", gridLabelFont).w;
+    const Color textColor = active ? palette.highlightText : palette.text;
+    const Color labelColor = active ? palette.highlightText : palette.comment;
+    if (cursorRow) {
+        const std::string label = std::to_string(cell.localIndex % gridLayout.cols + 1);
+        const TextMetrics lm = measureText(pangoCtx, label, gridLabelFont);
+        drawText(cr, label, gridLabelFont, labelColor, r.x + 8,
+                 r.y + (r.h - lm.h) / 2.0);
+    }
+    drawText(cr, text, gridTextFont, textColor, r.x + 8 + labelW + 4,
+             r.y + (r.h - tm.h) / 2.0);
+}
+
+void App::drawPager(cairo_t *cr) {
+    const Rect &prev = gridLayout.prevRect;
+    const Rect &next = gridLayout.nextRect;
+    const Rect &page = gridLayout.pageRect;
+    const Color normal{127.0 / 255.0, 127.0 / 255.0, 127.0 / 255.0, 0.95};
+    if (hoverPager == -1 && gridLayout.prevEnabled) {
+        fillRoundedRect(cr, prev.x, prev.y, prev.w, prev.h, 6.0, Color{kGreenR, kGreenG, kGreenB, 0.16});
+    } else if (hoverPager == 1 && gridLayout.nextEnabled) {
+        fillRoundedRect(cr, next.x, next.y, next.w, next.h, 6.0, Color{kGreenR, kGreenG, kGreenB, 0.16});
+    }
+    const double prevTextW = measureText(pangoCtx, "‹", gridPagerFont).w;
+    const double nextTextW = measureText(pangoCtx, "›", gridPagerFont).w;
+    drawText(cr, "‹", gridPagerFont, Color{normal.r, normal.g, normal.b, gridLayout.prevEnabled ? 0.95 : 0.35},
+             prev.x + (prev.w - prevTextW) / 2.0, prev.y + (prev.h - measureText(pangoCtx, "‹", gridPagerFont).h) / 2.0);
+    drawText(cr, "›", gridPagerFont, Color{normal.r, normal.g, normal.b, gridLayout.nextEnabled ? 0.95 : 0.35},
+             next.x + (next.w - nextTextW) / 2.0, next.y + (next.h - measureText(pangoCtx, "›", gridPagerFont).h) / 2.0);
+    const std::string pageText = std::to_string(gridPage + 1) + "/" + std::to_string(std::max(1u, gridPages));
+    const TextMetrics pm = measureText(pangoCtx, pageText, gridPagerFont);
+    drawText(cr, pageText, gridPagerFont, Color{normal.r, normal.g, normal.b, 0.9}, page.x,
+             page.y + (page.h - pm.h) / 2.0);
+}
+
+void App::drawMenu(cairo_t *cr) {
+    // 菜单大小/位置在 layoutGrid 之后根据内容计算；每次绘制重新算一次，绑定到 menuItemRect。
+    if (menuCell < 0) {
+        return;
+    }
+    const std::string item = "忘掉这个词";
+    const std::string hint = "Ctrl+Delete";
+    const TextMetrics im = measureText(pangoCtx, item, menuFont);
+    const TextMetrics hm = measureText(pangoCtx, hint, menuHintFont);
+    const double padX = 10, padY = 7;
+    const double gap = 18;
+    const double w = im.w + gap + hm.w + padX * 2;
+    const double h = std::max(im.h, hm.h) + padY * 2;
+    double x = clampD(menuAnchorX, gridLayout.panel.x + 4, gridLayout.panel.x + gridLayout.panel.w - w - 4);
+    double y = clampD(menuAnchorY, gridLayout.panel.y + 4, gridLayout.panel.y + gridLayout.panel.h - h - 4);
+    menuItemRect = {x, y, w, h};
+    drawPanelShadow(cr, x, y, w, h, 10.0);
+    fillRoundedRect(cr, x, y, w, h, 10.0, palette.panel);
+    pathRoundedRect(cr, x + 0.75, y + 0.75, w - 1.5, h - 1.5, 9.5);
+    setSource(cr, palette.border);
+    cairo_set_line_width(cr, 1.5);
+    cairo_stroke(cr);
+    drawText(cr, item, menuFont, palette.text, x + padX, y + (h - im.h) / 2.0);
+    drawText(cr, hint, menuHintFont, palette.comment, x + padX + im.w + gap, y + (h - hm.h) / 2.0);
+}
+
+void App::onConfigured(OverlaySurface *surface) {
+    if (surface == voiceSurface.get() && voiceVisible) {
+        renderVoice();
+    } else if (surface == gridSurface.get() && gridVisible) {
+        renderGrid();
+    }
+}
+
+void App::onScaleChanged() {
+    if (voiceVisible) {
+        renderVoice();
+    }
+    if (gridVisible) {
+        renderGrid();
+    }
+}
+
+void App::updateGridHover() {
+    if (!gridVisible || !pointerKnown) {
+        hoverCell = -1;
+        hoverPager = 0;
+        return;
+    }
+    int newCell = -1;
+    for (const auto &cell : gridLayout.cells) {
+        if (cell.rect.contains(pointerX, pointerY)) {
+            newCell = cell.localIndex;
+            break;
+        }
+    }
+    int newPager = 0;
+    if (gridLayout.hasPager) {
+        if (gridLayout.prevRect.contains(pointerX, pointerY)) {
+            newPager = -1;
+        } else if (gridLayout.nextRect.contains(pointerX, pointerY)) {
+            newPager = 1;
+        }
+    }
+    if (newCell != hoverCell || newPager != hoverPager) {
+        hoverCell = newCell;
+        hoverPager = newPager;
+        renderGrid();
+    }
+}
+
+void App::onPointerEnter(wl_surface *surface, double x, double y) {
+    pointerSurface = surface;
+    if (gridSurface && surface == gridSurface->surface) {
+        pointerKnown = true;
+        pointerX = x;
+        pointerY = y;
+        updateGridHover();
+    }
+}
+
+void App::onPointerMotion(wl_surface *surface, double x, double y) {
+    if (surface) {
+        pointerSurface = surface;
+    }
+    if (gridSurface && pointerSurface == gridSurface->surface) {
+        pointerKnown = true;
+        pointerX = x;
+        pointerY = y;
+        updateGridHover();
+    }
+}
+
+void App::onPointerLeave(wl_surface *surface) {
+    if (pointerSurface == surface) {
+        pointerSurface = nullptr;
+    }
+    if (gridSurface && surface == gridSurface->surface) {
+        pointerKnown = false;
+        hoverCell = -1;
+        hoverPager = 0;
+        if (menuCell >= 0) {
+            menuCell = -1;
+            menuItemRect = {};
+        }
+        if (gridVisible) {
+            renderGrid();
+        }
+    }
+}
+
+void App::clearPointerState() {
+    pointerSurface = nullptr;
+    pointerKnown = false;
+    hoverCell = -1;
+    hoverPager = 0;
+    if (menuCell >= 0) {
+        menuCell = -1;
+        menuItemRect = {};
+        if (gridVisible) {
+            renderGrid();
+        }
+    }
+}
+
+void App::closeMenu() {
+    if (menuCell >= 0) {
+        menuCell = -1;
+        menuItemRect = {};
+        if (gridVisible) {
+            renderGrid();
+        }
+    }
+}
+
+void App::openMenu(int localIndex) {
+    menuCell = localIndex;
+    menuAnchorX = pointerX;
+    menuAnchorY = pointerY;
+    renderGrid();
+    // 第一次绘制时 menuItemRect 才算出来；这里已经画好在同一帧，命中检测用它即可。
+}
+
+void App::onPointerButton(wl_surface *surface, uint32_t button) {
+    (void)surface;
+    if (!gridSurface || pointerSurface != gridSurface->surface) {
+        return;
+    }
+    if (!gridVisible) {
+        return;
+    }
+    if (menuCell >= 0) {
+        if (button == 0x110 && menuItemRect.contains(pointerX, pointerY)) {
+            const int local = menuCell;
+            const uint32_t index = gridFirst + static_cast<uint32_t>(local);
+            menuCell = -1;
+            emitGridAction("Forget", g_variant_new("(uu)", gridSerial, index));
+            renderGrid();
+        } else if (button == 0x110 || button == 0x111) {
+            closeMenu();
+        }
+        return;
+    }
+    if (button == 0x110) { // BTN_LEFT
+        if (gridLayout.hasPager) {
+            if (gridLayout.prevRect.contains(pointerX, pointerY) && gridLayout.prevEnabled) {
+                emitGridAction("Page", g_variant_new("(ui)", gridSerial, -1));
+                return;
+            }
+            if (gridLayout.nextRect.contains(pointerX, pointerY) && gridLayout.nextEnabled) {
+                emitGridAction("Page", g_variant_new("(ui)", gridSerial, 1));
+                return;
+            }
+        }
+        for (const auto &cell : gridLayout.cells) {
+            if (cell.rect.contains(pointerX, pointerY)) {
+                const uint32_t index = static_cast<uint32_t>(cell.globalIndex);
+                emitGridAction("Select", g_variant_new("(uu)", gridSerial, index));
+                return;
+            }
+        }
+    } else if (button == 0x111) { // BTN_RIGHT
+        for (const auto &cell : gridLayout.cells) {
+            if (cell.rect.contains(pointerX, pointerY)) {
+                const bool forgettable = cell.localIndex < static_cast<int>(gridForgettable.size()) &&
+                                         gridForgettable[static_cast<size_t>(cell.localIndex)] != 0;
+                if (forgettable) {
+                    openMenu(cell.localIndex);
+                } else {
+                    closeMenu();
+                }
+                return;
+            }
+        }
+        closeMenu();
+    }
+}
+
+bool App::onWaylandReadable() {
+    while (wl_display_prepare_read(display) != 0) {
+        if (wl_display_dispatch_pending(display) < 0) {
+            quit();
+            return false;
+        }
+    }
+    if (wl_display_flush(display) < 0 && errno != EAGAIN) {
+        wl_display_cancel_read(display);
+        quit();
+        return false;
+    }
+    if (wl_display_read_events(display) < 0) {
+        quit();
+        return false;
+    }
+    if (wl_display_dispatch_pending(display) < 0) {
+        quit();
+        return false;
+    }
+    if (voiceSurface && voiceSurface->takeRedrawPending() && voiceVisible) {
+        renderVoice();
+    }
+    if (gridSurface && gridSurface->takeRedrawPending() && gridVisible) {
+        renderGrid();
+    }
+    wl_display_flush(display);
+    return true;
+}
+
+void App::run() {
+    if (!loop) {
+        loop = g_main_loop_new(g_main_context_get_thread_default(), FALSE);
+    }
+    if (nameLost || quitRequested || !display) {
+        return;
+    }
+    const int fd = wl_display_get_fd(display);
+    GSource *source = g_unix_fd_source_new(
+        fd, static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR));
+    using FdFunc = gboolean (*)(gint, GIOCondition, gpointer);
+    FdFunc fdFunc = [](gint, GIOCondition cond, gpointer data) -> gboolean {
+        auto *app = static_cast<App *>(data);
+        if (cond & (G_IO_HUP | G_IO_ERR)) {
+            app->waylandSourceId = 0;
+            app->quit();
+            return G_SOURCE_REMOVE;
+        }
+        if (!app->onWaylandReadable()) {
+            app->waylandSourceId = 0;
+            return G_SOURCE_REMOVE;
+        }
+        return G_SOURCE_CONTINUE;
+    };
+    g_source_set_callback(source, reinterpret_cast<GSourceFunc>(fdFunc), this, nullptr);
+    waylandSourceId = g_source_attach(source, g_main_context_get_thread_default());
+    g_source_unref(source);
+    g_main_loop_run(loop);
+}
+
+void App::quit() {
+    quitRequested = true;
+    if (loop) {
+        g_main_loop_quit(loop);
+    }
+}
+
+} // namespace
+
+namespace wowtype {
+
+class TreelandOverlay::Impl {
+public:
+    ~Impl() { stop(); }
+
+    void start() {
+        std::lock_guard lock(mutex_);
+        if (thread_.joinable() || stopRequested_) {
+            return;
+        }
+        thread_ = std::thread([this] { worker(); });
+    }
+
+    void stop() {
+        {
+            std::lock_guard lock(mutex_);
+            stopRequested_ = true;
+            if (context_ && app_) {
+                g_main_context_invoke_full(
+                    context_, G_PRIORITY_HIGH,
+                    [](gpointer data) -> gboolean {
+                        static_cast<App *>(data)->quit();
+                        return G_SOURCE_REMOVE;
+                    },
+                    app_, nullptr);
+            }
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+private:
+    void worker() {
+        while (true) {
+            {
+                std::lock_guard lock(mutex_);
+                if (stopRequested_) {
+                    return;
+                }
+            }
+            GMainContext *ctx = g_main_context_new();
+            g_main_context_push_thread_default(ctx);
+            bool retry = true;
+            {
+                auto app = std::make_unique<App>();
+                {
+                    std::lock_guard lock(mutex_);
+                    if (stopRequested_) {
+                        retry = false;
+                    } else {
+                        context_ = g_main_context_ref(ctx);
+                        app_ = app.get();
+                    }
+                }
+                if (retry) {
+                    if (app->initWayland() && app->initDbus()) {
+                        app->run();
+                    }
+                    {
+                        std::lock_guard lock(mutex_);
+                        app_ = nullptr;
+                        if (context_) {
+                            g_main_context_unref(context_);
+                            context_ = nullptr;
+                        }
+                        if (stopRequested_) {
+                            retry = false;
+                        }
+                    }
+                }
+            }
+            g_main_context_pop_thread_default(ctx);
+            g_main_context_unref(ctx);
+            if (!retry) {
+                return;
+            }
+            std::unique_lock lock(mutex_);
+            if (cv_.wait_for(lock, std::chrono::seconds(2),
+                             [this] { return stopRequested_; })) {
+                return;
+            }
+        }
+    }
+
+    std::thread thread_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool stopRequested_ = false;
+    GMainContext *context_ = nullptr;
+    App *app_ = nullptr;
+};
+
+TreelandOverlay::TreelandOverlay() : impl_(std::make_unique<Impl>()) {}
+TreelandOverlay::~TreelandOverlay() = default;
+void TreelandOverlay::start() { impl_->start(); }
+void TreelandOverlay::stop() { impl_->stop(); }
+
+} // namespace wowtype
