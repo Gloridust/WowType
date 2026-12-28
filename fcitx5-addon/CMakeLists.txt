@@ -190,6 +190,9 @@ set(_wowtype_wayland_generated_dir "${CMAKE_CURRENT_BINARY_DIR}/generated-waylan
 set(_wowtype_wayland_protocols
     "xdg-shell"
     "xdg-toplevel-tag-v1"
+    "xdg-output-unstable-v1"
+    "wlr-layer-shell-unstable-v1"
+    "treeland-appearance-unstable-v1"
     "fractional-scale-v1"
     "viewporter")
 set(_wowtype_wayland_protocol_sources)
