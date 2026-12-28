@@ -537,7 +537,6 @@ struct App {
     Palette palette = lightPalette();
     bool darkMode = false;
     bool hasTreelandColorScheme = false;
-    bool hasAccentColor = false;
     std::string fontFamily = "Sans";
     double fontScale = 1.0;
     Color accentColor{kGreenR, kGreenG, kGreenB, 1};
@@ -633,7 +632,6 @@ struct App {
     void onAxis(double value);
     void onAxisStop();
     void showVoiceSurface();
-    void hideVoice();
     void startHideVoice();
     void finishVoiceHide();
     bool renderVoice();
@@ -676,7 +674,6 @@ struct App {
     OutputInfo *primaryOutput() const;
     OutputInfo *outputByWl(wl_output *output) const;
     OutputInfo *outputForPoint(double gx, double gy) const;
-    OutputInfo *cursorOutput(const CursorInfo &cursor) const;
     std::vector<OverlayOutput> outputRects() const;
     double xwaylandScale() const;
     bool computePlacement(bool voice, double surfaceW, double surfaceH, const CursorInfo &cursor,
@@ -1633,19 +1630,6 @@ OutputInfo *App::outputForPoint(double gx, double gy) const {
     return nullptr;
 }
 
-OutputInfo *App::cursorOutput(const CursorInfo &cursor) const {
-    const auto rects = outputRects();
-    const double xscale = wowtype::xwaylandScale(rects);
-    double cx = 0, cy = 0, cw = 0, ch = 0;
-    if (wowtype::normalizeCursor(cursor, xscale, cx, cy, cw, ch)) {
-        if (auto *out = outputForPoint(cx + std::max(1.0, cw) * 0.5,
-                                       cy + std::max(1.0, ch) * 0.5)) {
-            return out;
-        }
-    }
-    return primaryOutput();
-}
-
 std::vector<OverlayOutput> App::outputRects() const {
     std::vector<OverlayOutput> rects;
     rects.reserve(outputs.size());
@@ -1829,7 +1813,6 @@ void App::setColorScheme(uint32_t scheme) {
 void App::setAccentColor(uint32_t r, uint32_t g, uint32_t b) {
     accentColor = {std::clamp(r, 0u, 255u) / 255.0, std::clamp(g, 0u, 255u) / 255.0,
                    std::clamp(b, 0u, 255u) / 255.0, 1.0};
-    hasAccentColor = true;
     onAppearanceChanged();
 }
 
@@ -2306,8 +2289,6 @@ void App::finishVoiceHide() {
     voicePosValid = false;
     stopVoiceTimer();
 }
-
-void App::hideVoice() { finishVoiceHide(); }
 
 void App::advanceVoiceAnimation(int64_t nowMs) {
     if (voiceAnimState == 1) {
