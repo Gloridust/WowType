@@ -16,7 +16,7 @@
  * 删函数或改参数含义时升主版本。外壳启动时用 wowtype_abi_version() 比对主版本。
  * 规则见 docs/ABI.md。 */
 #define WOWTYPE_ABI_VERSION_MAJOR 1
-#define WOWTYPE_ABI_VERSION_MINOR 20
+#define WOWTYPE_ABI_VERSION_MINOR 21
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,6 +31,32 @@ typedef struct WowtypeCandidates WowtypeCandidates;
 /* 创建引擎；bigram_tsv_path 可为 NULL 或空串。失败返回 NULL。 */
 WowtypeEngineHandle *wowtype_engine_new(const char *lexicon_tsv_path,
                                         const char *bigram_tsv_path);
+
+/* 内存档位（ABI 1.21 起）。 */
+#define WOWTYPE_MEMORY_PROFILE_DESKTOP         0u
+#define WOWTYPE_MEMORY_PROFILE_MOBILE_STANDARD 1u
+#define WOWTYPE_MEMORY_PROFILE_IOS_LITE        2u
+
+/* 引擎显式初始化配置（ABI 1.21 起；适用于 Android / iOS / 鸿蒙等沙盒环境）。 */
+typedef struct {
+    uint32_t    size;               /* 必须填 sizeof(WowtypeEngineConfig) */
+    const char *lexicon_path;       /* 词库路径（必填） */
+    const char *lm_path;            /* 语言模型路径（可为 NULL） */
+    const char *readonly_data_dir;  /* 只读快照与模型目录（可为 NULL） */
+    const char *writable_user_dir;  /* 可写用户数据目录（可为 NULL） */
+    const char *cache_dir;          /* 可重建缓存目录（可为 NULL） */
+    uint32_t    memory_profile;     /* WOWTYPE_MEMORY_PROFILE_* */
+    uint32_t    nnlm_cache_cap;     /* 0 表示按 memory_profile 取默认值 */
+} WowtypeEngineConfig;
+
+/* 按显式配置创建引擎（ABI 1.21 起）。失败返回 NULL。 */
+WowtypeEngineHandle *wowtype_engine_new_with_config(const WowtypeEngineConfig *cfg);
+
+/* 调整 NNLM 前缀缓存上限（ABI 1.21 起；0 表示不缓存）。返回 0 成功，-1 失败。 */
+int wowtype_engine_set_nnlm_cache_cap(WowtypeEngineHandle *engine, uint32_t cap);
+
+/* 释放引擎内可重建缓存（ABI 1.21 起；供移动端内存告警时调用）。返回 0 成功，-1 失败。 */
+int wowtype_engine_release_memory(WowtypeEngineHandle *engine);
 
 /* 释放引擎。 */
 void wowtype_engine_free(WowtypeEngineHandle *engine);

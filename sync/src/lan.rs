@@ -146,7 +146,67 @@ unsafe fn set_cloexec(fd: libc::c_int) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn bind_udp_reuse(port: u16) -> io::Result<UdpSocket> {
+    use std::os::windows::io::{FromRawSocket, RawSocket};
+
+    const AF_INET: i32 = 2;
+    const SOCK_DGRAM: i32 = 2;
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_REUSEADDR: i32 = 0x0004;
+    const INVALID_SOCKET: usize = !0usize;
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: u32,
+        sin_zero: [u8; 8],
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn socket(af: i32, ty: i32, protocol: i32) -> usize;
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+        fn bind(s: usize, name: *const SockAddrIn, namelen: i32) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+
+    // 触发标准库初始化 Winsock（WSAStartup）
+    let _ = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
+
+    unsafe {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if fd == INVALID_SOCKET {
+            return Err(io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+        // 先交给 UdpSocket 托管，后续出错自动 closesocket
+        let sock = UdpSocket::from_raw_socket(fd as RawSocket);
+        let on: i32 = 1;
+        if setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            (&on as *const i32).cast::<u8>(),
+            std::mem::size_of_val(&on) as i32,
+        ) != 0
+        {
+            return Err(io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+        let addr = SockAddrIn {
+            sin_family: AF_INET as u16,
+            sin_port: port.to_be(),
+            sin_addr: 0,
+            sin_zero: [0; 8],
+        };
+        if bind(fd, &addr, std::mem::size_of_val(&addr) as i32) != 0 {
+            return Err(io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+        Ok(sock)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn bind_udp_reuse(port: u16) -> io::Result<UdpSocket> {
     UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))
 }

@@ -358,8 +358,9 @@ struct Worker {
     tx: Sender<Msg>,
 }
 
-/// 麦克风（或测试用的 WAV）。丢弃即停。
+/// 麦克风（或测试用的 WAV / 外部 PCM 喂入）。丢弃即停。
 enum Source {
+    #[cfg(feature = "voice-capture")]
     #[allow(dead_code)]
     Mic(wowtype_voice::capture::Capture),
     Wav,
@@ -387,11 +388,18 @@ impl Worker {
             }
             return Ok(Source::Wav);
         }
-        let tx = self.tx.clone();
-        let capture = wowtype_voice::capture::start(None, move |pcm| {
-            let _ = tx.send(Msg::Pcm(pcm));
-        })?;
-        Ok(Source::Mic(capture))
+        #[cfg(feature = "voice-capture")]
+        {
+            let tx = self.tx.clone();
+            let capture = wowtype_voice::capture::start(None, move |pcm| {
+                let _ = tx.send(Msg::Pcm(pcm));
+            })?;
+            Ok(Source::Mic(capture))
+        }
+        #[cfg(not(feature = "voice-capture"))]
+        {
+            anyhow::bail!("当前构建未启用内置麦克风采集（voice-capture），请由宿主采集 PCM 后喂入")
+        }
     }
 
     fn run(self, rx: Receiver<Msg>) {

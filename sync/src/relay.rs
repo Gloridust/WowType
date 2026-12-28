@@ -5,10 +5,16 @@
 //!
 //! 取新消息是长轮询：一次请求最多挂 [`POLL_WAIT`] 秒，有新的马上回。
 
+#![cfg_attr(not(feature = "desktop-subproc"), allow(dead_code, unused_imports))]
+
+#[cfg(feature = "desktop-subproc")]
 use std::io::{Read, Write};
+#[cfg(feature = "desktop-subproc")]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "desktop-subproc")]
 use std::sync::Mutex;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -54,16 +60,40 @@ impl std::fmt::Display for RelayError {
     }
 }
 
+/// 平台无关的 HTTP 传输层抽象（移动端外壳通过注入原生 OkHttp / URLSession / @ohos.net.http 替代 curl）。
+pub trait RelayTransport: Send + Sync {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        bearer_token: &str,
+        body: Option<&str>,
+        max_time_secs: u64,
+        canceller: Option<&Canceller>,
+    ) -> Result<(u16, String), RelayError>;
+}
+
+static GLOBAL_TRANSPORT: RwLock<Option<Arc<dyn RelayTransport>>> = RwLock::new(None);
+
+/// 注册全局中转 HTTP 传输层（移动端初始化时调用；传 None 清除）。
+pub fn set_global_transport(transport: Option<Arc<dyn RelayTransport>>) {
+    if let Ok(mut slot) = GLOBAL_TRANSPORT.write() {
+        *slot = transport;
+    }
+}
+
 /// 打断正在挂着的请求（停用同步、换设置、退出时）。
 #[derive(Default)]
 pub struct Canceller {
     cancelled: AtomicBool,
+    #[cfg(feature = "desktop-subproc")]
     child: Mutex<Option<Child>>,
 }
 
 impl Canceller {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        #[cfg(feature = "desktop-subproc")]
         if let Some(child) = self.child.lock().unwrap().as_mut() {
             let _ = child.kill();
         }
@@ -153,6 +183,42 @@ impl Relay {
         if canceller.is_some_and(Canceller::is_cancelled) {
             return Err(RelayError::Cancelled);
         }
+        if let Some(transport) = GLOBAL_TRANSPORT.read().ok().and_then(|g| g.clone()) {
+            let url = format!("{}{}", self.base, path);
+            let (code, text) = transport.request(
+                method,
+                &url,
+                &self.token,
+                body,
+                max_time,
+                canceller,
+            )?;
+            return match code {
+                401 | 403 => Err(RelayError::Unauthorized),
+                200..=299 => Ok((code, text)),
+                _ => Err(RelayError::Http(code)),
+            };
+        }
+        #[cfg(not(feature = "desktop-subproc"))]
+        {
+            let _ = (method, path, body, max_time);
+            Err(RelayError::Network(
+                "当前构建未启用外部 curl 子进程，请先注册 RelayTransport".to_string(),
+            ))
+        }
+        #[cfg(feature = "desktop-subproc")]
+        self.request_via_curl(method, path, body, max_time, canceller)
+    }
+
+    #[cfg(feature = "desktop-subproc")]
+    fn request_via_curl(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        max_time: u64,
+        canceller: Option<&Canceller>,
+    ) -> Result<(u16, String), RelayError> {
         let mut command = Command::new("curl");
         #[cfg(windows)]
         {

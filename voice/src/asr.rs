@@ -264,9 +264,17 @@ mod tests {
 
     #[test]
     fn process_channel_runs_command() {
-        // sh -c 'echo 你好'：WAV 路径会作为 $0 被忽略
-        let mut ch =
-            ProcessChannel::new("echo", vec!["sh".into(), "-c".into(), "echo 你好".into()]);
+        #[cfg(not(windows))]
+        let argv = vec!["sh".into(), "-c".into(), "echo 你好".into()];
+        #[cfg(windows)]
+        let argv = vec![
+            "powershell".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Out.Write('你好') #"
+                .into(),
+        ];
+        let mut ch = ProcessChannel::new("echo", argv);
         ch.feed(&[1i16; 320]);
         let text = ch.finish().expect("应当有结果");
         assert_eq!(text, "你好");
@@ -287,18 +295,28 @@ mod tests {
     #[test]
     fn wav_placeholder_is_substituted() {
         // 识别器需要 --wav=路径 这种形式时，用占位符指定位置
-        let mut ch =
-            ProcessChannel::from_command_line("probe", r#"sh -c "test -f {wav} && echo ok""#);
+        #[cfg(not(windows))]
+        let cmd = r#"sh -c "test -f {wav} && echo ok""#;
+        #[cfg(windows)]
+        let cmd = r#"powershell -NoProfile -Command "if (Test-Path -LiteralPath '{wav}') { Write-Output ok }""#;
+        let mut ch = ProcessChannel::from_command_line("probe", cmd);
         ch.feed(&[1i16; 160]);
         assert_eq!(ch.finish().as_deref(), Some("ok"));
     }
 
     #[test]
     fn falls_back_to_stderr() {
-        let mut ch = ProcessChannel::new(
-            "err",
-            vec!["sh".into(), "-c".into(), "echo 你好 1>&2".into()],
-        );
+        #[cfg(not(windows))]
+        let argv = vec!["sh".into(), "-c".into(), "echo 你好 1>&2".into()];
+        #[cfg(windows)]
+        let argv = vec![
+            "powershell".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Error.Write('你好') #"
+                .into(),
+        ];
+        let mut ch = ProcessChannel::new("err", argv);
         ch.feed(&[1i16; 160]);
         assert_eq!(ch.finish().as_deref(), Some("你好"));
     }

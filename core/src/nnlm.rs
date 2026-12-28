@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
@@ -178,8 +179,8 @@ pub struct Nnlm {
     /// 微信的模型没有。
     meta: Option<String>,
     cache: Mutex<Cache>,
-    /// 前缀缓存最多存几个状态（[`CACHE_BYTES`] 除以一个状态的大小）。
-    cache_cap: usize,
+    /// 前缀状态缓存上限（桌面默认 6000，移动端可按内存档位调小或设 0 关闭缓存）。
+    cache_cap: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -270,7 +271,7 @@ impl Nnlm {
             vocab_size,
             meta: None,
             cache: Mutex::new(Cache::default()),
-            cache_cap: cache_cap(Dims::V1),
+            cache_cap: AtomicUsize::new(cache_cap(Dims::V1)),
         })
     }
 
@@ -404,8 +405,39 @@ impl Nnlm {
             vocab_size,
             meta,
             cache: Mutex::new(Cache::default()),
-            cache_cap: cache_cap(dims),
+            cache_cap: AtomicUsize::new(cache_cap(dims)),
         })
+    }
+
+    /// 调整前缀 KV 缓存条目上限（每条约 7 KB）；超出上限时立即裁剪释放内存。
+    pub fn set_cache_cap(&self, cap: usize) {
+        self.cache_cap.store(cap, Ordering::Relaxed);
+        if let Ok(mut cache) = self.cache.lock() {
+            if cap == 0 {
+                cache.states.clear();
+                cache.states.shrink_to_fit();
+            } else if cache.states.len() > cap {
+                cache.evict_to(cap);
+            }
+        }
+    }
+
+    /// 当前前缀缓存上限。
+    pub fn cache_cap(&self) -> usize {
+        self.cache_cap.load(Ordering::Relaxed)
+    }
+
+    /// 立即清空所有前缀缓存并收缩容器（移动端内存告警时调用）。
+    pub fn clear_cache(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.states.clear();
+            cache.states.shrink_to_fit();
+        }
+    }
+
+    /// 当前缓存的前缀条目数。
+    pub fn cache_len(&self) -> usize {
+        self.cache.lock().map(|c| c.states.len()).unwrap_or(0)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -568,8 +600,11 @@ impl Nnlm {
             }
             out[*i] = (total, stop);
         }
-        if cache.states.len() > self.cache_cap {
-            cache.evict();
+        let cap = self.cache_cap.load(Ordering::Relaxed);
+        if cap == 0 {
+            cache.states.clear();
+        } else if cache.states.len() > cap {
+            cache.evict_to(cap);
         }
         out
     }
@@ -589,8 +624,11 @@ impl Nnlm {
             return 0.0;
         };
         let lp = self.logit(self.token(ch), &state.y) - state.lse;
-        if cache.states.len() > self.cache_cap {
-            cache.evict();
+        let cap = self.cache_cap.load(Ordering::Relaxed);
+        if cap == 0 {
+            cache.states.clear();
+        } else if cache.states.len() > cap {
+            cache.evict_to(cap);
         }
         lp
     }
@@ -1060,11 +1098,19 @@ fn dot_rows(block: &[f32], x: &[f32]) -> [f32; ROWS] {
 }
 
 impl Cache {
-    /// 清掉最久没用的一半。
-    fn evict(&mut self) {
+    /// 清掉最久没用的条目，保留不超过 `cap / 2` 条。
+    fn evict_to(&mut self, cap: usize) {
+        if self.states.is_empty() {
+            return;
+        }
+        let keep = (cap / 2).max(1);
+        if self.states.len() <= keep {
+            return;
+        }
         let mut ages: Vec<u64> = self.states.values().map(|s| s.used).collect();
         ages.sort_unstable();
-        let cut = ages[ages.len() / 2];
+        let drop_idx = ages.len().saturating_sub(keep).saturating_sub(1);
+        let cut = ages[drop_idx];
         self.states.retain(|_, s| s.used > cut);
     }
 }

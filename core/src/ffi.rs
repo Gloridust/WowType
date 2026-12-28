@@ -105,6 +105,102 @@ pub unsafe extern "C" fn wowtype_engine_new(
     }
 }
 
+/// 内存档位常量（ABI 1.21 起）。
+pub const WOWTYPE_MEMORY_PROFILE_DESKTOP: u32 = 0;
+pub const WOWTYPE_MEMORY_PROFILE_MOBILE_STANDARD: u32 = 1;
+pub const WOWTYPE_MEMORY_PROFILE_IOS_LITE: u32 = 2;
+
+/// 引擎初始化配置（ABI 1.21 起，支持显式目录注入与移动端内存档位）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WowtypeEngineConfig {
+    pub size: u32,
+    pub lexicon_path: *const c_char,
+    pub lm_path: *const c_char,
+    pub readonly_data_dir: *const c_char,
+    pub writable_user_dir: *const c_char,
+    pub cache_dir: *const c_char,
+    pub memory_profile: u32,
+    pub nnlm_cache_cap: u32,
+}
+
+/// 使用显式配置创建引擎（ABI 1.21 起；适用于 Android / iOS / 鸿蒙等沙盒环境）。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_new_with_config(
+    cfg: *const WowtypeEngineConfig,
+) -> *mut WowtypeEngineHandle {
+    let Some(cfg) = (unsafe { cfg.as_ref() }) else {
+        set_last_error("engine config is null");
+        return ptr::null_mut();
+    };
+    if (cfg.size as usize) < std::mem::size_of::<WowtypeEngineConfig>() {
+        set_last_error("engine config size is too small");
+        return ptr::null_mut();
+    }
+    let to_path = |p: *const c_char| {
+        unsafe { cstr_to_str(p) }
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+    };
+    crate::platform::set_override_dirs(crate::platform::OverrideDirs {
+        readonly_data_dir: to_path(cfg.readonly_data_dir),
+        writable_user_dir: to_path(cfg.writable_user_dir),
+        cache_dir: to_path(cfg.cache_dir),
+    });
+    let handle = unsafe { wowtype_engine_new(cfg.lexicon_path, cfg.lm_path) };
+    if handle.is_null() {
+        return ptr::null_mut();
+    }
+    let cap = if cfg.nnlm_cache_cap > 0 {
+        Some(cfg.nnlm_cache_cap as usize)
+    } else {
+        match cfg.memory_profile {
+            WOWTYPE_MEMORY_PROFILE_MOBILE_STANDARD => Some(1000),
+            WOWTYPE_MEMORY_PROFILE_IOS_LITE => Some(256),
+            _ => None,
+        }
+    };
+    if let Some(cap) = cap {
+        unsafe { (*handle).engine.set_nnlm_cache_cap(cap) };
+    }
+    handle
+}
+
+/// 调整 NNLM 前缀缓存上限（ABI 1.21 起；0 表示不缓存）。返回 0 成功，-1 失败。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_set_nnlm_cache_cap(
+    engine: *mut WowtypeEngineHandle,
+    cap: u32,
+) -> c_int {
+    match unsafe { engine.as_ref() } {
+        Some(handle) => {
+            handle.engine.set_nnlm_cache_cap(cap as usize);
+            0
+        }
+        None => {
+            set_last_error("engine handle is null");
+            -1
+        }
+    }
+}
+
+/// 释放引擎内可重建缓存（ABI 1.21 起；供移动端内存告警时调用）。返回 0 成功，-1 失败。
+#[no_mangle]
+pub unsafe extern "C" fn wowtype_engine_release_memory(
+    engine: *mut WowtypeEngineHandle,
+) -> c_int {
+    match unsafe { engine.as_ref() } {
+        Some(handle) => {
+            handle.engine.release_memory();
+            0
+        }
+        None => {
+            set_last_error("engine handle is null");
+            -1
+        }
+    }
+}
+
 /// 释放引擎。
 #[no_mangle]
 pub unsafe extern "C" fn wowtype_engine_free(engine: *mut WowtypeEngineHandle) {
@@ -1245,7 +1341,7 @@ pub extern "C" fn wowtype_abi_version() -> c_int {
 
 /// C 接口版本，和 `wowtype_core.h` 里的 `WOWTYPE_ABI_VERSION_*` 一致（测试会比对）。
 pub const ABI_VERSION_MAJOR: c_int = 1;
-pub const ABI_VERSION_MINOR: c_int = 20;
+pub const ABI_VERSION_MINOR: c_int = 21;
 
 /// WowType 版本号字符串。
 #[no_mangle]
@@ -1302,7 +1398,7 @@ mod tests {
         };
         assert_eq!(read("WOWTYPE_ABI_VERSION_MAJOR"), ABI_VERSION_MAJOR);
         assert_eq!(read("WOWTYPE_ABI_VERSION_MINOR"), ABI_VERSION_MINOR);
-        assert_eq!(wowtype_abi_version(), 1020);
+        assert_eq!(wowtype_abi_version(), 1021);
     }
 
     #[test]

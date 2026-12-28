@@ -105,6 +105,28 @@ jobs:
       - name: 语音的数值内核（32 位也走 AVX2）
         run: cargo test -p wowtype-voice --lib --locked --target i686-pc-windows-msvc kernels
 
+  core-mobile-check:
+    # 移动端核心解耦检查（无 cpal、无 curl/llama-server 子进程依赖）与 Android / iOS / 鸿蒙交叉编译检查。
+    name: Rust 核心移动端编译检查
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: |
+          rustup target add aarch64-linux-android aarch64-apple-ios aarch64-unknown-linux-ohos
+      - uses: Swatinem/rust-cache@v2
+      - name: 移动端 feature 单元测试（零外部子进程/无音频采集）
+        run: cargo test -p wowtype-core --no-default-features --features mobile --lib --locked
+      - name: Android / iOS / 鸿蒙目标交叉编译检查
+        run: |
+          cargo check -p wowtype-core --no-default-features --features mobile --target aarch64-linux-android --locked
+          cargo check -p wowtype-core --no-default-features --features mobile --target aarch64-apple-ios --locked
+          cargo check -p wowtype-core --no-default-features --features mobile --target aarch64-unknown-linux-ohos --locked
+      - name: Android JNI 桥接层测试与交叉编译检查
+        run: |
+          cargo test --manifest-path bindings/android-jni/Cargo.toml --lib
+          cargo check --manifest-path bindings/android-jni/Cargo.toml --target aarch64-linux-android
+
   windows:
     # Windows 输入法（windows/，TSF 文本服务，见 docs/WINDOWS.md）：核心在 Windows 上的测试、
     # 编 x64 的核心静态库和输入法 DLL、按键测试（小词库 + 真实词库）、设置契约、打 zip、
