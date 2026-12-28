@@ -80,6 +80,9 @@ constexpr int kGridColsDefault = 6;
 constexpr int64_t kVoiceDoneHoldMs = 350;
 constexpr int64_t kVoiceStaleMs = 1500;
 constexpr double kPi = 3.14159265358979323846;
+constexpr double kVoiceAnimShowMs = 320.0;
+constexpr double kVoiceAnimHideMs = 250.0;
+constexpr double kCaretAnimMs = 200.0;
 
 // 防止异常信号或极端文本撑爆 shm buffer / 布局。
 constexpr size_t kMaxVoiceLabelBytes = 512;
@@ -104,6 +107,16 @@ int64_t monotonicMs() {
 double clampD(double v, double a, double b) { return std::max(a, std::min(b, v)); }
 int iceil(double v) { return static_cast<int>(std::ceil(v)); }
 int iround(double v) { return static_cast<int>(std::llround(v)); }
+double linear(double a, double b, double k) { return a + (b - a) * k; }
+double easeOutQuad(double p) { p = clampD(p, 0.0, 1.0); return 1.0 - (1.0 - p) * (1.0 - p); }
+double easeInQuad(double p) { p = clampD(p, 0.0, 1.0); return p * p; }
+double easeOutBack(double p) {
+    p = clampD(p, 0.0, 1.0);
+    const double c1 = 1.70158;
+    const double c3 = c1 + 1.0;
+    const double q = p - 1.0;
+    return 1.0 + c3 * q * q * q + c1 * q * q;
+}
 
 struct Color {
     double r = 0, g = 0, b = 0, a = 1;
@@ -472,6 +485,7 @@ struct App {
 
     std::unique_ptr<OverlaySurface> voiceSurface;
     std::unique_ptr<OverlaySurface> gridSurface;
+    std::unique_ptr<OverlaySurface> caretSurface;
 
     PangoContext *pangoCtx = nullptr;
     PangoFontDescription *voiceLabelFont = nullptr;
@@ -510,6 +524,15 @@ struct App {
     CursorInfo voiceCursorInfo;
     VoiceAnchor voiceAnchor;
     OverlayPlacement voicePlacement;
+    double voicePosX = 0, voicePosY = 0;
+    bool voicePosValid = false;
+    int voiceAnimState = 0; // 0 steady, 1 show, 2 hide
+    int64_t voiceAnimStartMs = 0;
+    double voiceAnimProgress = 1.0;
+    double caretProgress = 0;
+    std::array<double, 5> caretBars{};
+    double caretCh = 0, caretBarW = 0, caretPitch = 0, caretGap = 0;
+    int caretW = 0, caretH = 0;
 
     // 候选网格状态
     bool gridVisible = false;
@@ -528,6 +551,8 @@ struct App {
     bool gridAckPending = false;
     CursorInfo gridCursorInfo;
     OverlayPlacement gridPlacement;
+    bool gridPlaced = false;
+    int gridPlacedW = 0, gridPlacedH = 0;
     int hoverCell = -1;
     int hoverPager = 0; // -1 prev, +1 next
     wl_surface *pointerSurface = nullptr;
@@ -558,7 +583,12 @@ struct App {
     void onPointerButton(uint32_t button, bool down);
     void showVoiceSurface();
     void hideVoice();
+    void startHideVoice();
+    void finishVoiceHide();
     bool renderVoice();
+    bool renderCaret();
+    bool canPlaceCaret(const CursorInfo &cursor) const;
+    void advanceVoiceAnimation(int64_t nowMs);
     void tickVoice();
     void ensureVoiceTimer();
     void stopVoiceTimer();
@@ -573,6 +603,7 @@ struct App {
     void emitGridAction(const char *signal, GVariant *params);
     void watchGridSender(const std::string &sender);
     void drawVoice(cairo_t *cr);
+    void drawCaret(cairo_t *cr);
     GridLayout layoutGrid() const;
     void drawGrid(cairo_t *cr);
     void drawGridCell(cairo_t *cr, const GridCell &cell, const std::string &text, bool active,
@@ -630,6 +661,7 @@ App::~App() {
         g_object_unref(portalCancel);
         portalCancel = nullptr;
     }
+    caretSurface.reset();
     voiceSurface.reset();
     gridSurface.reset();
     if (pointer) {
@@ -1533,6 +1565,9 @@ void App::onAppearanceChanged() {
     if (gridVisible) {
         renderGrid();
     }
+    if (voiceVisible && caretProgress > 0.001) {
+        renderCaret();
+    }
 }
 
 void App::setColorScheme(uint32_t scheme) {
@@ -1924,7 +1959,9 @@ void App::onVoiceSignal(const char *sender, GVariant *params) {
     voiceSender = sender ? sender : "";
     lastVoiceSignalMs = monotonicMs();
     if (state == kVoiceHide) {
-        hideVoice();
+        if (voiceVisible) {
+            startHideVoice();
+        }
         return;
     }
     voiceCursorInfo = cursor;
@@ -1959,11 +1996,37 @@ void App::showVoiceSurface() {
         voiceSmoothLevel = 0;
         voiceAnchor = {};
         voicePlacement = {};
+        voicePosValid = false;
+        voiceAnimState = 1;
+        voiceAnimStartMs = monotonicMs();
+        voiceAnimProgress = 0.0;
+        caretProgress = 0.0;
+        caretBars.fill(0);
+    } else if (voiceAnimState == 2) {
+        // 收起途中又来新状态：取消淡出，直接回到常显。
+        voiceAnimState = 0;
+        voiceAnimProgress = 1.0;
     }
     ensureVoiceTimer();
 }
 
-void App::hideVoice() {
+void App::startHideVoice() {
+    if (!voiceVisible || voiceAnimState == 2) {
+        return;
+    }
+    voiceState = kVoiceHide;
+    voiceDoneDeadlineMs = 0;
+    voiceLevelTarget = 0;
+    voiceAnimState = 2;
+    voiceAnimStartMs = monotonicMs();
+    voiceAnimProgress = 0.0;
+    ensureVoiceTimer();
+}
+
+void App::finishVoiceHide() {
+    if (caretSurface) {
+        caretSurface->hide();
+    }
     if (voiceSurface) {
         voiceSurface->hide();
     }
@@ -1971,7 +2034,25 @@ void App::hideVoice() {
     voiceState = kVoiceHide;
     voiceDoneDeadlineMs = 0;
     voiceAckPending = false;
+    voiceAnimState = 0;
+    voiceAnimProgress = 1.0;
+    caretProgress = 0.0;
+    voicePosValid = false;
     stopVoiceTimer();
+}
+
+void App::hideVoice() { finishVoiceHide(); }
+
+void App::advanceVoiceAnimation(int64_t nowMs) {
+    if (voiceAnimState == 1) {
+        const double p = clampD((nowMs - voiceAnimStartMs) / kVoiceAnimShowMs, 0.0, 1.0);
+        voiceAnimProgress = p;
+        if (p >= 1.0) {
+            voiceAnimState = 0;
+        }
+    } else if (voiceAnimState == 2) {
+        voiceAnimProgress = clampD((nowMs - voiceAnimStartMs) / kVoiceAnimHideMs, 0.0, 1.0);
+    }
 }
 
 void App::ensureVoiceTimer() {
@@ -2011,6 +2092,14 @@ double voiceBarTarget(const App *app, size_t i) {
     return app->voiceSmoothLevel * (0.25 + 0.75 * syl) * v;
 }
 
+bool App::canPlaceCaret(const CursorInfo &cursor) const {
+    if (cursor.frontend.empty() || cursor.frontend == "wayland_v2" || cursor.relative) {
+        return false;
+    }
+    double x = 0, y = 0, w = 0, h = 0;
+    return wowtype::normalizeCursor(cursor, xwaylandScale(), x, y, w, h) && h > 0.5;
+}
+
 void App::tickVoice() {
     if (!voiceVisible) {
         return;
@@ -2021,15 +2110,15 @@ void App::tickVoice() {
                                        : 1.0 / 60.0;
     voiceLastFrameUs = nowUs;
     voiceT += dt;
-    if (nowMs - lastVoiceSignalMs > kVoiceStaleMs && voiceState != kVoiceDone) {
-        hideVoice();
-        return;
+    advanceVoiceAnimation(nowMs);
+    if (voiceAnimState != 2) {
+        if (nowMs - lastVoiceSignalMs > kVoiceStaleMs && voiceState != kVoiceDone) {
+            startHideVoice();
+        } else if (voiceDoneDeadlineMs && nowMs >= voiceDoneDeadlineMs) {
+            startHideVoice();
+        }
     }
-    if (voiceDoneDeadlineMs && nowMs >= voiceDoneDeadlineMs) {
-        hideVoice();
-        return;
-    }
-    if (voiceState == kVoiceListening) {
+    if (voiceState == kVoiceListening && voiceAnimState != 2) {
         voiceSmoothLevel = followD(voiceSmoothLevel, voiceLevelTarget,
                                    voiceLevelTarget > voiceSmoothLevel ? 18.0 : 5.0, dt);
     } else {
@@ -2038,7 +2127,30 @@ void App::tickVoice() {
     for (size_t i = 0; i < voiceBars.size(); ++i) {
         voiceBars[i] = followD(voiceBars[i], voiceBarTarget(this, i), 16.0, dt);
     }
+    const bool caretOn = voiceAnimState != 2 && voiceState == kVoiceListening &&
+                         canPlaceCaret(voiceCursorInfo);
+    const double caretStep = dt * 1000.0 / kCaretAnimMs;
+    if (caretOn) {
+        caretProgress = std::min(1.0, caretProgress + caretStep);
+    } else {
+        caretProgress = std::max(0.0, caretProgress - caretStep);
+    }
+    static constexpr double kFactors[5] = {0.55, 0.8, 1.0, 0.8, 0.55};
+    for (int i = 0; i < 5; ++i) {
+        const double wobble =
+            0.35 + 0.65 * std::abs(std::sin(2 * kPi * (2.1 + 0.37 * i) * voiceT + i * 1.9));
+        const double target = voiceSmoothLevel * (0.3 + 0.7 * wobble) * kFactors[i];
+        caretBars[static_cast<size_t>(i)] = followD(caretBars[static_cast<size_t>(i)], target, 14.0, dt);
+    }
     renderVoice();
+    if (caretProgress > 0.001 && voiceAnimState != 2) {
+        renderCaret();
+    } else if (caretSurface) {
+        caretSurface->hide();
+    }
+    if (voiceAnimState == 2 && voiceAnimProgress >= 1.0 && caretProgress <= 0.001) {
+        finishVoiceHide();
+    }
 }
 
 struct VoiceLayout {
@@ -2091,9 +2203,27 @@ bool App::renderVoice() {
     VoiceLayout layout = layoutVoice(this);
     const int w = iceil(layout.logicalW);
     const int h = iceil(layout.logicalH);
+    advanceVoiceAnimation(monotonicMs());
     OverlayPlacement placement;
     if (!computePlacement(true, w, h, voiceCursorInfo, false, placement)) {
         return false;
+    }
+    if (!placement.tag && voicePlacement.valid && !voicePlacement.tag &&
+        voicePlacement.outputIndex == placement.outputIndex && voicePosValid) {
+        const double targetX = placement.localX;
+        const double targetY = placement.localY;
+        voicePosX = followD(voicePosX, targetX, 22.0, 1.0 / 60.0);
+        voicePosY = followD(voicePosY, targetY, 22.0, 1.0 / 60.0);
+        if (std::abs(targetX - voicePosX) < 0.4) voicePosX = targetX;
+        if (std::abs(targetY - voicePosY) < 0.4) voicePosY = targetY;
+        placement.localX = iround(voicePosX);
+        placement.localY = iround(voicePosY);
+    } else if (!placement.tag) {
+        voicePosX = placement.localX;
+        voicePosY = placement.localY;
+        voicePosValid = true;
+    } else {
+        voicePosValid = false;
     }
     OverlaySurface *surface = ensureSurface(voiceSurface, placement, "WowType 语音浮条", w, h);
     if (!surface) {
@@ -2109,8 +2239,101 @@ bool App::renderVoice() {
     return ok;
 }
 
+bool App::renderCaret() {
+    if (!voiceVisible || caretProgress <= 0.001 || !canPlaceCaret(voiceCursorInfo)) {
+        if (caretSurface) {
+            caretSurface->hide();
+        }
+        return false;
+    }
+    const auto rects = outputRects();
+    double x = 0, y = 0, w = 0, h = 0;
+    if (!wowtype::normalizeCursor(voiceCursorInfo, wowtype::xwaylandScale(rects), x, y, w, h)) {
+        return false;
+    }
+    int oi = wowtype::outputForPoint(rects, x + std::max(1.0, w) * 0.5, y + h * 0.5);
+    if (oi < 0) {
+        oi = wowtype::primaryOutputIndex(rects);
+    }
+    if (oi < 0 || static_cast<std::size_t>(oi) >= outputs.size()) {
+        return false;
+    }
+    const auto &o = rects[static_cast<std::size_t>(oi)];
+    const double ch = h;
+    const double barW = std::max(2.0, std::round(ch * 0.1));
+    const double pitch = barW + std::max(2.0, std::round(ch * 0.14));
+    const double gap = std::max(3.0, ch * 0.18);
+    const double cw = std::ceil(gap + 5 * pitch + barW);
+    const double chH = std::ceil(ch * 1.6);
+    double gx = x;
+    double gy = y + ch / 2.0 - chH / 2.0;
+    gx = o.w > cw ? clampD(gx, o.x, o.x + o.w - cw) : o.x;
+    gy = o.h > chH ? clampD(gy, o.y, o.y + o.h - chH) : o.y;
+    OverlayPlacement placement;
+    placement.valid = true;
+    placement.tag = false;
+    placement.outputIndex = oi;
+    placement.localX = std::max(0, iround(gx - o.x));
+    placement.localY = std::max(0, iround(gy - o.y));
+    caretCh = ch;
+    caretBarW = barW;
+    caretPitch = pitch;
+    caretGap = gap;
+    caretW = std::max(1, iceil(cw));
+    caretH = std::max(1, iceil(chH));
+    OverlaySurface *surface = ensureSurface(caretSurface, placement, "WowType 光标声波", caretW, caretH);
+    if (!surface) {
+        return false;
+    }
+    auto *self = this;
+    return surface->draw(caretW, caretH, [self](cairo_t *cr) { self->drawCaret(cr); }, nullptr);
+}
+
+void App::drawCaret(cairo_t *cr) {
+    const double k = clampD(caretProgress, 0.0, 1.0);
+    if (k <= 0.001) {
+        return;
+    }
+    const Color accent = palette.accent;
+    for (int i = 0; i < 5; ++i) {
+        const double full =
+            caretCh * linear(0.3, 1.55, clampD(caretBars[static_cast<std::size_t>(i)], 0.0, 1.0));
+        const double bh = linear(caretCh, full, k);
+        const double bx = (caretGap + 2 * caretPitch) * k + (i - 2) * caretPitch * k;
+        const double by = (caretH - bh) / 2.0;
+        fillRoundedRect(cr, bx, by, caretBarW, bh, caretBarW / 2.0,
+                        Color{accent.r, accent.g, accent.b, k});
+    }
+}
+
 void App::drawVoice(cairo_t *cr) {
     VoiceLayout layout = layoutVoice(this);
+    double opacity = 1.0, scale = 1.0, translateY = 0.0;
+    if (voiceAnimState == 1) {
+        const double p = clampD(voiceAnimProgress, 0.0, 1.0);
+        const double back = easeOutBack(p);
+        translateY = 8.0 * (1.0 - back);
+        scale = 0.94 + 0.06 * back;
+        opacity = easeOutQuad(p);
+    } else if (voiceAnimState == 2) {
+        const double p = clampD(voiceAnimProgress, 0.0, 1.0);
+        translateY = 6.0 * easeInQuad(p);
+        opacity = 1.0 - easeInQuad(p);
+    }
+    cairo_save(cr);
+    if (translateY != 0.0) {
+        cairo_translate(cr, 0.0, translateY);
+    }
+    if (std::abs(scale - 1.0) > 0.0005) {
+        const double pivotX = layout.pill.x + layout.pill.w * 0.12;
+        const double pivotY = layout.pill.y + layout.pill.h * 0.5;
+        cairo_translate(cr, pivotX, pivotY);
+        cairo_scale(cr, scale, scale);
+        cairo_translate(cr, -pivotX, -pivotY);
+    }
+    if (opacity < 0.999) {
+        cairo_push_group(cr);
+    }
     const Rect &pill = layout.pill;
     const double r = palette.cornerRadius;
     drawPanelShadow(cr, pill.x, pill.y, pill.w, pill.h, r, palette.panelAlpha);
@@ -2173,6 +2396,11 @@ void App::drawVoice(cairo_t *cr) {
                         kBarW, bh, kBarW / 2.0);
         cairo_fill(cr);
     }
+    if (opacity < 0.999) {
+        cairo_pop_group_to_source(cr);
+        cairo_paint_with_alpha(cr, opacity);
+    }
+    cairo_restore(cr);
 }
 
 void App::onGridShow(const char *sender, GVariant *params) {
@@ -2257,6 +2485,7 @@ void App::hideGrid() {
     gridVisible = false;
     gridAckPending = false;
     gridPlacement = {};
+    gridPlaced = false;
     menuCell = -1;
     menuItemRect = {};
     hoverCell = -1;
@@ -2378,6 +2607,18 @@ bool App::renderGrid() {
     if (!computePlacement(false, w, h, gridCursorInfo, false, placement)) {
         return false;
     }
+    if (!placement.tag && gridPlaced && !gridPlacement.tag && gridPlacement.valid &&
+        gridPlacement.outputIndex == placement.outputIndex && gridPlacedW == w && gridPlacedH == h) {
+        if (std::abs(placement.localX - gridPlacement.localX) <= 2) {
+            placement.localX = gridPlacement.localX;
+        }
+        if (std::abs(placement.localY - gridPlacement.localY) <= 2) {
+            placement.localY = gridPlacement.localY;
+        }
+    }
+    gridPlaced = !placement.tag;
+    gridPlacedW = w;
+    gridPlacedH = h;
     OverlaySurface *surface = ensureSurface(gridSurface, placement, "WowType 候选网格", w, h);
     if (!surface) {
         return false;
@@ -2508,6 +2749,8 @@ void App::onConfigured(OverlaySurface *surface) {
         renderVoice();
     } else if (surface == gridSurface.get() && gridVisible) {
         renderGrid();
+    } else if (surface == caretSurface.get() && voiceVisible && caretProgress > 0.001) {
+        renderCaret();
     }
 }
 
@@ -2517,6 +2760,9 @@ void App::onScaleChanged() {
     }
     if (gridVisible) {
         renderGrid();
+    }
+    if (voiceVisible && caretProgress > 0.001) {
+        renderCaret();
     }
 }
 
@@ -2705,6 +2951,9 @@ bool App::onWaylandReadable() {
     }
     if (gridSurface && gridSurface->takeRedrawPending() && gridVisible) {
         renderGrid();
+    }
+    if (caretSurface && caretSurface->takeRedrawPending() && voiceVisible && caretProgress > 0.001) {
+        renderCaret();
     }
     wl_display_flush(display);
     return true;
