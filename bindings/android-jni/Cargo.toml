@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "wowtype-android-jni"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Android JNI bridge for WowType core IME engine"
+
+[lib]
+name = "wowtype_android_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+jni = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wowtype-core = { path = "../../core", default-features = false, features = ["mobile"] }
+wowtype-voice = { path = "../../voice", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.release.package.wowtype-voice]
+opt-level = 3

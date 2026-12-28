@@ -58,3 +58,16 @@ nlrgpt2_nnlm.bin
 
 # Windows 输入法构建目录
 build/
+
+# Android 构建产物、本地配置、签名密钥与编译生成的 .so
+mobile/android/.gradle/
+mobile/android/.kotlin/
+mobile/android/local.properties
+mobile/android/keystore.properties
+mobile/android/**/*.jks
+mobile/android/**/*.keystore
+mobile/android/app/build/
+mobile/android/app/src/main/jniLibs/
+
+# 本地 Agent 协作队列与临时日志/截图
+.gemini/
