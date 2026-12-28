@@ -279,6 +279,23 @@ if(WOWTYPE_BUILD_TESTS)
         target_compile_definitions(wowtype-key-harness PRIVATE WOWTYPE_HAVE_CANDIDATE_ACTIONS=1)
     endif()
 
+    # 真实 Treeland 会话上的浮层冒烟测试（scripts/treeland-live-test.sh 运行；不是 Treeland 时自己跳过）
+    find_package(Threads REQUIRED)
+    add_executable(wowtype-treeland-test
+        test/treeland_live_test.cpp
+        src/treeland_overlay.cpp
+        ${_wowtype_wayland_protocol_sources}
+        ${_wowtype_wayland_protocol_headers})
+    target_include_directories(wowtype-treeland-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${_wowtype_wayland_generated_dir}")
+    target_link_libraries(wowtype-treeland-test PRIVATE
+        PkgConfig::WAYLAND_CLIENT
+        PkgConfig::CAIRO
+        PkgConfig::PANGOCAIRO
+        PkgConfig::GIO
+        Threads::Threads)
+
     # 设置契约：导出 WowtypeConfig 的键、默认值、范围、可选值，scripts/test-config-contract.py 对照 spec/config.json
     add_executable(wowtype-config-dump test/config_dump.cpp)
     target_include_directories(wowtype-config-dump PRIVATE
