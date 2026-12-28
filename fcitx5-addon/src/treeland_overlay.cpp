@@ -951,6 +951,7 @@ OverlaySurface::OverlaySurface(App *owner, SurfaceMode role, const char *title, 
     }
     awaitingConfigure = true;
     wl_surface_commit(surface);
+    wl_display_flush(app->display);
 }
 
 OverlaySurface::~OverlaySurface() {
