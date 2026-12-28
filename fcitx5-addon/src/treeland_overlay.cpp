@@ -463,7 +463,9 @@ struct App {
     wl_shm *shm = nullptr;
     wl_seat *seat = nullptr;
     wl_pointer *pointer = nullptr;
+    wl_touch *touch = nullptr;
     wl_pointer_listener pointerListener{};
+    wl_touch_listener touchListener{};
     wl_seat_listener seatListener{};
     wl_registry_listener registryListener{};
     xdg_wm_base *xdgWmBase = nullptr;
@@ -558,7 +560,13 @@ struct App {
     wl_surface *pointerSurface = nullptr;
     bool pointerKnown = false;
     double pointerX = 0, pointerY = 0;
+    uint32_t pressedButton = 0;
+    wl_surface *pressedSurface = nullptr;
+    int touchId = -1;
+    wl_surface *touchSurface = nullptr;
+    double touchX = 0, touchY = 0;
     double axisAccum = 0;
+    int64_t lastGridWheelMs = 0;
     int menuCell = -1;
     double menuAnchorX = 0, menuAnchorY = 0;
     Rect menuItemRect;
@@ -581,6 +589,12 @@ struct App {
     void onPointerMotion(wl_surface *surface, double x, double y);
     void onPointerLeave(wl_surface *surface);
     void onPointerButton(uint32_t button, bool down);
+    void onTouchDown(int32_t id, wl_surface *surface, double x, double y);
+    void onTouchUp(int32_t id);
+    void onTouchMotion(int32_t id, wl_surface *surface, double x, double y);
+    void onTouchCancel();
+    void onAxis(double value);
+    void onAxisStop();
     void showVoiceSurface();
     void hideVoice();
     void startHideVoice();
@@ -597,7 +611,7 @@ struct App {
     bool renderGrid();
     void updateGridHover();
     void closeMenu();
-    void openMenu(int localIndex);
+    void openMenu(int localIndex, double anchorX, double anchorY);
     void emitAckVoice(uint32_t state);
     void emitAckGrid(uint32_t serial);
     void emitGridAction(const char *signal, GVariant *params);
@@ -667,6 +681,10 @@ App::~App() {
     if (pointer) {
         wl_pointer_destroy(pointer);
         pointer = nullptr;
+    }
+    if (touch) {
+        wl_touch_destroy(touch);
+        touch = nullptr;
     }
     if (seat) {
         wl_seat_destroy(seat);
@@ -804,6 +822,14 @@ void handlePointerFrame(void *, wl_pointer *);
 void handlePointerAxisSource(void *, wl_pointer *, uint32_t);
 void handlePointerAxisStop(void *, wl_pointer *, uint32_t, uint32_t);
 void handlePointerAxisDiscrete(void *, wl_pointer *, uint32_t, int32_t);
+void handleTouchDown(void *data, wl_touch *, uint32_t serial, uint32_t time, wl_surface *surface,
+                     int32_t id, wl_fixed_t x, wl_fixed_t y);
+void handleTouchUp(void *data, wl_touch *, uint32_t serial, uint32_t time, int32_t id);
+void handleTouchMotion(void *data, wl_touch *, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y);
+void handleTouchFrame(void *, wl_touch *) {}
+void handleTouchCancel(void *data, wl_touch *);
+void handleTouchShape(void *, wl_touch *, int32_t, wl_fixed_t, wl_fixed_t) {}
+void handleTouchOrientation(void *, wl_touch *, int32_t, wl_fixed_t) {}
 
 OverlaySurface::OverlaySurface(App *owner, SurfaceMode role, const char *title, wl_output *output,
                                int localX, int localY, int w, int h) : app(owner), mode(role) {
@@ -1360,6 +1386,21 @@ void handleSeatCapabilities(void *data, wl_seat *seat, uint32_t caps) {
         app->pointer = nullptr;
         app->clearPointerState();
     }
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !app->touch) {
+        app->touch = wl_seat_get_touch(seat);
+        app->touchListener.down = handleTouchDown;
+        app->touchListener.up = handleTouchUp;
+        app->touchListener.motion = handleTouchMotion;
+        app->touchListener.frame = handleTouchFrame;
+        app->touchListener.cancel = handleTouchCancel;
+        app->touchListener.shape = handleTouchShape;
+        app->touchListener.orientation = handleTouchOrientation;
+        wl_touch_add_listener(app->touch, &app->touchListener, app);
+    } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && app->touch) {
+        wl_touch_destroy(app->touch);
+        app->touch = nullptr;
+        app->onTouchCancel();
+    }
 }
 
 void handlePointerEnter(void *data, wl_pointer *, uint32_t, wl_surface *surface, wl_fixed_t sx,
@@ -1380,11 +1421,29 @@ void handlePointerButton(void *data, wl_pointer *, uint32_t, uint32_t, uint32_t 
     static_cast<App *>(data)->onPointerButton(button, state == WL_POINTER_BUTTON_STATE_PRESSED);
 }
 
-void handlePointerAxis(void *, wl_pointer *, uint32_t, uint32_t, wl_fixed_t) {}
+void handlePointerAxis(void *data, wl_pointer *, uint32_t, uint32_t axis, wl_fixed_t value) {
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+        static_cast<App *>(data)->onAxis(wl_fixed_to_double(value));
+    }
+}
 void handlePointerFrame(void *, wl_pointer *) {}
 void handlePointerAxisSource(void *, wl_pointer *, uint32_t) {}
-void handlePointerAxisStop(void *, wl_pointer *, uint32_t, uint32_t) {}
+void handlePointerAxisStop(void *data, wl_pointer *, uint32_t, uint32_t) {
+    static_cast<App *>(data)->onAxisStop();
+}
 void handlePointerAxisDiscrete(void *, wl_pointer *, uint32_t, int32_t) {}
+
+void handleTouchDown(void *data, wl_touch *, uint32_t, uint32_t, wl_surface *surface, int32_t id,
+                     wl_fixed_t x, wl_fixed_t y) {
+    static_cast<App *>(data)->onTouchDown(id, surface, wl_fixed_to_double(x), wl_fixed_to_double(y));
+}
+void handleTouchUp(void *data, wl_touch *, uint32_t, uint32_t, int32_t id) {
+    static_cast<App *>(data)->onTouchUp(id);
+}
+void handleTouchMotion(void *data, wl_touch *, uint32_t, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    static_cast<App *>(data)->onTouchMotion(id, nullptr, wl_fixed_to_double(x), wl_fixed_to_double(y));
+}
+void handleTouchCancel(void *data, wl_touch *) { static_cast<App *>(data)->onTouchCancel(); }
 
 bool App::initWayland(std::string &error) {
     display = wl_display_connect(nullptr);
@@ -2490,6 +2549,10 @@ void App::hideGrid() {
     menuItemRect = {};
     hoverCell = -1;
     hoverPager = 0;
+    pressedButton = 0;
+    pressedSurface = nullptr;
+    touchId = -1;
+    touchSurface = nullptr;
 }
 
 void App::watchGridSender(const std::string &sender) {
@@ -2837,6 +2900,10 @@ void App::onPointerLeave(wl_surface *surface) {
 void App::clearPointerState() {
     pointerSurface = nullptr;
     pointerKnown = false;
+    pressedButton = 0;
+    pressedSurface = nullptr;
+    touchId = -1;
+    touchSurface = nullptr;
     hoverCell = -1;
     hoverPager = 0;
     if (menuCell >= 0) {
@@ -2858,29 +2925,113 @@ void App::closeMenu() {
     }
 }
 
-void App::openMenu(int localIndex) {
+void App::openMenu(int localIndex, double anchorX, double anchorY) {
     menuCell = localIndex;
-    menuAnchorX = pointerX;
-    menuAnchorY = pointerY;
+    menuAnchorX = anchorX;
+    menuAnchorY = anchorY;
     renderGrid();
     // 第一次绘制时 menuItemRect 才算出来；这里已经画好在同一帧，命中检测用它即可。
 }
 
 void App::onPointerButton(uint32_t button, bool down) {
-    if (!down || !gridSurface || pointerSurface != gridSurface->surface || !gridVisible) {
+    if (!gridSurface) {
         return;
     }
-    handleGridClick(pointerX, pointerY, button);
+    if (down) {
+        if (gridVisible && pointerSurface == gridSurface->surface &&
+            (button == 0x110 || button == 0x111)) {
+            pressedButton = button;
+            pressedSurface = pointerSurface;
+        }
+        return;
+    }
+    if (!gridVisible || pressedButton != button || pressedSurface != gridSurface->surface) {
+        return;
+    }
+    pressedButton = 0;
+    pressedSurface = nullptr;
+    if (pointerSurface == gridSurface->surface) {
+        handleGridClick(pointerX, pointerY, button);
+    }
 }
 
+void App::onTouchDown(int32_t id, wl_surface *surface, double x, double y) {
+    if (!gridSurface || surface != gridSurface->surface || !gridVisible) {
+        return;
+    }
+    touchId = id;
+    touchSurface = surface;
+    touchX = x;
+    touchY = y;
+    pointerSurface = surface;
+    pointerKnown = true;
+    pointerX = x;
+    pointerY = y;
+    updateGridHover();
+}
+
+void App::onTouchUp(int32_t id) {
+    if (id != touchId) {
+        return;
+    }
+    const bool click = touchSurface && gridSurface && touchSurface == gridSurface->surface &&
+                       gridVisible;
+    const double x = touchX, y = touchY;
+    touchId = -1;
+    touchSurface = nullptr;
+    if (click) {
+        handleGridClick(x, y, 0x110);
+    }
+}
+
+void App::onTouchMotion(int32_t id, wl_surface *surface, double x, double y) {
+    if (id != touchId) {
+        return;
+    }
+    if (surface && touchSurface && surface != touchSurface) {
+        return;
+    }
+    touchX = x;
+    touchY = y;
+    if (touchSurface == gridSurface->surface) {
+        pointerX = x;
+        pointerY = y;
+        updateGridHover();
+    }
+}
+
+void App::onTouchCancel() {
+    touchId = -1;
+    touchSurface = nullptr;
+}
+
+void App::onAxis(double value) {
+    if (!gridVisible || !gridSurface || pointerSurface != gridSurface->surface) {
+        return;
+    }
+    const int64_t now = monotonicMs();
+    axisAccum += value;
+    if (std::abs(axisAccum) < 1.0 || now - lastGridWheelMs < 120) {
+        return;
+    }
+    const int32_t delta = axisAccum > 0 ? 1 : -1;
+    axisAccum = 0;
+    lastGridWheelMs = now;
+    if (delta > 0 && gridLayout.nextEnabled && gridLayout.hasPager) {
+        emitGridAction("Page", g_variant_new("(ui)", gridSerial, 1));
+    } else if (delta < 0 && gridLayout.prevEnabled && gridLayout.hasPager) {
+        emitGridAction("Page", g_variant_new("(ui)", gridSerial, -1));
+    }
+}
+
+void App::onAxisStop() { axisAccum = 0; }
+
 void App::handleGridClick(double x, double y, uint32_t button) {
-    const double pointerX = x;
-    const double pointerY = y;
     if (!gridVisible) {
         return;
     }
     if (menuCell >= 0) {
-        if (button == 0x110 && menuItemRect.contains(pointerX, pointerY)) {
+        if (button == 0x110 && menuItemRect.contains(x, y)) {
             const int local = menuCell;
             const uint32_t index = gridFirst + static_cast<uint32_t>(local);
             menuCell = -1;
@@ -2893,17 +3044,17 @@ void App::handleGridClick(double x, double y, uint32_t button) {
     }
     if (button == 0x110) { // BTN_LEFT
         if (gridLayout.hasPager) {
-            if (gridLayout.prevRect.contains(pointerX, pointerY) && gridLayout.prevEnabled) {
+            if (gridLayout.prevRect.contains(x, y) && gridLayout.prevEnabled) {
                 emitGridAction("Page", g_variant_new("(ui)", gridSerial, -1));
                 return;
             }
-            if (gridLayout.nextRect.contains(pointerX, pointerY) && gridLayout.nextEnabled) {
+            if (gridLayout.nextRect.contains(x, y) && gridLayout.nextEnabled) {
                 emitGridAction("Page", g_variant_new("(ui)", gridSerial, 1));
                 return;
             }
         }
         for (const auto &cell : gridLayout.cells) {
-            if (cell.rect.contains(pointerX, pointerY)) {
+            if (cell.rect.contains(x, y)) {
                 const uint32_t index = static_cast<uint32_t>(cell.globalIndex);
                 emitGridAction("Select", g_variant_new("(uu)", gridSerial, index));
                 return;
@@ -2911,11 +3062,11 @@ void App::handleGridClick(double x, double y, uint32_t button) {
         }
     } else if (button == 0x111) { // BTN_RIGHT
         for (const auto &cell : gridLayout.cells) {
-            if (cell.rect.contains(pointerX, pointerY)) {
+            if (cell.rect.contains(x, y)) {
                 const bool forgettable = cell.localIndex < static_cast<int>(gridForgettable.size()) &&
                                          gridForgettable[static_cast<size_t>(cell.localIndex)] != 0;
                 if (forgettable) {
-                    openMenu(cell.localIndex);
+                    openMenu(cell.localIndex, x, y);
                 } else {
                     closeMenu();
                 }
