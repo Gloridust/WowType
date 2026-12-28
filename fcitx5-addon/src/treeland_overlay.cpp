@@ -57,7 +57,6 @@
 #include <wayland-client.h>
 
 #include "fractional-scale-v1-client-protocol.h"
-#include "treeland-appearance-unstable-v1-client-protocol.h"
 #include "treeland_layout.h"
 #include "viewporter-client-protocol.h"
 // wayland-scanner 生成的 layer-shell 头里参数叫 namespace，在 C++ 里是关键字。
@@ -141,11 +140,8 @@ struct Palette {
     Color text{29.0 / 255.0, 35.0 / 255.0, 33.0 / 255.0, 1};
     Color comment{122.0 / 255.0, 133.0 / 255.0, 128.0 / 255.0, 1};
     Color error{229.0 / 255.0, 72.0 / 255.0, 77.0 / 255.0, 1};
-    Color accent{kGreenR, kGreenG, kGreenB, 1};
     Color highlight{kGreenR, kGreenG, kGreenB, 1};
     Color highlightText{1, 1, 1, 1};
-    double panelAlpha = 1.0;
-    double cornerRadius = 14.0;
 };
 
 Palette lightPalette() { return Palette{}; }
@@ -180,20 +176,18 @@ void fillRoundedRect(cairo_t *cr, double x, double y, double w, double h, double
     cairo_fill(cr);
 }
 
-void drawPanelShadow(cairo_t *cr, double x, double y, double w, double h, double r,
-                     double alpha = 1.0) {
+void drawPanelShadow(cairo_t *cr, double x, double y, double w, double h, double r) {
     // 近似浮层阴影：几层半透明圆角矩形，避免引入额外依赖。
     for (int i = 5; i >= 1; --i) {
         const double pad = i * 1.4;
         fillRoundedRect(cr, x - pad, y - pad + 3.0, w + pad * 2, h + pad * 2, r + pad,
-                        Color{29.0 / 255.0, 35.0 / 255.0, 33.0 / 255.0, 0.028 * alpha});
+                        Color{29.0 / 255.0, 35.0 / 255.0, 33.0 / 255.0, 0.028});
     }
 }
 
-PangoFontDescription *makeFont(const std::string &family, double px,
-                              PangoWeight weight = PANGO_WEIGHT_NORMAL) {
+PangoFontDescription *makeFont(double px, PangoWeight weight = PANGO_WEIGHT_NORMAL) {
     PangoFontDescription *desc = pango_font_description_new();
-    pango_font_description_set_family(desc, family.empty() ? "Sans" : family.c_str());
+    pango_font_description_set_family(desc, "Sans");
     // Pango 的字号是 point；96dpi 下 1px = 0.75pt。Cairo 的缩放由 CTM 处理，这里按逻辑像素给。
     pango_font_description_set_size(desc, static_cast<int>(std::llround(px * 0.75 * PANGO_SCALE)));
     pango_font_description_set_weight(desc, weight);
@@ -510,8 +504,6 @@ struct App {
     zwlr_layer_shell_v1 *layerShell = nullptr;
     zxdg_output_manager_v1 *xdgOutputManager = nullptr;
     std::vector<std::unique_ptr<OutputInfo>> outputs;
-    treeland_appearance_v1 *appearance = nullptr;
-    treeland_appearance_v1_listener appearanceListener{};
     wp_fractional_scale_manager_v1 *fractionalManager = nullptr;
     wp_viewporter *viewporter = nullptr;
     guint waylandSourceId = 0;
@@ -535,13 +527,6 @@ struct App {
     PangoFontDescription *menuFont = nullptr;
     PangoFontDescription *menuHintFont = nullptr;
     Palette palette = lightPalette();
-    bool darkMode = false;
-    bool hasTreelandColorScheme = false;
-    std::string fontFamily = "Sans";
-    double fontScale = 1.0;
-    Color accentColor{kGreenR, kGreenG, kGreenB, 1};
-    double cornerRadius = 14.0;
-    double windowOpacity = 1.0;
 
     // 语音浮条状态
     bool voiceVisible = false;
@@ -663,14 +648,6 @@ struct App {
     void drawMenu(cairo_t *cr);
     void queryDarkMode();
     void setColorScheme(uint32_t scheme);
-    void updatePalette();
-    void rebuildFonts();
-    void onAppearanceChanged();
-    void setAccentColor(uint32_t r, uint32_t g, uint32_t b);
-    void setFontFamily(const std::string &family);
-    void setFontSize(uint32_t size10);
-    void setCornerRadius(uint32_t radius);
-    void setWindowOpacity(double opacity);
     OutputInfo *primaryOutput() const;
     OutputInfo *outputByWl(wl_output *output) const;
     std::vector<OverlayOutput> outputRects() const;
@@ -738,10 +715,6 @@ App::~App() {
     if (layerShell) {
         zwlr_layer_shell_v1_destroy(layerShell);
         layerShell = nullptr;
-    }
-    if (appearance) {
-        treeland_appearance_v1_destroy(appearance);
-        appearance = nullptr;
     }
     for (auto &info : outputs) {
         if (info->xdgOutput) {
@@ -818,18 +791,6 @@ App::~App() {
 void handleRegistryGlobal(void *data, wl_registry *registry, uint32_t name, const char *iface,
                           uint32_t version);
 void handleRegistryGlobalRemove(void *data, wl_registry *, uint32_t name);
-void handleAppearanceColorScheme(void *data, treeland_appearance_v1 *appearance, uint32_t scheme);
-void handleAppearanceAccentColor(void *data, treeland_appearance_v1 *appearance, uint32_t r, uint32_t g,
-                                 uint32_t b);
-void handleAppearanceFont(void *data, treeland_appearance_v1 *appearance, const char *fontName);
-void handleAppearanceFontSize(void *data, treeland_appearance_v1 *appearance, uint32_t size);
-void handleAppearanceCornerRadius(void *data, treeland_appearance_v1 *appearance, uint32_t radius);
-void handleAppearanceWindowOpacity(void *data, treeland_appearance_v1 *appearance, wl_fixed_t opacity);
-void handleAppearanceCursorTheme(void *, treeland_appearance_v1 *, const char *) {}
-void handleAppearanceCursorSize(void *, treeland_appearance_v1 *, uint32_t, uint32_t) {}
-void handleAppearanceMonospaceFont(void *, treeland_appearance_v1 *, const char *) {}
-void handleAppearanceIconTheme(void *, treeland_appearance_v1 *, const char *) {}
-void handleAppearanceTitlebarHeight(void *, treeland_appearance_v1 *, uint32_t) {}
 void handleXdgWmBasePing(void *data, xdg_wm_base *base, uint32_t serial);
 void handleXdgSurfaceConfigure(void *data, xdg_surface *surface, uint32_t serial);
 void handleXdgToplevelConfigure(void *data, xdg_toplevel *toplevel, int32_t w, int32_t h,
@@ -1339,23 +1300,6 @@ void handleRegistryGlobal(void *data, wl_registry *registry, uint32_t name, cons
     } else if (std::strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
         app->layerShell = static_cast<zwlr_layer_shell_v1 *>(wl_registry_bind(
             registry, name, &zwlr_layer_shell_v1_interface, std::min(version, 4u)));
-    } else if (std::strcmp(iface, treeland_appearance_v1_interface.name) == 0) {
-        app->appearance = static_cast<treeland_appearance_v1 *>(wl_registry_bind(
-            registry, name, &treeland_appearance_v1_interface, std::min(version, 1u)));
-        if (app->appearance) {
-            app->appearanceListener.cursor_theme = handleAppearanceCursorTheme;
-            app->appearanceListener.cursor_size = handleAppearanceCursorSize;
-            app->appearanceListener.font = handleAppearanceFont;
-            app->appearanceListener.monospace_font = handleAppearanceMonospaceFont;
-            app->appearanceListener.font_size = handleAppearanceFontSize;
-            app->appearanceListener.icon_theme = handleAppearanceIconTheme;
-            app->appearanceListener.accent_color = handleAppearanceAccentColor;
-            app->appearanceListener.window_opacity = handleAppearanceWindowOpacity;
-            app->appearanceListener.color_scheme = handleAppearanceColorScheme;
-            app->appearanceListener.titlebar_height = handleAppearanceTitlebarHeight;
-            app->appearanceListener.corner_radius = handleAppearanceCornerRadius;
-            treeland_appearance_v1_add_listener(app->appearance, &app->appearanceListener, app);
-        }
     } else if (std::strcmp(iface, zxdg_output_manager_v1_interface.name) == 0) {
         app->xdgOutputManager = static_cast<zxdg_output_manager_v1 *>(wl_registry_bind(
             registry, name, &zxdg_output_manager_v1_interface, std::min(version, 3u)));
@@ -1450,33 +1394,6 @@ void handleSurfaceLeave(void *data, wl_surface *, wl_output *output) {
     auto *surface = static_cast<OverlaySurface *>(data);
     surface->forgetOutput(output);
     surface->updateOutputScale();
-}
-
-void handleAppearanceColorScheme(void *data, treeland_appearance_v1 *, uint32_t scheme) {
-    auto *app = static_cast<App *>(data);
-    app->hasTreelandColorScheme = true;
-    app->setColorScheme(scheme);
-}
-
-void handleAppearanceAccentColor(void *data, treeland_appearance_v1 *, uint32_t r, uint32_t g,
-                                 uint32_t b) {
-    static_cast<App *>(data)->setAccentColor(r, g, b);
-}
-
-void handleAppearanceFont(void *data, treeland_appearance_v1 *, const char *fontName) {
-    static_cast<App *>(data)->setFontFamily(fontName ? fontName : "");
-}
-
-void handleAppearanceFontSize(void *data, treeland_appearance_v1 *, uint32_t size) {
-    static_cast<App *>(data)->setFontSize(size);
-}
-
-void handleAppearanceCornerRadius(void *data, treeland_appearance_v1 *, uint32_t radius) {
-    static_cast<App *>(data)->setCornerRadius(radius);
-}
-
-void handleAppearanceWindowOpacity(void *data, treeland_appearance_v1 *, wl_fixed_t opacity) {
-    static_cast<App *>(data)->setWindowOpacity(wl_fixed_to_double(opacity));
 }
 
 void handleFractionalPreferredScale(void *data, wp_fractional_scale_v1 *, uint32_t scale) {
@@ -1595,8 +1512,14 @@ bool App::initWayland(std::string &error) {
     }
     pangoCtx = pango_font_map_create_context(pango_cairo_font_map_get_default());
     pango_cairo_context_set_resolution(pangoCtx, 96.0);
-    rebuildFonts();
-    updatePalette();
+    voiceLabelFont = makeFont(15.0, PANGO_WEIGHT_MEDIUM);
+    voiceTagFont = makeFont(12.5);
+    gridTextFont = makeFont(14.5);
+    gridLabelFont = makeFont(11.5);
+    gridHeaderFont = makeFont(13.5);
+    gridPagerFont = makeFont(11.5);
+    menuFont = makeFont(13.5);
+    menuHintFont = makeFont(11.5);
     return true;
 }
 
@@ -1737,53 +1660,8 @@ OverlaySurface *App::ensureSurface(std::unique_ptr<OverlaySurface> &slot,
     return slot.get();
 }
 
-void App::updatePalette() {
-    palette = darkMode ? darkPalette() : lightPalette();
-    palette.accent = accentColor;
-    palette.highlight = accentColor;
-    const double lum = 0.299 * accentColor.r + 0.587 * accentColor.g + 0.114 * accentColor.b;
-    if (lum > 0.62) {
-        palette.highlightText = {0.10, 0.12, 0.11, 1};
-    } else {
-        palette.highlightText = {1, 1, 1, 1};
-    }
-    palette.cornerRadius = cornerRadius;
-    palette.panelAlpha = windowOpacity;
-    palette.panel.a = windowOpacity;
-}
-
-void App::rebuildFonts() {
-    if (!pangoCtx) {
-        return;
-    }
-    auto freeFont = [](PangoFontDescription *&f) {
-        if (f) {
-            pango_font_description_free(f);
-            f = nullptr;
-        }
-    };
-    freeFont(voiceLabelFont);
-    freeFont(voiceTagFont);
-    freeFont(gridTextFont);
-    freeFont(gridLabelFont);
-    freeFont(gridHeaderFont);
-    freeFont(gridPagerFont);
-    freeFont(menuFont);
-    freeFont(menuHintFont);
-    const double s = fontScale;
-    voiceLabelFont = makeFont(fontFamily, 15.0 * s, PANGO_WEIGHT_MEDIUM);
-    voiceTagFont = makeFont(fontFamily, 12.5 * s);
-    gridTextFont = makeFont(fontFamily, 14.5 * s);
-    gridLabelFont = makeFont(fontFamily, 11.5 * s);
-    gridHeaderFont = makeFont(fontFamily, 13.5 * s);
-    gridPagerFont = makeFont(fontFamily, 11.5 * s);
-    menuFont = makeFont(fontFamily, 13.5 * s);
-    menuHintFont = makeFont(fontFamily, 11.5 * s);
-}
-
-void App::onAppearanceChanged() {
-    updatePalette();
-    rebuildFonts();
+void App::setColorScheme(uint32_t scheme) {
+    palette = scheme == 1 ? darkPalette() : lightPalette();
     if (voiceVisible) {
         renderVoice();
     }
@@ -1793,61 +1671,6 @@ void App::onAppearanceChanged() {
     if (voiceVisible && caretProgress > 0.001) {
         renderCaret();
     }
-}
-
-void App::setColorScheme(uint32_t scheme) {
-    darkMode = scheme == 1;
-    onAppearanceChanged();
-}
-
-void App::setAccentColor(uint32_t r, uint32_t g, uint32_t b) {
-    accentColor = {std::clamp(r, 0u, 255u) / 255.0, std::clamp(g, 0u, 255u) / 255.0,
-                   std::clamp(b, 0u, 255u) / 255.0, 1.0};
-    onAppearanceChanged();
-}
-
-void App::setFontFamily(const std::string &family) {
-    std::string value = family;
-    truncateUtf8(value, 256);
-    if (value.empty()) {
-        value = "Sans";
-    }
-    if (value == fontFamily) {
-        return;
-    }
-    fontFamily = std::move(value);
-    onAppearanceChanged();
-}
-
-void App::setFontSize(uint32_t size10) {
-    if (size10 == 0) {
-        return;
-    }
-    const double points = size10 / 10.0;
-    const double scale = clampD(points / 10.5, 0.75, 1.8);
-    if (std::abs(scale - fontScale) < 0.001) {
-        return;
-    }
-    fontScale = scale;
-    onAppearanceChanged();
-}
-
-void App::setCornerRadius(uint32_t radius) {
-    const double value = clampD(radius, 0.0, 32.0);
-    if (std::abs(value - cornerRadius) < 0.001) {
-        return;
-    }
-    cornerRadius = value;
-    onAppearanceChanged();
-}
-
-void App::setWindowOpacity(double opacity) {
-    const double value = clampD(opacity, 0.2, 1.0);
-    if (std::abs(value - windowOpacity) < 0.001) {
-        return;
-    }
-    windowOpacity = value;
-    onAppearanceChanged();
 }
 
 void App::queryDarkMode() {
@@ -1876,7 +1699,7 @@ void App::queryDarkMode() {
             GVariant *inner = nullptr;
             g_variant_get(result, "(v)", &inner);
             if (inner) {
-                if (!app->hasTreelandColorScheme && g_variant_is_of_type(inner, G_VARIANT_TYPE_UINT32)) {
+                if (g_variant_is_of_type(inner, G_VARIANT_TYPE_UINT32)) {
                     app->setColorScheme(g_variant_get_uint32(inner));
                 }
                 g_variant_unref(inner);
@@ -1980,10 +1803,7 @@ bool App::initDbus(std::string &error) {
                     if (g_strcmp0(ns, "org.freedesktop.appearance") == 0 &&
                         g_strcmp0(key, "color-scheme") == 0 &&
                         g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32)) {
-                        auto *app = static_cast<App *>(data);
-                        if (!app->hasTreelandColorScheme) {
-                            app->setColorScheme(g_variant_get_uint32(value));
-                        }
+                        static_cast<App *>(data)->setColorScheme(g_variant_get_uint32(value));
                     }
                     g_variant_unref(value);
                 }
@@ -2538,7 +2358,7 @@ void App::drawCaret(cairo_t *cr) {
     if (k <= 0.001) {
         return;
     }
-    const Color accent = palette.accent;
+    const Color accent = palette.highlight;
     for (int i = 0; i < 5; ++i) {
         const double full =
             caretCh * linear(0.3, 1.55, clampD(caretBars[static_cast<std::size_t>(i)], 0.0, 1.0));
@@ -2579,12 +2399,10 @@ void App::drawVoice(cairo_t *cr) {
         cairo_push_group(cr);
     }
     const Rect &pill = layout.pill;
-    const double r = palette.cornerRadius;
-    drawPanelShadow(cr, pill.x, pill.y, pill.w, pill.h, r, palette.panelAlpha);
-    fillRoundedRect(cr, pill.x, pill.y, pill.w, pill.h, r, palette.panel);
+    drawPanelShadow(cr, pill.x, pill.y, pill.w, pill.h, 14.0);
+    fillRoundedRect(cr, pill.x, pill.y, pill.w, pill.h, 14.0, palette.panel);
     cairo_save(cr);
-    pathRoundedRect(cr, pill.x + 0.75, pill.y + 0.75, pill.w - 1.5, pill.h - 1.5,
-                   std::max(0.0, r - 0.5));
+    pathRoundedRect(cr, pill.x + 0.75, pill.y + 0.75, pill.w - 1.5, pill.h - 1.5, 13.5);
     setSource(cr, palette.border);
     cairo_set_line_width(cr, 1.5);
     cairo_stroke(cr);
@@ -2595,10 +2413,10 @@ void App::drawVoice(cairo_t *cr) {
     const double cx = layout.mic.x + micSize / 2.0;
     const double cy = layout.mic.y + micSize / 2.0;
     const double haloR = 16.0 + (22.5 - 16.0) * clampD(voiceSmoothLevel, 0, 1);
-    setSource(cr, Color{palette.accent.r, palette.accent.g, palette.accent.b, 0.16});
+    setSource(cr, Color{kGreenR, kGreenG, kGreenB, 0.16});
     cairo_arc(cr, cx, cy, haloR, 0, 2 * kPi);
     cairo_fill(cr);
-    setSource(cr, palette.accent);
+    setSource(cr, Color{kGreenR, kGreenG, kGreenB, 1});
     cairo_arc(cr, cx, cy, 15.0, 0, 2 * kPi);
     cairo_fill(cr);
     setSource(cr, Color{1, 1, 1, 1});
@@ -2633,7 +2451,7 @@ void App::drawVoice(cairo_t *cr) {
     constexpr double kBarMin = 4.0;
     constexpr double kBarMax = 30.0;
     const double env = voiceState == kVoiceListening ? clampD(voiceSmoothLevel, 0, 1) : 0.0;
-    setSource(cr, Color{palette.accent.r, palette.accent.g, palette.accent.b, 0.55 + 0.45 * env});
+    setSource(cr, Color{kGreenR, kGreenG, kGreenB, 0.55 + 0.45 * env});
     for (int i = 0; i < kBarCount; ++i) {
         const double t = clampD(voiceBars[static_cast<size_t>(i)], 0.0, 1.0);
         const double bh = kBarMin + (kBarMax - kBarMin) * t;
@@ -2933,12 +2751,10 @@ bool App::renderGrid() {
 
 void App::drawGrid(cairo_t *cr) {
     const Rect &panel = gridLayout.panel;
-    const double r = palette.cornerRadius;
-    drawPanelShadow(cr, panel.x, panel.y, panel.w, panel.h, r, palette.panelAlpha);
-    fillRoundedRect(cr, panel.x, panel.y, panel.w, panel.h, r, palette.panel);
+    drawPanelShadow(cr, panel.x, panel.y, panel.w, panel.h, 14.0);
+    fillRoundedRect(cr, panel.x, panel.y, panel.w, panel.h, 14.0, palette.panel);
     cairo_save(cr);
-    pathRoundedRect(cr, panel.x + 0.75, panel.y + 0.75, panel.w - 1.5, panel.h - 1.5,
-                   std::max(0.0, r - 0.5));
+    pathRoundedRect(cr, panel.x + 0.75, panel.y + 0.75, panel.w - 1.5, panel.h - 1.5, 13.5);
     setSource(cr, palette.border);
     cairo_set_line_width(cr, 1.5);
     cairo_stroke(cr);
@@ -2967,13 +2783,11 @@ void App::drawGrid(cairo_t *cr) {
 void App::drawGridCell(cairo_t *cr, const GridCell &cell, const std::string &text, bool active,
                        bool hovered, bool cursorRow) {
     const Rect &r = cell.rect;
-    const double cellRadius = std::min(9.0, std::max(4.0, palette.cornerRadius * 0.75));
     if (active) {
-        fillRoundedRect(cr, r.x, r.y, r.w, r.h, cellRadius, palette.highlight);
+        fillRoundedRect(cr, r.x, r.y, r.w, r.h, 9.0, palette.highlight);
     } else if (hovered) {
-        fillRoundedRect(cr, r.x, r.y, r.w, r.h, cellRadius,
-                        Color{palette.accent.r, palette.accent.g, palette.accent.b,
-                              palette.panel.r > 0.5 ? 0.10 : 0.18});
+        fillRoundedRect(cr, r.x, r.y, r.w, r.h, 9.0,
+                        Color{kGreenR, kGreenG, kGreenB, palette.panel.r > 0.5 ? 0.10 : 0.18});
     }
     const TextMetrics tm = measureText(pangoCtx, text, gridTextFont, gridLayout.cellTextWidth);
     const int labelW = measureText(pangoCtx, "1", gridLabelFont).w;
@@ -2994,13 +2808,10 @@ void App::drawPager(cairo_t *cr) {
     const Rect &next = gridLayout.nextRect;
     const Rect &page = gridLayout.pageRect;
     const Color normal{127.0 / 255.0, 127.0 / 255.0, 127.0 / 255.0, 0.95};
-    const double navRadius = std::min(6.0, palette.cornerRadius);
     if (hoverPager == -1 && gridLayout.prevEnabled) {
-        fillRoundedRect(cr, prev.x, prev.y, prev.w, prev.h, navRadius,
-                        Color{palette.accent.r, palette.accent.g, palette.accent.b, 0.16});
+        fillRoundedRect(cr, prev.x, prev.y, prev.w, prev.h, 6.0, Color{kGreenR, kGreenG, kGreenB, 0.16});
     } else if (hoverPager == 1 && gridLayout.nextEnabled) {
-        fillRoundedRect(cr, next.x, next.y, next.w, next.h, navRadius,
-                        Color{palette.accent.r, palette.accent.g, palette.accent.b, 0.16});
+        fillRoundedRect(cr, next.x, next.y, next.w, next.h, 6.0, Color{kGreenR, kGreenG, kGreenB, 0.16});
     }
     const double prevTextW = measureText(pangoCtx, "‹", gridPagerFont).w;
     const double nextTextW = measureText(pangoCtx, "›", gridPagerFont).w;
@@ -3030,10 +2841,9 @@ void App::drawMenu(cairo_t *cr) {
     double x = clampD(menuAnchorX, gridLayout.panel.x + 4, gridLayout.panel.x + gridLayout.panel.w - w - 4);
     double y = clampD(menuAnchorY, gridLayout.panel.y + 4, gridLayout.panel.y + gridLayout.panel.h - h - 4);
     menuItemRect = {x, y, w, h};
-    const double mr = std::min(10.0, palette.cornerRadius);
-    drawPanelShadow(cr, x, y, w, h, mr, palette.panelAlpha);
-    fillRoundedRect(cr, x, y, w, h, mr, palette.panel);
-    pathRoundedRect(cr, x + 0.75, y + 0.75, w - 1.5, h - 1.5, std::max(0.0, mr - 0.5));
+    drawPanelShadow(cr, x, y, w, h, 10.0);
+    fillRoundedRect(cr, x, y, w, h, 10.0, palette.panel);
+    pathRoundedRect(cr, x + 0.75, y + 0.75, w - 1.5, h - 1.5, 9.5);
     setSource(cr, palette.border);
     cairo_set_line_width(cr, 1.5);
     cairo_stroke(cr);
