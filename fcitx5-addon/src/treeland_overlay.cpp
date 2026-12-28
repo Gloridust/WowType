@@ -7,8 +7,9 @@
 //   - 其它前端（XWayland / XIM / DBus / fcitx4 等）能拿到屏幕绝对光标矩形时，用标准
 //     zwlr_layer_shell_v1 的 overlay 层浮层按光标自己定位（XWayland 物理像素坐标按最大输出
 //     缩放换回逻辑坐标），光标靠近底部时翻到上方。
-// 外观跟随 treeland_appearance_unstable_v1（主题、强调色、字体、圆角、窗口透明度），不可用时
-// 回退到 XDG portal 的 color-scheme。不依赖 Treeland 私有特权协议。
+// 主题色跟随 treeland_appearance_unstable_v1 的 accent_color；深浅色仍走 XDG portal 的
+// color-scheme，字体、圆角和完全不透明的面板保持 WowType 自己的样式。
+// 不依赖 Treeland 私有特权协议。
 //
 // 和 GNOME 扩展（themes/gnome-shell/...）共用会话总线协议（末尾的 frontend/x11 是追加给
 // Treeland 浮层用的，旧扩展忽略它们）：
@@ -57,6 +58,7 @@
 #include <wayland-client.h>
 
 #include "fractional-scale-v1-client-protocol.h"
+#include "treeland-appearance-unstable-v1-client-protocol.h"
 #include "treeland_layout.h"
 #include "viewporter-client-protocol.h"
 // wayland-scanner 生成的 layer-shell 头里参数叫 namespace，在 C++ 里是关键字。
@@ -140,6 +142,7 @@ struct Palette {
     Color text{29.0 / 255.0, 35.0 / 255.0, 33.0 / 255.0, 1};
     Color comment{122.0 / 255.0, 133.0 / 255.0, 128.0 / 255.0, 1};
     Color error{229.0 / 255.0, 72.0 / 255.0, 77.0 / 255.0, 1};
+    Color accent{kGreenR, kGreenG, kGreenB, 1};
     Color highlight{kGreenR, kGreenG, kGreenB, 1};
     Color highlightText{1, 1, 1, 1};
 };
@@ -504,6 +507,8 @@ struct App {
     zwlr_layer_shell_v1 *layerShell = nullptr;
     zxdg_output_manager_v1 *xdgOutputManager = nullptr;
     std::vector<std::unique_ptr<OutputInfo>> outputs;
+    treeland_appearance_v1 *appearance = nullptr;
+    treeland_appearance_v1_listener appearanceListener{};
     wp_fractional_scale_manager_v1 *fractionalManager = nullptr;
     wp_viewporter *viewporter = nullptr;
     guint waylandSourceId = 0;
@@ -527,6 +532,8 @@ struct App {
     PangoFontDescription *menuFont = nullptr;
     PangoFontDescription *menuHintFont = nullptr;
     Palette palette = lightPalette();
+    bool darkMode = false;
+    Color accentColor{kGreenR, kGreenG, kGreenB, 1};
 
     // 语音浮条状态
     bool voiceVisible = false;
@@ -648,6 +655,8 @@ struct App {
     void drawMenu(cairo_t *cr);
     void queryDarkMode();
     void setColorScheme(uint32_t scheme);
+    void updatePalette();
+    void setAccentColor(uint32_t r, uint32_t g, uint32_t b);
     OutputInfo *primaryOutput() const;
     OutputInfo *outputByWl(wl_output *output) const;
     std::vector<OverlayOutput> outputRects() const;
@@ -715,6 +724,10 @@ App::~App() {
     if (layerShell) {
         zwlr_layer_shell_v1_destroy(layerShell);
         layerShell = nullptr;
+    }
+    if (appearance) {
+        treeland_appearance_v1_destroy(appearance);
+        appearance = nullptr;
     }
     for (auto &info : outputs) {
         if (info->xdgOutput) {
@@ -804,6 +817,18 @@ void handleLayerSurfaceConfigure(void *data, zwlr_layer_surface_v1 *layer, uint3
 void handleLayerSurfaceClosed(void *data, zwlr_layer_surface_v1 *layer);
 void handleSurfaceEnter(void *data, wl_surface *surface, wl_output *output);
 void handleSurfaceLeave(void *data, wl_surface *surface, wl_output *output);
+void handleAppearanceAccentColor(void *data, treeland_appearance_v1 *appearance, uint32_t r, uint32_t g,
+                                 uint32_t b);
+void handleAppearanceCursorTheme(void *, treeland_appearance_v1 *, const char *) {}
+void handleAppearanceCursorSize(void *, treeland_appearance_v1 *, uint32_t, uint32_t) {}
+void handleAppearanceFont(void *, treeland_appearance_v1 *, const char *) {}
+void handleAppearanceMonospaceFont(void *, treeland_appearance_v1 *, const char *) {}
+void handleAppearanceFontSize(void *, treeland_appearance_v1 *, uint32_t) {}
+void handleAppearanceIconTheme(void *, treeland_appearance_v1 *, const char *) {}
+void handleAppearanceWindowOpacity(void *, treeland_appearance_v1 *, wl_fixed_t) {}
+void handleAppearanceColorScheme(void *, treeland_appearance_v1 *, uint32_t) {}
+void handleAppearanceTitlebarHeight(void *, treeland_appearance_v1 *, uint32_t) {}
+void handleAppearanceCornerRadius(void *, treeland_appearance_v1 *, uint32_t) {}
 void handleOutputName(void *, wl_output *, const char *) {}
 void handleOutputDescription(void *, wl_output *, const char *) {}
 void handleXdgOutputDone(void *, zxdg_output_v1 *) {}
@@ -1300,6 +1325,23 @@ void handleRegistryGlobal(void *data, wl_registry *registry, uint32_t name, cons
     } else if (std::strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
         app->layerShell = static_cast<zwlr_layer_shell_v1 *>(wl_registry_bind(
             registry, name, &zwlr_layer_shell_v1_interface, std::min(version, 4u)));
+    } else if (std::strcmp(iface, treeland_appearance_v1_interface.name) == 0) {
+        app->appearance = static_cast<treeland_appearance_v1 *>(wl_registry_bind(
+            registry, name, &treeland_appearance_v1_interface, std::min(version, 1u)));
+        if (app->appearance) {
+            app->appearanceListener.cursor_theme = handleAppearanceCursorTheme;
+            app->appearanceListener.cursor_size = handleAppearanceCursorSize;
+            app->appearanceListener.font = handleAppearanceFont;
+            app->appearanceListener.monospace_font = handleAppearanceMonospaceFont;
+            app->appearanceListener.font_size = handleAppearanceFontSize;
+            app->appearanceListener.icon_theme = handleAppearanceIconTheme;
+            app->appearanceListener.accent_color = handleAppearanceAccentColor;
+            app->appearanceListener.window_opacity = handleAppearanceWindowOpacity;
+            app->appearanceListener.color_scheme = handleAppearanceColorScheme;
+            app->appearanceListener.titlebar_height = handleAppearanceTitlebarHeight;
+            app->appearanceListener.corner_radius = handleAppearanceCornerRadius;
+            treeland_appearance_v1_add_listener(app->appearance, &app->appearanceListener, app);
+        }
     } else if (std::strcmp(iface, zxdg_output_manager_v1_interface.name) == 0) {
         app->xdgOutputManager = static_cast<zxdg_output_manager_v1 *>(wl_registry_bind(
             registry, name, &zxdg_output_manager_v1_interface, std::min(version, 3u)));
@@ -1394,6 +1436,11 @@ void handleSurfaceLeave(void *data, wl_surface *, wl_output *output) {
     auto *surface = static_cast<OverlaySurface *>(data);
     surface->forgetOutput(output);
     surface->updateOutputScale();
+}
+
+void handleAppearanceAccentColor(void *data, treeland_appearance_v1 *, uint32_t r, uint32_t g,
+                                 uint32_t b) {
+    static_cast<App *>(data)->setAccentColor(r, g, b);
 }
 
 void handleFractionalPreferredScale(void *data, wp_fractional_scale_v1 *, uint32_t scale) {
@@ -1520,6 +1567,7 @@ bool App::initWayland(std::string &error) {
     gridPagerFont = makeFont(11.5);
     menuFont = makeFont(13.5);
     menuHintFont = makeFont(11.5);
+    updatePalette();
     return true;
 }
 
@@ -1660,8 +1708,17 @@ OverlaySurface *App::ensureSurface(std::unique_ptr<OverlaySurface> &slot,
     return slot.get();
 }
 
+void App::updatePalette() {
+    palette = darkMode ? darkPalette() : lightPalette();
+    palette.accent = accentColor;
+    palette.highlight = accentColor;
+    const double lum = 0.299 * accentColor.r + 0.587 * accentColor.g + 0.114 * accentColor.b;
+    palette.highlightText = lum > 0.62 ? Color{0.10, 0.12, 0.11, 1} : Color{1, 1, 1, 1};
+}
+
 void App::setColorScheme(uint32_t scheme) {
-    palette = scheme == 1 ? darkPalette() : lightPalette();
+    darkMode = scheme == 1;
+    updatePalette();
     if (voiceVisible) {
         renderVoice();
     }
@@ -1670,6 +1727,21 @@ void App::setColorScheme(uint32_t scheme) {
     }
     if (voiceVisible && caretProgress > 0.001) {
         renderCaret();
+    }
+}
+
+void App::setAccentColor(uint32_t r, uint32_t g, uint32_t b) {
+    accentColor = {std::clamp(r, 0u, 255u) / 255.0, std::clamp(g, 0u, 255u) / 255.0,
+                   std::clamp(b, 0u, 255u) / 255.0, 1.0};
+    updatePalette();
+    if (voiceVisible) {
+        renderVoice();
+        if (caretProgress > 0.001) {
+            renderCaret();
+        }
+    }
+    if (gridVisible) {
+        renderGrid();
     }
 }
 
@@ -2358,7 +2430,7 @@ void App::drawCaret(cairo_t *cr) {
     if (k <= 0.001) {
         return;
     }
-    const Color accent = palette.highlight;
+    const Color accent = palette.accent;
     for (int i = 0; i < 5; ++i) {
         const double full =
             caretCh * linear(0.3, 1.55, clampD(caretBars[static_cast<std::size_t>(i)], 0.0, 1.0));
@@ -2413,10 +2485,10 @@ void App::drawVoice(cairo_t *cr) {
     const double cx = layout.mic.x + micSize / 2.0;
     const double cy = layout.mic.y + micSize / 2.0;
     const double haloR = 16.0 + (22.5 - 16.0) * clampD(voiceSmoothLevel, 0, 1);
-    setSource(cr, Color{kGreenR, kGreenG, kGreenB, 0.16});
+    setSource(cr, Color{palette.accent.r, palette.accent.g, palette.accent.b, 0.16});
     cairo_arc(cr, cx, cy, haloR, 0, 2 * kPi);
     cairo_fill(cr);
-    setSource(cr, Color{kGreenR, kGreenG, kGreenB, 1});
+    setSource(cr, palette.accent);
     cairo_arc(cr, cx, cy, 15.0, 0, 2 * kPi);
     cairo_fill(cr);
     setSource(cr, Color{1, 1, 1, 1});
@@ -2451,7 +2523,7 @@ void App::drawVoice(cairo_t *cr) {
     constexpr double kBarMin = 4.0;
     constexpr double kBarMax = 30.0;
     const double env = voiceState == kVoiceListening ? clampD(voiceSmoothLevel, 0, 1) : 0.0;
-    setSource(cr, Color{kGreenR, kGreenG, kGreenB, 0.55 + 0.45 * env});
+    setSource(cr, Color{palette.accent.r, palette.accent.g, palette.accent.b, 0.55 + 0.45 * env});
     for (int i = 0; i < kBarCount; ++i) {
         const double t = clampD(voiceBars[static_cast<size_t>(i)], 0.0, 1.0);
         const double bh = kBarMin + (kBarMax - kBarMin) * t;
@@ -2787,7 +2859,8 @@ void App::drawGridCell(cairo_t *cr, const GridCell &cell, const std::string &tex
         fillRoundedRect(cr, r.x, r.y, r.w, r.h, 9.0, palette.highlight);
     } else if (hovered) {
         fillRoundedRect(cr, r.x, r.y, r.w, r.h, 9.0,
-                        Color{kGreenR, kGreenG, kGreenB, palette.panel.r > 0.5 ? 0.10 : 0.18});
+                        Color{palette.accent.r, palette.accent.g, palette.accent.b,
+                              palette.panel.r > 0.5 ? 0.10 : 0.18});
     }
     const TextMetrics tm = measureText(pangoCtx, text, gridTextFont, gridLayout.cellTextWidth);
     const int labelW = measureText(pangoCtx, "1", gridLabelFont).w;
@@ -2809,9 +2882,11 @@ void App::drawPager(cairo_t *cr) {
     const Rect &page = gridLayout.pageRect;
     const Color normal{127.0 / 255.0, 127.0 / 255.0, 127.0 / 255.0, 0.95};
     if (hoverPager == -1 && gridLayout.prevEnabled) {
-        fillRoundedRect(cr, prev.x, prev.y, prev.w, prev.h, 6.0, Color{kGreenR, kGreenG, kGreenB, 0.16});
+        fillRoundedRect(cr, prev.x, prev.y, prev.w, prev.h, 6.0,
+                        Color{palette.accent.r, palette.accent.g, palette.accent.b, 0.16});
     } else if (hoverPager == 1 && gridLayout.nextEnabled) {
-        fillRoundedRect(cr, next.x, next.y, next.w, next.h, 6.0, Color{kGreenR, kGreenG, kGreenB, 0.16});
+        fillRoundedRect(cr, next.x, next.y, next.w, next.h, 6.0,
+                        Color{palette.accent.r, palette.accent.g, palette.accent.b, 0.16});
     }
     const double prevTextW = measureText(pangoCtx, "‹", gridPagerFont).w;
     const double nextTextW = measureText(pangoCtx, "›", gridPagerFont).w;
