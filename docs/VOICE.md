@@ -116,9 +116,10 @@ DDE 的 Wayland 会话是 Treeland，它不运行 GNOME Shell 扩展。Treeland 
   换回 Wayland 逻辑坐标，并用 `xdg_output` 选对输出。语音浮条和网格都按光标下方摆放，底部放不下时翻到
   光标上方并夹在输出内；没有光标时回退到输出底部居中。只给相对窗口坐标（客户端拿不到窗口位置）或没有
   光标的前端仍用候选框里的文字提示/文字网格。
-- 外观通过 Treeland 公开的只读外观协议 `treeland_appearance_unstable_v1` 推送：跟随深浅色、
-  强调色、界面字体和字号、窗口圆角和窗口透明度；旧版 Treeland 没有该全局时回退到 XDG portal 的
-  `color-scheme`。长文本按输出宽度省略/换行，超高网格会压缩并在必要时等比缩小，避免超出屏幕。
+- 主题色（强调色）通过 Treeland 公开的只读外观协议 `treeland_appearance_unstable_v1` 的
+  `accent_color` 跟随系统；深浅色仍通过 XDG portal 的 `color-scheme` 跟随。浮层面板保持完全不透明，
+  界面字体、字号和圆角保持 WowType 自己的固定样式，不跟随 `window_opacity` / `font` / `corner_radius`。
+  长文本按输出宽度省略/换行，超高网格会压缩并在必要时等比缩小，避免超出屏幕。
 - 语音浮条有弹出/淡出/上浮动画，光标处有 5 根跟着音量跳动的声波（需要客户端知道光标位置，tag 面板模式
   没有光标坐标，因此不画光标声波）；网格支持鼠标悬停、按下再松开选词/翻页、右键「忘掉这个词」、
   滚轮翻页和 `wl_touch` 触摸点击。
