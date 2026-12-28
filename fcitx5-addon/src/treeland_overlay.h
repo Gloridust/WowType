@@ -9,7 +9,8 @@ namespace wowtype {
 /// Wayland 客户端线程，通过会话总线的 Voice1 / Grid1 协议和插件通信；不是单独的可执行文件。
 class TreelandOverlay {
 public:
-    TreelandOverlay();
+    /// enableVoice / enableGrid：只登记启用了的浮层服务名。
+    explicit TreelandOverlay(bool enableVoice = true, bool enableGrid = true);
     ~TreelandOverlay();
     TreelandOverlay(const TreelandOverlay &) = delete;
     TreelandOverlay &operator=(const TreelandOverlay &) = delete;

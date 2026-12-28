@@ -473,6 +473,8 @@ struct App {
     GMainLoop *loop = nullptr;
     GCancellable *portalCancel = nullptr;
     bool quitRequested = false;
+    bool enableVoice = true;
+    bool enableGrid = true;
     GDBusConnection *dbus = nullptr;
     guint voiceNameId = 0;
     guint gridNameId = 0;
@@ -593,7 +595,7 @@ struct App {
     double menuAnchorX = 0, menuAnchorY = 0;
     Rect menuItemRect;
 
-    App() = default;
+    explicit App(bool voice, bool grid) : enableVoice(voice), enableGrid(grid) {}
     ~App();
 
     bool initWayland(std::string &error);
@@ -1846,38 +1848,44 @@ bool App::initDbus(std::string &error) {
     g_dbus_connection_set_exit_on_close(dbus, FALSE);
     g_signal_connect(dbus, "closed", G_CALLBACK(appBusClosed), this);
     // 信号订阅先于服务名登记：插件一旦看到服务名就可能立刻发第一条 State/Show。
-    voiceSignalId = g_dbus_connection_signal_subscribe(
-        dbus, nullptr, kVoiceInterface, "State", kPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
-        [](GDBusConnection *, const gchar *sender, const gchar *, const gchar *,
-           const gchar *, GVariant *params, gpointer data) {
-            if (g_variant_is_of_type(params, G_VARIANT_TYPE("(usiiiiibd)"))) {
-                static_cast<App *>(data)->onVoiceSignal(sender, params);
-            }
-            return;
-        },
-        this, nullptr);
-    gridShowSignalId = g_dbus_connection_signal_subscribe(
-        dbus, nullptr, kGridInterface, "Show", kPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
-        [](GDBusConnection *, const gchar *sender, const gchar *, const gchar *,
-           const gchar *, GVariant *params, gpointer data) {
-            if (g_variant_is_of_type(params, G_VARIANT_TYPE("(uasuuuuusiiiibday)"))) {
-                static_cast<App *>(data)->onGridShow(sender, params);
-            }
-            return;
-        },
-        this, nullptr);
-    gridHideSignalId = g_dbus_connection_signal_subscribe(
-        dbus, nullptr, kGridInterface, "Hide", kPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
-        [](GDBusConnection *, const gchar *sender, const gchar *, const gchar *,
-           const gchar *, GVariant *params, gpointer data) {
-            (void)params;
-            auto *app = static_cast<App *>(data);
-            if (!app->gridSender.empty() && g_strcmp0(sender, app->gridSender.c_str()) == 0) {
-                app->onGridHide();
-            }
-            return;
-        },
-        this, nullptr);
+    if (enableVoice) {
+        voiceSignalId = g_dbus_connection_signal_subscribe(
+            dbus, nullptr, kVoiceInterface, "State", kPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+            [](GDBusConnection *, const gchar *sender, const gchar *, const gchar *,
+               const gchar *, GVariant *params, gpointer data) {
+                if (g_variant_is_of_type(params, G_VARIANT_TYPE("(usiiiiibdsb)")) ||
+                    g_variant_is_of_type(params, G_VARIANT_TYPE("(usiiiiibd)"))) {
+                    static_cast<App *>(data)->onVoiceSignal(sender, params);
+                }
+                return;
+            },
+            this, nullptr);
+    }
+    if (enableGrid) {
+        gridShowSignalId = g_dbus_connection_signal_subscribe(
+            dbus, nullptr, kGridInterface, "Show", kPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+            [](GDBusConnection *, const gchar *sender, const gchar *, const gchar *,
+               const gchar *, GVariant *params, gpointer data) {
+                if (g_variant_is_of_type(params, G_VARIANT_TYPE("(uasuuuuusiiiibdaysb)")) ||
+                    g_variant_is_of_type(params, G_VARIANT_TYPE("(uasuuuuusiiiibday)"))) {
+                    static_cast<App *>(data)->onGridShow(sender, params);
+                }
+                return;
+            },
+            this, nullptr);
+        gridHideSignalId = g_dbus_connection_signal_subscribe(
+            dbus, nullptr, kGridInterface, "Hide", kPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+            [](GDBusConnection *, const gchar *sender, const gchar *, const gchar *,
+               const gchar *, GVariant *params, gpointer data) {
+                (void)params;
+                auto *app = static_cast<App *>(data);
+                if (!app->gridSender.empty() && g_strcmp0(sender, app->gridSender.c_str()) == 0) {
+                    app->onGridHide();
+                }
+                return;
+            },
+            this, nullptr);
+    }
     portalSignalId = g_dbus_connection_signal_subscribe(
         dbus, "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Settings",
         "SettingChanged", "/org/freedesktop/portal/desktop", nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
@@ -1903,12 +1911,21 @@ bool App::initDbus(std::string &error) {
             return;
         },
         this, nullptr);
-    voiceNameId = g_bus_own_name_on_connection(dbus, kVoiceService, G_BUS_NAME_OWNER_FLAGS_NONE,
-                                               appNameAcquired, appNameLost, this, nullptr);
-    gridNameId = g_bus_own_name_on_connection(dbus, kGridService, G_BUS_NAME_OWNER_FLAGS_NONE,
-                                              appNameAcquired, appNameLost, this, nullptr);
-    if (!voiceNameId || !gridNameId) {
-        return false;
+    if (enableVoice) {
+        voiceNameId = g_bus_own_name_on_connection(dbus, kVoiceService, G_BUS_NAME_OWNER_FLAGS_NONE,
+                                                   appNameAcquired, appNameLost, this, nullptr);
+        if (!voiceNameId) {
+            error = "cannot own voice overlay bus name";
+            return false;
+        }
+    }
+    if (enableGrid) {
+        gridNameId = g_bus_own_name_on_connection(dbus, kGridService, G_BUS_NAME_OWNER_FLAGS_NONE,
+                                                  appNameAcquired, appNameLost, this, nullptr);
+        if (!gridNameId) {
+            error = "cannot own candidate grid bus name";
+            return false;
+        }
     }
     queryDarkMode();
     return true;
@@ -3296,6 +3313,7 @@ namespace wowtype {
 
 class TreelandOverlay::Impl {
 public:
+    explicit Impl(bool voice, bool grid) : enableVoice_(voice), enableGrid_(grid) {}
     ~Impl() { stop(); }
 
     void start() {
@@ -3327,7 +3345,15 @@ public:
     }
 
 private:
+    static std::chrono::seconds retryDelay(int failures) {
+        const int shift = std::clamp(failures - 1, 0, 5);
+        return std::chrono::seconds(std::min(60, 2 << shift));
+    }
+
     void worker() {
+        int failures = 0;
+        std::string lastLogged;
+        int64_t lastLoggedMs = 0;
         while (true) {
             {
                 std::lock_guard lock(mutex_);
@@ -3339,7 +3365,7 @@ private:
             g_main_context_push_thread_default(ctx);
             bool retry = true;
             {
-                auto app = std::make_unique<App>();
+                auto app = std::make_unique<App>(enableVoice_, enableGrid_);
                 {
                     std::lock_guard lock(mutex_);
                     if (stopRequested_) {
@@ -3352,9 +3378,20 @@ private:
                 if (retry) {
                     std::string error;
                     if (app->initWayland(error) && app->initDbus(error)) {
+                        failures = 0;
+                        lastLogged.clear();
+                        lastLoggedMs = 0;
                         app->run();
-                    } else if (!error.empty()) {
-                        std::fprintf(stderr, "wowtype-treeland: %s\n", error.c_str());
+                    } else {
+                        ++failures;
+                        const int64_t now = monotonicMs();
+                        const std::string message =
+                            error.empty() ? std::string("initialization failed") : error;
+                        if (message != lastLogged || now - lastLoggedMs >= 5 * 60 * 1000) {
+                            std::fprintf(stderr, "wowtype-treeland: %s\n", message.c_str());
+                            lastLogged = message;
+                            lastLoggedMs = now;
+                        }
                     }
                     {
                         std::lock_guard lock(mutex_);
@@ -3375,13 +3412,15 @@ private:
                 return;
             }
             std::unique_lock lock(mutex_);
-            if (cv_.wait_for(lock, std::chrono::seconds(2),
+            if (cv_.wait_for(lock, retryDelay(failures > 0 ? failures : 1),
                              [this] { return stopRequested_; })) {
                 return;
             }
         }
     }
 
+    bool enableVoice_ = true;
+    bool enableGrid_ = true;
     std::thread thread_;
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -3390,7 +3429,8 @@ private:
     App *app_ = nullptr;
 };
 
-TreelandOverlay::TreelandOverlay() : impl_(std::make_unique<Impl>()) {}
+TreelandOverlay::TreelandOverlay(bool enableVoice, bool enableGrid)
+    : impl_(std::make_unique<Impl>(enableVoice, enableGrid)) {}
 TreelandOverlay::~TreelandOverlay() = default;
 void TreelandOverlay::start() { impl_->start(); }
 void TreelandOverlay::stop() { impl_->stop(); }

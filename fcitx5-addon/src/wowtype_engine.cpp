@@ -995,11 +995,54 @@ bool WowtypeEngine::setModeByName(const std::string &mode) {
     return true;
 }
 
+void WowtypeEngine::teardownOverlays() {
+    if (gridIc_.get()) {
+        hideGridOverlay();
+    }
+    gridEventWatchers_.clear();
+    gridAckTimer_.reset();
+    gridPendingSince_ = 0;
+    gridAckedSerial_ = 0;
+    gridAckSlot_.reset();
+    gridSelectSlot_.reset();
+    gridForgetSlot_.reset();
+    gridPageSlot_.reset();
+    gridWatch_.reset();
+    gridOwner_.clear();
+    gridBroken_ = false;
+    gridIc_.unwatch();
+    overlayAckSlot_.reset();
+    overlayWatch_.reset();
+    overlayWatcher_.reset();
+    overlayBus_.reset();
+    overlayOwner_.clear();
+    overlayBroken_ = false;
+    overlayAcked_ = false;
+    overlaySentAt_ = 0;
+    voiceOverlayUsed_ = false;
+    if (treelandOverlay_) {
+        treelandOverlay_->stop();
+        treelandOverlay_.reset();
+    }
+    treelandOverlayStarted_ = false;
+}
+
+void WowtypeEngine::syncOverlayEnvironment() {
+    const bool voice = envFlag("WOWTYPE_VOICE_OVERLAY", true);
+    const bool grid = envFlag("WOWTYPE_GRID_OVERLAY", true);
+    const bool treeland = wowtype::isTreelandDesktop();
+    if (voice == overlayVoiceEnabled_ && grid == overlayGridEnabled_ && treeland == treelandDesktop_) {
+        return;
+    }
+    teardownOverlays();
+    setupOverlays();
+}
+
 void WowtypeEngine::setupOverlays() {
     // WOWTYPE_VOICE_OVERLAY=0：不用 GNOME 扩展 / Treeland 浮层的浮条，一直用候选框里的文字提示；
     // WOWTYPE_GRID_OVERLAY=0：展开面板一直拼成几行交给 kimpanel
-    const bool voice = envFlag("WOWTYPE_VOICE_OVERLAY", true);
-    const bool grid = envFlag("WOWTYPE_GRID_OVERLAY", true);
+    const bool voice = overlayVoiceEnabled_ = envFlag("WOWTYPE_VOICE_OVERLAY", true);
+    const bool grid = overlayGridEnabled_ = envFlag("WOWTYPE_GRID_OVERLAY", true);
     treelandDesktop_ = wowtype::isTreelandDesktop();
     if (!voice && !grid) {
         return;
@@ -1045,17 +1088,7 @@ void WowtypeEngine::setupOverlays() {
     } catch (const std::exception &e) {
         // 没有会话总线（比如测试里）：用文字提示
         WLOG_I() << "WowType: 连不上会话总线，语音用文字提示：" << e.what();
-        gridEventWatchers_.clear();
-        gridSelectSlot_.reset();
-        gridForgetSlot_.reset();
-        gridPageSlot_.reset();
-        gridAckSlot_.reset();
-        gridWatch_.reset();
-        gridOwner_.clear();
-        overlayAckSlot_.reset();
-        overlayWatch_.reset();
-        overlayWatcher_.reset();
-        overlayBus_.reset();
+        teardownOverlays();
     }
 }
 
@@ -1078,7 +1111,8 @@ void WowtypeEngine::startTreelandOverlay() {
         return;
     }
     try {
-        auto overlay = std::make_unique<wowtype::TreelandOverlay>();
+        auto overlay = std::make_unique<wowtype::TreelandOverlay>(overlayVoiceEnabled_,
+                                                                  overlayGridEnabled_);
         overlay->start();
         treelandOverlay_ = std::move(overlay);
         treelandOverlayStarted_ = true;
@@ -1359,6 +1393,7 @@ void WowtypeEngine::reloadConfig() {
     fcitx::readAsIni(raw, kConfigFile);
     loadWowtypeConfig(config_, raw);
     applyConfig();
+    syncOverlayEnvironment();
     wantedLexicon_ = resolveLexicon(*config_.lexicon);
     maybeSwitchLexicon();
     // 设置界面刚导入（或删掉）了微信输入法的模型（导入、删除完会让插件重新读设置）：要用的那份变了就载入，

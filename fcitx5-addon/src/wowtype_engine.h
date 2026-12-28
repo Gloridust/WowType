@@ -649,6 +649,9 @@ private:
     bool overlayAllowedFor(fcitx::InputContext *ic) const;
     /// 在 Treeland 上启动进程内的 Wayland 浮层渲染线程；非 Treeland 或已启动过就什么都不做。
     void startTreelandOverlay();
+    /// 环境变量（WOWTYPE_*_OVERLAY）或桌面环境变化时，拆掉并重建浮层服务。
+    void syncOverlayEnvironment();
+    void teardownOverlays();
     /// 扩展/浮层在跑、而且没被认定画不出来：展开面板交给它画网格，kimpanel 只拿到一个空列表。
     bool gridOverlay() const { return overlayBus_ && !gridOwner_.empty() && !gridBroken_; }
     bool gridOverlayFor(fcitx::InputContext *ic) const { return gridOverlay() && overlayAllowedFor(ic); }
@@ -837,6 +840,8 @@ private:
     std::unique_ptr<fcitx::dbus::ServiceWatcherEntry> overlayWatch_;
     /// 当前桌面是 Treeland（DDE + Wayland）；Treeland 下由插件进程内的 Wayland 渲染线程接管浮层。
     bool treelandDesktop_ = false;
+    bool overlayVoiceEnabled_ = true;
+    bool overlayGridEnabled_ = true;
     bool treelandOverlayStarted_ = false;
     std::unique_ptr<wowtype::TreelandOverlay> treelandOverlay_;
     /// 这次语音提示是不是已经交给外部浮条画了（清空时要给它发 Hide/Done，即使输入框已经没了）。
