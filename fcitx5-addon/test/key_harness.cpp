@@ -24,6 +24,8 @@
 
 #include "clipboard_copy.h"
 #include "data_files.h"
+#include "treeland.h"
+#include "treeland_layout.h"
 #include <fcitx/addonmanager.h>
 #include <fcitx/candidatelist.h>
 #include <fcitx/inputmethodentry.h>
@@ -4465,6 +4467,185 @@ void runDataFileCase() {
     fs::remove_all(root);
 }
 
+void runTreelandDetectCase() {
+    // 只检查纯函数；调用前保存并恢复环境变量，避免影响后面的按键用例。
+    auto saveEnv = [](const char *name) {
+        const char *v = std::getenv(name);
+        return std::optional<std::string>(v ? std::string(v) : std::string());
+    };
+    auto restoreEnv = [](const char *name, const std::optional<std::string> &v) {
+        if (v) {
+            ::setenv(name, v->c_str(), 1);
+        } else {
+            ::unsetenv(name);
+        }
+    };
+    const auto oldDesktop = saveEnv("XDG_CURRENT_DESKTOP");
+    const auto oldType = saveEnv("XDG_SESSION_TYPE");
+    const auto oldWayland = saveEnv("WAYLAND_DISPLAY");
+    const auto oldCompositor = saveEnv("DDE_CURRENT_COMPOSITOR");
+    const auto set = [](const char *k, const std::optional<std::string> &v) {
+        if (v) ::setenv(k, v->c_str(), 1); else ::unsetenv(k);
+    };
+    set("XDG_CURRENT_DESKTOP", std::nullopt);
+    set("XDG_SESSION_TYPE", std::nullopt);
+    set("WAYLAND_DISPLAY", std::nullopt);
+    set("DDE_CURRENT_COMPOSITOR", std::nullopt);
+    check(!wowtype::isTreelandDesktop(), "Treeland 识别：没有桌面环境变量时不是 Treeland");
+
+    set("XDG_CURRENT_DESKTOP", std::string("DDE"));
+    set("XDG_SESSION_TYPE", std::string("x11"));
+    check(!wowtype::isTreelandDesktop(), "Treeland 识别：DDE + X11 不是 Treeland");
+    set("XDG_SESSION_TYPE", std::string("wayland"));
+    check(wowtype::isTreelandDesktop(), "Treeland 识别：DDE + Wayland 是 Treeland");
+    set("XDG_CURRENT_DESKTOP", std::string("Deepin"));
+    check(wowtype::isTreelandDesktop(), "Treeland 识别：Deepin + Wayland 是 Treeland");
+    set("XDG_CURRENT_DESKTOP", std::string("ubuntu:GNOME"));
+    check(!wowtype::isTreelandDesktop(), "Treeland 识别：GNOME Wayland 不是 Treeland");
+    set("XDG_CURRENT_DESKTOP", std::nullopt);
+    set("XDG_SESSION_TYPE", std::nullopt);
+    set("WAYLAND_DISPLAY", std::string("wayland-0"));
+    check(!wowtype::isTreelandDesktop(), "Treeland 识别：没有 DDE 的 Wayland 不是 Treeland");
+    set("DDE_CURRENT_COMPOSITOR", std::string("TreeLand"));
+    check(wowtype::isTreelandDesktop(), "Treeland 识别：DDE_CURRENT_COMPOSITOR + Wayland 是 Treeland");
+
+    check(wowtype::overlayAllowedFor(false, "wowtype-harness"), "Treeland 浮层：非 Treeland 不限制前端");
+    check(wowtype::overlayAllowedFor(true, "wayland_v2"), "Treeland 浮层：wayland_v2 交给合成器 tag 面板");
+    check(wowtype::overlayAllowedFor(true, "dbus", true, false),
+          "Treeland 浮层：dbus 给绝对光标矩形时用 layer-shell 定位");
+    check(!wowtype::overlayAllowedFor(true, "dbus", true, true),
+          "Treeland 浮层：dbus 只给相对窗口坐标时回退候选框");
+    check(!wowtype::overlayAllowedFor(true, "dbus"), "Treeland 浮层：dbus 没有光标时回退候选框");
+    check(wowtype::overlayAllowedFor(true, "fcitx4", true, false),
+          "Treeland 浮层：fcitx4 绝对光标矩形用 layer-shell 定位");
+    check(wowtype::overlayAllowedFor(true, "xim", true, false),
+          "Treeland 浮层：XIM 绝对光标矩形用 layer-shell 定位");
+    check(!wowtype::overlayAllowedFor(true, "wowtype-harness"), "Treeland 浮层：测试前端回退候选框");
+
+    restoreEnv("XDG_CURRENT_DESKTOP", oldDesktop);
+    restoreEnv("XDG_SESSION_TYPE", oldType);
+    restoreEnv("WAYLAND_DISPLAY", oldWayland);
+    restoreEnv("DDE_CURRENT_COMPOSITOR", oldCompositor);
+}
+
+void runTreelandLayoutCase() {
+    using namespace wowtype;
+    const auto near = [](double a, double b) { return std::abs(a - b) < 0.01; };
+    std::vector<OverlayOutput> outputs{{0, 0, 1920, 1080, 1.0}};
+    check(near(xwaylandScale(outputs), 1.0), "Treeland 布局：单输出 1x 的 XWayland 缩放是 1");
+    std::vector<OverlayOutput> multi{{0, 0, 1920, 1080, 1.0}, {1920, 0, 1536, 864, 1.25}};
+    check(near(xwaylandScale(multi), 1.25), "Treeland 布局：XWayland 缩放取所有输出里最大值");
+
+    OverlayCursor cursor;
+    cursor.x = 2880;
+    cursor.y = 1080;
+    cursor.w = 30;
+    cursor.h = 48;
+    cursor.x11 = true;
+    double x = 0, y = 0, w = 0, h = 0;
+    check(normalizeCursor(cursor, 1.5, x, y, w, h) && near(x, 1920) && near(y, 720) &&
+              near(w, 20) && near(h, 32),
+          "Treeland 布局：XWayland 物理像素坐标按最大缩放换回逻辑坐标");
+    cursor.x11 = false;
+    check(normalizeCursor(cursor, 1.5, x, y, w, h) && near(x, 2880) && near(w, 30),
+          "Treeland 布局：Wayland 逻辑坐标不再除以缩放");
+    cursor.relative = true;
+    check(!normalizeCursor(cursor, 1.5, x, y, w, h),
+          "Treeland 布局：相对窗口坐标不能客户端定位");
+    cursor = {};
+    check(!normalizeCursor(cursor, 1.5, x, y, w, h), "Treeland 布局：没有光标矩形");
+
+    VoiceAnchor anchor;
+    OverlayCursor tag;
+    tag.frontend = "wayland_v2";
+    auto p = computeOverlayPlacement(true, 320, 80, 8, tag, outputs, anchor, false);
+    check(p.valid && p.tag, "Treeland 布局：wayland_v2 继续交给合成器 tag 面板");
+    tag.frontend.clear();
+    p = computeOverlayPlacement(true, 320, 80, 8, tag, outputs, anchor, false);
+    check(p.valid && p.tag, "Treeland 布局：旧插件没带前端名时保持 tag 面板");
+
+    const double margin = 8;
+    const double voiceW = 320, voiceH = 80; // 面板 304x64
+    OverlayCursor ic;
+    ic.frontend = "fcitx4";
+    ic.x = 100;
+    ic.y = 200;
+    ic.w = 2;
+    ic.h = 24;
+    anchor = {};
+    p = computeOverlayPlacement(true, voiceW, voiceH, margin, ic, outputs, anchor, true);
+    check(p.valid && !p.tag && p.outputIndex == 0 && p.localX == 82 && p.localY == 226,
+          "Treeland 布局：语音浮条在光标下方 10px，扣掉阴影边距后得到输出内坐标");
+    p = computeOverlayPlacement(true, voiceW, voiceH, margin, ic, outputs, anchor, false);
+    check(anchor.initialized && near(anchor.x, 90) && p.localX == 82,
+          "Treeland 布局：语音浮条锚点固定在开始说话时的光标左边");
+    ic.x = 120;
+    p = computeOverlayPlacement(true, voiceW, voiceH, margin, ic, outputs, anchor, false);
+    check(p.localX == 82, "Treeland 布局：光标小幅右移时浮条不跟着抖");
+    ic.x = 350;
+    p = computeOverlayPlacement(true, voiceW, voiceH, margin, ic, outputs, anchor, false);
+    check(p.localX == 141, "Treeland 布局：光标走到浮条约 2/3 处浮条才向右跟");
+    ic.x = 50;
+    p = computeOverlayPlacement(true, voiceW, voiceH, margin, ic, outputs, anchor, false);
+    check(p.localX == 32, "Treeland 布局：光标跳到锚点左边时重新锚定");
+
+    ic.x = 100;
+    ic.y = 1000;
+    anchor = {};
+    p = computeOverlayPlacement(true, voiceW, voiceH, margin, ic, outputs, anchor, true);
+    check(p.localY == 918, "Treeland 布局：光标靠近输出底部时语音浮条翻到光标上方");
+    ic.x = 1910;
+    ic.y = 200;
+    anchor = {};
+    p = computeOverlayPlacement(true, voiceW, voiceH, margin, ic, outputs, anchor, true);
+    check(p.localX == 1600, "Treeland 布局：语音浮条超出右边界时夹回输出内");
+
+    OverlayCursor grid = ic;
+    grid.frontend = "dbus";
+    grid.x = 100;
+    grid.y = 200;
+    grid.w = 2;
+    grid.h = 24;
+    anchor = {};
+    p = computeOverlayPlacement(false, 400, 200, margin, grid, outputs, anchor, true);
+    check(p.valid && !p.tag && p.localX == 92 && p.localY == 222,
+          "Treeland 布局：候选网格在光标下方，翻转时留出间距");
+    grid.y = 1000;
+    p = computeOverlayPlacement(false, 400, 200, margin, grid, outputs, anchor, true);
+    check(p.localY == 802, "Treeland 布局：网格放不下时翻到光标上方");
+    grid.y = 200;
+    grid.h = 0;
+    p = computeOverlayPlacement(false, 400, 200, margin, grid, outputs, anchor, true);
+    check(p.localY == 198, "Treeland 布局：没有光标高度时把光标当作 20px 高");
+
+    OverlayCursor none;
+    none.frontend = "dbus";
+    p = computeOverlayPlacement(true, voiceW, voiceH, margin, none, outputs, anchor, true);
+    check(p.valid && !p.tag && p.bottomCenter && p.localX == 800 && p.localY == 912,
+          "Treeland 布局：没有光标时语音浮条回退到输出底部居中");
+    p = computeOverlayPlacement(false, 400, 200, margin, none, outputs, anchor, true);
+    check(p.bottomCenter && p.localX == 760 && p.localY == 840,
+          "Treeland 布局：没有光标时候选网格也回退到底部居中");
+    none.relative = true;
+    none.x = 80;
+    none.y = 40;
+    p = computeOverlayPlacement(false, 400, 200, margin, none, outputs, anchor, true);
+    check(p.bottomCenter, "Treeland 布局：相对窗口坐标同样回退底部居中");
+
+    std::vector<OverlayOutput> dual{{0, 0, 1920, 1080, 1.0}, {1920, 0, 1920, 1080, 1.5}};
+    OverlayCursor x11;
+    x11.frontend = "dbus";
+    x11.x = 3000; // (2000, 300) * 1.5
+    x11.y = 450;
+    x11.w = 3;
+    x11.h = 36;
+    x11.x11 = true;
+    anchor = {};
+    p = computeOverlayPlacement(true, voiceW, voiceH, margin, x11, dual, anchor, true);
+    check(p.outputIndex == 1 && p.localX == 62 && p.localY == 326,
+          "Treeland 布局：XWayland 多输出坐标换算后选对输出并贴到光标下面");
+}
+
 void runClipboardCase() {
     const auto dir = std::filesystem::temp_directory_path() /
                      ("wowtype-clip-" + std::to_string(::getpid()));
@@ -4526,6 +4707,8 @@ int main(int argc, char **argv) {
     mainDispatcher.schedule([&instance]() {
         runCases(instance);
         runDataFileCase();
+        runTreelandDetectCase();
+        runTreelandLayoutCase();
         runClipboardCase();
         runModeCase(instance, [&instance]() {
         runTranslateCase(instance, [&instance]() {

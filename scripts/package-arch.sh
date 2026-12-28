@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 用 makepkg 从当前源码打 Arch Linux 安装包（不要以 root 运行）。
 #   scripts/package-arch.sh <版本> [输出目录]
-# 需要 base-devel rust cmake extra-cmake-modules fcitx5 alsa-lib；
+# 需要 base-devel rust cmake extra-cmake-modules fcitx5 alsa-lib wayland cairo pango glib2；
 # 词库用 scripts/make-data.sh 的产物，默认 dist/data。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -58,9 +58,9 @@ arch=('x86_64')
 url='https://github.com/Gloridust/WowType'
 license=('MIT' 'Apache-2.0' 'GPL-3.0-only' 'CC-BY-SA-4.0' 'Unicode-3.0' 'LGPL-3.0-only')
 # 设置界面（python-gobject、gtk4、libadwaita）和 GTK / Qt 程序里打字要的 fcitx5-gtk、fcitx5-qt 都是硬依赖
-depends=('fcitx5' 'fcitx5-gtk' 'fcitx5-qt' 'alsa-lib' 'gcc-libs' 'glibc' 'python'
-         'python-gobject' 'gtk4' 'libadwaita')
-makedepends=('rust' 'cmake' 'extra-cmake-modules' 'pkgconf')
+depends=('fcitx5' 'fcitx5-gtk' 'fcitx5-qt' 'alsa-lib' 'wayland' 'cairo' 'pango' 'glib2'
+         'gcc-libs' 'glibc' 'python' 'python-gobject' 'gtk4' 'libadwaita')
+makedepends=('rust' 'cmake' 'extra-cmake-modules' 'pkgconf' 'wayland' 'cairo' 'pango' 'glib2')
 optdepends=('noto-fonts-emoji: color emoji in candidates' 'curl: translate mode')
 # makepkg handles ELF stripping and byte-sized .PKGINFO/.MTREE/.BUILDINFO.
 # Avoid a second debug package in the CI release artifacts.

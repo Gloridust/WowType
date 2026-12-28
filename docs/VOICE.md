@@ -101,6 +101,34 @@ Wayland 下这是唯一不需要额外权限的做法：键本来就送到输入
 | 模型线程 | 同上 | 第一次按热键时把模型读进内存，只做一次；还没读完时音频先攒着。不下载：模型不在磁盘上时不开麦克风，`poll` 返回出错，文字是「没有语音模型，请在「WowType 设置 → 语音」里下载」，`model_state` 返回 `MODEL_MISSING` |
 | 插件 | `fcitx5-addon/src/wowtype_engine.cpp` | 热键按下/松开都吃掉（免得应用把单按 Alt 当成打开菜单）；50ms 定时轮询；编辑区显示中间结果，前面是麦克风图标和跟着音量动的波形（不写说明文字，免得和识别出的字混在一起）；结果用 `commitString` 上屏 |
 
+### 语音浮条（Treeland / DDE Wayland）
+
+DDE 的 Wayland 会话是 Treeland，它不运行 GNOME Shell 扩展。Treeland 浮层直接编进同一份
+`libwowtype.so` 里，不是单独的可执行文件或可选构建选项。插件检测到桌面是 DDE 且会话是 Wayland 时，
+在进程内建立一条独立的 Wayland 客户端连接和渲染线程。语音浮条和 6×6 展开网格都复用上面同一套会话总线协议
+（`VoiceOverlay/Voice1`、`CandidateGrid/Grid1`，末尾追加 `s 前端名, b 是否 X11` 给 Treeland 浮层用）。
+
+- 原生 text-input 应用（fcitx5 的 `wayland_v2` 前端）给 xdg_toplevel 设置 wayland-protocols 的
+  `xdg_toplevel_tag_manager_v1` 标签 `org.deepin.treeland.im-candidate-panel`：Treeland 的
+  `IMCandidatePanelManager` 会把它放进 popup 容器、去掉装饰、不抢键盘焦点，并按 text-input 光标自动定位。
+- 其它前端（XWayland/XIM/DBus/fcitx4 等）只要 fcitx5 给的是屏幕绝对光标矩形，就用标准的
+  `zwlr_layer_shell_v1` overlay 层浮层按光标客户端定位；XWayland 物理像素坐标按所有输出里最大的缩放系数
+  换回 Wayland 逻辑坐标，并用 `xdg_output` 选对输出。语音浮条和网格都按光标下方摆放，底部放不下时翻到
+  光标上方并夹在输出内；没有光标时回退到输出底部居中。只给相对窗口坐标（客户端拿不到窗口位置）或没有
+  光标的前端仍用候选框里的文字提示/文字网格。
+- 主题色（强调色）通过 Treeland 公开的只读外观协议 `treeland_appearance_unstable_v1` 的
+  `accent_color` 跟随系统；深浅色仍通过 XDG portal 的 `color-scheme` 跟随。浮层面板保持完全不透明，
+  界面字体、字号和圆角保持 WowType 自己的固定样式，不跟随 `window_opacity` / `font` / `corner_radius`。
+  长文本按输出宽度省略/换行，超高网格会压缩并在必要时等比缩小，避免超出屏幕。
+- 语音浮条有弹出/淡出/上浮动画，光标处有 5 根跟着音量跳动的声波（需要客户端知道光标位置，tag 面板模式
+  没有光标坐标，因此不画光标声波）；网格支持鼠标悬停、按下再松开选词/翻页、右键「忘掉这个词」、
+  滚轮翻页和 `wl_touch` 触摸点击。
+- 缩放支持 `wp_fractional_scale_v1` + `wp_viewporter`；缺 fractional 时按 `wl_output` 的输出缩放用
+  viewporter 或整数 `buffer_scale` 绘制，不会停在 1x。
+- 不依赖 Treeland 私有特权协议；非 DDE/Wayland 桌面不会创建 Wayland 连接或注册这些服务。
+  浮层线程失败时按指数退避重试并限制日志频率，只登记启用了的服务名。
+  用 `WOWTYPE_VOICE_OVERLAY=0` / `WOWTYPE_GRID_OVERLAY=0` 可以照常关掉浮层/网格（重新读取配置时生效）。
+
 ### 语音浮条（GNOME）
 
 fcitx5 的候选框只能显示文字，画不出宣传片里那条带动画的语音条，所以在 GNOME 上由 WowType 的 GNOME 扩展

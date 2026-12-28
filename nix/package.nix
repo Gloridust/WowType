@@ -14,6 +14,11 @@
   wrapGAppsHook4,
   fcitx5,
   alsa-lib,
+  wayland,
+  wayland-scanner,
+  cairo,
+  pango,
+  glib,
   gtk4,
   libadwaita,
   python3,
@@ -66,11 +71,16 @@ stdenv.mkDerivation {
     pkg-config
     gobject-introspection
     wrapGAppsHook4
+    wayland-scanner
   ];
 
   buildInputs = [
     fcitx5
     alsa-lib
+    wayland
+    cairo
+    pango
+    glib
     gtk4
     libadwaita
     pythonEnv

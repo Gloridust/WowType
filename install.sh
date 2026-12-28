@@ -331,6 +331,7 @@ package_filename() {
 zypper_deps() {
   ZYPPER_DEPS=(gcc-c++ make cmake extra-cmake-modules pkgconf-pkg-config curl xz
     fcitx5 fcitx5-devel fcitx5-configtool fcitx5-gtk3 fcitx5-gtk4 fcitx5-qt5 fcitx5-qt6 alsa-devel
+    wayland-devel cairo-devel pango-devel glib2-devel
     python3 python3-gobject python3-gobject-Gdk typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1)
   command -v cargo >/dev/null || ZYPPER_DEPS=(rust cargo "${ZYPPER_DEPS[@]}")
 }
