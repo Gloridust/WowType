@@ -673,7 +673,6 @@ struct App {
     void setWindowOpacity(double opacity);
     OutputInfo *primaryOutput() const;
     OutputInfo *outputByWl(wl_output *output) const;
-    OutputInfo *outputForPoint(double gx, double gy) const;
     std::vector<OverlayOutput> outputRects() const;
     double xwaylandScale() const;
     bool computePlacement(bool voice, double surfaceW, double surfaceH, const CursorInfo &cursor,
@@ -1619,15 +1618,6 @@ OutputInfo *App::primaryOutput() const {
         return outputs[static_cast<std::size_t>(idx)].get();
     }
     return outputs.empty() ? nullptr : outputs.front().get();
-}
-
-OutputInfo *App::outputForPoint(double gx, double gy) const {
-    const auto rects = outputRects();
-    const int idx = wowtype::outputForPoint(rects, gx, gy);
-    if (idx >= 0 && static_cast<std::size_t>(idx) < outputs.size()) {
-        return outputs[static_cast<std::size_t>(idx)].get();
-    }
-    return nullptr;
 }
 
 std::vector<OverlayOutput> App::outputRects() const {
