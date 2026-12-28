@@ -1063,7 +1063,14 @@ bool WowtypeEngine::overlayAllowedFor(fcitx::InputContext *ic) const {
     if (!treelandDesktop_) {
         return true;
     }
-    return ic && wowtype::overlayAllowedFor(true, ic->frontendName());
+    if (!ic) {
+        return false;
+    }
+    const fcitx::Rect &rect = ic->cursorRect();
+    // fcitx4 的 SetCursorLocation 给的是位置点（w/h 为 0），(0,0) 且 w/h 都为 0 视为没有光标。
+    const bool hasCursor = !(rect.left() == 0 && rect.top() == 0 && rect.width() == 0 && rect.height() == 0);
+    const bool relative = ic->capabilityFlags().test(fcitx::CapabilityFlag::RelativeRect);
+    return wowtype::overlayAllowedFor(true, ic->frontendName(), hasCursor, relative);
 }
 
 void WowtypeEngine::startTreelandOverlay() {
@@ -1087,6 +1094,8 @@ struct OverlayCursor {
     int32_t x = 0, y = 0, w = 0, h = 0;
     bool relative = false;
     double scale = 1.0;
+    std::string frontend;
+    bool x11 = false;
 };
 
 OverlayCursor overlayCursor(fcitx::InputContext *ic) {
@@ -1099,6 +1108,11 @@ OverlayCursor overlayCursor(fcitx::InputContext *ic) {
         out.h = rect.height();
         out.relative = ic->capabilityFlags().test(fcitx::CapabilityFlag::RelativeRect);
         out.scale = ic->scaleFactor();
+        out.frontend = std::string(ic->frontendName());
+        // fcitx4 / XIM 是 X11 前端；DBus 里不带 RelativeRect 的通常是 XWayland 的 Qt/GTK 客户端，
+        // 坐标都在 XWayland 的物理像素空间里。
+        out.x11 = out.frontend == "fcitx4" || out.frontend == "xim" ||
+                  (out.frontend == "dbus" && !out.relative);
     }
     return out;
 }
@@ -1113,7 +1127,7 @@ void WowtypeEngine::sendVoiceOverlay(fcitx::InputContext *ic, uint32_t state,
     auto msg = overlayBus_->createSignal(kOverlayPath, kOverlayInterface, "State");
     msg.setDestination(overlayOwner_);
     msg << state << label << static_cast<int32_t>(std::clamp(level, 0, 100)) << c.x << c.y << c.w
-        << c.h << c.relative << c.scale;
+        << c.h << c.relative << c.scale << c.frontend << c.x11;
     msg.send();
     if (state != kOverlayHide && state != kOverlayDone) {
         voiceOverlayUsed_ = true;
@@ -1235,7 +1249,7 @@ void WowtypeEngine::sendGridOverlay(fcitx::InputContext *ic, WowtypeState *state
     msg << gridSerial_ << cells << static_cast<uint32_t>(first) << static_cast<uint32_t>(cursor)
         << static_cast<uint32_t>(kGridCols) << static_cast<uint32_t>(screen)
         << static_cast<uint32_t>((n + perScreen - 1) / perScreen) << header << c.x << c.y << c.w << c.h
-        << c.relative << c.scale << forgettable;
+        << c.relative << c.scale << forgettable << c.frontend << c.x11;
     msg.send();
     gridIc_ = ic->watch();
     if (gridPendingSince_) {

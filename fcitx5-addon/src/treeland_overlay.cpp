@@ -49,7 +49,13 @@
 #include <wayland-client.h>
 
 #include "fractional-scale-v1-client-protocol.h"
+#include "treeland_layout.h"
 #include "viewporter-client-protocol.h"
+// wayland-scanner 生成的 layer-shell 头里参数叫 namespace，在 C++ 里是关键字。
+#define namespace layer_namespace
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#undef namespace
+#include "xdg-output-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #include "xdg-toplevel-tag-v1-client-protocol.h"
 
@@ -294,28 +300,109 @@ void removeThreadSource(guint &id) {
 
 struct App;
 
+using CursorInfo = wowtype::OverlayCursor;
+using OverlayOutput = wowtype::OverlayOutput;
+using OverlayPlacement = wowtype::OverlayPlacement;
+using VoiceAnchor = wowtype::VoiceAnchor;
+
+struct OutputInfo {
+    uint32_t registryName = 0;
+    wl_output *output = nullptr;
+    uint32_t outputVersion = 0;
+    zxdg_output_v1 *xdgOutput = nullptr;
+    wl_output_listener outputListener{};
+    zxdg_output_v1_listener xdgListener{};
+    int32_t geomX = 0, geomY = 0;
+    int32_t transform = 0;
+    int32_t modeW = 0, modeH = 0;
+    int32_t outputScale = 1;
+    int32_t logicalX = 0, logicalY = 0, logicalW = 0, logicalH = 0;
+    bool hasGeometry = false;
+    bool hasMode = false;
+    bool hasLogical = false;
+
+    double effectiveScale() const {
+        if (hasLogical && logicalW > 0 && logicalH > 0 && hasMode && modeW > 0 && modeH > 0) {
+            const bool rotated = transform == WL_OUTPUT_TRANSFORM_90 || transform == WL_OUTPUT_TRANSFORM_270 ||
+                                 transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 ||
+                                 transform == WL_OUTPUT_TRANSFORM_FLIPPED_270;
+            const double sw = rotated ? static_cast<double>(modeH) / logicalW
+                                      : static_cast<double>(modeW) / logicalW;
+            const double sh = rotated ? static_cast<double>(modeW) / logicalH
+                                      : static_cast<double>(modeH) / logicalH;
+            const double s = (sw + sh) / 2.0;
+            if (std::isfinite(s) && s > 0.1 && s < 10.0) {
+                return s;
+            }
+        }
+        return std::max(1, outputScale);
+    }
+
+    OverlayOutput logicalRect() const {
+        OverlayOutput r;
+        r.scale = effectiveScale();
+        if (hasLogical && logicalW > 0 && logicalH > 0) {
+            r.x = logicalX;
+            r.y = logicalY;
+            r.w = logicalW;
+            r.h = logicalH;
+            return r;
+        }
+        if (hasGeometry && hasMode && modeW > 0 && modeH > 0) {
+            const bool rotated = transform == WL_OUTPUT_TRANSFORM_90 || transform == WL_OUTPUT_TRANSFORM_270 ||
+                                 transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 ||
+                                 transform == WL_OUTPUT_TRANSFORM_FLIPPED_270;
+            r.x = geomX;
+            r.y = geomY;
+            r.w = (rotated ? modeH : modeW) / r.scale;
+            r.h = (rotated ? modeW : modeH) / r.scale;
+        }
+        return r;
+    }
+};
+
+enum class SurfaceMode { Tag, Layer };
+
 struct OverlaySurface {
     App *app = nullptr;
+    SurfaceMode mode = SurfaceMode::Tag;
     wl_surface *surface = nullptr;
     wp_fractional_scale_v1 *fractional = nullptr;
     wp_viewport *viewport = nullptr;
+    // Tag (xdg-toplevel) role.
     xdg_surface *xdgSurface = nullptr;
     xdg_toplevel *toplevel = nullptr;
+    xdg_surface_listener xdgSurfaceListener{};
+    xdg_toplevel_listener xdgToplevelListener{};
+    // Layer-shell role.
+    zwlr_layer_surface_v1 *layerSurface = nullptr;
+    wl_output *layerOutput = nullptr;
+    zwlr_layer_surface_v1_listener layerListener{};
+    int layerX = 0, layerY = 0, layerW = 0, layerH = 0;
     bool configured = false;
     bool awaitingConfigure = false;
     bool mapped = false;
+    bool closed = false;
     uint32_t scale120 = 120;
     bool redrawPending = false;
     std::vector<std::unique_ptr<Buffer>> buffers;
     std::vector<std::unique_ptr<Buffer>> blankBuffers;
-    xdg_surface_listener xdgSurfaceListener{};
-    xdg_toplevel_listener xdgToplevelListener{};
     wp_fractional_scale_v1_listener fractionalListener{};
 
-    OverlaySurface(App *owner, const char *title);
+    OverlaySurface(App *owner, SurfaceMode role, const char *title, wl_output *output = nullptr,
+                   int localX = 0, int localY = 0, int w = 0, int h = 0);
     ~OverlaySurface();
 
-    bool valid() const { return surface && xdgSurface && toplevel; }
+    bool valid() const {
+        if (closed) {
+            return false;
+        }
+        if (mode == SurfaceMode::Tag) {
+            return surface && xdgSurface && toplevel;
+        }
+        return surface && layerSurface;
+    }
+    void setLayerGeometry(int localX, int localY, int w, int h);
     void setInputRegion(const Rect *rect);
     bool draw(int w, int h, const std::function<void(cairo_t *)> &paint, const Rect *inputRect);
     void hide();
@@ -363,6 +450,9 @@ struct App {
     xdg_wm_base *xdgWmBase = nullptr;
     xdg_wm_base_listener xdgWmBaseListener{};
     xdg_toplevel_tag_manager_v1 *tagManager = nullptr;
+    zwlr_layer_shell_v1 *layerShell = nullptr;
+    zxdg_output_manager_v1 *xdgOutputManager = nullptr;
+    std::vector<std::unique_ptr<OutputInfo>> outputs;
     wp_fractional_scale_manager_v1 *fractionalManager = nullptr;
     wp_viewporter *viewporter = nullptr;
     guint waylandSourceId = 0;
@@ -401,6 +491,9 @@ struct App {
     double voiceLevelTarget = 0;
     std::array<double, 24> voiceBars{};
     guint voiceTimerId = 0;
+    CursorInfo voiceCursorInfo;
+    VoiceAnchor voiceAnchor;
+    OverlayPlacement voicePlacement;
 
     // 候选网格状态
     bool gridVisible = false;
@@ -417,19 +510,23 @@ struct App {
     guint gridSenderWatch = 0;
     GridLayout gridLayout;
     bool gridAckPending = false;
+    CursorInfo gridCursorInfo;
+    OverlayPlacement gridPlacement;
     int hoverCell = -1;
     int hoverPager = 0; // -1 prev, +1 next
     wl_surface *pointerSurface = nullptr;
     bool pointerKnown = false;
     double pointerX = 0, pointerY = 0;
+    double axisAccum = 0;
     int menuCell = -1;
     double menuAnchorX = 0, menuAnchorY = 0;
     Rect menuItemRect;
 
+    App() = default;
     ~App();
 
-    bool initWayland();
-    bool initDbus();
+    bool initWayland(std::string &error);
+    bool initDbus(std::string &error);
     void run();
     void quit();
     bool onWaylandReadable();
@@ -442,7 +539,7 @@ struct App {
     void onPointerEnter(wl_surface *surface, double x, double y);
     void onPointerMotion(wl_surface *surface, double x, double y);
     void onPointerLeave(wl_surface *surface);
-    void onPointerButton(wl_surface *surface, uint32_t button);
+    void onPointerButton(uint32_t button, bool down);
     void showVoiceSurface();
     void hideVoice();
     bool renderVoice();
@@ -468,6 +565,16 @@ struct App {
     void drawMenu(cairo_t *cr);
     void queryDarkMode();
     void setColorScheme(uint32_t scheme);
+    OutputInfo *primaryOutput() const;
+    OutputInfo *outputForPoint(double gx, double gy) const;
+    OutputInfo *cursorOutput(const CursorInfo &cursor) const;
+    std::vector<OverlayOutput> outputRects() const;
+    double xwaylandScale() const;
+    bool computePlacement(bool voice, double surfaceW, double surfaceH, const CursorInfo &cursor,
+                          bool resetAnchor, OverlayPlacement &out);
+    OverlaySurface *ensureSurface(std::unique_ptr<OverlaySurface> &slot, const OverlayPlacement &placement,
+                                  const char *title, int w, int h);
+    void handleGridClick(double x, double y, uint32_t button);
 };
 
 App::~App() {
@@ -516,6 +623,29 @@ App::~App() {
     if (tagManager) {
         xdg_toplevel_tag_manager_v1_destroy(tagManager);
         tagManager = nullptr;
+    }
+    if (layerShell) {
+        zwlr_layer_shell_v1_destroy(layerShell);
+        layerShell = nullptr;
+    }
+    for (auto &info : outputs) {
+        if (info->xdgOutput) {
+            zxdg_output_v1_destroy(info->xdgOutput);
+            info->xdgOutput = nullptr;
+        }
+        if (info->output) {
+            if (info->outputVersion >= WL_OUTPUT_RELEASE_SINCE_VERSION) {
+                wl_output_release(info->output);
+            } else {
+                wl_output_destroy(info->output);
+            }
+            info->output = nullptr;
+        }
+    }
+    outputs.clear();
+    if (xdgOutputManager) {
+        zxdg_output_manager_v1_destroy(xdgOutputManager);
+        xdgOutputManager = nullptr;
     }
     if (fractionalManager) {
         wp_fractional_scale_manager_v1_destroy(fractionalManager);
@@ -581,6 +711,14 @@ void handleXdgToplevelClose(void *data, xdg_toplevel *toplevel);
 void handleXdgtoplevelConfigureBounds(void *, xdg_toplevel *, int32_t, int32_t) {}
 void handleXdgtoplevelWmCapabilities(void *, xdg_toplevel *, wl_array *) {}
 void handleFractionalPreferredScale(void *data, wp_fractional_scale_v1 *, uint32_t scale);
+void handleLayerSurfaceConfigure(void *data, zwlr_layer_surface_v1 *layer, uint32_t serial, uint32_t w,
+                                 uint32_t h);
+void handleLayerSurfaceClosed(void *data, zwlr_layer_surface_v1 *layer);
+void handleOutputName(void *, wl_output *, const char *) {}
+void handleOutputDescription(void *, wl_output *, const char *) {}
+void handleXdgOutputDone(void *, zxdg_output_v1 *) {}
+void handleXdgOutputName(void *, zxdg_output_v1 *, const char *) {}
+void handleXdgOutputDescription(void *, zxdg_output_v1 *, const char *) {}
 void handleSeatName(void *, wl_seat *, const char *);
 void handleSeatCapabilities(void *data, wl_seat *seat, uint32_t caps);
 void handlePointerEnter(void *data, wl_pointer *, uint32_t serial, wl_surface *surface, wl_fixed_t sx,
@@ -595,7 +733,11 @@ void handlePointerAxisSource(void *, wl_pointer *, uint32_t);
 void handlePointerAxisStop(void *, wl_pointer *, uint32_t, uint32_t);
 void handlePointerAxisDiscrete(void *, wl_pointer *, uint32_t, int32_t);
 
-OverlaySurface::OverlaySurface(App *owner, const char *title) : app(owner) {
+OverlaySurface::OverlaySurface(App *owner, SurfaceMode role, const char *title, wl_output *output,
+                               int localX, int localY, int w, int h) : app(owner), mode(role) {
+    if (!app->compositor) {
+        return;
+    }
     surface = wl_compositor_create_surface(app->compositor);
     if (!surface) {
         return;
@@ -610,25 +752,55 @@ OverlaySurface::OverlaySurface(App *owner, const char *title) : app(owner) {
     if (app->viewporter) {
         viewport = wp_viewporter_get_viewport(app->viewporter, surface);
     }
-    xdgSurface = xdg_wm_base_get_xdg_surface(app->xdgWmBase, surface);
-    if (!xdgSurface) {
-        return;
+    if (mode == SurfaceMode::Tag) {
+        if (!app->xdgWmBase || !app->tagManager) {
+            return;
+        }
+        xdgSurface = xdg_wm_base_get_xdg_surface(app->xdgWmBase, surface);
+        if (!xdgSurface) {
+            return;
+        }
+        xdgSurfaceListener.configure = handleXdgSurfaceConfigure;
+        xdg_surface_add_listener(xdgSurface, &xdgSurfaceListener, this);
+        toplevel = xdg_surface_get_toplevel(xdgSurface);
+        if (!toplevel) {
+            return;
+        }
+        xdgToplevelListener.configure = handleXdgToplevelConfigure;
+        xdgToplevelListener.close = handleXdgToplevelClose;
+        xdgToplevelListener.configure_bounds = handleXdgtoplevelConfigureBounds;
+        xdgToplevelListener.wm_capabilities = handleXdgtoplevelWmCapabilities;
+        xdg_toplevel_add_listener(toplevel, &xdgToplevelListener, this);
+        xdg_toplevel_set_title(toplevel, title);
+        xdg_toplevel_set_app_id(toplevel, "io.github.gloridust.WowType");
+        // 标记成 Treeland 的输入法候选面板：合成器会把它放进 popup 容器并按 text-input 光标定位。
+        xdg_toplevel_tag_manager_v1_set_toplevel_tag(app->tagManager, toplevel, kTag);
+    } else {
+        if (!app->layerShell) {
+            return;
+        }
+        layerOutput = output;
+        layerSurface = zwlr_layer_shell_v1_get_layer_surface(
+            app->layerShell, surface, output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "io.github.gloridust.WowType");
+        if (!layerSurface) {
+            return;
+        }
+        layerListener.configure = handleLayerSurfaceConfigure;
+        layerListener.closed = handleLayerSurfaceClosed;
+        zwlr_layer_surface_v1_add_listener(layerSurface, &layerListener, this);
+        zwlr_layer_surface_v1_set_keyboard_interactivity(
+            layerSurface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        zwlr_layer_surface_v1_set_exclusive_zone(layerSurface, -1);
+        zwlr_layer_surface_v1_set_anchor(
+            layerSurface, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+        layerX = localX;
+        layerY = localY;
+        layerW = std::max(1, w);
+        layerH = std::max(1, h);
+        zwlr_layer_surface_v1_set_size(layerSurface, static_cast<uint32_t>(layerW),
+                                       static_cast<uint32_t>(layerH));
+        zwlr_layer_surface_v1_set_margin(layerSurface, layerY, 0, 0, layerX);
     }
-    xdgSurfaceListener.configure = handleXdgSurfaceConfigure;
-    xdg_surface_add_listener(xdgSurface, &xdgSurfaceListener, this);
-    toplevel = xdg_surface_get_toplevel(xdgSurface);
-    if (!toplevel) {
-        return;
-    }
-    xdgToplevelListener.configure = handleXdgToplevelConfigure;
-    xdgToplevelListener.close = handleXdgToplevelClose;
-    xdgToplevelListener.configure_bounds = handleXdgtoplevelConfigureBounds;
-    xdgToplevelListener.wm_capabilities = handleXdgtoplevelWmCapabilities;
-    xdg_toplevel_add_listener(toplevel, &xdgToplevelListener, this);
-    xdg_toplevel_set_title(toplevel, title);
-    xdg_toplevel_set_app_id(toplevel, "io.github.gloridust.WowType");
-    // 标记成 Treeland 的输入法候选面板：合成器会把它放进 popup 容器并按 text-input 光标定位。
-    xdg_toplevel_tag_manager_v1_set_toplevel_tag(app->tagManager, toplevel, kTag);
     setInputRegion(nullptr);
     awaitingConfigure = true;
     wl_surface_commit(surface);
@@ -637,6 +809,10 @@ OverlaySurface::OverlaySurface(App *owner, const char *title) : app(owner) {
 OverlaySurface::~OverlaySurface() {
     blankBuffers.clear();
     buffers.clear();
+    if (layerSurface) {
+        zwlr_layer_surface_v1_destroy(layerSurface);
+        layerSurface = nullptr;
+    }
     if (toplevel) {
         xdg_toplevel_destroy(toplevel);
     }
@@ -652,6 +828,27 @@ OverlaySurface::~OverlaySurface() {
     if (surface) {
         wl_surface_destroy(surface);
     }
+}
+
+void OverlaySurface::setLayerGeometry(int localX, int localY, int w, int h) {
+    if (mode != SurfaceMode::Layer || !layerSurface) {
+        return;
+    }
+    w = std::max(1, w);
+    h = std::max(1, h);
+    localX = std::max(0, localX);
+    localY = std::max(0, localY);
+    if (layerX == localX && layerY == localY && layerW == w && layerH == h) {
+        return;
+    }
+    layerX = localX;
+    layerY = localY;
+    layerW = w;
+    layerH = h;
+    zwlr_layer_surface_v1_set_anchor(
+        layerSurface, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+    zwlr_layer_surface_v1_set_size(layerSurface, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+    zwlr_layer_surface_v1_set_margin(layerSurface, localY, 0, 0, localX);
 }
 
 void OverlaySurface::setInputRegion(const Rect *rect) {
@@ -671,7 +868,7 @@ void OverlaySurface::setInputRegion(const Rect *rect) {
 
 bool OverlaySurface::draw(int w, int h, const std::function<void(cairo_t *)> &paint,
                           const Rect *inputRect) {
-    if (!surface || w <= 0 || h <= 0) {
+    if (!valid() || w <= 0 || h <= 0) {
         return false;
     }
     if (!configured) {
@@ -761,7 +958,7 @@ bool OverlaySurface::draw(int w, int h, const std::function<void(cairo_t *)> &pa
 }
 
 void OverlaySurface::hide() {
-    if (!surface || !mapped) {
+    if (!surface || !mapped || closed) {
         return;
     }
     // 不用 attach(NULL) unmap：Treeland 不会在 unmap 后的 bufferless commit 上重新发
@@ -832,6 +1029,90 @@ void OverlaySurface::handlePreferredScale(uint32_t scale) {
     app->onScaleChanged();
 }
 
+void handleOutputGeometry(void *data, wl_output *, int32_t x, int32_t y, int32_t, int32_t, int32_t,
+                          const char *, const char *, int32_t transform) {
+    auto *info = static_cast<OutputInfo *>(data);
+    info->geomX = x;
+    info->geomY = y;
+    info->transform = transform;
+    info->hasGeometry = true;
+}
+
+void handleOutputMode(void *data, wl_output *, uint32_t flags, int32_t width, int32_t height, int32_t) {
+    if (!(flags & WL_OUTPUT_MODE_CURRENT)) {
+        return;
+    }
+    auto *info = static_cast<OutputInfo *>(data);
+    info->modeW = width;
+    info->modeH = height;
+    info->hasMode = true;
+}
+
+void handleOutputDone(void *, wl_output *) {}
+
+void handleOutputScale(void *data, wl_output *, int32_t factor) {
+    static_cast<OutputInfo *>(data)->outputScale = std::max(1, factor);
+}
+
+void handleXdgOutputLogicalPosition(void *data, zxdg_output_v1 *, int32_t x, int32_t y) {
+    auto *info = static_cast<OutputInfo *>(data);
+    info->logicalX = x;
+    info->logicalY = y;
+}
+
+void handleXdgOutputLogicalSize(void *data, zxdg_output_v1 *, int32_t w, int32_t h) {
+    auto *info = static_cast<OutputInfo *>(data);
+    info->logicalW = w;
+    info->logicalH = h;
+    info->hasLogical = w > 0 && h > 0;
+}
+
+void attachOutput(App *app, uint32_t name, wl_output *output, uint32_t version) {
+    auto info = std::make_unique<OutputInfo>();
+    info->registryName = name;
+    info->output = output;
+    info->outputVersion = version;
+    info->outputListener.geometry = handleOutputGeometry;
+    info->outputListener.mode = handleOutputMode;
+    info->outputListener.done = handleOutputDone;
+    info->outputListener.scale = handleOutputScale;
+    info->outputListener.name = handleOutputName;
+    info->outputListener.description = handleOutputDescription;
+    wl_output_add_listener(output, &info->outputListener, info.get());
+    if (app->xdgOutputManager) {
+        info->xdgOutput = zxdg_output_manager_v1_get_xdg_output(app->xdgOutputManager, output);
+        if (info->xdgOutput) {
+            info->xdgListener.logical_position = handleXdgOutputLogicalPosition;
+            info->xdgListener.logical_size = handleXdgOutputLogicalSize;
+            info->xdgListener.done = handleXdgOutputDone;
+            info->xdgListener.name = handleXdgOutputName;
+            info->xdgListener.description = handleXdgOutputDescription;
+            zxdg_output_v1_add_listener(info->xdgOutput, &info->xdgListener, info.get());
+        }
+    }
+    app->outputs.push_back(std::move(info));
+}
+
+void createMissingXdgOutputs(App *app) {
+    if (!app->xdgOutputManager) {
+        return;
+    }
+    for (auto &info : app->outputs) {
+        if (info->xdgOutput || !info->output) {
+            continue;
+        }
+        info->xdgOutput = zxdg_output_manager_v1_get_xdg_output(app->xdgOutputManager, info->output);
+        if (info->xdgOutput) {
+            info->xdgListener.logical_position = handleXdgOutputLogicalPosition;
+            info->xdgListener.logical_size = handleXdgOutputLogicalSize;
+            info->xdgListener.done = handleXdgOutputDone;
+            info->xdgListener.name = handleXdgOutputName;
+            info->xdgListener.description = handleXdgOutputDescription;
+            zxdg_output_v1_add_listener(info->xdgOutput, &info->xdgListener, info.get());
+        }
+    }
+}
+
 void handleRegistryGlobal(void *data, wl_registry *registry, uint32_t name, const char *iface,
                           uint32_t version) {
     auto *app = static_cast<App *>(data);
@@ -843,6 +1124,13 @@ void handleRegistryGlobal(void *data, wl_registry *registry, uint32_t name, cons
     } else if (std::strcmp(iface, wl_shm_interface.name) == 0) {
         app->shm = static_cast<wl_shm *>(
             wl_registry_bind(registry, name, &wl_shm_interface, std::min(version, 1u)));
+    } else if (std::strcmp(iface, wl_output_interface.name) == 0) {
+        const uint32_t bound = std::min(version, 4u);
+        auto *output = static_cast<wl_output *>(
+            wl_registry_bind(registry, name, &wl_output_interface, bound));
+        if (output) {
+            attachOutput(app, name, output, bound);
+        }
     } else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
         app->seat = static_cast<wl_seat *>(
             wl_registry_bind(registry, name, &wl_seat_interface, std::min(version, 5u)));
@@ -861,6 +1149,13 @@ void handleRegistryGlobal(void *data, wl_registry *registry, uint32_t name, cons
     } else if (std::strcmp(iface, xdg_toplevel_tag_manager_v1_interface.name) == 0) {
         app->tagManager = static_cast<xdg_toplevel_tag_manager_v1 *>(wl_registry_bind(
             registry, name, &xdg_toplevel_tag_manager_v1_interface, std::min(version, 1u)));
+    } else if (std::strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+        app->layerShell = static_cast<zwlr_layer_shell_v1 *>(wl_registry_bind(
+            registry, name, &zwlr_layer_shell_v1_interface, std::min(version, 4u)));
+    } else if (std::strcmp(iface, zxdg_output_manager_v1_interface.name) == 0) {
+        app->xdgOutputManager = static_cast<zxdg_output_manager_v1 *>(wl_registry_bind(
+            registry, name, &zxdg_output_manager_v1_interface, std::min(version, 3u)));
+        createMissingXdgOutputs(app);
     } else if (std::strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0) {
         app->fractionalManager = static_cast<wp_fractional_scale_manager_v1 *>(wl_registry_bind(
             registry, name, &wp_fractional_scale_manager_v1_interface, std::min(version, 1u)));
@@ -870,7 +1165,36 @@ void handleRegistryGlobal(void *data, wl_registry *registry, uint32_t name, cons
     }
 }
 
-void handleRegistryGlobalRemove(void *, wl_registry *, uint32_t) {}
+void handleRegistryGlobalRemove(void *data, wl_registry *, uint32_t name) {
+    auto *app = static_cast<App *>(data);
+    for (auto it = app->outputs.begin(); it != app->outputs.end(); ++it) {
+        auto &info = *it;
+        if (info->registryName != name) {
+            continue;
+        }
+        wl_output *removed = info->output;
+        if (app->voiceSurface && app->voiceSurface->layerOutput == removed) {
+            app->voiceSurface->closed = true;
+        }
+        if (app->gridSurface && app->gridSurface->layerOutput == removed) {
+            app->gridSurface->closed = true;
+        }
+        if (info->xdgOutput) {
+            zxdg_output_v1_destroy(info->xdgOutput);
+            info->xdgOutput = nullptr;
+        }
+        if (info->output) {
+            if (info->outputVersion >= WL_OUTPUT_RELEASE_SINCE_VERSION) {
+                wl_output_release(info->output);
+            } else {
+                wl_output_destroy(info->output);
+            }
+            info->output = nullptr;
+        }
+        app->outputs.erase(it);
+        break;
+    }
+}
 
 void handleXdgWmBasePing(void *, xdg_wm_base *base, uint32_t serial) { xdg_wm_base_pong(base, serial); }
 
@@ -883,6 +1207,16 @@ void handleXdgToplevelConfigure(void *, xdg_toplevel *, int32_t, int32_t, wl_arr
 void handleXdgToplevelClose(void *, xdg_toplevel *) {
     // 输入法候选面板没有用户可关闭的窗口；忽略合成器的 close 请求，别把
     // surface 藏了以后又被 50ms 的语音轮询重新画出来。
+}
+
+void handleLayerSurfaceConfigure(void *data, zwlr_layer_surface_v1 *layer, uint32_t serial, uint32_t,
+                                 uint32_t) {
+    zwlr_layer_surface_v1_ack_configure(layer, serial);
+    static_cast<OverlaySurface *>(data)->handleConfigured();
+}
+
+void handleLayerSurfaceClosed(void *data, zwlr_layer_surface_v1 *) {
+    static_cast<OverlaySurface *>(data)->closed = true;
 }
 
 void handleFractionalPreferredScale(void *data, wp_fractional_scale_v1 *, uint32_t scale) {
@@ -927,10 +1261,7 @@ void handlePointerMotion(void *data, wl_pointer *, uint32_t, wl_fixed_t sx, wl_f
 
 void handlePointerButton(void *data, wl_pointer *, uint32_t, uint32_t, uint32_t button,
                          uint32_t state) {
-    if (state != WL_POINTER_BUTTON_STATE_PRESSED) {
-        return;
-    }
-    static_cast<App *>(data)->onPointerButton(nullptr, button);
+    static_cast<App *>(data)->onPointerButton(button, state == WL_POINTER_BUTTON_STATE_PRESSED);
 }
 
 void handlePointerAxis(void *, wl_pointer *, uint32_t, uint32_t, wl_fixed_t) {}
@@ -939,10 +1270,10 @@ void handlePointerAxisSource(void *, wl_pointer *, uint32_t) {}
 void handlePointerAxisStop(void *, wl_pointer *, uint32_t, uint32_t) {}
 void handlePointerAxisDiscrete(void *, wl_pointer *, uint32_t, int32_t) {}
 
-bool App::initWayland() {
+bool App::initWayland(std::string &error) {
     display = wl_display_connect(nullptr);
     if (!display) {
-        std::fprintf(stderr, "wowtype-treeland: cannot connect to Wayland display\n");
+        error = "cannot connect to Wayland display";
         return false;
     }
     registry = wl_display_get_registry(display);
@@ -950,15 +1281,18 @@ bool App::initWayland() {
     registryListener.global_remove = handleRegistryGlobalRemove;
     wl_registry_add_listener(registry, &registryListener, this);
     if (wl_display_roundtrip(display) < 0) {
-        std::fprintf(stderr, "wowtype-treeland: Wayland registry roundtrip failed\n");
+        error = "Wayland registry roundtrip failed";
         return false;
     }
-    if (!compositor || !shm || !xdgWmBase || !tagManager) {
-        std::fprintf(stderr,
-                     "wowtype-treeland: missing Wayland globals (compositor=%d shm=%d "
-                     "xdg_wm_base=%d xdg_toplevel_tag_manager_v1=%d)\n",
-                     compositor != nullptr, shm != nullptr, xdgWmBase != nullptr,
-                     tagManager != nullptr);
+    if (!compositor || !shm || (!layerShell && (!xdgWmBase || !tagManager))) {
+        error = std::string("missing Wayland globals (compositor=") + (compositor ? "1" : "0") +
+                " shm=" + (shm ? "1" : "0") + " xdg_wm_base=" + (xdgWmBase ? "1" : "0") +
+                " xdg_toplevel_tag_manager_v1=" + (tagManager ? "1" : "0") +
+                " zwlr_layer_shell_v1=" + (layerShell ? "1" : "0") + ")";
+        return false;
+    }
+    if (wl_display_roundtrip(display) < 0) {
+        error = "Wayland initial output roundtrip failed";
         return false;
     }
     // fractional-scale 必须配合 viewporter 才能用；缺一个就当普通 1x 处理。
@@ -976,18 +1310,96 @@ bool App::initWayland() {
     gridPagerFont = makeFont(11.5);
     menuFont = makeFont(13.5);
     menuHintFont = makeFont(11.5);
-    voiceSurface = std::make_unique<OverlaySurface>(this, "WowType 语音浮条");
-    gridSurface = std::make_unique<OverlaySurface>(this, "WowType 候选网格");
-    if (!voiceSurface->valid() || !gridSurface->valid()) {
-        std::fprintf(stderr, "wowtype-treeland: failed to create overlay surfaces\n");
-        return false;
-    }
-    if (wl_display_roundtrip(display) < 0) {
-        std::fprintf(stderr, "wowtype-treeland: Wayland configure roundtrip failed\n");
-        return false;
-    }
-    // 初始 commit 之后两个 surface 通常已收到 configure；没收到就等主循环处理。
     return true;
+}
+
+OutputInfo *App::primaryOutput() const {
+    const int idx = wowtype::primaryOutputIndex(outputRects());
+    if (idx >= 0 && static_cast<std::size_t>(idx) < outputs.size()) {
+        return outputs[static_cast<std::size_t>(idx)].get();
+    }
+    return outputs.empty() ? nullptr : outputs.front().get();
+}
+
+OutputInfo *App::outputForPoint(double gx, double gy) const {
+    const auto rects = outputRects();
+    const int idx = wowtype::outputForPoint(rects, gx, gy);
+    if (idx >= 0 && static_cast<std::size_t>(idx) < outputs.size()) {
+        return outputs[static_cast<std::size_t>(idx)].get();
+    }
+    return nullptr;
+}
+
+OutputInfo *App::cursorOutput(const CursorInfo &cursor) const {
+    const auto rects = outputRects();
+    const double xscale = wowtype::xwaylandScale(rects);
+    double cx = 0, cy = 0, cw = 0, ch = 0;
+    if (wowtype::normalizeCursor(cursor, xscale, cx, cy, cw, ch)) {
+        if (auto *out = outputForPoint(cx + std::max(1.0, cw) * 0.5,
+                                       cy + std::max(1.0, ch) * 0.5)) {
+            return out;
+        }
+    }
+    return primaryOutput();
+}
+
+std::vector<OverlayOutput> App::outputRects() const {
+    std::vector<OverlayOutput> rects;
+    rects.reserve(outputs.size());
+    for (const auto &info : outputs) {
+        rects.push_back(info->logicalRect());
+    }
+    return rects;
+}
+
+double App::xwaylandScale() const { return wowtype::xwaylandScale(outputRects()); }
+
+bool App::computePlacement(bool voice, double surfaceW, double surfaceH, const CursorInfo &cursor,
+                           bool resetAnchor, OverlayPlacement &out) {
+    auto anchor = voice ? voiceAnchor : VoiceAnchor{};
+    auto placement = wowtype::computeOverlayPlacement(voice, surfaceW, surfaceH, kShadowMargin, cursor,
+                                                      outputRects(), anchor, resetAnchor);
+    if (!placement.valid) {
+        return false;
+    }
+    if (voice) {
+        voiceAnchor = anchor;
+    }
+    out = placement;
+    return true;
+}
+
+OverlaySurface *App::ensureSurface(std::unique_ptr<OverlaySurface> &slot,
+                                   const OverlayPlacement &placement, const char *title, int w, int h) {
+    const SurfaceMode mode = placement.tag ? SurfaceMode::Tag : SurfaceMode::Layer;
+    wl_output *targetOutput = nullptr;
+    if (mode == SurfaceMode::Layer) {
+        if (placement.outputIndex < 0 ||
+            static_cast<std::size_t>(placement.outputIndex) >= outputs.size()) {
+            return nullptr;
+        }
+        targetOutput = outputs[static_cast<std::size_t>(placement.outputIndex)]->output;
+    }
+    if (slot && (slot->mode != mode || !slot->valid() ||
+                 (mode == SurfaceMode::Layer && slot->layerOutput != targetOutput))) {
+        slot.reset();
+    }
+    if (!slot) {
+        if (mode == SurfaceMode::Tag && (!xdgWmBase || !tagManager)) {
+            return nullptr;
+        }
+        if (mode == SurfaceMode::Layer && !layerShell) {
+            return nullptr;
+        }
+        auto fresh = std::make_unique<OverlaySurface>(this, mode, title, targetOutput, placement.localX,
+                                                      placement.localY, w, h);
+        if (!fresh->valid()) {
+            return nullptr;
+        }
+        slot = std::move(fresh);
+    }
+    slot->setLayerGeometry(placement.localX, placement.localY, w, h);
+    return slot.get();
 }
 
 void App::setColorScheme(uint32_t scheme) {
@@ -1047,15 +1459,15 @@ void appBusClosed(GDBusConnection *, gboolean, GError *, gpointer data) {
     static_cast<App *>(data)->quit();
 }
 
-bool App::initDbus() {
+bool App::initDbus(std::string &error) {
     if (!loop) {
         loop = g_main_loop_new(g_main_context_get_thread_default(), FALSE);
     }
     GError *err = nullptr;
     gchar *address = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, nullptr, &err);
     if (!address) {
-        std::fprintf(stderr, "wowtype-treeland: cannot resolve session bus address: %s\n",
-                     err ? err->message : "unknown error");
+        error = std::string("cannot resolve session bus address: ") +
+                (err ? err->message : "unknown error");
         if (err) {
             g_error_free(err);
         }
@@ -1069,8 +1481,7 @@ bool App::initDbus() {
         nullptr, nullptr, &err);
     g_free(address);
     if (!dbus) {
-        std::fprintf(stderr, "wowtype-treeland: cannot connect to session bus: %s\n",
-                     err ? err->message : "unknown error");
+        error = std::string("cannot connect to session bus: ") + (err ? err->message : "unknown error");
         if (err) {
             g_error_free(err);
         }
@@ -1317,18 +1728,24 @@ void App::onVoiceSignal(const char *sender, GVariant *params) {
         !readI32(params, 6, &h) || !readBool(params, 7, &relative) || !readDouble(params, 8, &scale)) {
         return;
     }
-    (void)x;
-    (void)y;
-    (void)w;
-    (void)h;
-    (void)relative;
-    (void)scale;
+    CursorInfo cursor;
+    cursor.x = x;
+    cursor.y = y;
+    cursor.w = w;
+    cursor.h = h;
+    cursor.relative = relative;
+    cursor.scale = scale;
+    if (g_variant_n_children(params) >= 11) {
+        readString(params, 9, &cursor.frontend);
+        readBool(params, 10, &cursor.x11);
+    }
     voiceSender = sender ? sender : "";
     lastVoiceSignalMs = monotonicMs();
     if (state == kVoiceHide) {
         hideVoice();
         return;
     }
+    voiceCursorInfo = cursor;
     truncateUtf8(label, kMaxVoiceLabelBytes);
     voiceState = state;
     voiceLabel = std::move(label);
@@ -1358,6 +1775,8 @@ void App::showVoiceSurface() {
         voiceT = 0;
         voiceBars.fill(0);
         voiceSmoothLevel = 0;
+        voiceAnchor = {};
+        voicePlacement = {};
     }
     ensureVoiceTimer();
 }
@@ -1484,13 +1903,23 @@ VoiceLayout layoutVoice(const App *app) {
 }
 
 bool App::renderVoice() {
-    if (!voiceVisible || !voiceSurface) {
+    if (!voiceVisible) {
         return false;
     }
     VoiceLayout layout = layoutVoice(this);
+    const int w = iceil(layout.logicalW);
+    const int h = iceil(layout.logicalH);
+    OverlayPlacement placement;
+    if (!computePlacement(true, w, h, voiceCursorInfo, false, placement)) {
+        return false;
+    }
+    OverlaySurface *surface = ensureSurface(voiceSurface, placement, "WowType 语音浮条", w, h);
+    if (!surface) {
+        return false;
+    }
+    voicePlacement = placement;
     auto *self = this;
-    const bool ok = voiceSurface->draw(iceil(layout.logicalW), iceil(layout.logicalH),
-                                       [self](cairo_t *cr) { self->drawVoice(cr); }, nullptr);
+    const bool ok = surface->draw(w, h, [self](cairo_t *cr) { self->drawVoice(cr); }, nullptr);
     if (ok && voiceAckPending) {
         emitAckVoice(voiceState);
         voiceAckPending = false;
@@ -1581,12 +2010,17 @@ void App::onGridShow(const char *sender, GVariant *params) {
         !readBytes(params, 14, &forgettable)) {
         return;
     }
-    (void)x;
-    (void)y;
-    (void)w;
-    (void)h;
-    (void)relative;
-    (void)scale;
+    CursorInfo cursorInfo;
+    cursorInfo.x = x;
+    cursorInfo.y = y;
+    cursorInfo.w = w;
+    cursorInfo.h = h;
+    cursorInfo.relative = relative;
+    cursorInfo.scale = scale;
+    if (g_variant_n_children(params) >= 17) {
+        readString(params, 15, &cursorInfo.frontend);
+        readBool(params, 16, &cursorInfo.x11);
+    }
     if (cells.size() > kMaxGridCells || first > kMaxGridFirst) {
         return;
     }
@@ -1612,7 +2046,9 @@ void App::onGridShow(const char *sender, GVariant *params) {
     gridCells = std::move(cells);
     gridForgettable = std::move(forgettable);
     gridHeader = std::move(header);
+    gridCursorInfo = cursorInfo;
     gridVisible = true;
+    gridPlacement = {};
     menuCell = -1;
     menuItemRect = {};
     hoverCell = -1;
@@ -1636,6 +2072,7 @@ void App::hideGrid() {
     }
     gridVisible = false;
     gridAckPending = false;
+    gridPlacement = {};
     menuCell = -1;
     menuItemRect = {};
     hoverCell = -1;
@@ -1747,14 +2184,24 @@ GridLayout App::layoutGrid() const {
 }
 
 bool App::renderGrid() {
-    if (!gridVisible || !gridSurface) {
+    if (!gridVisible) {
         return false;
     }
     gridLayout = layoutGrid();
+    const int w = iceil(gridLayout.logicalW);
+    const int h = iceil(gridLayout.logicalH);
+    OverlayPlacement placement;
+    if (!computePlacement(false, w, h, gridCursorInfo, false, placement)) {
+        return false;
+    }
+    OverlaySurface *surface = ensureSurface(gridSurface, placement, "WowType 候选网格", w, h);
+    if (!surface) {
+        return false;
+    }
+    gridPlacement = placement;
     Rect inputRect = gridLayout.panel;
     auto *self = this;
-    const bool ok = gridSurface->draw(iceil(gridLayout.logicalW), iceil(gridLayout.logicalH),
-                                      [self](cairo_t *cr) { self->drawGrid(cr); }, &inputRect);
+    const bool ok = surface->draw(w, h, [self](cairo_t *cr) { self->drawGrid(cr); }, &inputRect);
     if (ok && gridAckPending) {
         emitAckGrid(gridSerial);
         gridAckPending = false;
@@ -1981,11 +2428,16 @@ void App::openMenu(int localIndex) {
     // 第一次绘制时 menuItemRect 才算出来；这里已经画好在同一帧，命中检测用它即可。
 }
 
-void App::onPointerButton(wl_surface *surface, uint32_t button) {
-    (void)surface;
-    if (!gridSurface || pointerSurface != gridSurface->surface) {
+void App::onPointerButton(uint32_t button, bool down) {
+    if (!down || !gridSurface || pointerSurface != gridSurface->surface || !gridVisible) {
         return;
     }
+    handleGridClick(pointerX, pointerY, button);
+}
+
+void App::handleGridClick(double x, double y, uint32_t button) {
+    const double pointerX = x;
+    const double pointerY = y;
     if (!gridVisible) {
         return;
     }
@@ -2163,8 +2615,11 @@ private:
                     }
                 }
                 if (retry) {
-                    if (app->initWayland() && app->initDbus()) {
+                    std::string error;
+                    if (app->initWayland(error) && app->initDbus(error)) {
                         app->run();
+                    } else if (!error.empty()) {
+                        std::fprintf(stderr, "wowtype-treeland: %s\n", error.c_str());
                     }
                     {
                         std::lock_guard lock(mutex_);

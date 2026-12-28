@@ -65,13 +65,15 @@ inline bool isTreelandDesktop() { return desktopIsDde() && sessionIsWayland(); }
 
 /// Treeland 的 `org.deepin.treeland.im-candidate-panel` 面板由合成器按 text-input 光标定位，
 /// 只有通过 zwp_input_method_v2/text-input-v3 接入的原生应用（fcitx5 的 wayland_v2 前端）才有这个锚点。
-/// DBus 前端（fcitx5-qt / fcitx5-gtk 客户端自绘）和 XWayland/XIM 应用必须继续用候选框里的提示。
-inline bool treelandOverlayFrontendAllowed(std::string_view frontend) {
-    return frontend == "wayland_v2";
+/// 其他前端（XIM / DBus / fcitx4 等）只要能拿到屏幕绝对光标矩形，就由客户端用 layer-shell 自己定位；
+/// 拿不到光标或只给相对窗口坐标时仍退回候选框里的文字提示/文字网格。
+inline bool treelandOverlayFrontendAllowed(std::string_view frontend, bool hasCursor, bool relative) {
+    return frontend == "wayland_v2" || (hasCursor && !relative);
 }
 
-inline bool overlayAllowedFor(bool treeland, std::string_view frontend) {
-    return !treeland || treelandOverlayFrontendAllowed(frontend);
+inline bool overlayAllowedFor(bool treeland, std::string_view frontend, bool hasCursor = false,
+                              bool relative = false) {
+    return !treeland || treelandOverlayFrontendAllowed(frontend, hasCursor, relative);
 }
 
 } // namespace wowtype
