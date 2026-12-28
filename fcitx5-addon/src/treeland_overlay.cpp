@@ -83,6 +83,9 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr double kVoiceAnimShowMs = 320.0;
 constexpr double kVoiceAnimHideMs = 250.0;
 constexpr double kCaretAnimMs = 200.0;
+constexpr double kVoiceLabelMaxWidth = 360.0;
+constexpr double kGridHeaderMaxWidth = 720.0;
+constexpr double kGridCellMaxWidth = 150.0;
 
 // 防止异常信号或极端文本撑爆 shm buffer / 布局。
 constexpr size_t kMaxVoiceLabelBytes = 512;
@@ -194,13 +197,29 @@ struct TextMetrics {
     int h = 0;
 };
 
-TextMetrics measureText(PangoContext *ctx, const std::string &text, PangoFontDescription *font) {
+void configureTextLayout(PangoLayout *layout, double maxWidth, bool wrap) {
+    if (maxWidth <= 0) {
+        return;
+    }
+    pango_layout_set_width(layout, std::max(1, static_cast<int>(std::floor(maxWidth * PANGO_SCALE))));
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+    if (wrap) {
+        pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_height(layout, -2);
+    } else {
+        pango_layout_set_single_paragraph_mode(layout, TRUE);
+    }
+}
+
+TextMetrics measureText(PangoContext *ctx, const std::string &text, PangoFontDescription *font,
+                        double maxWidth = 0, bool wrap = false) {
     if (text.empty()) {
         return {};
     }
     PangoLayout *layout = pango_layout_new(ctx);
     pango_layout_set_font_description(layout, font);
     pango_layout_set_text(layout, text.c_str(), static_cast<int>(text.size()));
+    configureTextLayout(layout, maxWidth, wrap);
     int w = 0, h = 0;
     pango_layout_get_pixel_size(layout, &w, &h);
     g_object_unref(layout);
@@ -208,13 +227,14 @@ TextMetrics measureText(PangoContext *ctx, const std::string &text, PangoFontDes
 }
 
 void drawText(cairo_t *cr, const std::string &text, PangoFontDescription *font, Color color,
-              double x, double y) {
+              double x, double y, double maxWidth = 0, bool wrap = false) {
     if (text.empty()) {
         return;
     }
     PangoLayout *layout = pango_cairo_create_layout(cr);
     pango_layout_set_font_description(layout, font);
     pango_layout_set_text(layout, text.c_str(), static_cast<int>(text.size()));
+    configureTextLayout(layout, maxWidth, wrap);
     cairo_move_to(cr, x, y);
     setSource(cr, color);
     pango_cairo_show_layout(cr, layout);
@@ -446,6 +466,7 @@ struct GridLayout {
     bool prevEnabled = false, nextEnabled = false;
     int cursorRow = 0;
     int cols = kGridColsDefault;
+    double cellTextWidth = kGridCellMaxWidth;
 };
 
 struct App {
@@ -550,6 +571,7 @@ struct App {
     std::string gridSender;
     guint gridSenderWatch = 0;
     GridLayout gridLayout;
+    double gridFit = 1.0;
     bool gridAckPending = false;
     CursorInfo gridCursorInfo;
     OverlayPlacement gridPlacement;
@@ -618,7 +640,9 @@ struct App {
     void watchGridSender(const std::string &sender);
     void drawVoice(cairo_t *cr);
     void drawCaret(cairo_t *cr);
-    GridLayout layoutGrid() const;
+    GridLayout layoutGrid(double maxPanelW, double maxPanelH) const;
+    double availablePanelWidth(const CursorInfo &cursor) const;
+    double availablePanelHeight(const CursorInfo &cursor) const;
     void drawGrid(cairo_t *cr);
     void drawGridCell(cairo_t *cr, const GridCell &cell, const std::string &text, bool active,
                       bool hovered, bool cursorRow);
@@ -640,7 +664,8 @@ struct App {
     std::vector<OverlayOutput> outputRects() const;
     double xwaylandScale() const;
     bool computePlacement(bool voice, double surfaceW, double surfaceH, const CursorInfo &cursor,
-                          bool resetAnchor, OverlayPlacement &out);
+                          bool resetAnchor, OverlayPlacement &out,
+                          double margin = kShadowMargin);
     OverlaySurface *ensureSurface(std::unique_ptr<OverlaySurface> &slot, const OverlayPlacement &placement,
                                   const char *title, int w, int h);
     void handleGridClick(double x, double y, uint32_t button);
@@ -1523,10 +1548,68 @@ std::vector<OverlayOutput> App::outputRects() const {
 
 double App::xwaylandScale() const { return wowtype::xwaylandScale(outputRects()); }
 
+double App::availablePanelWidth(const CursorInfo &cursor) const {
+    const auto rects = outputRects();
+    double width = 0;
+    if (cursor.frontend.empty() || cursor.frontend == "wayland_v2") {
+        for (const auto &r : rects) {
+            if (r.w > 0) {
+                width = width <= 0 ? r.w : std::min(width, r.w);
+            }
+        }
+    } else {
+        double x = 0, y = 0, w = 0, h = 0;
+        if (wowtype::normalizeCursor(cursor, wowtype::xwaylandScale(rects), x, y, w, h)) {
+            int idx = wowtype::outputForPoint(rects, x + std::max(1.0, w) * 0.5, y + h * 0.5);
+            if (idx < 0) {
+                idx = wowtype::primaryOutputIndex(rects);
+            }
+            if (idx >= 0) {
+                width = rects[static_cast<std::size_t>(idx)].w;
+            }
+        }
+    }
+    if (width <= 0) {
+        if (auto *out = primaryOutput()) {
+            width = out->logicalRect().w;
+        }
+    }
+    return width > 0 ? std::max(120.0, width - 2.0 * kShadowMargin) : 0.0;
+}
+
+double App::availablePanelHeight(const CursorInfo &cursor) const {
+    const auto rects = outputRects();
+    double height = 0;
+    if (cursor.frontend.empty() || cursor.frontend == "wayland_v2") {
+        for (const auto &r : rects) {
+            if (r.h > 0) {
+                height = height <= 0 ? r.h : std::min(height, r.h);
+            }
+        }
+    } else {
+        double x = 0, y = 0, w = 0, h = 0;
+        if (wowtype::normalizeCursor(cursor, wowtype::xwaylandScale(rects), x, y, w, h)) {
+            int idx = wowtype::outputForPoint(rects, x + std::max(1.0, w) * 0.5, y + h * 0.5);
+            if (idx < 0) {
+                idx = wowtype::primaryOutputIndex(rects);
+            }
+            if (idx >= 0) {
+                height = rects[static_cast<std::size_t>(idx)].h;
+            }
+        }
+    }
+    if (height <= 0) {
+        if (auto *out = primaryOutput()) {
+            height = out->logicalRect().h;
+        }
+    }
+    return height > 0 ? std::max(100.0, height - 2.0 * kShadowMargin) : 0.0;
+}
+
 bool App::computePlacement(bool voice, double surfaceW, double surfaceH, const CursorInfo &cursor,
-                           bool resetAnchor, OverlayPlacement &out) {
+                           bool resetAnchor, OverlayPlacement &out, double margin) {
     auto anchor = voice ? voiceAnchor : VoiceAnchor{};
-    auto placement = wowtype::computeOverlayPlacement(voice, surfaceW, surfaceH, kShadowMargin, cursor,
+    auto placement = wowtype::computeOverlayPlacement(voice, surfaceW, surfaceH, margin, cursor,
                                                       outputRects(), anchor, resetAnchor);
     if (!placement.valid) {
         return false;
@@ -2220,11 +2303,11 @@ struct VoiceLayout {
     Rect tag;
     Rect wave;
     bool showTag = true;
+    double labelMaxWidth = kVoiceLabelMaxWidth;
 };
 
-VoiceLayout layoutVoice(const App *app) {
+VoiceLayout layoutVoice(const App *app, double maxPanelW) {
     VoiceLayout out;
-    const int labelW = measureText(app->pangoCtx, app->voiceLabel, app->voiceLabelFont).w;
     const bool showTag = app->voiceState != kVoiceError;
     const int tagW = showTag ? measureText(app->pangoCtx, "离线", app->voiceTagFont).w : 0;
     const double leftPad = 4, rightPad = 16, topPad = 3, bottomPad = 3;
@@ -2233,9 +2316,16 @@ VoiceLayout layoutVoice(const App *app) {
     const double tagGap = 8;
     const double waveGap = 18;
     const double waveW = 130;
-    const double pillW = leftPad + micSize + labelGap + labelW + (showTag ? tagGap + tagW : 0) + waveGap +
+    const double fixed = leftPad + micSize + labelGap + (showTag ? tagGap + tagW : 0) + waveGap +
                          waveW + rightPad;
+    double labelMax = kVoiceLabelMaxWidth;
+    if (maxPanelW > 0) {
+        labelMax = std::min(labelMax, std::max(40.0, maxPanelW - fixed));
+    }
+    const int labelW = measureText(app->pangoCtx, app->voiceLabel, app->voiceLabelFont, labelMax).w;
+    const double pillW = fixed + labelW;
     const double pillH = topPad + micSize + bottomPad;
+    out.labelMaxWidth = labelMax;
     out.logicalW = pillW + 2 * kShadowMargin;
     out.logicalH = pillH + 2 * kShadowMargin;
     out.pill = {static_cast<double>(kShadowMargin), static_cast<double>(kShadowMargin), pillW, pillH};
@@ -2259,7 +2349,7 @@ bool App::renderVoice() {
     if (!voiceVisible) {
         return false;
     }
-    VoiceLayout layout = layoutVoice(this);
+    VoiceLayout layout = layoutVoice(this, availablePanelWidth(voiceCursorInfo));
     const int w = iceil(layout.logicalW);
     const int h = iceil(layout.logicalH);
     advanceVoiceAnimation(monotonicMs());
@@ -2366,7 +2456,7 @@ void App::drawCaret(cairo_t *cr) {
 }
 
 void App::drawVoice(cairo_t *cr) {
-    VoiceLayout layout = layoutVoice(this);
+    VoiceLayout layout = layoutVoice(this, availablePanelWidth(voiceCursorInfo));
     double opacity = 1.0, scale = 1.0, translateY = 0.0;
     if (voiceAnimState == 1) {
         const double p = clampD(voiceAnimProgress, 0.0, 1.0);
@@ -2429,10 +2519,11 @@ void App::drawVoice(cairo_t *cr) {
 
     // 文字：按垂直居中的方式画
     if (!voiceLabel.empty()) {
-        const TextMetrics m = measureText(pangoCtx, voiceLabel, voiceLabelFont);
+        const TextMetrics m =
+            measureText(pangoCtx, voiceLabel, voiceLabelFont, layout.labelMaxWidth);
         const Color labelColor = voiceState == kVoiceError ? palette.error : palette.text;
         drawText(cr, voiceLabel, voiceLabelFont, labelColor, layout.label.x,
-                 layout.label.y + (layout.label.h - m.h) / 2.0);
+                 layout.label.y + (layout.label.h - m.h) / 2.0, layout.labelMaxWidth);
     }
     if (layout.showTag) {
         const TextMetrics m = measureText(pangoCtx, "离线", voiceTagFont);
@@ -2524,7 +2615,8 @@ void App::onGridShow(const char *sender, GVariant *params) {
     menuItemRect = {};
     hoverCell = -1;
     hoverPager = 0;
-    gridLayout = layoutGrid();
+    gridFit = 1.0;
+    gridLayout = layoutGrid(availablePanelWidth(gridCursorInfo), availablePanelHeight(gridCursorInfo));
     if (renderGrid()) {
         emitAckGrid(gridSerial);
         gridAckPending = false;
@@ -2544,6 +2636,7 @@ void App::hideGrid() {
     gridVisible = false;
     gridAckPending = false;
     gridPlacement = {};
+    gridFit = 1.0;
     gridPlaced = false;
     menuCell = -1;
     menuItemRect = {};
@@ -2576,7 +2669,7 @@ void App::watchGridSender(const std::string &sender) {
     }
 }
 
-GridLayout App::layoutGrid() const {
+GridLayout App::layoutGrid(double maxPanelW, double maxPanelH) const {
     GridLayout out;
     const int n = static_cast<int>(gridCells.size());
     const int cols = std::clamp(static_cast<int>(gridCols), 1, static_cast<int>(kMaxGridCols));
@@ -2586,88 +2679,130 @@ GridLayout App::layoutGrid() const {
         n > 0 ? std::min(rows - 1, static_cast<int>(relativeCursor / static_cast<uint32_t>(cols))) : 0;
     out.cols = cols;
     out.cursorRow = cursorRow;
+    const double contentPadX = 8.0;
+    const double cellPadX = 8.0;
     const int labelW = measureText(pangoCtx, "1", gridLabelFont).w;
-    std::vector<int> colW(static_cast<size_t>(cols), 0);
-    std::vector<int> rowH(static_cast<size_t>(rows), 0);
-    const double padX = 8.0, padY = 5.0;
-    for (int i = 0; i < n; ++i) {
-        const int r = i / cols;
-        const int c = i % cols;
-        const TextMetrics m = measureText(pangoCtx, gridCells[static_cast<size_t>(i)], gridTextFont);
-        const int cw = static_cast<int>(std::ceil(labelW + 4 + m.w + padX * 2));
-        const int ch = static_cast<int>(std::ceil(std::max(m.h, measureText(pangoCtx, "1", gridLabelFont).h) + padY * 2));
-        colW[static_cast<size_t>(c)] = std::max(colW[static_cast<size_t>(c)], cw);
-        rowH[static_cast<size_t>(r)] = std::max(rowH[static_cast<size_t>(r)], ch);
-    }
-    const double headerH = gridHeader.empty() ? 0.0
-                                               : measureText(pangoCtx, gridHeader, gridHeaderFont).h + 4.0;
+    const TextMetrics oneM = measureText(pangoCtx, "1", gridLabelFont);
+    const double labelH = std::max(1.0, static_cast<double>(oneM.h));
     const TextMetrics pagerText = measureText(pangoCtx, "1/1", gridPagerFont);
     const bool hasPager = gridPages > 1;
-    const double pagerH = hasPager ? std::max(26.0, pagerText.h + 8.0) : 0.0;
-    double gridW = 0;
-    for (int w : colW) {
-        gridW += w;
+    double cellMax = kGridCellMaxWidth;
+    if (maxPanelW > 0) {
+        const double fixedW = 2 * contentPadX + 2.0 * std::max(0, cols - 1) +
+                              cols * (labelW + 4.0 + 2 * cellPadX);
+        cellMax = std::max(24.0, std::min(cellMax, (maxPanelW - fixedW) / cols));
     }
-    gridW += 2.0 * (cols - 1);
-    double gridH = 0;
-    for (int h : rowH) {
-        gridH += h;
+    out.cellTextWidth = cellMax;
+    double headerMax = kGridHeaderMaxWidth;
+    if (maxPanelW > 0) {
+        headerMax = std::min(headerMax, std::max(80.0, maxPanelW - 2 * contentPadX));
     }
-    gridH += 2.0 * std::max(0, rows - 1);
-    const double headerW = gridHeader.empty() ? 0.0 : measureText(pangoCtx, gridHeader, gridHeaderFont).w;
-    // 页码按钮：‹ (约 18) + 页码文字 + 间隔 + › (约 18)
-    const double pagerW = hasPager ? (18 + 8 + pagerText.w + 8 + 18) : 0.0;
-    const double contentW = std::max({gridW, headerW, pagerW});
-    const double contentPadX = 8.0, contentPadY = 6.0;
-    const double panelW = contentW + 2 * contentPadX;
-    const double panelH = 2 * contentPadY + (headerH > 0 ? headerH : 0) + gridH + pagerH;
-    out.panel = {static_cast<double>(kShadowMargin), static_cast<double>(kShadowMargin), panelW, panelH};
-    out.logicalW = panelW + 2 * kShadowMargin;
-    out.logicalH = panelH + 2 * kShadowMargin;
-    double y = out.panel.y + contentPadY;
-    if (headerH > 0) {
-        out.headerRect = {out.panel.x + contentPadX, y, headerW, headerH - 4.0};
-        y += headerH;
-    }
-    double gy = y;
-    for (int r = 0; r < rows; ++r) {
-        double gx = out.panel.x + contentPadX;
-        for (int c = 0; c < cols; ++c) {
-            const int idx = r * cols + c;
-            if (idx >= n) {
-                break;
-            }
-            Rect cellRect{gx, gy, static_cast<double>(colW[static_cast<size_t>(c)]),
-                          static_cast<double>(rowH[static_cast<size_t>(r)])};
-            out.cells.push_back({idx, static_cast<int>(gridFirst) + idx, cellRect});
-            gx += colW[static_cast<size_t>(c)] + 2.0;
+    auto build = [&](double padY, double rowGap, double contentPadY, double pagerMinH) {
+        GridLayout g;
+        g.cols = cols;
+        g.cursorRow = cursorRow;
+        g.cellTextWidth = cellMax;
+        std::vector<int> colW(static_cast<size_t>(cols), 0);
+        std::vector<int> rowH(static_cast<size_t>(rows), 0);
+        for (int i = 0; i < n; ++i) {
+            const int r = i / cols;
+            const int c = i % cols;
+            const TextMetrics m =
+                measureText(pangoCtx, gridCells[static_cast<size_t>(i)], gridTextFont, cellMax);
+            const int cw = static_cast<int>(std::ceil(labelW + 4.0 + m.w + 2 * cellPadX));
+            const int ch =
+                static_cast<int>(std::ceil(std::max(static_cast<double>(m.h), labelH) + padY * 2));
+            colW[static_cast<size_t>(c)] = std::max(colW[static_cast<size_t>(c)], cw);
+            rowH[static_cast<size_t>(r)] = std::max(rowH[static_cast<size_t>(r)], ch);
         }
-        gy += rowH[static_cast<size_t>(r)] + 2.0;
+        const TextMetrics headerM =
+            gridHeader.empty()
+                ? TextMetrics{}
+                : measureText(pangoCtx, gridHeader, gridHeaderFont, headerMax, true);
+        const double headerH = gridHeader.empty() ? 0.0 : headerM.h + 4.0;
+        const double pagerH = hasPager ? std::max(pagerMinH, pagerText.h + 8.0) : 0.0;
+        double gridW = 0;
+        for (int w : colW) {
+            gridW += w;
+        }
+        gridW += 2.0 * std::max(0, cols - 1);
+        double gridH = 0;
+        for (int h : rowH) {
+            gridH += h;
+        }
+        gridH += rowGap * std::max(0, rows - 1);
+        const double headerW = static_cast<double>(headerM.w);
+        const double pagerW = hasPager ? (18 + 8 + pagerText.w + 8 + 18) : 0.0;
+        const double contentW = std::max({gridW, headerW, pagerW});
+        const double panelW = contentW + 2 * contentPadX;
+        const double panelH = 2 * contentPadY + headerH + gridH + pagerH;
+        g.panel = {static_cast<double>(kShadowMargin), static_cast<double>(kShadowMargin), panelW,
+                   panelH};
+        g.logicalW = panelW + 2 * kShadowMargin;
+        g.logicalH = panelH + 2 * kShadowMargin;
+        double y = g.panel.y + contentPadY;
+        if (headerH > 0) {
+            g.headerRect = {g.panel.x + contentPadX, y, headerW, static_cast<double>(headerM.h)};
+            y += headerH;
+        }
+        double gy = y;
+        for (int r = 0; r < rows; ++r) {
+            double gx = g.panel.x + contentPadX;
+            for (int c = 0; c < cols; ++c) {
+                const int idx = r * cols + c;
+                if (idx >= n) {
+                    break;
+                }
+                Rect cellRect{gx, gy, static_cast<double>(colW[static_cast<size_t>(c)]),
+                              static_cast<double>(rowH[static_cast<size_t>(r)])};
+                g.cells.push_back({idx, static_cast<int>(gridFirst) + idx, cellRect});
+                gx += colW[static_cast<size_t>(c)] + 2.0;
+            }
+            gy += rowH[static_cast<size_t>(r)] + rowGap;
+        }
+        if (hasPager) {
+            const double py = g.panel.y + panelH - contentPadY - pagerH;
+            const double right = g.panel.x + panelW - contentPadX;
+            const double nextW = 18.0;
+            const double prevW = 18.0;
+            g.nextRect = {right - nextW, py, nextW, pagerH};
+            g.pageRect = {g.nextRect.x - 8.0 - pagerText.w, py, static_cast<double>(pagerText.w),
+                          pagerH};
+            g.prevRect = {g.pageRect.x - 8.0 - prevW, py, prevW, pagerH};
+            g.hasPager = true;
+            g.prevEnabled = gridPage > 0;
+            g.nextEnabled = gridPage + 1 < gridPages;
+        }
+        return g;
+    };
+    GridLayout built = build(5.0, 2.0, 6.0, 26.0);
+    if (maxPanelH > 0 && built.logicalH - 2 * kShadowMargin > maxPanelH + 0.5) {
+        built = build(2.0, 0.0, 3.0, 20.0);
     }
-    if (hasPager) {
-        const double py = out.panel.y + panelH - contentPadY - pagerH;
-        const double right = out.panel.x + panelW - contentPadX;
-        const double nextW = 18.0;
-        const double prevW = 18.0;
-        out.nextRect = {right - nextW, py, nextW, pagerH};
-        out.pageRect = {out.nextRect.x - 8.0 - pagerText.w, py, static_cast<double>(pagerText.w), pagerH};
-        out.prevRect = {out.pageRect.x - 8.0 - prevW, py, prevW, pagerH};
-        out.hasPager = true;
-        out.prevEnabled = gridPage > 0;
-        out.nextEnabled = gridPage + 1 < gridPages;
-    }
-    return out;
+    return built;
 }
 
 bool App::renderGrid() {
     if (!gridVisible) {
         return false;
     }
-    gridLayout = layoutGrid();
-    const int w = iceil(gridLayout.logicalW);
-    const int h = iceil(gridLayout.logicalH);
+    const double maxPanelW = availablePanelWidth(gridCursorInfo);
+    const double maxPanelH = availablePanelHeight(gridCursorInfo);
+    gridLayout = layoutGrid(maxPanelW, maxPanelH);
+    double fit = 1.0;
+    const double naturalPanelW = std::max(1.0, gridLayout.logicalW - 2 * kShadowMargin);
+    const double naturalPanelH = std::max(1.0, gridLayout.logicalH - 2 * kShadowMargin);
+    if (maxPanelW > 0) {
+        fit = std::min(fit, maxPanelW / naturalPanelW);
+    }
+    if (maxPanelH > 0) {
+        fit = std::min(fit, maxPanelH / naturalPanelH);
+    }
+    gridFit = clampD(fit, 0.25, 1.0);
+    const int w = std::max(1, iceil(gridLayout.logicalW * gridFit));
+    const int h = std::max(1, iceil(gridLayout.logicalH * gridFit));
     OverlayPlacement placement;
-    if (!computePlacement(false, w, h, gridCursorInfo, false, placement)) {
+    if (!computePlacement(false, w, h, gridCursorInfo, false, placement, kShadowMargin * gridFit)) {
         return false;
     }
     if (!placement.tag && gridPlaced && !gridPlacement.tag && gridPlacement.valid &&
@@ -2687,9 +2822,13 @@ bool App::renderGrid() {
         return false;
     }
     gridPlacement = placement;
-    Rect inputRect = gridLayout.panel;
+    Rect inputRect{gridLayout.panel.x * gridFit, gridLayout.panel.y * gridFit,
+                   gridLayout.panel.w * gridFit, gridLayout.panel.h * gridFit};
     auto *self = this;
-    const bool ok = surface->draw(w, h, [self](cairo_t *cr) { self->drawGrid(cr); }, &inputRect);
+    const bool ok = surface->draw(w, h, [self](cairo_t *cr) {
+        cairo_scale(cr, self->gridFit, self->gridFit);
+        self->drawGrid(cr);
+    }, &inputRect);
     if (ok && gridAckPending) {
         emitAckGrid(gridSerial);
         gridAckPending = false;
@@ -2712,7 +2851,7 @@ void App::drawGrid(cairo_t *cr) {
 
     if (!gridHeader.empty()) {
         drawText(cr, gridHeader, gridHeaderFont, palette.text, gridLayout.headerRect.x,
-                 gridLayout.headerRect.y);
+                 gridLayout.headerRect.y, gridLayout.headerRect.w, true);
     }
     const int n = static_cast<int>(gridCells.size());
     for (int i = 0; i < n; ++i) {
@@ -2741,7 +2880,7 @@ void App::drawGridCell(cairo_t *cr, const GridCell &cell, const std::string &tex
                         Color{palette.accent.r, palette.accent.g, palette.accent.b,
                               palette.panel.r > 0.5 ? 0.10 : 0.18});
     }
-    const TextMetrics tm = measureText(pangoCtx, text, gridTextFont);
+    const TextMetrics tm = measureText(pangoCtx, text, gridTextFont, gridLayout.cellTextWidth);
     const int labelW = measureText(pangoCtx, "1", gridLabelFont).w;
     const Color textColor = active ? palette.highlightText : palette.text;
     const Color labelColor = active ? palette.highlightText : palette.comment;
@@ -2752,7 +2891,7 @@ void App::drawGridCell(cairo_t *cr, const GridCell &cell, const std::string &tex
                  r.y + (r.h - lm.h) / 2.0);
     }
     drawText(cr, text, gridTextFont, textColor, r.x + 8 + labelW + 4,
-             r.y + (r.h - tm.h) / 2.0);
+             r.y + (r.h - tm.h) / 2.0, gridLayout.cellTextWidth);
 }
 
 void App::drawPager(cairo_t *cr) {
@@ -2835,18 +2974,20 @@ void App::updateGridHover() {
         hoverPager = 0;
         return;
     }
+    const double lx = pointerX / std::max(0.01, gridFit);
+    const double ly = pointerY / std::max(0.01, gridFit);
     int newCell = -1;
     for (const auto &cell : gridLayout.cells) {
-        if (cell.rect.contains(pointerX, pointerY)) {
+        if (cell.rect.contains(lx, ly)) {
             newCell = cell.localIndex;
             break;
         }
     }
     int newPager = 0;
     if (gridLayout.hasPager) {
-        if (gridLayout.prevRect.contains(pointerX, pointerY)) {
+        if (gridLayout.prevRect.contains(lx, ly)) {
             newPager = -1;
-        } else if (gridLayout.nextRect.contains(pointerX, pointerY)) {
+        } else if (gridLayout.nextRect.contains(lx, ly)) {
             newPager = 1;
         }
     }
@@ -3030,6 +3171,8 @@ void App::handleGridClick(double x, double y, uint32_t button) {
     if (!gridVisible) {
         return;
     }
+    x /= std::max(0.01, gridFit);
+    y /= std::max(0.01, gridFit);
     if (menuCell >= 0) {
         if (button == 0x110 && menuItemRect.contains(x, y)) {
             const int local = menuCell;
