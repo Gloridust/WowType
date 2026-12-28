@@ -105,16 +105,28 @@ Wayland 下这是唯一不需要额外权限的做法：键本来就送到输入
 
 DDE 的 Wayland 会话是 Treeland，它不运行 GNOME Shell 扩展。Treeland 浮层直接编进同一份
 `libwowtype.so` 里，不是单独的可执行文件或可选构建选项。插件检测到桌面是 DDE 且会话是 Wayland 时，
-在进程内建立一条独立的 Wayland 客户端连接和渲染线程。它只使用 wayland-protocols 的
-`xdg_toplevel_tag_manager_v1` 给自己的窗口设置 `org.deepin.treeland.im-candidate-panel` 标签：
-Treeland 的 `IMCandidatePanelManager` 会把它放进 popup 容器、去掉装饰、不抢键盘焦点、跳过任务栏/切换器，
-并按聚焦 text-input 的光标矩形自动定位。
+在进程内建立一条独立的 Wayland 客户端连接和渲染线程。语音浮条和 6×6 展开网格都复用上面同一套会话总线协议
+（`VoiceOverlay/Voice1`、`CandidateGrid/Grid1`，末尾追加 `s 前端名, b 是否 X11` 给 Treeland 浮层用）。
 
-- 语音浮条和 6×6 展开网格都复用上面同一套会话总线协议（`VoiceOverlay/Voice1`、`CandidateGrid/Grid1`）。
-- Treeland 的 tag 面板需要 text-input 光标锚点，所以只对 fcitx5 的 `wayland_v2` 原生输入应用启用；
-  Qt/GTK 客户端自绘或 XWayland/XIM 应用继续退回候选框里的文字提示/文字网格。
-- 它不依赖 Treeland 私有特权协议；非 DDE/Wayland 桌面不会创建 Wayland 连接或注册这些服务。
-  用 `WOWTYPE_VOICE_OVERLAY=0` / `WOWTYPE_GRID_OVERLAY=0` 可以照常关掉浮层/网格。
+- 原生 text-input 应用（fcitx5 的 `wayland_v2` 前端）给 xdg_toplevel 设置 wayland-protocols 的
+  `xdg_toplevel_tag_manager_v1` 标签 `org.deepin.treeland.im-candidate-panel`：Treeland 的
+  `IMCandidatePanelManager` 会把它放进 popup 容器、去掉装饰、不抢键盘焦点，并按 text-input 光标自动定位。
+- 其它前端（XWayland/XIM/DBus/fcitx4 等）只要 fcitx5 给的是屏幕绝对光标矩形，就用标准的
+  `zwlr_layer_shell_v1` overlay 层浮层按光标客户端定位；XWayland 物理像素坐标按所有输出里最大的缩放系数
+  换回 Wayland 逻辑坐标，并用 `xdg_output` 选对输出。语音浮条和网格都按光标下方摆放，底部放不下时翻到
+  光标上方并夹在输出内；没有光标时回退到输出底部居中。只给相对窗口坐标（客户端拿不到窗口位置）或没有
+  光标的前端仍用候选框里的文字提示/文字网格。
+- 外观通过 Treeland 公开的只读外观协议 `treeland_appearance_unstable_v1` 推送：跟随深浅色、
+  强调色、界面字体和字号、窗口圆角和窗口透明度；旧版 Treeland 没有该全局时回退到 XDG portal 的
+  `color-scheme`。长文本按输出宽度省略/换行，超高网格会压缩并在必要时等比缩小，避免超出屏幕。
+- 语音浮条有弹出/淡出/上浮动画，光标处有 5 根跟着音量跳动的声波（需要客户端知道光标位置，tag 面板模式
+  没有光标坐标，因此不画光标声波）；网格支持鼠标悬停、按下再松开选词/翻页、右键「忘掉这个词」、
+  滚轮翻页和 `wl_touch` 触摸点击。
+- 缩放支持 `wp_fractional_scale_v1` + `wp_viewporter`；缺 fractional 时按 `wl_output` 的输出缩放用
+  viewporter 或整数 `buffer_scale` 绘制，不会停在 1x。
+- 不依赖 Treeland 私有特权协议；非 DDE/Wayland 桌面不会创建 Wayland 连接或注册这些服务。
+  浮层线程失败时按指数退避重试并限制日志频率，只登记启用了的服务名。
+  用 `WOWTYPE_VOICE_OVERLAY=0` / `WOWTYPE_GRID_OVERLAY=0` 可以照常关掉浮层/网格（重新读取配置时生效）。
 
 ### 语音浮条（GNOME）
 

@@ -1,18 +1,26 @@
 // WowType 的 Treeland 浮层：语音输入浮条（Voice1）和展开候选网格（Grid1）。
 //
-// Treeland 是 DDE 的 Wayland 合成器。这里在插件进程内开一条独立的 Wayland 客户端连接，
-// 给两个 xdg_toplevel 设置公开的 "org.deepin.treeland.im-candidate-panel" 标签，由 Treeland
-// 的 IMCandidatePanelManager 放进 popup 容器、去掉装饰、不抢键盘焦点，并按 text-input 光标定位。
-// 不使用任何 Treeland 私有协议。
+// Treeland 是 DDE 的 Wayland 合成器。这里在插件进程内开一条独立的 Wayland 客户端连接：
+//   - wayland_v2 原生输入应用走 text-input 光标锚点：给 xdg_toplevel 设置公开的
+//     "org.deepin.treeland.im-candidate-panel" 标签，由 Treeland 的 IMCandidatePanelManager
+//     放进 popup 容器、去掉装饰、不抢键盘焦点并按 text-input 光标定位；
+//   - 其它前端（XWayland / XIM / DBus / fcitx4 等）能拿到屏幕绝对光标矩形时，用标准
+//     zwlr_layer_shell_v1 的 overlay 层浮层按光标自己定位（XWayland 物理像素坐标按最大输出
+//     缩放换回逻辑坐标），光标靠近底部时翻到上方。
+// 外观跟随 treeland_appearance_unstable_v1（主题、强调色、字体、圆角、窗口透明度），不可用时
+// 回退到 XDG portal 的 color-scheme。不依赖 Treeland 私有特权协议。
 //
-// 和 GNOME 扩展（themes/gnome-shell/...）共用会话总线协议：
-//   VoiceOverlay / Voice1：State(u state, s label, i level, i x, i y, i w, i h, b relative, d scale)
+// 和 GNOME 扩展（themes/gnome-shell/...）共用会话总线协议（末尾的 frontend/x11 是追加给
+// Treeland 浮层用的，旧扩展忽略它们）：
+//   VoiceOverlay / Voice1：State(u state, s label, i level, i x, i y, i w, i h, b relative, d scale,
+//                               s frontend, b x11)
 //                         <- Ack(u state)
 //   CandidateGrid / Grid1：Show(u serial, as cells, u first, u cursor, u cols, u page, u pages,
-//                               s header, i x, i y, i w, i h, b relative, d scale, ay forgettable)
+//                               s header, i x, i y, i w, i h, b relative, d scale, ay forgettable,
+//                               s frontend, b x11)
 //                         <- Ack(u serial) / Select(uu) / Forget(uu) / Page(ui)
 //                         Hide(u serial)
-// 坐标参数来自 fcitx5，但 tag 面板由合成器定位，这里只按逻辑尺寸绘制。
+// layer 模式下坐标参数用来定位；tag 面板由合成器定位，这里只按逻辑尺寸绘制。
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

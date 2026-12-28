@@ -205,8 +205,9 @@ std::string userConfigDir() {
 }
 
 // 语音浮条：WowType 的 GNOME 扩展或 Treeland 进程内浮层注册这个名字，插件把语音状态发给它画。
-// 信号 State(u 状态, s 文字, i 音量 0–100, i x, i y, i w, i h, b 相对窗口, d 缩放)，
-// x/y/w/h 是光标矩形，和 kimpanel 的 SetSpotRect / SetRelativeSpotRectV2 同一个意思。
+// 信号 State(u 状态, s 文字, i 音量 0–100, i x, i y, i w, i h, b 相对窗口, d 缩放,
+//            s 前端名, b 是否 X11)，x/y/w/h 是光标矩形，和 kimpanel 的 SetSpotRect / SetRelativeSpotRectV2
+// 同一个意思；末尾两项供 Treeland 浮层区分 tag 面板/layer-shell 与 XWayland 坐标换算，旧扩展忽略。
 // 画好了回一个 Ack(u 状态) 给插件；一次说话里等了 kOverlayAckUsec 还没有回执（扩展/浮层画出错、
 // 或者是不会回执的旧版扩展），就改在候选框里提示，不会什么都不显示（#170）。
 constexpr const char *kOverlayService = "io.github.gloridust.WowType.VoiceOverlay";
@@ -223,7 +224,7 @@ constexpr uint64_t kOverlayAckUsec = 800 * 1000;
 // GNOME 扩展或 Treeland 浮层登记 kGridService，插件把这一屏的格子发给它画真正的 6×6 网格，只有光标处那一格高亮：
 //   插件 -> 扩展  Show(u serial, as 格子, u 第一格的全局下标, u 光标的全局下标, u 列数, u 第几屏, u 共几屏,
 //                      s 提示, i x, i y, i w, i h, b 相对窗口, d 缩放,
-//                      ay 每格能不能「忘掉这个词」，1 能（#229，加在末尾，旧扩展不看）)
+//                      ay 每格能不能「忘掉这个词」，1 能（#229），s 前端名, b 是否 X11)
 //                 Hide(u serial)
 //   扩展 -> 插件  Ack(u serial)            画好了、显示出来了
 //                 Select(u serial, u 下标)  点了一格（全局下标）

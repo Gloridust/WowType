@@ -253,7 +253,7 @@ sudo cmake --install build-text
 |---|---|
 | Debian / Ubuntu | `im-config -n fcitx5`，然后重新登录 |
 | KDE Plasma Wayland | 系统设置 → 虚拟键盘 → Fcitx 5，由 KWin 启动输入法 |
-| DDE / Treeland（Wayland） | 桌面自己启动 fcitx5，保持它设好的 `QT_IM_MODULES=wayland;fcitx` 和未设置的 `GTK_IM_MODULE`，不需要 `im-config`，也不要装 `fcitx5-autostart`；语音浮条和展开网格由插件内建的 Wayland 渲染经 Treeland 的 `org.deepin.treeland.im-candidate-panel` 面板 tag 显示（只对原生 text-input 应用；其它输入框仍用候选框文字提示） |
+| DDE / Treeland（Wayland） | 桌面自己启动 fcitx5，保持它设好的 `QT_IM_MODULES=wayland;fcitx` 和未设置的 `GTK_IM_MODULE`，不需要 `im-config`，也不要装 `fcitx5-autostart`；语音浮条和展开网格由插件内建的 Wayland 渲染显示：原生 text-input 应用用 `org.deepin.treeland.im-candidate-panel` 面板 tag，XWayland/XIM/DBus/fcitx4 等带绝对光标矩形的应用用 layer-shell 定位，并跟随 Treeland 外观设置；拿不到光标或只给相对窗口坐标时退回候选框文字提示 |
 | Fedora 的其他桌面 | 可安装 `fcitx5-autostart`，或使用 `im-chooser` 选择 Fcitx 5 |
 | Arch / openSUSE 的 X11 桌面 | 在桌面自启动项中启用 Fcitx 5，并按下面设置 X11 环境变量 |
 | GNOME / 其他 Wayland 合成器 | 按合成器的启动方式配置 Fcitx 5；GNOME 可安装 Input Method Panel 扩展 |
