@@ -953,8 +953,8 @@ fn run_job(
 mod tests {
     use super::*;
 
-    // 假的 llama-server 是 Python 脚本（带 #!），只在 Unix 上起得来
-    #[cfg(unix)]
+    // 假的 llama-server 是 Python 脚本（带 #!），只在启用外部子进程的 Unix 构建上起得来
+    #[cfg(all(unix, feature = "desktop-subproc"))]
     #[test]
     fn local_model_end_to_end() {
         if !std::process::Command::new("python3")

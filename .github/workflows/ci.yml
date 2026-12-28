@@ -140,7 +140,8 @@ jobs:
           rustup toolchain install stable --profile minimal && rustup default stable
           rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@cargo-ndk
+      - name: 安装 cargo-ndk
+        run: command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
