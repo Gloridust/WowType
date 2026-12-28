@@ -417,7 +417,10 @@ struct OverlaySurface {
     zwlr_layer_surface_v1 *layerSurface = nullptr;
     wl_output *layerOutput = nullptr;
     zwlr_layer_surface_v1_listener layerListener{};
+    wl_surface_listener surfaceListener{};
+    std::vector<wl_output *> enteredOutputs;
     int layerX = 0, layerY = 0, layerW = 0, layerH = 0;
+    bool hasFractionalScale = false;
     bool configured = false;
     bool awaitingConfigure = false;
     bool mapped = false;
@@ -448,6 +451,8 @@ struct OverlaySurface {
     bool takeRedrawPending();
     void handleConfigured();
     void handlePreferredScale(uint32_t scale);
+    void updateOutputScale(bool notify = true);
+    void forgetOutput(wl_output *output);
 };
 
 struct GridCell {
@@ -661,6 +666,7 @@ struct App {
     void setCornerRadius(uint32_t radius);
     void setWindowOpacity(double opacity);
     OutputInfo *primaryOutput() const;
+    OutputInfo *outputByWl(wl_output *output) const;
     OutputInfo *outputForPoint(double gx, double gy) const;
     OutputInfo *cursorOutput(const CursorInfo &cursor) const;
     std::vector<OverlayOutput> outputRects() const;
@@ -831,6 +837,8 @@ void handleFractionalPreferredScale(void *data, wp_fractional_scale_v1 *, uint32
 void handleLayerSurfaceConfigure(void *data, zwlr_layer_surface_v1 *layer, uint32_t serial, uint32_t w,
                                  uint32_t h);
 void handleLayerSurfaceClosed(void *data, zwlr_layer_surface_v1 *layer);
+void handleSurfaceEnter(void *data, wl_surface *surface, wl_output *output);
+void handleSurfaceLeave(void *data, wl_surface *surface, wl_output *output);
 void handleOutputName(void *, wl_output *, const char *) {}
 void handleOutputDescription(void *, wl_output *, const char *) {}
 void handleXdgOutputDone(void *, zxdg_output_v1 *) {}
@@ -867,6 +875,9 @@ OverlaySurface::OverlaySurface(App *owner, SurfaceMode role, const char *title, 
     if (!surface) {
         return;
     }
+    surfaceListener.enter = handleSurfaceEnter;
+    surfaceListener.leave = handleSurfaceLeave;
+    wl_surface_add_listener(surface, &surfaceListener, this);
     if (app->fractionalManager && app->viewporter) {
         fractional = wp_fractional_scale_manager_v1_get_fractional_scale(app->fractionalManager, surface);
         if (fractional) {
@@ -927,6 +938,9 @@ OverlaySurface::OverlaySurface(App *owner, SurfaceMode role, const char *title, 
         zwlr_layer_surface_v1_set_margin(layerSurface, layerY, 0, 0, layerX);
     }
     setInputRegion(nullptr);
+    if (mode == SurfaceMode::Layer && layerOutput) {
+        updateOutputScale(false);
+    }
     awaitingConfigure = true;
     wl_surface_commit(surface);
 }
@@ -1143,6 +1157,7 @@ void OverlaySurface::handleConfigured() {
 }
 
 void OverlaySurface::handlePreferredScale(uint32_t scale) {
+    hasFractionalScale = true;
     if (!viewport || scale == 0) {
         return;
     }
@@ -1152,6 +1167,48 @@ void OverlaySurface::handlePreferredScale(uint32_t scale) {
     }
     scale120 = scale;
     app->onScaleChanged();
+}
+
+void OverlaySurface::updateOutputScale(bool notify) {
+    if (!app) {
+        return;
+    }
+    if (fractional && hasFractionalScale) {
+        return;
+    }
+    double best = 0.0;
+    for (wl_output *output : enteredOutputs) {
+        if (auto *info = app->outputByWl(output)) {
+            best = std::max(best, info->effectiveScale());
+        }
+    }
+    if (best <= 0.0) {
+        if (auto *info = app->outputByWl(layerOutput)) {
+            best = info->effectiveScale();
+        }
+    }
+    if (best <= 0.0) {
+        return;
+    }
+    uint32_t next = 120;
+    if (viewport) {
+        next = static_cast<uint32_t>(std::clamp(iround(best * 120.0), 60, 600));
+    } else {
+        const int integerScale = std::max(1, iround(best));
+        next = static_cast<uint32_t>(std::clamp(integerScale * 120, 60, 600));
+    }
+    if (next == scale120) {
+        return;
+    }
+    scale120 = next;
+    if (notify) {
+        app->onScaleChanged();
+    }
+}
+
+void OverlaySurface::forgetOutput(wl_output *output) {
+    enteredOutputs.erase(std::remove(enteredOutputs.begin(), enteredOutputs.end(), output),
+                         enteredOutputs.end());
 }
 
 void handleOutputGeometry(void *data, wl_output *, int32_t x, int32_t y, int32_t, int32_t, int32_t,
@@ -1321,6 +1378,14 @@ void handleRegistryGlobalRemove(void *data, wl_registry *, uint32_t name) {
         if (app->gridSurface && app->gridSurface->layerOutput == removed) {
             app->gridSurface->closed = true;
         }
+        if (app->caretSurface && app->caretSurface->layerOutput == removed) {
+            app->caretSurface->closed = true;
+        }
+        for (auto *surface : {app->voiceSurface.get(), app->gridSurface.get(), app->caretSurface.get()}) {
+            if (surface) {
+                surface->forgetOutput(removed);
+            }
+        }
         if (info->xdgOutput) {
             zxdg_output_v1_destroy(info->xdgOutput);
             info->xdgOutput = nullptr;
@@ -1334,6 +1399,11 @@ void handleRegistryGlobalRemove(void *data, wl_registry *, uint32_t name) {
             info->output = nullptr;
         }
         app->outputs.erase(it);
+        for (auto *surface : {app->voiceSurface.get(), app->gridSurface.get(), app->caretSurface.get()}) {
+            if (surface && !surface->closed) {
+                surface->updateOutputScale();
+            }
+        }
         break;
     }
 }
@@ -1359,6 +1429,22 @@ void handleLayerSurfaceConfigure(void *data, zwlr_layer_surface_v1 *layer, uint3
 
 void handleLayerSurfaceClosed(void *data, zwlr_layer_surface_v1 *) {
     static_cast<OverlaySurface *>(data)->closed = true;
+}
+
+void handleSurfaceEnter(void *data, wl_surface *, wl_output *output) {
+    auto *surface = static_cast<OverlaySurface *>(data);
+    if (output &&
+        std::find(surface->enteredOutputs.begin(), surface->enteredOutputs.end(), output) ==
+            surface->enteredOutputs.end()) {
+        surface->enteredOutputs.push_back(output);
+    }
+    surface->updateOutputScale();
+}
+
+void handleSurfaceLeave(void *data, wl_surface *, wl_output *output) {
+    auto *surface = static_cast<OverlaySurface *>(data);
+    surface->forgetOutput(output);
+    surface->updateOutputScale();
 }
 
 void handleAppearanceColorScheme(void *data, treeland_appearance_v1 *, uint32_t scheme) {
@@ -1507,6 +1593,18 @@ bool App::initWayland(std::string &error) {
     rebuildFonts();
     updatePalette();
     return true;
+}
+
+OutputInfo *App::outputByWl(wl_output *output) const {
+    if (!output) {
+        return nullptr;
+    }
+    for (const auto &info : outputs) {
+        if (info->output == output) {
+            return info.get();
+        }
+    }
+    return nullptr;
 }
 
 OutputInfo *App::primaryOutput() const {
