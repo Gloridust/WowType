@@ -6,8 +6,46 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::RwLock;
 
 use crate::datetime::LocalTime;
+
+/// 外壳显式注入的沙盒目录（Android / iOS / 鸿蒙等无 `$HOME` 环境变量的平台使用）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OverrideDirs {
+    pub readonly_data_dir: Option<PathBuf>,
+    pub writable_user_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+}
+
+static OVERRIDE_DIRS: RwLock<OverrideDirs> = RwLock::new(OverrideDirs {
+    readonly_data_dir: None,
+    writable_user_dir: None,
+    cache_dir: None,
+});
+
+/// 设置外壳显式注入的目录（空路径忽略）。
+pub fn set_override_dirs(dirs: OverrideDirs) {
+    if let Ok(mut slot) = OVERRIDE_DIRS.write() {
+        if let Some(p) = dirs.readonly_data_dir.filter(|p| !p.as_os_str().is_empty()) {
+            slot.readonly_data_dir = Some(p);
+        }
+        if let Some(p) = dirs.writable_user_dir.filter(|p| !p.as_os_str().is_empty()) {
+            slot.writable_user_dir = Some(p);
+        }
+        if let Some(p) = dirs.cache_dir.filter(|p| !p.as_os_str().is_empty()) {
+            slot.cache_dir = Some(p);
+        }
+    }
+}
+
+/// 读取当前显式注入的目录。
+pub fn override_dirs() -> OverrideDirs {
+    OVERRIDE_DIRS
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
 
 /// Unix 秒 → 本地时间（按系统时区）。拿不到返回 None。
 pub fn local_time(seconds: i64) -> Option<LocalTime> {
@@ -59,8 +97,13 @@ fn local_tm(_seconds: i64) -> Option<libc::tm> {
     None
 }
 
-/// 家目录：`$HOME`，Windows 上没设（一般都没设）时用 `%USERPROFILE%`。
+/// 家目录：优先外壳注入的可写目录，再读 `$HOME`，Windows 上没设时用 `%USERPROFILE%`。
 pub fn home_dir() -> Option<PathBuf> {
+    if let Ok(slot) = OVERRIDE_DIRS.read() {
+        if let Some(dir) = &slot.writable_user_dir {
+            return Some(dir.clone());
+        }
+    }
     let from = |name: &str| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())
@@ -72,9 +115,13 @@ pub fn home_dir() -> Option<PathBuf> {
     home
 }
 
-/// 放可以重建的缓存（词库快照）的目录：`$XDG_CACHE_HOME`，Windows 上是 `%LOCALAPPDATA%`，
-/// 再不然 `~/.cache`。调用方在后面接 `wowtype/`。
+/// 放可以重建的缓存（词库快照）的目录：优先外壳注入的缓存目录，再读 `$XDG_CACHE_HOME` / `%LOCALAPPDATA%` / `~/.cache`。
 pub fn cache_dir() -> Option<PathBuf> {
+    if let Ok(slot) = OVERRIDE_DIRS.read() {
+        if let Some(dir) = &slot.cache_dir {
+            return Some(dir.clone());
+        }
+    }
     let from = |name: &str| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())

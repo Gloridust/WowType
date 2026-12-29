@@ -93,6 +93,7 @@ mod tests {
     fn clipboard_sink_feeds_copy_command() {
         let path = std::env::temp_dir().join(format!("wowtype_clip_{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&path);
+        #[cfg(not(windows))]
         let mut sink = ClipboardSink {
             copy_cmd: vec![
                 "sh".into(),
@@ -101,6 +102,20 @@ mod tests {
             ],
             paste_cmd: vec!["true".into()],
             backspace_cmd: vec!["true".into()],
+        };
+        #[cfg(windows)]
+        let mut sink = ClipboardSink {
+            copy_cmd: vec![
+                "powershell".into(),
+                "-NoProfile".into(),
+                "-Command".into(),
+                format!(
+                    "[Console]::InputEncoding = [Text.Encoding]::UTF8; [IO.File]::WriteAllText('{}', [Console]::In.ReadToEnd(), [Text.UTF8Encoding]::new($false))",
+                    path.display().to_string().replace('\'', "''")
+                ),
+            ],
+            paste_cmd: vec!["cmd".into(), "/C".into(), "exit 0".into()],
+            backspace_cmd: vec!["cmd".into(), "/C".into(), "exit 0".into()],
         };
         sink.insert("你好");
         let written = std::fs::read_to_string(&path).expect("应当写入文件");

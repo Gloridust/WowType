@@ -10,6 +10,8 @@
 //! - 输入法自己崩了、被杀了（来不及停它）：Linux 上内核替我们给它发 SIGTERM（[`spawn_server`]），
 //!   不会留下一个占着 1 GB 多内存的孤儿
 
+#![cfg_attr(not(feature = "desktop-subproc"), allow(dead_code, unused_imports))]
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -264,10 +266,17 @@ impl LocalServer {
                 "翻译失败：没找到 llama-server（在设置的「翻译」页点下载，或者自己装 llama.cpp）"
                     .to_string()
             })?;
+            #[cfg(not(feature = "desktop-subproc"))]
+            {
+                let _ = (config, server);
+                return Err("当前构建未启用外部 llama-server 子进程（移动端沙盒不支持）".to_string());
+            }
+            #[cfg(feature = "desktop-subproc")]
             // 进程一起来（QUICK_EXIT 以内）就退出，多半是端口被别人抢了（free_port 放掉到
             // llama-server 绑上之间）：换个端口马上再试，最多 3 次。载入了一阵才退出的（模型坏了、
             // 版本不对）重试也没用，还要再等一遍载入，直接报错
             let mut attempt = 0;
+            #[cfg(feature = "desktop-subproc")]
             loop {
                 attempt += 1;
                 let port = free_port().ok_or("翻译失败：找不到空闲端口")?;
@@ -671,6 +680,7 @@ mod tests {
             .is_ok_and(|s| s.success())
     }
 
+    #[cfg(feature = "desktop-subproc")]
     #[test]
     fn starts_on_demand_and_stops_when_idle() {
         if !python_available() {
@@ -702,6 +712,7 @@ mod tests {
         assert_ne!(server.pid(), Some(pid));
     }
 
+    #[cfg(feature = "desktop-subproc")]
     #[test]
     fn restarts_after_crash_and_shutdown_kills() {
         if !python_available() {
@@ -719,6 +730,7 @@ mod tests {
         assert!(!server.is_running());
     }
 
+    #[cfg(feature = "desktop-subproc")]
     #[test]
     fn server_that_exits_reports_after_retries() {
         // 起来就退出（端口被抢、模型文件不对）：换端口试 3 次，还不行才报错，不会卡住
@@ -734,6 +746,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20));
     }
 
+    #[cfg(feature = "desktop-subproc")]
     #[test]
     fn server_that_dies_after_loading_is_not_retried() {
         // 载入了一阵才退出（模型坏了、版本不对）：重试也一样，只起一次
@@ -746,6 +759,7 @@ mod tests {
         assert_eq!(launch_count(&launches), 1);
     }
 
+    #[cfg(feature = "desktop-subproc")]
     #[test]
     fn retries_after_a_quick_exit_and_then_serves() {
         // 第一次起来就退出（像端口被抢），第二次正常：换端口重试后能用
@@ -856,6 +870,7 @@ mod tests {
         assert!(elsewhere.join(LEGACY_MODEL_FILE).is_file());
     }
 
+    #[cfg(feature = "desktop-subproc")]
     #[test]
     fn switches_to_the_new_model_once_it_appears() {
         if !python_available() {

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WowType 输入法</string>
+    <string name="ime_name">WowType 拼音</string>
+    <string name="subtype_zh_cn">中文（拼音）</string>
+</resources>

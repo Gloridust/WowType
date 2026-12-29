@@ -25,15 +25,21 @@
 //! 加标记以前发布的 lm-2026.11.09 没有这个词，按字节数认（[`crate::datamark::LEGACY_OFFICIAL_LM`]）。
 //! 训练完用 [`set_data_marker`] 加标记（`tools/datamark.py stamp` 是同样的做法）。
 
+use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 
 use crate::datamark::{self, DataMarker};
 use crate::lm::LanguageModel;
+use crate::mmap_store::{Arr, Blob};
 
 pub const MAGIC: &[u8; 4] = b"WTLM";
 pub const VERSION: u32 = 1;
+/// 零拷贝只读 mmap 格式（8 字节对齐 + 预计算 slots 哈希表 + 校验和），供移动端与桌面快速冷启动使用。
+pub const VERSION_V2: u32 = 2;
+const V2_HEADER_LEN: usize = 88;
 pub const BOS: &str = "<s>";
 
 /// 模型里没有的词，回退分最低给到这里（自然对数）。
@@ -45,30 +51,235 @@ const EMPTY_SLOT: u32 = 0;
 pub struct WordLm {
     /// 词 -> 编号的开放寻址表：存「编号 + 1」，0 是空位。和词本身分开放，
     /// 束搜索每次查词不用为 String 分配内存、算 SipHash（#227）
-    slots: Vec<u32>,
+    slots: Arr<u32>,
     /// 词表的字连成一整块，第 i 个词是 `word_bytes[word_end[i-1]..word_end[i]]`（#233：几十万个
     /// String 各一次堆分配，比字本身多占好几倍）
-    word_bytes: Vec<u8>,
-    word_end: Vec<u32>,
-    backoff: Vec<f32>,
-    starts: Vec<u32>,
-    curs: Vec<u32>,
-    scores: Vec<f32>,
+    word_bytes: Arr<u8>,
+    word_end: Arr<u32>,
+    backoff: Arr<f32>,
+    starts: Arr<u32>,
+    curs: Arr<u32>,
+    scores: Arr<f32>,
     marker: Option<DataMarker>,
+    /// 保活只读映射内存：必须声明在所有 `Arr` 字段之后，确保先释放切片再 munmap。
+    _blob: Option<Arc<Blob>>,
 }
 
 impl WordLm {
-    /// 从文件读。边读边放进最后的数组，不先把整个文件读进内存（#233：38 MB 的模型以前载入时
-    /// 要多占一份文件大小的内存）。
+    /// 从文件读：自动识别 WTLM v2（零拷贝只读 mmap）与 v1（流式读入，向后兼容）。
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
+        let mut file = std::fs::File::open(path).with_context(|| format!("读取 {}", path.display()))?;
+        let mut head = [0u8; 8];
+        file.read_exact(&mut head)
+            .with_context(|| format!("读取 {} 文件头", path.display()))?;
+        if &head[..4] != MAGIC {
+            bail!("解析 {}: 不是 WowType 词级语言模型", path.display());
+        }
+        let version = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        if version == VERSION_V2 {
+            drop(file);
+            return Self::open_mapped(path).with_context(|| format!("映射 {}", path.display()));
+        }
+        drop(file);
         let file = std::fs::File::open(path).with_context(|| format!("读取 {}", path.display()))?;
         let mut reader = std::io::BufReader::with_capacity(1 << 16, file);
         Self::parse(&mut reader).with_context(|| format!("解析 {}", path.display()))
     }
 
+    /// 以只读 mmap 方式打开 WTLM v2 文件（Unix 零堆内存占用）。
+    pub fn open_mapped<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let blob = Arc::new(Blob::open(path.as_ref())?);
+        Self::from_v2_blob(blob)
+    }
+
     pub fn from_bytes(mut data: &[u8]) -> Result<Self> {
+        if data.len() >= 8 && &data[..4] == MAGIC {
+            let version = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+            if version == VERSION_V2 {
+                let blob = Arc::new(Blob::from_bytes(data));
+                return Self::from_v2_blob(blob);
+            }
+        }
         Self::parse(&mut data)
+    }
+
+    fn from_v2_blob(blob: Arc<Blob>) -> Result<Self> {
+        let b = blob.bytes();
+        if b.len() < V2_HEADER_LEN {
+            bail!("WTLM v2 文件截断");
+        }
+        if &b[..4] != MAGIC {
+            bail!("不是 WowType 词级语言模型");
+        }
+        let u32_at = |off: usize| -> u32 {
+            u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+        };
+        let u64_at = |off: usize| -> u64 {
+            u64::from_le_bytes([
+                b[off],
+                b[off + 1],
+                b[off + 2],
+                b[off + 3],
+                b[off + 4],
+                b[off + 5],
+                b[off + 6],
+                b[off + 7],
+            ])
+        };
+        let version = u32_at(4);
+        if version != VERSION_V2 {
+            bail!("期望 WTLM v2，实际版本 {version}");
+        }
+        let n = u32_at(8) as usize;
+        let m = u32_at(12) as usize;
+        let slot_count = u32_at(16) as usize;
+        let word_bytes_len = u32_at(20) as usize;
+        let expected_sum = u64_at(24);
+        if hash_bytes(&b[32..]) != expected_sum {
+            bail!("WTLM v2 校验和不匹配");
+        }
+        if slot_count < 2 || !slot_count.is_power_of_two() {
+            bail!("WTLM v2 哈希槽数量非法");
+        }
+        let off_slots = usize::try_from(u64_at(32)).context("偏移溢出")?;
+        let off_word_bytes = usize::try_from(u64_at(40)).context("偏移溢出")?;
+        let off_word_end = usize::try_from(u64_at(48)).context("偏移溢出")?;
+        let off_backoff = usize::try_from(u64_at(56)).context("偏移溢出")?;
+        let off_starts = usize::try_from(u64_at(64)).context("偏移溢出")?;
+        let off_curs = usize::try_from(u64_at(72)).context("偏移溢出")?;
+        let off_scores = usize::try_from(u64_at(80)).context("偏移溢出")?;
+
+        let slots: Arr<u32> = blob.section(off_slots, slot_count).context("slots 节越界或未对齐")?;
+        let word_bytes: Arr<u8> = blob
+            .section(off_word_bytes, word_bytes_len)
+            .context("word_bytes 节越界")?;
+        let word_end: Arr<u32> = blob.section(off_word_end, n).context("word_end 节越界或未对齐")?;
+        let backoff: Arr<f32> = blob.section(off_backoff, n).context("backoff 节越界或未对齐")?;
+        let starts: Arr<u32> = blob
+            .section(off_starts, n.checked_add(1).context("词数溢出")?)
+            .context("starts 节越界或未对齐")?;
+        let curs: Arr<u32> = blob.section(off_curs, m).context("curs 节越界或未对齐")?;
+        let scores: Arr<f32> = blob.section(off_scores, m).context("scores 节越界或未对齐")?;
+
+        // 结构完整性校验：防止损坏文件导致查询越界或探测死循环
+        if n > 0 {
+            if word_end[n - 1] as usize != word_bytes_len {
+                bail!("WTLM v2 词表偏移末尾不匹配");
+            }
+            if word_end.windows(2).any(|w| w[0] > w[1]) {
+                bail!("WTLM v2 词表偏移非单调");
+            }
+        }
+        let mut has_empty = false;
+        for &s in slots.iter() {
+            if s == EMPTY_SLOT {
+                has_empty = true;
+            } else if (s - 1) as usize >= n {
+                bail!("WTLM v2 哈希槽编号越界");
+            }
+        }
+        if !has_empty {
+            bail!("WTLM v2 哈希表缺少空槽");
+        }
+        if starts.last().copied() != Some(m as u32) || starts.windows(2).any(|w| w[0] > w[1]) {
+            bail!("WTLM v2 二元组索引损坏");
+        }
+        if curs.iter().any(|&c| c as usize >= n) {
+            bail!("WTLM v2 二元组词编号越界");
+        }
+        let marker = if n > 1 {
+            let s = word_end[0] as usize;
+            let e = word_end[1] as usize;
+            std::str::from_utf8(&word_bytes[s..e])
+                .ok()
+                .filter(|w| w.starts_with(datamark::KEY))
+                .and_then(DataMarker::parse)
+        } else {
+            None
+        };
+        Ok(Self {
+            slots,
+            word_bytes,
+            word_end,
+            backoff,
+            starts,
+            curs,
+            scores,
+            marker,
+            _blob: Some(blob),
+        })
+    }
+
+    /// 导出为 WTLM v2（8 字节对齐，可直接零拷贝 mmap）。
+    pub fn to_v2_bytes(&self) -> Vec<u8> {
+        let n = self.word_end.len();
+        let m = self.curs.len();
+        let slot_count = self.slots.len();
+        let word_bytes_len = self.word_bytes.len();
+
+        let align8 = |v: usize| (v + 7) & !7;
+        let off_slots = align8(V2_HEADER_LEN);
+        let off_word_bytes = align8(off_slots + slot_count * 4);
+        let off_word_end = align8(off_word_bytes + word_bytes_len);
+        let off_backoff = align8(off_word_end + n * 4);
+        let off_starts = align8(off_backoff + n * 4);
+        let off_curs = align8(off_starts + (n + 1) * 4);
+        let off_scores = align8(off_curs + m * 4);
+        let total = align8(off_scores + m * 4);
+
+        let mut out = vec![0u8; total];
+        out[..4].copy_from_slice(MAGIC);
+        out[4..8].copy_from_slice(&VERSION_V2.to_le_bytes());
+        out[8..12].copy_from_slice(&(n as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(m as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&(slot_count as u32).to_le_bytes());
+        out[20..24].copy_from_slice(&(word_bytes_len as u32).to_le_bytes());
+        out[32..40].copy_from_slice(&(off_slots as u64).to_le_bytes());
+        out[40..48].copy_from_slice(&(off_word_bytes as u64).to_le_bytes());
+        out[48..56].copy_from_slice(&(off_word_end as u64).to_le_bytes());
+        out[56..64].copy_from_slice(&(off_backoff as u64).to_le_bytes());
+        out[64..72].copy_from_slice(&(off_starts as u64).to_le_bytes());
+        out[72..80].copy_from_slice(&(off_curs as u64).to_le_bytes());
+        out[80..88].copy_from_slice(&(off_scores as u64).to_le_bytes());
+
+        let write_u32s = |dst: &mut [u8], src: &[u32]| {
+            for (chunk, &v) in dst.chunks_exact_mut(4).zip(src.iter()) {
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let write_f32s = |dst: &mut [u8], src: &[f32]| {
+            for (chunk, &v) in dst.chunks_exact_mut(4).zip(src.iter()) {
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        write_u32s(&mut out[off_slots..off_slots + slot_count * 4], &self.slots);
+        out[off_word_bytes..off_word_bytes + word_bytes_len].copy_from_slice(&self.word_bytes);
+        write_u32s(&mut out[off_word_end..off_word_end + n * 4], &self.word_end);
+        write_f32s(&mut out[off_backoff..off_backoff + n * 4], &self.backoff);
+        write_u32s(&mut out[off_starts..off_starts + (n + 1) * 4], &self.starts);
+        write_u32s(&mut out[off_curs..off_curs + m * 4], &self.curs);
+        write_f32s(&mut out[off_scores..off_scores + m * 4], &self.scores);
+
+        let checksum = hash_bytes(&out[32..]);
+        out[24..32].copy_from_slice(&checksum.to_le_bytes());
+        out
+    }
+
+    /// 当前模型占用的堆内存字节数（只读 mmap 模式下为 0）。
+    pub fn heap_bytes(&self) -> usize {
+        self.slots.heap_bytes()
+            + self.word_bytes.heap_bytes()
+            + self.word_end.heap_bytes()
+            + self.backoff.heap_bytes()
+            + self.starts.heap_bytes()
+            + self.curs.heap_bytes()
+            + self.scores.heap_bytes()
+    }
+
+    /// 是否通过操作系统 `mmap` 只读映射加载。
+    pub fn is_mapped(&self) -> bool {
+        self._blob.as_ref().is_some_and(|b| b.is_mapped())
     }
 
     fn parse(r: &mut impl std::io::Read) -> Result<Self> {
@@ -139,14 +350,15 @@ impl WordLm {
             bail!("文件末尾多了 {} 字节", rest.len());
         }
         Ok(Self {
-            slots,
-            word_bytes,
-            word_end,
-            backoff,
-            starts,
-            curs,
-            scores,
+            slots: Arr::Owned(slots),
+            word_bytes: Arr::Owned(word_bytes),
+            word_end: Arr::Owned(word_end),
+            backoff: Arr::Owned(backoff),
+            starts: Arr::Owned(starts),
+            curs: Arr::Owned(curs),
+            scores: Arr::Owned(scores),
             marker,
+            _blob: None,
         })
     }
 
@@ -558,6 +770,13 @@ pub fn build(counts: &Counts, config: BuildConfig) -> Result<(Vec<u8>, usize, us
     Ok((out, words.len(), m))
 }
 
+/// 直接构建 WTLM v2（零拷贝只读 mmap 格式），返回 (字节, 词数, 二元组数)。
+pub fn build_v2(counts: &Counts, config: BuildConfig) -> Result<(Vec<u8>, usize, usize)> {
+    let (v1, n, m) = build(counts, config)?;
+    let lm = WordLm::from_bytes(&v1)?;
+    Ok((lm.to_v2_bytes(), n, m))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +835,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn v2_mmap_round_trip_and_checksum() {
+        let words: Vec<String> = ["<s>", "我们", "明天", "见", "面"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let key = |a: u64, b: u64| a << 32 | b;
+        let counts = Counts {
+            words,
+            unigram: vec![10, 10, 9, 6, 50],
+            history: vec![10, 8, 7, 0, 0],
+            bigram: vec![(key(0, 1), 10), (key(1, 2), 8), (key(2, 3), 6)],
+        };
+        let (v1_bytes, n1, m1) = build(&counts, BuildConfig::default()).unwrap();
+        let (v2_bytes, n2, m2) = build_v2(&counts, BuildConfig::default()).unwrap();
+        assert_eq!((n1, m1), (n2, m2));
+
+        let lm1 = WordLm::from_bytes(&v1_bytes).unwrap();
+        let lm2 = WordLm::from_bytes(&v2_bytes).unwrap();
+        assert_eq!(lm2.heap_bytes(), 0);
+        for (prev, cur) in [
+            (None, "我们"),
+            (Some("我们"), "明天"),
+            (Some("明天"), "见"),
+            (Some("明天"), "面"),
+            (Some("明天"), "不认识"),
+        ] {
+            assert_eq!(lm1.score(prev, cur), lm2.score(prev, cur));
+        }
+        assert_eq!(lm1.top_next("明天", 5), lm2.top_next("明天", 5));
+
+        // 篡改一个字节后校验和必须拒绝
+        let mut damaged = v2_bytes.clone();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 0xff;
+        assert!(WordLm::from_bytes(&damaged).is_err());
+    }
 
     /// 加了标记的模型分数一样；标记能读出来、能换；文件开头就能认出标记。
     #[test]

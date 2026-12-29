@@ -20,3 +20,8 @@ serde_json = "1"
 # 找各个网卡的广播地址（getifaddrs）
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[features]
+default = ["desktop-subproc"]
+# 桌面端通过系统 curl 子进程访问中转服务；移动端沙盒关闭此特性，改用宿主 HTTP 回调
+desktop-subproc = []

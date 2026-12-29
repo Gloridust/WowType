@@ -105,6 +105,117 @@ jobs:
       - name: 语音的数值内核（32 位也走 AVX2）
         run: cargo test -p wowtype-voice --lib --locked --target i686-pc-windows-msvc kernels
 
+  core-mobile-check:
+    # 移动端核心解耦检查（无 cpal、无 curl/llama-server 子进程依赖）与 Android / iOS / 鸿蒙交叉编译检查。
+    name: Rust 核心移动端编译检查
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: |
+          rustup target add aarch64-linux-android aarch64-apple-ios aarch64-unknown-linux-ohos
+      - uses: Swatinem/rust-cache@v2
+      - name: 移动端 feature 单元测试（零外部子进程/无音频采集）
+        run: cargo test -p wowtype-core --no-default-features --features mobile --lib --locked
+      - name: Android / iOS / 鸿蒙目标交叉编译检查
+        run: |
+          cargo check -p wowtype-core --no-default-features --features mobile --target aarch64-linux-android --locked
+          cargo check -p wowtype-core --no-default-features --features mobile --target aarch64-apple-ios --locked
+          cargo check -p wowtype-core --no-default-features --features mobile --target aarch64-unknown-linux-ohos --locked
+      - name: Android JNI 桥接层测试与交叉编译检查
+        run: |
+          cargo test --manifest-path bindings/android-jni/Cargo.toml --lib
+          cargo check --manifest-path bindings/android-jni/Cargo.toml --target aarch64-linux-android
+
+  android-app:
+    # Android 输入法（mobile/android/）：编译三 ABI JNI 动态库、打 R8 压缩的分包 APK 与 AAB。
+    # 发版时 APK（WowType-<版本>-android-*.apk）随 pkg-android 一起进入 GitHub Release。
+    name: Android 输入法
+    needs: data
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust 与 Android 编译目标
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: 安装 cargo-ndk
+        run: command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - uses: actions/download-artifact@v4
+        with:
+          name: data
+          path: dist/data
+      - name: 编译三 ABI JNI 动态库（arm64-v8a / armeabi-v7a / x86_64）
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          bash scripts/build-android-jni.sh
+          ls -lh mobile/android/app/src/main/jniLibs/*/*.so
+      - name: 解码 Release 签名密钥（仓库配了 Secrets 才启用）
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "未配置 ANDROID_KEYSTORE_BASE64，将使用调试签名打包"
+            exit 0
+          fi
+          ks="$RUNNER_TEMP/wowtype-release.jks"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$ks"
+          echo "WOWTYPE_KEYSTORE_FILE=$ks" >> "$GITHUB_ENV"
+          echo "WOWTYPE_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+          echo "WOWTYPE_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "WOWTYPE_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+      - name: 版本号
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            version=${GITHUB_REF_NAME#v}
+          else
+            base=$(sed -n 's/^version = "\(.*\)"/\1/p' core/Cargo.toml | head -1)
+            version="${base}-git$(date -u +%Y%m%d).$(echo "$GITHUB_SHA" | cut -c1-7)"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: 构建 Release 分包 APK 与 AAB（R8 混淆压缩）
+        working-directory: mobile/android
+        run: |
+          gradle :app:assembleRelease -PenableAbiSplits=true --no-daemon
+          gradle :app:bundleRelease --no-daemon
+      - name: 归档与合规检查
+        run: |
+          mkdir -p dist/android
+          cp mobile/android/app/build/outputs/apk/release/app-arm64-v8a-release.apk "dist/android/WowType-${VERSION}-android-arm64-v8a.apk"
+          cp mobile/android/app/build/outputs/apk/release/app-armeabi-v7a-release.apk "dist/android/WowType-${VERSION}-android-armeabi-v7a.apk"
+          cp mobile/android/app/build/outputs/apk/release/app-x86_64-release.apk "dist/android/WowType-${VERSION}-android-x86_64.apk"
+          cp mobile/android/app/build/outputs/apk/release/app-universal-release.apk "dist/android/WowType-${VERSION}-android-universal.apk"
+          cp mobile/android/app/build/outputs/bundle/release/app-release.aab "dist/android/WowType-${VERSION}-android.aab"
+          # 微信输入法的私有模型不许随包分发
+          if unzip -l "dist/android/WowType-${VERSION}-android-arm64-v8a.apk" | grep -Ei 'wtlocal|nlrgpt2|gguf|HY-MT|wetype'; then
+            echo "APK 里有不能分发的模型"; exit 1
+          fi
+          ls -lh dist/android/
+      - uses: actions/upload-artifact@v4
+        with:
+          # 叫 pkg-*：发版任务按 pkg-* 收安装包进入 Release
+          name: pkg-android
+          path: dist/android/*.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-aab
+          path: dist/android/*.aab
+          retention-days: 7
+          if-no-files-found: error
+
   windows:
     # Windows 输入法（windows/，TSF 文本服务，见 docs/WINDOWS.md）：核心在 Windows 上的测试、
     # 编 x64 的核心静态库和输入法 DLL、按键测试（小词库 + 真实词库）、设置契约、打 zip、
@@ -983,7 +1094,7 @@ jobs:
   release:
     name: 发布
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [installer, core, data, data-wanxiang, addon, arch, fedora, nix, macos-app, windows]
+    needs: [installer, core, data, data-wanxiang, addon, arch, fedora, nix, macos-app, windows, android-app]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -1067,6 +1178,10 @@ jobs:
           安装程序没有代码签名：Windows 提示「Windows 已保护你的电脑」时点「更多信息」→「仍要运行」。
           输入行为和 Linux、macOS 是同一份，但 Windows 版还没在很多电脑、很多应用上试过；设置窗口「常规」页的「复制诊断信息」贴进 issue 就好。
           还没有的（检查更新、代码签名等）见 [docs/WINDOWS.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/WINDOWS.md)。
+
+          ## 安装（Android 8.0 以上，预览版）
+
+          主流手机下载 \`WowType-${GITHUB_REF_NAME#v}-android-arm64-v8a.apk\` 安装即可（不确定架构可下 \`WowType-${GITHUB_REF_NAME#v}-android-universal.apk\`），已内置完整词库与语言模型，装完后在系统「语言与输入法」中启用 WowType。
 
           安装包里的词库来自 [rime-ice](https://github.com/iDvel/rime-ice)（GPL-3.0），词频另用了 [Tatoeba](https://tatoeba.org) 的中文句子（CC BY 2.0 FR）统计，词级语言模型 words.lm 和整句增强模型 nnlm.bin 是 CC BY-SA 4.0；详见安装包里的 DATA-SOURCE.txt。
           五笔 86 码表 wubi86.tsv 来自 [rime-wubi](https://github.com/rime/rime-wubi)（LGPL-3.0），作者和钉死的提交见随包的 WUBI-AUTHORS、WUBI-SOURCE.txt。

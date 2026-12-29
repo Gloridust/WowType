@@ -22,8 +22,10 @@ pub mod lexicon;
 mod lexstore;
 pub mod llama;
 pub mod lm;
+pub(crate) mod mmap_store;
 pub mod nnlm;
 pub mod platform;
+pub mod predict;
 pub mod preedit;
 pub mod rank;
 pub mod readings;
@@ -32,6 +34,7 @@ pub mod saver;
 pub mod session;
 pub mod session_ffi;
 pub mod shuangpin;
+pub mod spatial;
 pub mod stats;
 pub mod stats_ffi;
 pub mod syllable;
@@ -40,6 +43,7 @@ pub mod symbols;
 pub mod sync_ffi;
 #[cfg(not(feature = "sync"))]
 pub mod sync_stub;
+pub mod t9;
 pub mod train;
 pub mod translate;
 pub mod translate_ffi;
@@ -359,6 +363,24 @@ impl Engine {
 
     pub fn has_nnlm(&self) -> bool {
         self.nnlm.read().map(|m| m.is_some()).unwrap_or(false)
+    }
+
+    /// 调整神经语言模型前缀缓存上限（移动端按内存档位调小或设 0 关闭缓存）。
+    pub fn set_nnlm_cache_cap(&self, cap: usize) {
+        if let Ok(slot) = self.nnlm.read() {
+            if let Some(model) = slot.as_ref() {
+                model.set_cache_cap(cap);
+            }
+        }
+    }
+
+    /// 释放引擎内可重建的运行时缓存（如 NNLM 前缀 KV 缓存），供移动端内存告警时调用。
+    pub fn release_memory(&self) {
+        if let Ok(slot) = self.nnlm.read() {
+            if let Some(model) = slot.as_ref() {
+                model.clear_cache();
+            }
+        }
     }
 
     /// 设置光标前的文本（上一次上屏的内容）。
@@ -795,7 +817,7 @@ impl Engine {
     }
 
     /// 词库里的写法在候选里显示成什么：开着繁体就转一次。
-    pub(crate) fn shown_text(&self, text: &str) -> String {
+    pub fn shown_text(&self, text: &str) -> String {
         match self.converter.read() {
             Ok(conv) if self.config.traditional && !conv.is_empty() => conv.convert(text),
             _ => text.to_string(),

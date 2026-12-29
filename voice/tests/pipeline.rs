@@ -74,8 +74,11 @@ fn wav_roundtrip_preserves_samples() {
 #[test]
 fn process_channel_receives_valid_wav() {
     // 用 {wav} 占位符让脚本自己检查文件是否存在且非空
-    let mut ch =
-        ProcessChannel::from_command_line("probe", r#"sh -c "test -s {wav} && echo 收到音频""#);
+    #[cfg(not(windows))]
+    let cmd = r#"sh -c "test -s {wav} && echo 收到音频""#;
+    #[cfg(windows)]
+    let cmd = r#"powershell -NoProfile -Command "[Console]::OutputEncoding = [Text.Encoding]::UTF8; if ((Get-Item -LiteralPath '{wav}').Length -gt 0) { [Console]::Out.Write('收到音频') }""#;
+    let mut ch = ProcessChannel::from_command_line("probe", cmd);
     ch.feed(&tone(10, 4000));
     assert_eq!(ch.finish().as_deref(), Some("收到音频"));
 }

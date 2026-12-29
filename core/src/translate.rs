@@ -17,6 +17,8 @@
 //! 由 [`crate::llama::LocalServer`] 起一个只监听本机的 `llama-server`，闲置一段时间后停掉，
 //! 请求还是走同一套 OpenAI 格式的接口。
 
+#![cfg_attr(not(feature = "desktop-subproc"), allow(dead_code, unused_imports))]
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -743,7 +745,30 @@ fn run_local_or_remote(
     }
 }
 
+/// 后台线程（无外部子进程构建）：直接提示由外壳通过 WowtypeTranslateBackend 发起网络翻译。
+#[cfg(not(feature = "desktop-subproc"))]
+fn run_job(
+    shared: Arc<Mutex<Inner>>,
+    id: u64,
+    config: TranslateConfig,
+    _source: String,
+    _cache_key: String,
+) {
+    let key = request_key(&config);
+    let message = redact(
+        "当前构建未启用外部 curl 子进程，请通过外壳 WowtypeTranslateBackend 发起网络翻译",
+        &key,
+    );
+    let mut inner = shared.lock().unwrap();
+    if inner.job.id == id {
+        inner.job.state = JobState::Error;
+        inner.job.error = message;
+        inner.job.child = None;
+    }
+}
+
 /// 后台线程：起 curl，边读边把译文写进共享状态。job 被换掉（id 变了）就不再写。
+#[cfg(feature = "desktop-subproc")]
 fn run_job(
     shared: Arc<Mutex<Inner>>,
     id: u64,
@@ -928,8 +953,8 @@ fn run_job(
 mod tests {
     use super::*;
 
-    // 假的 llama-server 是 Python 脚本（带 #!），只在 Unix 上起得来
-    #[cfg(unix)]
+    // 假的 llama-server 是 Python 脚本（带 #!），只在启用外部子进程的 Unix 构建上起得来
+    #[cfg(all(unix, feature = "desktop-subproc"))]
     #[test]
     fn local_model_end_to_end() {
         if !std::process::Command::new("python3")
@@ -1370,7 +1395,14 @@ mod tests {
     }
 
     fn have_curl() -> bool {
-        Command::new("curl").arg("--version").output().is_ok()
+        #[cfg(not(feature = "desktop-subproc"))]
+        {
+            false
+        }
+        #[cfg(feature = "desktop-subproc")]
+        {
+            Command::new("curl").arg("--version").output().is_ok()
+        }
     }
 
     /// 本机起一个假的 OpenAI 服务：检查请求，按 SSE 一块块回。
