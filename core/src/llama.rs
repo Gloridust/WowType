@@ -680,6 +680,7 @@ mod tests {
             .is_ok_and(|s| s.success())
     }
 
+    #[cfg(feature = "desktop-subproc")]
     #[test]
     fn starts_on_demand_and_stops_when_idle() {
         if !python_available() {
@@ -711,6 +712,7 @@ mod tests {
         assert_ne!(server.pid(), Some(pid));
     }
 
+    #[cfg(feature = "desktop-subproc")]
     #[test]
     fn restarts_after_crash_and_shutdown_kills() {
         if !python_available() {
@@ -728,6 +730,7 @@ mod tests {
         assert!(!server.is_running());
     }
 
+    #[cfg(feature = "desktop-subproc")]
     #[test]
     fn server_that_exits_reports_after_retries() {
         // 起来就退出（端口被抢、模型文件不对）：换端口试 3 次，还不行才报错，不会卡住
@@ -743,6 +746,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20));
     }
 
+    #[cfg(feature = "desktop-subproc")]
     #[test]
     fn server_that_dies_after_loading_is_not_retried() {
         // 载入了一阵才退出（模型坏了、版本不对）：重试也一样，只起一次
@@ -755,6 +759,7 @@ mod tests {
         assert_eq!(launch_count(&launches), 1);
     }
 
+    #[cfg(feature = "desktop-subproc")]
     #[test]
     fn retries_after_a_quick_exit_and_then_serves() {
         // 第一次起来就退出（像端口被抢），第二次正常：换端口重试后能用
@@ -865,6 +870,7 @@ mod tests {
         assert!(elsewhere.join(LEGACY_MODEL_FILE).is_file());
     }
 
+    #[cfg(feature = "desktop-subproc")]
     #[test]
     fn switches_to_the_new_model_once_it_appears() {
         if !python_available() {
