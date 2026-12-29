@@ -32,6 +32,22 @@ val hasReleaseSigning = releaseStoreFile != null &&
     releaseKeyAlias.isNotEmpty() &&
     releaseKeyPassword.isNotEmpty()
 
+val cargoVersion = rootProject.file("../../core/Cargo.toml")
+    .takeIf { it.exists() }
+    ?.readLines()
+    ?.firstOrNull { it.trim().startsWith("version = \"") }
+    ?.substringAfter("version = \"")
+    ?.substringBefore("\"")
+    ?.trim()
+    ?: "0.7.18"
+val resolvedVersionName = (findProperty("wowtypeVersion") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+    ?: System.getenv("VERSION")?.trim()?.takeIf { it.isNotEmpty() }
+    ?: cargoVersion
+val resolvedVersionCode = run {
+    val nums = cargoVersion.split(".").mapNotNull { it.toIntOrNull() }
+    if (nums.size >= 3) (nums[0] * 10000 + nums[1] * 100 + nums[2]).coerceAtLeast(1) else 1
+}
+
 val syncDemoAssets by tasks.registering(Copy::class) {
     val coreDataDir = rootProject.file("../../core/data")
     val distDataDir = rootProject.file("../../dist/data")
@@ -40,7 +56,7 @@ val syncDemoAssets by tasks.registering(Copy::class) {
     }
     if (bundleFullModels && distDataDir.exists()) {
         from(distDataDir) {
-            include("lexicon.tsv", "words.lm", "nnlm.bin")
+            include("lexicon.tsv", "words.lm", "nnlm.bin", "LICENSE", "SOURCE.txt", "DATA-MANIFEST")
         }
     }
     into(layout.buildDirectory.dir("generated/wowtypeAssets/wowtype"))
@@ -54,8 +70,8 @@ android {
         applicationId = "com.wowtype.ime"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
 
         if (!enableAbiSplits) {
             ndk {

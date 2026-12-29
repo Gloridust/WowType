@@ -691,7 +691,7 @@ class WowtypeInputMethodService : InputMethodService() {
         val ic = currentInputConnection ?: return
         val b = bridge
         if (b == null && chineseMode &&
-            (event is KeyboardView.KeyEvent.CharKey && event.ch.isLetter() || event is KeyboardView.KeyEvent.T9Digit)
+            (event is KeyboardView.KeyEvent.CharKey && event.ch in 'a'..'z' || event is KeyboardView.KeyEvent.T9Digit)
         ) {
             candidateBar.showStatus(statusMessage ?: "词库加载中，请稍候...")
             return
@@ -840,6 +840,21 @@ class WowtypeInputMethodService : InputMethodService() {
             }
 
             is KeyboardView.KeyEvent.CharKey -> {
+                if (event.ch in 'A'..'Z') {
+                    if (t9Candidates.isNotEmpty()) {
+                        val top = t9Candidates.first().text
+                        ic.finishComposingText()
+                        ic.commitText(top, 1)
+                        clearT9State()
+                        hasActivePreedit = false
+                    } else if (hasActivePreedit) {
+                        val commitFrame = b?.reset(commitPending = true)
+                        clearT9State()
+                        applyFrame(commitFrame)
+                    }
+                    ic.commitText(event.ch.toString(), 1)
+                    return
+                }
                 val frame = b?.key(event.ch.code, prevChar = prevChar())
                 if (frame != null && frame.handled) {
                     applyFrame(frame)

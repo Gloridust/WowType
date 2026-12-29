@@ -14,9 +14,12 @@ import android.os.Build
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.webkit.JavascriptInterface
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -80,7 +83,7 @@ class AiRecorderActivity : AppCompatActivity() {
         renderSnapshot(snap)
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -220,6 +223,17 @@ class AiRecorderActivity : AppCompatActivity() {
                 cornerRadius = 10f * dp
             }
             setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            setOnTouchListener { v, event ->
+                if (v.canScrollVertically(1) || v.canScrollVertically(-1)) {
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+                false
+            }
         }
         studioContent.addView(transcriptEditor, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
@@ -248,8 +262,17 @@ class AiRecorderActivity : AppCompatActivity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addJavascriptInterface(PreviewHeightBridge(), "WowtypePreview")
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    injectHeightObserver(view)
+                }
+            }
         }
-        previewSection.addView(webView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (420 * dp).toInt()))
+        previewSection.addView(webView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (360 * dp).toInt()))
         studioContent.addView(previewSection)
 
         studioScroll = ScrollView(this).apply {
@@ -395,6 +418,60 @@ class AiRecorderActivity : AppCompatActivity() {
         }
     }
 
+    private inner class PreviewHeightBridge {
+        @JavascriptInterface
+        fun onContentHeight(cssPx: Int) {
+            runOnUiThread {
+                if (isFinishing || isDestroyed || cssPx <= 0) return@runOnUiThread
+                val dp = resources.displayMetrics.density
+                val minH = (260 * dp).toInt()
+                val targetH = maxOf(minH, kotlin.math.ceil(cssPx * dp).toInt() + (20 * dp).toInt())
+                val lp = webView.layoutParams
+                if (lp != null && kotlin.math.abs(lp.height - targetH) > (2 * dp).toInt()) {
+                    lp.height = targetH
+                    webView.layoutParams = lp
+                    webView.requestLayout()
+                }
+            }
+        }
+    }
+
+    private fun injectHeightObserver(view: WebView?) {
+        view?.evaluateJavascript(
+            """
+            (function() {
+              if (window.__wtHeightObserver) {
+                if (window.__wtReportHeight) window.__wtReportHeight();
+                return;
+              }
+              window.__wtHeightObserver = true;
+              var last = 0;
+              function report() {
+                var b = document.body;
+                if (!b) return;
+                var h = Math.ceil(Math.max(b.scrollHeight, b.offsetHeight, b.getBoundingClientRect().height));
+                if (h > 0 && Math.abs(h - last) >= 2) {
+                  last = h;
+                  if (window.WowtypePreview) window.WowtypePreview.onContentHeight(h);
+                }
+              }
+              window.__wtReportHeight = report;
+              report();
+              setTimeout(report, 120);
+              setTimeout(report, 400);
+              if (typeof ResizeObserver !== 'undefined' && document.body) {
+                new ResizeObserver(report).observe(document.body);
+              }
+              if (typeof MutationObserver !== 'undefined' && document.body) {
+                new MutationObserver(report).observe(document.body, { childList: true, subtree: true, attributes: true });
+              }
+              document.addEventListener('click', function() { setTimeout(report, 40); }, true);
+            })();
+            """.trimIndent(),
+            null
+        )
+    }
+
     private fun loadNoteIntoPreview(note: AiRecordingNote) {
         currentNote = note
         if (!RecorderSessionBus.snapshot.isRecording && note.rawTranscript.isNotBlank()) {
@@ -402,6 +479,11 @@ class AiRecorderActivity : AppCompatActivity() {
         }
         val htmlFile = File(note.htmlPath)
         if (htmlFile.exists()) {
+            val dp = resources.displayMetrics.density
+            webView.layoutParams?.let { lp ->
+                lp.height = (360 * dp).toInt()
+                webView.layoutParams = lp
+            }
             previewSection.visibility = View.VISIBLE
             webView.loadDataWithBaseURL(
                 "file://${htmlFile.parent}/",

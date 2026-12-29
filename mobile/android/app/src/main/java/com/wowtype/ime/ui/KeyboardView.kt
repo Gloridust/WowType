@@ -86,9 +86,15 @@ class KeyboardView(context: Context) : View(context) {
         val rect: RectF,
     )
 
+    private enum class ShiftState {
+        OFF,
+        ONCE,
+        LOCKED,
+    }
+
     private var chineseMode = true
     private var shuangpinMode = false
-    private var shifted = false
+    private var shiftState = ShiftState.OFF
     private var baseLayout = LayoutMode.QWERTY_26
     private var activeLayout = LayoutMode.QWERTY_26
     private var symbolCategory = SymbolCategory.ZH
@@ -230,10 +236,14 @@ class KeyboardView(context: Context) : View(context) {
         rebuildKeyRects(w, h)
     }
 
-    private fun spaceLabel(): String = when {
-        !chineseMode -> "Space"
-        shuangpinMode -> "空格 · 双拼"
-        else -> "空格"
+    private fun spaceLabel(): String = when (shiftState) {
+        ShiftState.LOCKED -> if (chineseMode) "空格 · 大写锁定" else "CAPS LOCK"
+        ShiftState.ONCE -> if (chineseMode) "空格 · 大写" else "Space · Shift"
+        ShiftState.OFF -> when {
+            !chineseMode -> "Space"
+            shuangpinMode -> "空格 · 双拼"
+            else -> "空格"
+        }
     }
 
     private fun rebuildKeyRects(w: Int, h: Int) {
@@ -248,11 +258,17 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun qwertyRows(): List<List<KeySpec>> {
+        val isUpper = shiftState != ShiftState.OFF
         val caseLabel: (Char) -> String = { c ->
-            if (!chineseMode && shifted) c.uppercaseChar().toString() else c.toString()
+            if (isUpper) c.uppercaseChar().toString() else c.toString()
         }
         val caseChar: (Char) -> Char = { c ->
-            if (!chineseMode && shifted) c.uppercaseChar() else c
+            if (isUpper) c.uppercaseChar() else c
+        }
+        val shiftKeySpec = when (shiftState) {
+            ShiftState.OFF -> KeySpec("⇧", code = KeyCode.Shift, weight = 1.45f, special = true, accent = false)
+            ShiftState.ONCE -> KeySpec("⬆", code = KeyCode.Shift, weight = 1.45f, special = false, accent = false)
+            ShiftState.LOCKED -> KeySpec("⇪", code = KeyCode.Shift, weight = 1.45f, special = true, accent = true)
         }
 
         val row1Chars = "qwertyuiop"
@@ -271,7 +287,7 @@ class KeyboardView(context: Context) : View(context) {
             KeySpec(caseLabel(c), subLabel = up, swipeUpText = up, code = KeyCode.CharCode(caseChar(c)))
         }
         val r3 = buildList {
-            add(KeySpec(if (shifted) "⬆" else "⇧", code = KeyCode.Shift, weight = 1.45f, special = true))
+            add(shiftKeySpec)
             row3Chars.forEachIndexed { idx, c ->
                 val up = row3Up[idx].toString()
                 add(KeySpec(caseLabel(c), subLabel = up, swipeUpText = up, code = KeyCode.CharCode(caseChar(c))))
@@ -500,7 +516,7 @@ class KeyboardView(context: Context) : View(context) {
         }
 
         val active = pressedKey
-        if (active != null && !active.spec.special && active.spec.code != KeyCode.Space && !active.spec.accent) {
+        if (active != null && !active.spec.special && active.spec.code != KeyCode.Space && active.spec.code != KeyCode.Shift && !active.spec.accent) {
             val popText = if (swipeUpActive && active.spec.swipeUpText != null) {
                 active.spec.swipeUpText
             } else {
@@ -699,8 +715,8 @@ class KeyboardView(context: Context) : View(context) {
         when (code) {
             is KeyCode.CharCode -> {
                 onKeyEvent?.invoke(KeyEvent.CharKey(code.ch))
-                if (shifted) {
-                    shifted = false
+                if (shiftState == ShiftState.ONCE && code.ch.isLetter()) {
+                    shiftState = ShiftState.OFF
                     rebuildKeyRects(width, height)
                     invalidate()
                 }
@@ -716,7 +732,11 @@ class KeyboardView(context: Context) : View(context) {
                 }
             }
             KeyCode.Shift -> {
-                shifted = !shifted
+                shiftState = when (shiftState) {
+                    ShiftState.OFF -> ShiftState.ONCE
+                    ShiftState.ONCE -> ShiftState.LOCKED
+                    ShiftState.LOCKED -> ShiftState.OFF
+                }
                 rebuildKeyRects(width, height)
                 invalidate()
             }

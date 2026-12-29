@@ -635,8 +635,10 @@ WOWTYPE_VOICE_WAV=说的话.wav WOWTYPE_VOICE_EXPECT=期望的字 scripts/addon-
 | `settings/` | 设置界面 `wowtype-config`（Python、GTK 4、libadwaita） |
 | `voice/` | 语音输入：热键状态机、麦克风采集、微信离线模型推理（插件通过 `core/src/voice_ffi.rs` 调用） |
 | `voice-daemon/` | 不依赖输入法的语音守护进程（X11，实验性，没进安装包） |
+| `bindings/` | 移动端 JNI / FFI 桥接层（Android 等） |
+| `mobile/` | 移动端输入法外壳（Android IME） |
 | `tools/` | 词库转换、评测用例生成 |
-| `docs/` | [引擎细节](docs/ENGINE.md)、[体验审查](docs/UX-AUDIT.md)、[接手指南](docs/HANDOFF.md)、[语音](docs/VOICE.md)、[数据格式](docs/DATA.md) |
+| `docs/` | [引擎细节](docs/ENGINE.md)、[体验审查](docs/UX-AUDIT.md)、[接手指南](docs/HANDOFF.md)、[语音](docs/VOICE.md)、[数据格式](docs/DATA.md)、[移动端架构](docs/MOBILE_ARCHITECTURE.md) |
 
 ## 更多文档
 
