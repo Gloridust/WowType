@@ -3579,6 +3579,25 @@ impl<'e> Session<'e> {
             .map(|(_, word)| candidate(crate::unescape_custom(&word), String::new()))
             .collect();
         let mut longer = Vec::new();
+        // 自定义编码比当前码长的（hrsm 虚拟机）：和码表的逐码提示一样列在后面，带还要打的码，
+        // 免得打 hrs 时空码、再打 m 被当成新码开头
+        for (custom_code, word) in engine
+            .lexicon()
+            .custom_code_prefix_words(code)
+            .into_iter()
+            .filter(|(custom_code, _)| custom_code.len() <= crate::wubi::MAX_CODE)
+        {
+            let text = crate::unescape_custom(&word);
+            if all.iter().chain(&longer).any(|c| c.text == text) {
+                continue;
+            }
+            let rest = if self.config.wubi_hint {
+                custom_code[code.len()..].to_owned()
+            } else {
+                String::new()
+            };
+            longer.push(candidate(text, rest));
+        }
         for hit in engine.wubi().iter().flat_map(|table| table.lookup(code, WUBI_MORE)) {
             // 繁体输出时转完可能重复，自定义词也可能和码表的一样：只留前面那个，码位不动
             let text = engine.shown_text(hit.word);

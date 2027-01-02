@@ -2079,6 +2079,29 @@ impl UserLexicon {
             .unwrap_or_default()
     }
 
+    /// 以 prefix 开头的自定义编码（`codes` 里的非拼音编码，按文件里的顺序）：(完整编码, 词)。
+    /// 五笔的逐码提示用：打 hrs 时把编码 hrsm 的词提示出来。prefix 不分大小写、忽略隔音符。
+    pub fn custom_code_prefix_words(&self, prefix: &str) -> Vec<(String, String)> {
+        let prefix: String = prefix
+            .chars()
+            .filter(|c| *c != '\'')
+            .flat_map(char::to_lowercase)
+            .collect();
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        self.codes
+            .read()
+            .map(|codes| {
+                codes
+                    .iter()
+                    .filter(|(c, _)| c.len() > prefix.len() && c.starts_with(&prefix))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn custom_words(&self) -> Vec<(String, String, f64)> {
         self.custom.read().map(|w| w.clone()).unwrap_or_default()
     }
