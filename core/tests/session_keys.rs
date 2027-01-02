@@ -3032,6 +3032,24 @@ fn wubi_custom_codes_come_first() {
 }
 
 #[test]
+fn wubi_custom_codes_hint_longer_codes() {
+    let engine = wubi_engine();
+    // 自定义编码比打的码长：像码表的逐码提示一样列在后面，带还要打的码，不算空码；
+    // 接着打剩下的码就对上、四码唯一自动上屏
+    engine.lexicon().set_custom_tsv("hrsm\t虚拟机\n");
+    let mut session = wubi_with(engine, wubi_config());
+    let frame = type_keys(&mut session, "hrs");
+    assert_eq!(frame.aux, "");
+    assert_eq!(comments(&mut session), vec![("虚拟机".into(), "m".into())]);
+    let frame = type_keys(&mut session, "m");
+    assert_eq!(frame.commit.as_deref(), Some("虚拟机"));
+    // 关掉编码提示：候选照旧，不带码
+    let mut session = wubi_with(engine, Config { wubi_hint: false, ..wubi_config() });
+    type_keys(&mut session, "hrs");
+    assert_eq!(comments(&mut session), vec![("虚拟机".into(), "".into())]);
+}
+
+#[test]
 fn wubi_traditional_output() {
     let lexicon: Arc<dyn Lexicon> = Arc::new(MemoryLexicon::from_tsv_str(LEXICON).unwrap());
     let mut engine = Engine::new(lexicon, Arc::new(BigramLm::default()));
